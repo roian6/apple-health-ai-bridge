@@ -420,6 +420,40 @@ final class BackgroundAcceptedTransferObservationAppTests: XCTestCase {
                        "Replaying cleanup must not refresh the original observation")
     }
 
+    func testConfirmedResetDrainsSleepCompletionWithDurableCleanupIntent() async throws {
+        let fixture = try NutritionFixture()
+        defer { fixture.cleanup() }
+        let binding = try XCTUnwrap(fixture.settings.receiverBindingID)
+        let generation = fixture.settings.receiverSettingsGenerationToken
+        let bytes = try HealthBridgeBatchEncoder().encode(ConnectionTestBatchFactory.make())
+        let item = try fixture.outbox.enqueue(bytes, receiverIdentity: binding)
+        let sleep = try FileSleepSyncManifestStore(fileURL: fixture.root.appendingPathComponent("sleep-sync-manifest-v1.json"))
+        let pending = SleepSyncPendingTransition(payload: bytes, manifest: SleepSyncBatchFactory.makeManifestReservation(
+            receiverSettingsGeneration: generation, historyDepth: .allAvailable, historyStartDate: nil
+        ), receiverBindingID: binding, connectionGeneration: generation, outboxItemID: item.id)
+        try sleep.savePendingTransition(pending)
+        try sleep.saveManifest(pending.manifest)
+        _ = try fixture.outbox.recordDirectSleepAcceptance(.init(
+            itemID: item.id, journalID: pending.id, receiverBindingID: binding, receiverGeneration: generation
+        ), onNewAcceptance: {})
+        let ownership = try FileBackgroundUploadTaskOwnershipStore(fileURL: fixture.root.appendingPathComponent("tasks.json"))
+        try ownership.begin(.init(taskID: 42, itemID: item.id, receiverGeneration: generation,
+                                  receiverBindingID: binding, completion: .init(
+                                      statusCode: 202, hadTransportError: false, sleepMinimumResetEpoch: nil
+                                  )))
+        let uploader = BackgroundURLSessionOutboxUploader(receiverSettingsStore: fixture.settings,
+            acceptedTransferStore: fixture.acceptedTransferStore, taskOwnershipStore: ownership)
+        try FileOutbox.beginTerminalResetRequest(directory: fixture.outbox.directoryURL)
+        await recoverWithoutScheduling(uploader, fixture: fixture)
+        XCTAssertTrue(try ownership.records().isEmpty)
+        XCTAssertTrue(fixture.outbox.terminalResetRequestIsActive)
+        XCTAssertTrue(try fixture.outbox.hasDirectSleepCleanupIntent(
+            itemID: item.id, receiverBindingID: binding, receiverGeneration: generation
+        ))
+        XCTAssertEqual(try sleep.loadPendingTransition(), pending)
+        XCTAssertEqual(try Data(contentsOf: item.fileURL), bytes)
+    }
+
     func testPayloadlessSleepACKOwnsObserverDebtAfterBackgroundReplay() async throws {
         try await checkBackgroundSleepReplay(outboxHasReceipt: true)
     }

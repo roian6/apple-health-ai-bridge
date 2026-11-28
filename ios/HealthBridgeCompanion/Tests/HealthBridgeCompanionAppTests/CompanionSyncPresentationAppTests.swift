@@ -8,6 +8,38 @@ import XCTest
 
 @MainActor
 final class CompanionSyncPresentationAppTests: XCTestCase {
+    func testNutritionChildReportsAcceptanceAtManifestReplacementBeforeHardening() async throws {
+        let files = AppNutritionAcceptanceHardeningFailure()
+        let fixture = try NutritionFixture(outboxFileManager: files)
+        defer { fixture.cleanup() }
+        _ = try fixture.enqueueMixed()
+        try await fixture.outbox.prepareNutritionCompatibility()
+        let identity = try XCTUnwrap(fixture.settings.receiverBindingID)
+        let item = try XCTUnwrap(
+            fixture.outbox.nutritionCompatibleItems(for: identity, support: .unsupported).first
+        )
+        var reports = 0
+
+        files.armed = true
+        XCTAssertThrowsError(try fixture.outbox.recordDirectUploadAcceptance(
+            itemID: item.id,
+            receiverIdentity: identity,
+            onNewAcceptance: { reports += 1 }
+        )) { error in
+            XCTAssertEqual(error as? AppNutritionAcceptanceHardeningFailure.Fault, .acceptedManifest)
+        }
+        XCTAssertEqual(reports, 1)
+
+        let reopened = try FileOutbox(directory: fixture.outbox.directoryURL)
+        _ = try reopened.recordDirectUploadAcceptance(
+            itemID: item.id,
+            receiverIdentity: identity,
+            onNewAcceptance: { reports += 1 }
+        )
+        XCTAssertEqual(reports, 1)
+        try await reopened.prepareNutritionCompatibility()
+        XCTAssertTrue(try reopened.nutritionCompatibleItems(for: identity, support: .unsupported).isEmpty)
+    }
     func testHealthAuthorizationNoticesKeepOpeningStateUntilRequestFinishes() async throws {
         let fixture = try NutritionFixture()
         defer { fixture.cleanup() }
@@ -1719,6 +1751,7 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
         var retainedItemID: String?
         var retainedGeneration: String?
         var retainedBindingID: String?
+        var changeFIFO: (() throws -> Void)?
         let vm = try await fixture.makeViewModel(
             readAnchoredSleepChanges: { _, _, now in
                 HealthKitAnchoredSleepChanges(
@@ -1730,6 +1763,14 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
                 retainedItemID = itemID
                 retainedGeneration = generation
                 retainedBindingID = bindingID
+                if let changeFIFO {
+                    do {
+                        try changeFIFO()
+                    } catch {
+                        XCTFail("Failed to mutate FIFO during ownership lookup: \(error)")
+                    }
+                    return false
+                }
                 return true
             }
         )
@@ -1762,6 +1803,56 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
         XCTAssertEqual(fixture.receiver.batches, requests)
         XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty)
         XCTAssertEqual(try store.loadPendingTransition(), pending)
+
+        var tail: FileOutboxItem?
+        changeFIFO = {
+            tail = try fixture.outbox.enqueue(
+                HealthBridgeBatchEncoder().encode(ConnectionTestBatchFactory.make()),
+                receiverIdentity: pending.receiverBindingID
+            )
+        }
+        let raced = await vm.syncRecentSleepSessions()
+        XCTAssertFalse(raced)
+        XCTAssertEqual(try fixture.outbox.pendingItems(), [try XCTUnwrap(tail)])
+        XCTAssertEqual(try store.loadPendingTransition(), pending)
+        XCTAssertEqual(fixture.receiver.batches, requests)
+    }
+
+    func testLegacySleepMigrationWaitsForRetainedBackgroundCompletion() async throws {
+        let fixture = try NutritionFixture()
+        defer { fixture.cleanup() }
+        let binding = try XCTUnwrap(fixture.settings.receiverBindingID)
+        let generation = fixture.settings.receiverSettingsGenerationToken
+        let payload = try HealthBridgeBatchEncoder().encode(ConnectionTestBatchFactory.make())
+        let item = try fixture.outbox.enqueue(payload, receiverIdentity: binding)
+        let manifest = SleepSyncBatchFactory.makeManifestReservation(
+            receiverSettingsGeneration: generation, historyDepth: .allAvailable, historyStartDate: nil
+        )
+        let pending = SleepSyncPendingTransition(payload: payload, manifest: manifest, receiverBindingID: binding,
+                                                connectionGeneration: generation, outboxItemID: item.id)
+        let store = try FileSleepSyncManifestStore(fileURL: fixture.root.appendingPathComponent("sleep.json"))
+        try store.saveManifest(manifest)
+        try store.savePendingTransition(pending)
+        try fixture.outbox.markUploaded(item)
+        var checked = false
+        let vm = try await fixture.makeViewModel(
+            readAnchoredSleepChanges: { _, _, _ in
+                XCTFail("A retained completion still owns the legacy Sleep journal")
+                throw CancellationError()
+            },
+            retainedBackgroundUploadOwnership: { id, ownerGeneration, ownerBinding in
+                checked = true
+                return id == item.id && ownerGeneration == generation && ownerBinding == binding
+            }
+        )
+        XCTAssertTrue(checked, "Bootstrap must check ownership before migration")
+        XCTAssertEqual(try store.loadPendingTransition(), pending)
+        let delivered = await vm.syncRecentSleepSessions()
+        XCTAssertFalse(delivered)
+        XCTAssertEqual(try store.loadPendingTransition(), pending)
+        XCTAssertEqual(try store.loadManifest(), manifest)
+        XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty)
+        XCTAssertTrue(fixture.receiver.batches.isEmpty)
     }
 
     func testForegroundSleepResponseAfterAutomaticDisableCommitsBeforeRetry() async throws {
@@ -2337,5 +2428,23 @@ private final class ScanCheckpointRejectingDefaults: UserDefaults, @unchecked Se
             return false
         }
         return super.synchronize()
+    }
+}
+
+private final class AppNutritionAcceptanceHardeningFailure: FileManager, @unchecked Sendable {
+    enum Fault: Error { case acceptedManifest }
+    var armed = false
+
+    override func attributesOfItem(atPath path: String) throws -> [FileAttributeKey: Any] {
+        let url = URL(fileURLWithPath: path)
+        if armed,
+           url.lastPathComponent == ".fifo-sequence",
+           let manifest = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any],
+           let splits = manifest["nutritionSplits"] as? [[String: Any]],
+           splits.first?["supportedAccepted"] as? Bool == true {
+            armed = false
+            throw Fault.acceptedManifest
+        }
+        return try super.attributesOfItem(atPath: path)
     }
 }

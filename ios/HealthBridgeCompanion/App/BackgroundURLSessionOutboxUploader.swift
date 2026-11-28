@@ -1061,6 +1061,12 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
             if completion.isAcceptedResponse, settingsStore.receiverSettingsGenerationToken == descriptor.receiverGeneration,
                settingsStore.receiverBindingID == descriptor.receiverBindingID {
                 let scope = (descriptor.itemID, descriptor.receiverBindingID)
+                if outbox.terminalResetRequestIsActive, try outbox.hasDirectSleepCleanupIntent(
+                    itemID: descriptor.itemID, receiverBindingID: descriptor.receiverBindingID,
+                    receiverGeneration: descriptor.receiverGeneration
+                ) {
+                    return .retained
+                }
                 if try outbox.acceptedFinalizationHold(matching: scope)?.reason == .proofMissing {
                     if !outbox.terminalResetRequestIsActive {
                         let finalized = try await directCursorFinalizer(outbox: outbox).recoverDirectSleepAcknowledgment(
