@@ -1478,6 +1478,11 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         await runtime.viewModel.waitForBootstrapAndForegroundWork()
         if rejectUpload {
             XCTAssertTrue(fixture.quantityReadAnchors.isEmpty)
+            let reopened = try FileSyncCursorStore(fileURL: fixture.root.appendingPathComponent("cursors.json"))
+            XCTAssertEqual(try reopened.cursorValue(
+                receiverBindingID: fixture.receiverBindingID,
+                sourceKey: HealthBridgeAppleHealthSource.phone.sourceKey, cursorKind: cursorKind
+            ), fixture.previousAnchor)
             XCTAssertEqual(try outbox.pendingItems(), retainedItems)
             XCTAssertEqual(try fixture.pending(), pending)
             XCTAssertEqual(fixture.recorder.invocationCount, 1)
@@ -5792,7 +5797,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [PayloadFenceURLProtocol.self]
         let session = URLSession(configuration: configuration)
-        fixture.session = session
+        fixture.sessions.append(session)
         PayloadFenceURLProtocol.networkRecorder = fixture.recorder
         let viewModel = try makeViewModel(
             root: fixture.root, defaults: fixture.defaults, settingsStore: fixture.settings,
@@ -7209,7 +7214,7 @@ private final class SleepStoreFaultFixture: @unchecked Sendable {
     let reservation: SleepSyncManifest
     let pending: SleepSyncPendingTransition
     let recorder = PayloadFenceNetworkRecorder()
-    var session: URLSession?
+    var sessions: [URLSession] = []
 
     init(point: Point, withReadableBaseline: Bool = false) throws {
         root = FileManager.default.temporaryDirectory.appendingPathComponent("Synthetic-Issue64-\(UUID())")
@@ -7264,7 +7269,7 @@ private final class SleepStoreFaultFixture: @unchecked Sendable {
     }
 
     func cleanUp() {
-        session?.invalidateAndCancel()
+        sessions.forEach { $0.invalidateAndCancel() }
         PayloadFenceURLProtocol.networkRecorder = nil
         defaults.removePersistentDomain(forName: suiteName)
         XCTAssertNoThrow(try FileManager.default.removeItem(at: root))

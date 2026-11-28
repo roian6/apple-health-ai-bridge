@@ -243,6 +243,42 @@ final class DirectSleepFinalizationTests: XCTestCase {
         XCTAssertNotNil(try f.outbox.pendingItem(id: f.descriptor.itemID))
     }
 
+    func testLegacySleepRecoveryHonorsAcceptedRevisionWhenPayloadIsGone() async throws {
+        for replaceJournal in [false, true] {
+            let f = try DirectSleepFinalizationFixture()
+            defer { f.remove() }
+            let descriptor = f.descriptor
+            _ = try f.outbox.recordDirectUploadAccepted(itemID: descriptor.itemID, receiverIdentity: descriptor.receiverBindingID)
+            XCTAssertNil(try f.outbox.pendingItem(id: descriptor.itemID))
+            try f.sleep.saveManifest(f.pending.manifest)
+            let accepted = try f.sleep.revisionForSync()
+            let replacement = SleepSyncPendingTransition(
+                payload: f.pending.payload, manifest: f.pending.manifest, receiverBindingID: descriptor.receiverBindingID,
+                connectionGeneration: descriptor.receiverGeneration, outboxItemID: descriptor.itemID
+            )
+            var reads = 0
+            func store() throws -> FileSleepSyncManifestStore {
+                reads += 1
+                if replaceJournal && reads == 2 { try f.sleep.savePendingTransition(replacement) }
+                return f.sleep
+            }
+            do {
+                let recovered = try await f.finalizer.recordDirectReceiverAcceptanceForSync(
+                    descriptor: descriptor, sleepStore: store(), acceptedSleepRevision: accepted,
+                    validate: {}, validatePending: {}, onNewAcceptance: { XCTFail("Duplicate ACK") }
+                )
+                XCTAssertTrue(recovered)
+                XCTAssertFalse(replaceJournal, "Recovery adopted the replacement journal")
+            } catch is CancellationError {
+                XCTAssertTrue(replaceJournal)
+            }
+            XCTAssertEqual(try f.sleep.loadPendingTransition(), replaceJournal ? replacement : nil)
+            XCTAssertEqual(try f.outbox.hasUncheckedDirectAcknowledgment(
+                itemID: descriptor.itemID, receiverBindingID: descriptor.receiverBindingID
+            ), replaceJournal)
+        }
+    }
+
     func testReceiverWideRecoveryFindsPendingSleepBehindIndependentReadyReceipts() async throws {
         let binding = "receiver-a"
         let steps = FileOutboxCursorCheckpoint(
@@ -355,7 +391,11 @@ final class DirectSleepFinalizationTests: XCTestCase {
         let checkpoint = FileOutboxCursorCheckpoint(
             receiverIdentity: binding, sourceKey: "mixed-source", cursorKind: "mixed-anchor", cursorValue: "accepted"
         )
-        let bytes = try stepsPayload()
+        let batch = try JSONDecoder().decode(HealthBridgeBatchV1.self, from: stepsPayload())
+        let observation = DailyProjectionObservation(
+            order: .init(namespace: "synthetic-steps", sequence: 1), typeCode: "steps"
+        )
+        let bytes = try HealthBridgeBatchEncoder().encode(observation.appending(to: batch))
         let f = try DirectSleepFinalizationFixture(checkpoint: checkpoint, leadingPayload: bytes)
         defer { f.remove() }
         let steps = try XCTUnwrap(f.previousItem)

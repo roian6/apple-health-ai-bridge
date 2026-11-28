@@ -99,7 +99,7 @@ public final class OutboxDeliveryCursorFinalizer: OutboxDeliveryCommitFinalizing
             guard try await recoverDirectSleepAcknowledgment(
                 record, receiverBindingID: descriptor.receiverBindingID,
                 receiverGeneration: descriptor.receiverGeneration, itemID: descriptor.itemID,
-                sleepStore: sleepStore(), validate: validate
+                sleepStore: sleepStore(), acceptedRevision: acceptedSleepRevision, validate: validate
             ) else {
                 throw OutboxDeliveryCoordinatorError.ownershipMismatch
             }
@@ -356,6 +356,7 @@ public final class OutboxDeliveryCursorFinalizer: OutboxDeliveryCommitFinalizing
         receiverGeneration: String,
         itemID expectedItemID: String? = nil,
         sleepStore: any SleepSyncManifestStoring,
+        acceptedRevision: SleepSyncStorageRevision? = nil,
         tolerateMissingLegacyEvidence: Bool = false,
         validate: @escaping @MainActor () throws -> Void
     ) async throws -> Bool {
@@ -366,6 +367,7 @@ public final class OutboxDeliveryCursorFinalizer: OutboxDeliveryCommitFinalizing
             return false
         }
         let revision = try sleepStore.revisionForSync()
+        if let acceptedRevision, revision != acceptedRevision { throw CancellationError() }
         let check = { @MainActor in
             try Task.checkCancellation()
             try validate()
