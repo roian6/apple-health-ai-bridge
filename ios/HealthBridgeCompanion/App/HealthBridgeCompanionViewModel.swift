@@ -5853,6 +5853,8 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                     if let hold = try sleepFinalizationHold(in: outbox), hold.reason == .proofMissing { throw hold }
                     throw error
                 }
+                let retainedDuringMigration = needsMigration
+                    ? await backgroundOwnsSleepUpload(pendingTransition) : false
                 try validateSnapshot()
                 let matchesCurrentConnection =
                     settingsStore.receiverSettingsGenerationToken == pendingTransition.connectionGeneration
@@ -5871,6 +5873,11 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                     return false
                 }
                 if needsMigration {
+                    if retainedDuringMigration {
+                        statusIsError = true
+                        statusMessage = "Waiting for background delivery to finish before migrating Sleep."
+                        return false
+                    }
                     if let itemID = pendingTransition.outboxItemID,
                        let obsoleteItem = try outbox.pendingItem(id: itemID) {
                         try outbox.markUploaded(obsoleteItem)
@@ -6194,19 +6201,15 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             return uploadedRecords
         }
         if let hold = try sleepFinalizationHold(in: outbox) { throw hold }
-        if !trackedItemExists,
-           let trackedItemID = trackedTransition.outboxItemID,
-           let retainedBackgroundUploadOwnership,
-           await retainedBackgroundUploadOwnership(
-               trackedItemID,
-               trackedTransition.connectionGeneration,
-               trackedTransition.receiverBindingID
-           ) {
-            statusMessage = "The Sleep upload is still owned by background delivery. Waiting for durable finalization before retrying."
-            statusIsError = true
-            return false
-        }
         if !trackedItemExists {
+            let owned = await backgroundOwnsSleepUpload(trackedTransition)
+            try validate()
+            if let hold = try sleepFinalizationHold(in: outbox) { throw hold }
+            if owned {
+                statusMessage = "The Sleep upload is still owned by background delivery. Waiting for durable finalization before retrying."
+                statusIsError = true
+                return false
+            }
             #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
             observeSleepEnqueueAttemptForTesting()
             #endif
@@ -7140,6 +7143,11 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         hasTransientPrivateStorageFailure = false
     }
 
+    private func backgroundOwnsSleepUpload(_ transition: SleepSyncPendingTransition) async -> Bool {
+        guard let itemID = transition.outboxItemID, let retainedBackgroundUploadOwnership else { return false }
+        return await retainedBackgroundUploadOwnership(itemID, transition.connectionGeneration, transition.receiverBindingID)
+    }
+
     private func matchingPendingSleepOutboxItems(
         _ pendingTransition: SleepSyncPendingTransition,
         in outbox: FileOutbox
@@ -7199,7 +7207,19 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         let validate = { @MainActor in
             try self.validateSleepOperation(snapshot, store: sleepManifestStore, outbox: outbox)
         }
-        let loadedTransition: SleepSyncPendingTransition?
+        @MainActor func migrationMustWait(for transition: SleepSyncPendingTransition, backgroundOwned: Bool) throws -> Bool {
+            try validate()
+            if try backgroundOwned || sleepFinalizationHold(in: outbox)?.reason == .proofMissing {
+                privateStorageAdmissionReady = true
+                refreshPendingOutboxCount()
+                return true
+            }
+            guard try !outbox.hasUncheckedDirectSleepAcknowledgment(for: transition) else {
+                throw FileOutboxCursorCheckpointError.pendingCommit
+            }
+            return false
+        }
+        var loadedTransition: SleepSyncPendingTransition?
         do {
             _ = try await sleepManifestStore.loadManifestForSync(validate: validate)
             try validate()
@@ -7217,16 +7237,16 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             refreshPendingOutboxCount()
             return
         }
-        if let loadedTransition {
-            var pendingTransition = loadedTransition
-            if loadedTransition.outboxItemID == nil,
-               let item = try await matchingPendingSleepOutboxItems(loadedTransition, in: outbox).first {
+        if var pendingTransition = loadedTransition {
+            if pendingTransition.outboxItemID == nil,
+               let item = try await matchingPendingSleepOutboxItems(pendingTransition, in: outbox).first {
                 try validate()
-                pendingTransition = loadedTransition.assigningOutboxItemID(item.id)
+                pendingTransition = pendingTransition.assigningOutboxItemID(item.id)
                 snapshot.storage = try await withSleepStorageOrigin {
                     try await sleepManifestStore.savePendingForSync(pendingTransition, validate: validate)
                 }
                 try validate()
+                loadedTransition = pendingTransition
             }
             if let rejectedFloor = pendingTransition.rejectedMinimumResetEpoch {
                 guard try !outbox.hasUncheckedDirectSleepAcknowledgment(for: pendingTransition) else {
@@ -7256,9 +7276,8 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                     in: outbox
                 )
                 try validate()
-                guard try !outbox.hasUncheckedDirectSleepAcknowledgment(for: pendingTransition) else {
-                    throw FileOutboxCursorCheckpointError.pendingCommit
-                }
+                let owned = await backgroundOwnsSleepUpload(pendingTransition)
+                if try migrationMustWait(for: pendingTransition, backgroundOwned: owned) { return }
                 _ = try sleepResetEpochStore.reserveEpoch(
                     after: pendingTransition.manifest.baselineResetEpoch ?? 0
                 )
@@ -7280,9 +7299,9 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             }
             try validate()
             if needsMigration {
-                if let loadedTransition,
-                   try outbox.hasUncheckedDirectSleepAcknowledgment(for: loadedTransition) {
-                    throw FileOutboxCursorCheckpointError.pendingCommit
+                if let loadedTransition {
+                    let owned = await backgroundOwnsSleepUpload(loadedTransition)
+                    if try migrationMustWait(for: loadedTransition, backgroundOwned: owned) { return }
                 }
                 _ = try sleepResetEpochStore.reserveEpoch(after: manifest.baselineResetEpoch ?? 0)
                 try sleepManifestStore.resetSynchronizationState()

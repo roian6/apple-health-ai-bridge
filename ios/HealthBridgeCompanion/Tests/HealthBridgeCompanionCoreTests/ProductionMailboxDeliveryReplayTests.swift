@@ -65,6 +65,202 @@ final class ProductionMailboxDeliveryReplayTests: XCTestCase {
         try fixture.assertCompleted()
     }
 
+    func testVerifiedSleepHeadReplaysAfterJournalClearAndCursorFailure() async throws {
+        let fixture = try ForegroundReplayFixture()
+        defer { fixture.removeTemporaryStores() }
+        let url = fixture.root.appendingPathComponent("sleep.json")
+        let sleep = try FileSleepSyncManifestStore(fileURL: url)
+        let generation = fixture.settings.receiverSettingsGenerationToken
+        let manifest = SleepSyncBatchFactory.makeManifestReservation(
+            receiverSettingsGeneration: generation, historyDepth: .allAvailable, historyStartDate: nil, baselineResetEpoch: 17
+        )
+        try sleep.savePendingTransition(.init(payload: fixture.payload, manifest: manifest, receiverBindingID: fixture.binding,
+                                              connectionGeneration: generation, outboxItemID: fixture.first.id))
+        _ = try await fixture.delivery(sleepStore: sleep).deliverPending()
+        let firstAck = try fixture.publishAck(for: fixture.first)
+        _ = try fixture.publishAck(for: fixture.second)
+        fixture.cursors.rejectWrites = true
+        do {
+            _ = try await fixture.delivery(sleepStore: sleep).deliverPending(onNewFinalization: { _ in })
+            XCTFail("Expected cursor finalization to stop")
+        } catch let error as ProductionMailboxItemDeliveryError {
+            XCTAssertEqual(error.itemID, fixture.first.id)
+            XCTAssertEqual(error.phase, .consumeAck)
+        }
+        XCTAssertNil(try sleep.loadPendingTransition())
+        XCTAssertEqual(try sleep.loadManifest(), manifest)
+        let state = try XCTUnwrap(fixture.outbox.deliveryState(for: fixture.first.id))
+        XCTAssertEqual(state.phase, .ackVerified)
+        XCTAssertEqual(state.ownership?.resetEpoch, 17)
+        XCTAssertNotNil(state.committedReceipt)
+        try FileManager.default.removeItem(at: firstAck.url)
+
+        fixture.cursors.rejectWrites = false
+        try fixture.reopenOutbox()
+        let reopened = try FileSleepSyncManifestStore(fileURL: url)
+        let summary = try await fixture.delivery(sleepStore: reopened).deliverPending()
+        XCTAssertEqual(summary.finalizedCount, 2)
+        try fixture.assertCompleted()
+        XCTAssertEqual(try reopened.loadManifest(), manifest)
+    }
+
+    func testVerifiedSleepHeadDoesNotRetireWhenCommittedManifestIsMalformed() async throws {
+        let fixture = try ForegroundReplayFixture()
+        defer { fixture.removeTemporaryStores() }
+        let url = fixture.root.appendingPathComponent("sleep.json")
+        let sleep = try FileSleepSyncManifestStore(fileURL: url)
+        let generation = fixture.settings.receiverSettingsGenerationToken
+        let manifest = SleepSyncBatchFactory.makeManifestReservation(
+            receiverSettingsGeneration: generation, historyDepth: .allAvailable,
+            historyStartDate: nil, baselineResetEpoch: 17
+        )
+        try sleep.savePendingTransition(.init(
+            payload: fixture.payload, manifest: manifest,
+            receiverBindingID: fixture.binding, connectionGeneration: generation,
+            outboxItemID: fixture.first.id
+        ))
+        _ = try await fixture.delivery(sleepStore: sleep).publishPendingFIFOHead()
+        let firstAck = try fixture.publishAck(for: fixture.first)
+        fixture.cursors.rejectWrites = true
+        do {
+            _ = try await fixture.delivery(sleepStore: sleep).deliverPending(onNewFinalization: { _ in })
+            XCTFail("Expected cursor finalization to stop")
+        } catch let error as ProductionMailboxItemDeliveryError {
+            XCTAssertEqual(error.itemID, fixture.first.id)
+            XCTAssertEqual(error.phase, .consumeAck)
+        }
+        XCTAssertNil(try sleep.loadPendingTransition())
+        XCTAssertEqual(try sleep.loadManifest(), manifest)
+        XCTAssertEqual(try fixture.outbox.deliveryState(for: fixture.first.id)?.phase, .ackVerified)
+        try FileManager.default.removeItem(at: firstAck.url)
+        try Data("not-json".utf8).write(to: url)
+
+        fixture.cursors.rejectWrites = false
+        try fixture.reopenOutbox()
+        let reopened = try FileSleepSyncManifestStore(fileURL: url)
+        do {
+            _ = try await fixture.delivery(sleepStore: reopened).reconcilePendingFIFOHeadAcknowledgment(
+                afterAcknowledgmentCheckpoint: nil, onNewFinalization: { _ in }
+            )
+            XCTFail("Expected malformed committed Sleep state to block retirement")
+        } catch let error as ProductionMailboxItemDeliveryError {
+            XCTAssertEqual(error.itemID, fixture.first.id)
+            XCTAssertEqual(error.phase, .consumeAck)
+        }
+        XCTAssertNotNil(try fixture.outbox.pendingItem(id: fixture.first.id))
+        XCTAssertEqual(try fixture.outbox.deliveryState(for: fixture.first.id)?.phase, .ackVerified)
+        XCTAssertEqual(try Data(contentsOf: fixture.first.fileURL), fixture.payload)
+        XCTAssertTrue(fixture.cursors.writes.isEmpty)
+    }
+
+    func testVerifiedSleepHeadRequiresSleepStoreBeforeRetiringPayload() async throws {
+        let fixture = try ForegroundReplayFixture()
+        defer { fixture.removeTemporaryStores() }
+        let url = fixture.root.appendingPathComponent("sleep.json")
+        let sleep = try FileSleepSyncManifestStore(fileURL: url)
+        let generation = fixture.settings.receiverSettingsGenerationToken
+        let manifest = SleepSyncBatchFactory.makeManifestReservation(
+            receiverSettingsGeneration: generation, historyDepth: .allAvailable,
+            historyStartDate: nil, baselineResetEpoch: 17
+        )
+        try sleep.savePendingTransition(.init(
+            payload: fixture.payload, manifest: manifest,
+            receiverBindingID: fixture.binding, connectionGeneration: generation,
+            outboxItemID: fixture.first.id
+        ))
+        _ = try await fixture.delivery(sleepStore: sleep).publishPendingFIFOHead()
+        let firstAck = try fixture.publishAck(for: fixture.first)
+        let components = try fixture.components()
+        let event = try XCTUnwrap(components.scanner.scan().events.first)
+        let coordinator = OutboxDeliveryCoordinator(
+            outbox: fixture.outbox,
+            transport: components.transport,
+            scanner: components.scanner,
+            ownership: OutboxDeliveryOwnershipV1(
+                receiverGeneration: generation,
+                resetEpoch: 17,
+                ackContext: components.ackContext
+            ),
+            finalizer: OutboxDeliveryCursorFinalizer(
+                outbox: fixture.outbox,
+                cursorStore: fixture.cursors,
+                proofStore: fixture.proofs
+            )
+        )
+        XCTAssertEqual(try coordinator.consume(event, itemID: fixture.first.id), .ackVerified)
+        try FileManager.default.removeItem(at: firstAck.url)
+        try fixture.reopenOutbox()
+
+        do {
+            _ = try await fixture.delivery().reconcilePendingFIFOHeadAcknowledgment(
+                afterAcknowledgmentCheckpoint: nil, onNewFinalization: { _ in }
+            )
+            XCTFail("Expected replay without a Sleep store to stop")
+        } catch let error as ProductionMailboxItemDeliveryError {
+            XCTAssertEqual(error.itemID, fixture.first.id)
+            XCTAssertEqual(error.phase, .consumeAck)
+        }
+        XCTAssertNotNil(try fixture.outbox.pendingItem(id: fixture.first.id))
+        XCTAssertEqual(try sleep.loadPendingTransition()?.outboxItemID, fixture.first.id)
+        XCTAssertNil(try sleep.loadManifest())
+        XCTAssertTrue(fixture.cursors.writes.isEmpty)
+    }
+
+    func testVerifiedSleepHeadReplaysWhileNewerSleepJournalIsPending() async throws {
+        let fixture = try ForegroundReplayFixture()
+        defer { fixture.removeTemporaryStores() }
+        let url = fixture.root.appendingPathComponent("sleep.json")
+        let sleep = try FileSleepSyncManifestStore(fileURL: url)
+        let generation = fixture.settings.receiverSettingsGenerationToken
+        let firstManifest = SleepSyncBatchFactory.makeManifestReservation(
+            receiverSettingsGeneration: generation, historyDepth: .allAvailable,
+            historyStartDate: nil, baselineResetEpoch: 17
+        )
+        try sleep.savePendingTransition(.init(
+            payload: fixture.payload, manifest: firstManifest,
+            receiverBindingID: fixture.binding, connectionGeneration: generation,
+            outboxItemID: fixture.first.id
+        ))
+        _ = try await fixture.delivery(sleepStore: sleep).publishPendingFIFOHead()
+        let firstAck = try fixture.publishAck(for: fixture.first)
+        fixture.cursors.rejectWrites = true
+        do {
+            _ = try await fixture.delivery(sleepStore: sleep).deliverPending(onNewFinalization: { _ in })
+            XCTFail("Expected cursor finalization to stop")
+        } catch let error as ProductionMailboxItemDeliveryError {
+            XCTAssertEqual(error.itemID, fixture.first.id)
+            XCTAssertEqual(error.phase, .consumeAck)
+        }
+        XCTAssertNil(try sleep.loadPendingTransition())
+        XCTAssertEqual(try sleep.loadManifest(), firstManifest)
+        XCTAssertEqual(try fixture.outbox.deliveryState(for: fixture.first.id)?.ownership?.resetEpoch, 17)
+        try FileManager.default.removeItem(at: firstAck.url)
+
+        let newerManifest = SleepSyncBatchFactory.makeManifestReservation(
+            receiverSettingsGeneration: generation, historyDepth: .allAvailable,
+            historyStartDate: nil, baselineResetEpoch: 18
+        )
+        try sleep.savePendingTransition(.init(
+            payload: fixture.payload, manifest: newerManifest,
+            receiverBindingID: fixture.binding, connectionGeneration: generation,
+            outboxItemID: fixture.second.id
+        ))
+        try sleep.saveManifest(newerManifest)
+        fixture.cursors.rejectWrites = false
+        try fixture.reopenOutbox()
+        let reopened = try FileSleepSyncManifestStore(fileURL: url)
+
+        let summary = try await fixture.delivery(sleepStore: reopened).reconcilePendingFIFOHeadAcknowledgment(
+            afterAcknowledgmentCheckpoint: nil, onNewFinalization: { _ in }
+        )
+        XCTAssertEqual(summary.finalizedCount, 1)
+        XCTAssertNil(try fixture.outbox.pendingItem(id: fixture.first.id))
+        XCTAssertNotNil(try fixture.outbox.pendingItem(id: fixture.second.id))
+        XCTAssertEqual(try reopened.loadPendingTransition()?.outboxItemID, fixture.second.id)
+        XCTAssertEqual(try reopened.loadPendingTransition()?.manifest, newerManifest)
+        XCTAssertEqual(try reopened.loadManifest(), newerManifest)
+    }
+
     func testDurablyVerifiedLaterAcknowledgmentReplaysAfterReopenWithProviderCopy() async throws {
         try await assertDurableReplay(removeProviderAck: false)
     }
@@ -1088,13 +1284,14 @@ private final class ForegroundReplayFixture {
         )
     }
 
-    func delivery() throws -> ProductionMailboxDelivery {
+    func delivery(sleepStore: FileSleepSyncManifestStore? = nil) throws -> ProductionMailboxDelivery {
         let components = try components()
         return ProductionMailboxDelivery(
             settingsStore: settings,
             outbox: outbox,
             cursorStore: cursors,
             proofStore: proofs,
+            sleepStore: sleepStore,
             keyStore: keyStore,
             componentsFactory: { components }
         )
@@ -1301,6 +1498,7 @@ private final class ForegroundReplayFixture {
 
 private final class ReplayCursorStore: SyncCursorStoring {
     private let storage = CountingSyncCursorStore()
+    var rejectWrites = false
     private(set) var writes: [String] = []
 
     func cursorValue(receiverBindingID: String, sourceKey: String, cursorKind: String) throws -> String? {
@@ -1308,6 +1506,7 @@ private final class ReplayCursorStore: SyncCursorStoring {
     }
 
     func saveCursorValue(_ value: String, receiverBindingID: String, sourceKey: String, cursorKind: String) throws {
+        if rejectWrites { throw CocoaError(.fileWriteUnknown) }
         try storage.saveCursorValue(value, receiverBindingID: receiverBindingID, sourceKey: sourceKey, cursorKind: cursorKind)
         writes.append(value)
     }

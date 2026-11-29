@@ -1929,8 +1929,9 @@ public final class FileOutbox {
             splits[index].remainderAccepted = true
         }
         manifest.nutritionSplits = splits
-        try persistManifest(manifest)
-        if !alreadyAccepted { onNewAcceptance() }
+        try persistManifest(manifest) {
+            if !alreadyAccepted { onNewAcceptance() }
+        }
         try nutritionSplitFault(.acceptancePersisted)
         try recoverNutritionSplits()
     }
@@ -3207,6 +3208,7 @@ public final class FileOutbox {
         return batch.sync.cursors.allSatisfy {
             $0.cursorKind == StepCountSyncBatchFactory.anchoredCursorKind
                 || $0.cursorKind == StepCountSyncBatchFactory.foregroundDailyCursorKind
+                || $0.cursorKind == DailyProjectionObservation.cursorPrefix + HealthBridgeHealthType.steps.typeCode
         }
     }
     #endif
