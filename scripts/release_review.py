@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 
 GITHUB_ACTIONS_APP: Final = 15368
 MERGE_PARENTS: Final = 2
+TRUSTED_REVIEW_BOTS: Final = frozenset({"coderabbitai[bot]", "greptile-apps[bot]"})
 
 
 def protected_release(repo: Path, policy: ReleasePolicy) -> tuple[str, int]:
@@ -143,7 +144,7 @@ def reviewed_merge(repo: Path, commit: str, approvals: int) -> tuple[int, str]:
                 "MEMBER",
                 "COLLABORATOR",
             } or (
-                login == "coderabbitai[bot]"
+                login in TRUSTED_REVIEW_BOTS
                 and object_value(review.get("user")).get("type") == "Bot"
             )
             latest[login] = (state, string(review.get("commit_id")), eligible)

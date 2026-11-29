@@ -255,6 +255,33 @@ def test_review_must_approve_latest_head_by_other_author(
 
 
 @pytest.mark.parametrize(
+    ("reviewer", "reviewer_type", "accepted"),
+    [
+        ("greptile-apps[bot]", "Bot", True),
+        ("greptile-apps[bot]", "User", False),
+        ("untrusted-reviewer[bot]", "Bot", False),
+    ],
+)
+def test_only_named_review_app_bots_can_supply_release_approval(
+    graph: ReleaseGraph,
+    reviewer: str,
+    reviewer_type: str,
+    accepted: bool,
+) -> None:
+    payload = graph.read()
+    payload[PREFIX + "/pulls/42/reviews?per_page=100&page=1"] = [
+        {
+            "state": "APPROVED",
+            "commit_id": graph.target,
+            "author_association": "NONE",
+            "user": {"login": reviewer, "type": reviewer_type},
+        }
+    ]
+    graph.write(payload)
+    assert (run_source(graph).returncode == 0) is accepted
+
+
+@pytest.mark.parametrize(
     ("field", "value"),
     [
         ("conclusion", "failure"),
