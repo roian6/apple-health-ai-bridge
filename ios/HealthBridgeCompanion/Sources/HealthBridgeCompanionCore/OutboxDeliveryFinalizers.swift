@@ -629,4 +629,85 @@ public final class OutboxDeliverySleepFinalizer: OutboxDeliveryCommitFinalizing 
         }
     }
 }
+
+final class OutboxDeliverySleepReplayFinalizer: OutboxDeliveryCommitFinalizing {
+    private let store: any SleepSyncManifestStoring
+    private let pendingTransition: SleepSyncPendingTransition?
+    private let transactionFinalizer: OutboxDeliveryCursorFinalizer
+    private let validateOwner: @MainActor () throws -> Void
+
+    init(
+        store: any SleepSyncManifestStoring,
+        pendingTransition: SleepSyncPendingTransition?,
+        transactionFinalizer: OutboxDeliveryCursorFinalizer,
+        validateOwner: @escaping @MainActor () throws -> Void
+    ) {
+        self.store = store
+        self.pendingTransition = pendingTransition
+        self.transactionFinalizer = transactionFinalizer
+        self.validateOwner = validateOwner
+    }
+
+    @MainActor
+    func isFinalized(_ context: OutboxDeliveryFinalizationContext) async throws -> Bool {
+        try validate(context)
+        let revision = try store.revisionForSync()
+        let check = { @MainActor in
+            try Task.checkCancellation()
+            try self.validateOwner()
+            guard try self.store.revisionForSync() == revision else { throw CancellationError() }
+        }
+        try await validateManifest(context, check: check)
+        let finalized = try transactionFinalizer.isFinalized(context)
+        try check()
+        return finalized
+    }
+
+    @MainActor
+    func finalize(_ context: OutboxDeliveryFinalizationContext) async throws {
+        try validate(context)
+        let revision = try store.revisionForSync()
+        let check = { @MainActor in
+            try Task.checkCancellation()
+            try self.validateOwner()
+            guard try self.store.revisionForSync() == revision else { throw CancellationError() }
+        }
+        try await validateManifest(context, check: check)
+        try transactionFinalizer.finalize(context)
+        try check()
+    }
+
+    @MainActor
+    private func validateManifest(
+        _ context: OutboxDeliveryFinalizationContext,
+        check: @MainActor () throws -> Void
+    ) async throws {
+        let manifest = try await store.loadManifestForSync(validate: check)
+        let expectedGeneration = context.ownership.receiverGeneration
+        let expectedResetEpoch = context.ownership.resetEpoch
+        let pending = pendingTransition
+        let valid = try await SleepSyncValueWork.run {
+            guard let manifest,
+                  manifest.receiverSettingsGeneration == expectedGeneration else { return false }
+            let matchesRetainedBaseline = manifest.baselineResetEpoch == expectedResetEpoch
+            guard let pending else { return matchesRetainedBaseline }
+            let validPending = pending.outboxItemID != context.itemID
+                && pending.receiverBindingID == context.ownership.receiverBindingID
+                && pending.connectionGeneration == expectedGeneration
+                && pending.manifest.receiverSettingsGeneration == expectedGeneration
+                && pending.rejectedMinimumResetEpoch == nil
+            return validPending && (matchesRetainedBaseline || manifest == pending.manifest)
+        }
+        try check()
+        guard valid else {
+            throw OutboxDeliveryCoordinatorError.finalizationIncomplete
+        }
+    }
+
+    private func validate(_ context: OutboxDeliveryFinalizationContext) throws {
+        guard context.ownership.resetEpoch != nil else {
+            throw OutboxDeliveryCoordinatorError.ownershipMismatch
+        }
+    }
+}
 #endif

@@ -970,16 +970,20 @@ public final class ProductionMailboxDelivery {
         let transition = try await sleepStore?.loadPendingForSync(validate: validate)
         try validate()
         let resetEpoch: UInt64?
+        let retainedSleepReplay: Bool
         if let transition, transition.outboxItemID == itemID {
             resetEpoch = transition.manifest.baselineResetEpoch
+            retainedSleepReplay = false
         } else if sleepStore != nil, let state = try outbox.deliveryState(for: itemID),
                   let epoch = state.ownership?.resetEpoch, state.committedReceipt != nil,
                   state.phase == .committedFinalized || state.phase == .ackVerified {
             // A verified Sleep item keeps its exact epoch in durable ownership after
             // its journal clears. Do not adopt or block on a newer Sleep journal.
             resetEpoch = epoch
+            retainedSleepReplay = true
         } else {
             resetEpoch = nil
+            retainedSleepReplay = false
         }
         let finalizer: any OutboxDeliveryCommitFinalizing
         if let sleepStore, let transition, transition.outboxItemID == itemID {
@@ -990,6 +994,26 @@ public final class ProductionMailboxDelivery {
                 pendingGenerationStore: pendingGenerationStore
             )
             finalizer = OutboxDeliverySleepFinalizer(
+                store: sleepStore,
+                pendingTransition: transition,
+                transactionFinalizer: transactionFinalizer,
+                validateOwner: {
+                    try self.validateSleepConnection(components: components, generation: generation)
+                    guard let head = try self.backgroundPendingItems(components: components).first,
+                          head.id == itemID, let state = head.deliveryState,
+                          state.phase == .ackVerified,
+                          state.ownership?.receiverGeneration == generation,
+                          state.ownership?.resetEpoch == resetEpoch else { throw CancellationError() }
+                }
+            )
+        } else if let sleepStore, retainedSleepReplay {
+            let transactionFinalizer = OutboxDeliveryCursorFinalizer(
+                outbox: outbox,
+                cursorStore: cursorStore,
+                proofStore: proofStore,
+                pendingGenerationStore: pendingGenerationStore
+            )
+            finalizer = OutboxDeliverySleepReplayFinalizer(
                 store: sleepStore,
                 pendingTransition: transition,
                 transactionFinalizer: transactionFinalizer,
