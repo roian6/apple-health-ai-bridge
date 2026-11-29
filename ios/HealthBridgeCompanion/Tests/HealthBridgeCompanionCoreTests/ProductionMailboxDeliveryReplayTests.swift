@@ -104,6 +104,55 @@ final class ProductionMailboxDeliveryReplayTests: XCTestCase {
         XCTAssertEqual(try reopened.loadManifest(), manifest)
     }
 
+    func testVerifiedSleepHeadDoesNotRetireWhenCommittedManifestIsMalformed() async throws {
+        let fixture = try ForegroundReplayFixture()
+        defer { fixture.removeTemporaryStores() }
+        let url = fixture.root.appendingPathComponent("sleep.json")
+        let sleep = try FileSleepSyncManifestStore(fileURL: url)
+        let generation = fixture.settings.receiverSettingsGenerationToken
+        let manifest = SleepSyncBatchFactory.makeManifestReservation(
+            receiverSettingsGeneration: generation, historyDepth: .allAvailable,
+            historyStartDate: nil, baselineResetEpoch: 17
+        )
+        try sleep.savePendingTransition(.init(
+            payload: fixture.payload, manifest: manifest,
+            receiverBindingID: fixture.binding, connectionGeneration: generation,
+            outboxItemID: fixture.first.id
+        ))
+        _ = try await fixture.delivery(sleepStore: sleep).publishPendingFIFOHead()
+        let firstAck = try fixture.publishAck(for: fixture.first)
+        fixture.cursors.rejectWrites = true
+        do {
+            _ = try await fixture.delivery(sleepStore: sleep).deliverPending(onNewFinalization: { _ in })
+            XCTFail("Expected cursor finalization to stop")
+        } catch let error as ProductionMailboxItemDeliveryError {
+            XCTAssertEqual(error.itemID, fixture.first.id)
+            XCTAssertEqual(error.phase, .consumeAck)
+        }
+        XCTAssertNil(try sleep.loadPendingTransition())
+        XCTAssertEqual(try sleep.loadManifest(), manifest)
+        XCTAssertEqual(try fixture.outbox.deliveryState(for: fixture.first.id)?.phase, .ackVerified)
+        try FileManager.default.removeItem(at: firstAck.url)
+        try Data("not-json".utf8).write(to: url)
+
+        fixture.cursors.rejectWrites = false
+        try fixture.reopenOutbox()
+        let reopened = try FileSleepSyncManifestStore(fileURL: url)
+        do {
+            _ = try await fixture.delivery(sleepStore: reopened).reconcilePendingFIFOHeadAcknowledgment(
+                afterAcknowledgmentCheckpoint: nil, onNewFinalization: { _ in }
+            )
+            XCTFail("Expected malformed committed Sleep state to block retirement")
+        } catch let error as ProductionMailboxItemDeliveryError {
+            XCTAssertEqual(error.itemID, fixture.first.id)
+            XCTAssertEqual(error.phase, .consumeAck)
+        }
+        XCTAssertNotNil(try fixture.outbox.pendingItem(id: fixture.first.id))
+        XCTAssertEqual(try fixture.outbox.deliveryState(for: fixture.first.id)?.phase, .ackVerified)
+        XCTAssertEqual(try Data(contentsOf: fixture.first.fileURL), fixture.payload)
+        XCTAssertTrue(fixture.cursors.writes.isEmpty)
+    }
+
     func testVerifiedSleepHeadRequiresSleepStoreBeforeRetiringPayload() async throws {
         let fixture = try ForegroundReplayFixture()
         defer { fixture.removeTemporaryStores() }
