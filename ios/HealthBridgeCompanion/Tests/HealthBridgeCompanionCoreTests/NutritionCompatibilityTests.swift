@@ -89,6 +89,45 @@ final class NutritionCompatibilityTests: XCTestCase {
     }
 
     @MainActor
+    func testSameSizeRewriteWithRestoredModificationDateInvalidatesPreparedSelection() async throws {
+        let encoder = JSONEncoder()
+        var ordinary = try encoder.encode(makeBatch(types: [.weight], samples: [], cursorKind: "weight"))
+        var held = try encoder.encode(makeBatch(types: [nutrition], samples: []))
+        let length = max(ordinary.count, held.count)
+        ordinary.append(Data(repeating: 0x20, count: length - ordinary.count))
+        held.append(Data(repeating: 0x20, count: length - held.count))
+        let attributes: [FileAttributeKey: Any] = [.modificationDate: Date(timeIntervalSince1970: 1_700_000_000)]
+
+        for allowingTailAppend in [false, true] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let outbox = try FileOutbox(directory: root)
+            let item = try outbox.enqueue(ordinary, receiverIdentity: "synthetic")
+            try FileManager.default.setAttributes(attributes, ofItemAtPath: item.fileURL.path)
+            try await outbox.prepareNutritionCompatibility()
+            XCTAssertEqual(try outbox.preparedNutritionItems(for: "synthetic", support: .unknown), [item])
+
+            var beganPreparation = false
+            do {
+                try await outbox.prepareNutritionCompatibility(allowingTailAppend: allowingTailAppend) {
+                    if beganPreparation {
+                        let file = try FileHandle(forWritingTo: item.fileURL)
+                        defer { try? file.close() }
+                        try file.write(contentsOf: held)
+                        try FileManager.default.setAttributes(attributes, ofItemAtPath: item.fileURL.path)
+                    }
+                    beganPreparation = true
+                }
+                XCTFail("Preparation accepted a superseded nutrition classification")
+            } catch is CancellationError {}
+
+            try await outbox.prepareNutritionCompatibility()
+            XCTAssertTrue(try outbox.preparedNutritionItems(for: "synthetic", support: .unknown).isEmpty)
+            XCTAssertEqual(try outbox.preparedNutritionItems(for: "synthetic", support: .supported), [item])
+        }
+    }
+
+    @MainActor
     func testResetDuringNutritionPreparationCannotPublishPlan() async throws {
         try await assertNutritionPreparationRejects(.reset)
     }
