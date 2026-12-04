@@ -9443,14 +9443,20 @@ final class MailboxForegroundLaunchCatchUpTests: XCTestCase {
         #else
         let fixture = try MailboxLaunchFixture(representation: .raw, enabled: false)
         var quantityReads = 0
+        var expectResumedFromFinalizedCursor = false
         let runtime = try fixture.makeRuntime(
             cleanup: nil,
             automaticSyncEligibleTypeCodesForTesting: ["basal_energy"],
             readAnchoredQuantityChanges: { typeCode, anchor, start, now in
                 quantityReads += 1
                 XCTAssertEqual(typeCode, "basal_energy")
-                XCTAssertNil(anchor)
-                XCTAssertNotNil(start)
+                if expectResumedFromFinalizedCursor {
+                    XCTAssertEqual(anchor, fixture.nextAnchor)
+                    XCTAssertNil(start)
+                } else {
+                    XCTAssertNil(anchor)
+                    XCTAssertNotNil(start)
+                }
                 return HealthKitAnchoredQuantityChanges(
                     typeCode: typeCode,
                     samples: [HealthKitQuantitySampleSummary(
@@ -9465,6 +9471,10 @@ final class MailboxForegroundLaunchCatchUpTests: XCTestCase {
                     windowStart: now.addingTimeInterval(-60),
                     windowEnd: now
                 )
+            },
+            readDailyActivityAggregatesOverride: { typeCodes, _, _, _ in
+                XCTAssertEqual(typeCodes, ["basal_energy"])
+                return []
             }
         )
         addTeardownBlock { @MainActor in
@@ -9508,6 +9518,35 @@ final class MailboxForegroundLaunchCatchUpTests: XCTestCase {
         XCTAssertEqual(try fixture.outbox.pendingItems(), before)
         XCTAssertEqual(try Data(contentsOf: heldItem.fileURL), payload)
         XCTAssertEqual(try Data(contentsOf: fixture.cursors.fileURL), cursorBytes)
+        XCTAssertEqual(try fixture.pending(), newerGeneration)
+
+        try await fixture.acknowledge(unrelatedHead)
+        _ = try await fixture.delivery().publishPendingFIFOHead()
+        XCTAssertEqual(
+            try fixture.outbox.pendingItems().first?.deliveryState?.phase,
+            .providerObserved
+        )
+        try await fixture.acknowledge(heldItem)
+        XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty)
+        XCTAssertEqual(try fixture.cursors.cursorValue(
+            receiverBindingID: fixture.identity.opaqueBinding,
+            sourceKey: HealthBridgeAppleHealthSource.phone.sourceKey,
+            cursorKind: GenericQuantitySyncBatchFactory.anchoredCursorKind(for: "basal_energy")
+        ), fixture.nextAnchor)
+        XCTAssertEqual(try fixture.pending(), newerGeneration)
+
+        expectResumedFromFinalizedCursor = true
+        let resumed = await runtime.viewModel.processAutomaticSyncType(
+            "basal_energy",
+            pendingGenerations: newerGeneration
+        )
+
+        XCTAssertEqual(quantityReads, 1)
+        XCTAssertEqual(
+            resumed,
+            .payloadEnqueuedCovering(newerGeneration, clearing: [:])
+        )
+        XCTAssertFalse(try fixture.outbox.pendingItems().isEmpty)
         XCTAssertEqual(try fixture.pending(), newerGeneration)
         #endif
     }
