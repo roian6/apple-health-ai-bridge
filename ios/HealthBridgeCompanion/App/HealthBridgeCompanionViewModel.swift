@@ -4337,7 +4337,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         }
         do {
             if try outbox.hasPendingGenerationRetirements(retirementGenerations) {
-                return .payloadEnqueued
+                return .payloadEnqueuedCovering(retirementGenerations)
             }
         } catch {
             noteBackgroundAutomaticSyncFailure(
@@ -4349,7 +4349,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         }
         guard let pendingAfter else { return .blocked }
         if pendingAfter > (pendingBefore ?? pendingAfter) {
-            return .payloadEnqueued
+            return .payloadEnqueuedCovering(retirementGenerations)
         }
         if backgroundAutomaticSyncUnknownStatistics {
             return .unknownAvailabilityCovering(retirementGenerations)

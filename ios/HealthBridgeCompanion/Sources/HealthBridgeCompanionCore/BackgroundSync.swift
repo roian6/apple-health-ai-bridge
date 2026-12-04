@@ -126,6 +126,10 @@ public struct AutomaticSyncTypeResult: Equatable, Sendable {
         Self(disposition: .unknownAvailability, coveredGenerations: generations)
     }
 
+    public static func payloadEnqueuedCovering(_ generations: [String: Int]) -> Self {
+        Self(disposition: .payloadEnqueued, coveredGenerations: generations)
+    }
+
     public static func deferredCovering(_ generations: [String: Int]) -> Self {
         Self(disposition: .deferred, coveredGenerations: generations)
     }

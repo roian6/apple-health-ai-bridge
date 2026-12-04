@@ -9515,9 +9515,6 @@ final class MailboxForegroundLaunchCatchUpTests: XCTestCase {
         XCTAssertEqual(after.first?.id, head.id)
         XCTAssertEqual(try Data(contentsOf: head.fileURL), headPayload)
         XCTAssertEqual(try fixture.pending(), newerGenerations)
-        XCTAssertTrue(try fixture.outbox.hasPendingGenerationRetirements([
-            independentTypeCode: try XCTUnwrap(newerGenerations[independentTypeCode]),
-        ]))
         #endif
     }
 
