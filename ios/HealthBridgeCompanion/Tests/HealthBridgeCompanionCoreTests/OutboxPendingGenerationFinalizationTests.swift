@@ -3,6 +3,44 @@ import XCTest
 @testable import HealthBridgeCompanionCore
 
 final class OutboxPendingGenerationFinalizationTests: XCTestCase {
+    func testPendingProgressHoldsCollectGenerationAndAllCursorsFromOneSnapshot() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("OutboxPendingProgressHoldsTests-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let outbox = try FileOutbox(directory: root)
+        let heartCheckpoint = FileOutboxCursorCheckpoint(
+            receiverIdentity: "receiver-a",
+            sourceKey: "synthetic-source",
+            cursorKind: "heart-anchor",
+            cursorValue: "heart-v1"
+        )
+        let basalCheckpoint = FileOutboxCursorCheckpoint(
+            receiverIdentity: "receiver-a",
+            sourceKey: "synthetic-source",
+            cursorKind: "basal-anchor",
+            cursorValue: "basal-v1"
+        )
+        _ = try outbox.enqueueSequence(
+            [Data("heart".utf8)],
+            receiverIdentity: "receiver-a",
+            cursorCheckpoint: heartCheckpoint,
+            pendingGenerationRetirements: ["heart_rate": 1]
+        )
+        _ = try outbox.enqueueSequence(
+            [Data("basal".utf8)],
+            receiverIdentity: "receiver-a",
+            cursorCheckpoint: basalCheckpoint,
+            pendingGenerationRetirements: [:]
+        )
+
+        let holds = try outbox.pendingProgressHolds(
+            intersecting: Set(["heart_rate", "basal_energy", "sleep_analysis"])
+        )
+
+        XCTAssertEqual(holds.generationRetirementTypeCodes, Set(["heart_rate"]))
+        XCTAssertEqual(holds.cursorCheckpoints, [heartCheckpoint, basalCheckpoint])
+    }
+
     func testIndependentStagedSequencesFinalizeOwnProgressInFIFOOrder() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("OutboxPendingGenerationTests-\(UUID().uuidString)")
