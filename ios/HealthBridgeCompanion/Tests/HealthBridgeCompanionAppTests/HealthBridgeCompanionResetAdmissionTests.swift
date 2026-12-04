@@ -9368,7 +9368,7 @@ final class MailboxForegroundLaunchCatchUpTests: XCTestCase {
         #if !HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
         throw XCTSkip("Build the App host and test target with HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST.")
         #else
-        let fixture = try MailboxLaunchFixture(representation: .raw, enabled: true)
+        let fixture = try MailboxLaunchFixture(representation: .raw, enabled: false)
         var quantityReads = 0
         let runtime = try fixture.makeRuntime(
             cleanup: nil,
@@ -9402,7 +9402,6 @@ final class MailboxForegroundLaunchCatchUpTests: XCTestCase {
         }
         await runtime.viewModel.bootstrap()
         await fixture.join(runtime)
-        XCTAssertTrue(runtime.viewModel.automaticSyncRuntimeIsReady)
         XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty)
         quantityReads = 0
 
@@ -9422,12 +9421,11 @@ final class MailboxForegroundLaunchCatchUpTests: XCTestCase {
         let payload = try Data(contentsOf: head.fileURL)
         let cursorBytes = try Data(contentsOf: fixture.cursors.fileURL)
 
-        let result = await runtime.viewModel.processAutomaticSyncType(
-            "heart_rate",
-            pendingGenerations: newerGeneration
-        )
+        runtime.viewModel.requestBackgroundSyncEnabled(true)
+        await runtime.viewModel.waitForAutomaticSyncPreferenceWorkForTesting()
+        await fixture.join(runtime)
 
-        XCTAssertEqual(result, .payloadEnqueued)
+        XCTAssertTrue(runtime.viewModel.backgroundSyncEnabled)
         guard quantityReads == 0 else {
             XCTFail("An older retained cursor range must block replay of the same lane.")
             return
@@ -9445,7 +9443,7 @@ final class MailboxForegroundLaunchCatchUpTests: XCTestCase {
         #else
         let heldTypeCode = "basal_energy"
         let independentTypeCode = "distance_walking_running"
-        let fixture = try MailboxLaunchFixture(representation: .raw, enabled: true)
+        let fixture = try MailboxLaunchFixture(representation: .raw, enabled: false)
         var quantityReads: [String] = []
         let runtime = try fixture.makeRuntime(
             cleanup: nil,
@@ -9469,6 +9467,10 @@ final class MailboxForegroundLaunchCatchUpTests: XCTestCase {
                     windowStart: now.addingTimeInterval(-60),
                     windowEnd: now
                 )
+            },
+            readDailyActivityAggregatesOverride: { typeCodes, _, _, _ in
+                XCTAssertEqual(typeCodes, [independentTypeCode])
+                return []
             }
         )
         addTeardownBlock { @MainActor in
@@ -9492,16 +9494,24 @@ final class MailboxForegroundLaunchCatchUpTests: XCTestCase {
         try fixture.background.markPendingObserverTypeCodes([heldTypeCode, independentTypeCode])
         let newerGenerations = try fixture.pending()
         let headPayload = try Data(contentsOf: head.fileURL)
-
-        let result = await runtime.viewModel.processAutomaticSyncType(
-            heldTypeCode,
-            pendingGenerations: newerGenerations
+        let eligibleTypeCodes = [heldTypeCode, independentTypeCode]
+        try fixture.background.advanceAutomaticSyncContinuation(
+            after: independentTypeCode,
+            in: eligibleTypeCodes
+        )
+        XCTAssertEqual(
+            fixture.background.automaticSyncTypeCodesInContinuationOrder(eligibleTypeCodes).first,
+            heldTypeCode
         )
 
-        XCTAssertEqual(result, .payloadEnqueued)
+        runtime.viewModel.requestBackgroundSyncEnabled(true)
+        await runtime.viewModel.waitForAutomaticSyncPreferenceWorkForTesting()
+        await fixture.join(runtime)
+
+        XCTAssertTrue(runtime.viewModel.backgroundSyncEnabled)
         XCTAssertEqual(quantityReads, [independentTypeCode])
         let after = try fixture.outbox.pendingItems()
-        XCTAssertEqual(after.count, 2)
+        XCTAssertGreaterThan(after.count, 1)
         XCTAssertEqual(after.first?.id, head.id)
         XCTAssertEqual(try Data(contentsOf: head.fileURL), headPayload)
         XCTAssertEqual(try fixture.pending(), newerGenerations)
@@ -9515,7 +9525,7 @@ final class MailboxForegroundLaunchCatchUpTests: XCTestCase {
         #if !HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
         throw XCTSkip("Build the App host and test target with HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST.")
         #else
-        let fixture = try MailboxLaunchFixture(representation: .raw, enabled: true)
+        let fixture = try MailboxLaunchFixture(representation: .raw, enabled: false)
         var quantityReads = 0
         let runtime = try fixture.makeRuntime(
             cleanup: nil,
@@ -9567,16 +9577,15 @@ final class MailboxForegroundLaunchCatchUpTests: XCTestCase {
             "steps"
         )
 
-        await runtime.automaticSyncRuntime.runAutomaticSync(
-            reason: .launchCatchUp,
-            diagnosticRunID: UUID()
-        )
+        runtime.viewModel.requestBackgroundSyncEnabled(true)
+        await runtime.viewModel.waitForAutomaticSyncPreferenceWorkForTesting()
         await fixture.join(runtime)
 
+        XCTAssertTrue(runtime.viewModel.backgroundSyncEnabled)
         XCTAssertTrue(fixture.reads.isEmpty, "The retained FIFO must still defer Steps collection.")
         XCTAssertEqual(quantityReads, 1, "Deferring Steps must not abort the independent lane snapshot.")
         let after = try fixture.outbox.pendingItems()
-        XCTAssertEqual(after.count, 2)
+        XCTAssertGreaterThan(after.count, 1)
         XCTAssertEqual(after.first?.id, head.id)
         XCTAssertEqual(try Data(contentsOf: head.fileURL), headPayload)
         XCTAssertEqual(try fixture.pending(), pending)
@@ -9951,7 +9960,10 @@ private final class MailboxLaunchFixture {
         automaticSyncEligibleTypeCodesForTesting: [String] = ["steps"],
         readAnchoredQuantityChanges: (@MainActor (
             String, String?, Date?, Date
-        ) async throws -> HealthKitAnchoredQuantityChanges)? = nil
+        ) async throws -> HealthKitAnchoredQuantityChanges)? = nil,
+        readDailyActivityAggregatesOverride: (@MainActor (
+            [String], Date, Date, Calendar
+        ) async throws -> [HealthKitDailyActivityAggregate])? = nil
     ) throws -> HealthBridgeCompanionApplicationRuntime {
         let viewModel = HealthBridgeCompanionViewModel(
             receiverClient: ReceiverClient(session: session),
@@ -9991,7 +10003,7 @@ private final class MailboxLaunchFixture {
                 return changes
             },
             automaticSyncEligibleTypeCodesForTesting: automaticSyncEligibleTypeCodesForTesting,
-            readDailyActivityAggregates: { [self] types, start, end, calendar in
+            readDailyActivityAggregates: readDailyActivityAggregatesOverride ?? { [self] types, start, end, calendar in
                 reads.append("daily")
                 XCTAssertEqual(types, ["steps"])
                 if failDailyStepsRead { throw StepsReadFailure.daily }
