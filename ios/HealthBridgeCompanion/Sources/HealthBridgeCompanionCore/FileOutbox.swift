@@ -1339,6 +1339,14 @@ public final class FileOutbox {
         }
     }
 
+    public func hasPendingGenerationRetirement(typeCode: String) throws -> Bool {
+        guard !typeCode.isEmpty else { return false }
+        _ = try reconciledManifest()
+        return try loadEnqueueTransactions().contains {
+            $0.finalizationRecord?.eligiblePendingGenerationRetirements[typeCode] != nil
+        }
+    }
+
     func retirePlainDirectReceiptsForConnectionTransition(receiverBindingID: String?) throws -> Bool {
         let transactions = try loadEnqueueTransactions()
         guard transactions.contains(where: { !$0.directAcknowledgedIDs.isEmpty }) else { return true }

@@ -4227,6 +4227,13 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             if try outbox.hasPendingGenerationRetirements(retirementGenerations) {
                 return .payloadEnqueued
             }
+            if settingsStore.activeTransport == .mailbox {
+                for pendingTypeCode in retirementGenerations.keys {
+                    if try outbox.hasPendingGenerationRetirement(typeCode: pendingTypeCode) {
+                        return .payloadEnqueued
+                    }
+                }
+            }
             if !isRuntimeEligible,
                try outbox.hasPendingGenerationRetirement(
                    typeCode: typeCode,
