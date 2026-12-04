@@ -380,6 +380,11 @@ public struct FileOutboxCursorCheckpoint: Codable, Equatable, Sendable {
     }
 }
 
+public struct FileOutboxPendingProgressHolds: Equatable, Sendable {
+    public let generationRetirementTypeCodes: Set<String>
+    public let cursorCheckpoints: [FileOutboxCursorCheckpoint]
+}
+
 public struct FileOutboxFinalizationRecord: Equatable, Sendable {
     public let itemIDs: [String]
     public let cursorCheckpoint: FileOutboxCursorCheckpoint?
@@ -1318,8 +1323,7 @@ public final class FileOutbox {
     }
 
     public func pendingCursorCheckpoints() throws -> [FileOutboxCursorCheckpoint] {
-        _ = try reconciledManifest()
-        return try loadEnqueueTransactions().compactMap(\.cursorCheckpoint)
+        try pendingProgressHolds(intersecting: []).cursorCheckpoints
     }
 
     public func hasPendingGenerationRetirements(
@@ -1346,17 +1350,27 @@ public final class FileOutbox {
     public func pendingGenerationRetirementTypeCodes(
         intersecting typeCodes: Set<String>
     ) throws -> Set<String> {
-        guard !typeCodes.isEmpty else { return [] }
+        try pendingProgressHolds(intersecting: typeCodes).generationRetirementTypeCodes
+    }
+
+    public func pendingProgressHolds(
+        intersecting typeCodes: Set<String>
+    ) throws -> FileOutboxPendingProgressHolds {
         _ = try reconciledManifest()
         var heldTypeCodes: Set<String> = []
+        var cursorCheckpoints: [FileOutboxCursorCheckpoint] = []
         for transaction in try loadEnqueueTransactions() {
-            guard let retirements = transaction.finalizationRecord?.eligiblePendingGenerationRetirements else {
-                continue
+            if let checkpoint = transaction.cursorCheckpoint {
+                cursorCheckpoints.append(checkpoint)
             }
-            heldTypeCodes.formUnion(typeCodes.filter { retirements[$0] != nil })
-            if heldTypeCodes.count == typeCodes.count { break }
+            if let retirements = transaction.finalizationRecord?.eligiblePendingGenerationRetirements {
+                heldTypeCodes.formUnion(typeCodes.filter { retirements[$0] != nil })
+            }
         }
-        return heldTypeCodes
+        return FileOutboxPendingProgressHolds(
+            generationRetirementTypeCodes: heldTypeCodes,
+            cursorCheckpoints: cursorCheckpoints
+        )
     }
 
     func retirePlainDirectReceiptsForConnectionTransition(receiverBindingID: String?) throws -> Bool {

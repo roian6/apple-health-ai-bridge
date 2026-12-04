@@ -4229,10 +4229,10 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 return deferAutomaticDirectTypes(exactGeneration)
             }
             if usesMailbox {
-                let generationHeldTypeCodes = try outbox.pendingGenerationRetirementTypeCodes(
+                let progressHolds = try outbox.pendingProgressHolds(
                     intersecting: Set(retirementGenerations.keys)
                 )
-                let pendingCursorKinds = Set(try outbox.pendingCursorCheckpoints()
+                let pendingCursorKinds = Set(progressHolds.cursorCheckpoints
                     .filter { $0.receiverIdentity == settingsStore.receiverBindingID }
                     .map(\.cursorKind))
                 let cursorHeldTypeCodes = Set(retirementGenerations.keys.filter { typeCode in
@@ -4243,7 +4243,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                     ]
                     return !pendingCursorKinds.isDisjoint(with: quantityCursorKinds)
                 })
-                let heldTypeCodes = generationHeldTypeCodes.union(cursorHeldTypeCodes)
+                let heldTypeCodes = progressHolds.generationRetirementTypeCodes.union(cursorHeldTypeCodes)
                 retirementGenerations = retirementGenerations.filter {
                     !heldTypeCodes.contains($0.key)
                 }
