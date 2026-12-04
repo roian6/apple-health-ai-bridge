@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
 
 public enum NutritionSupport: Equatable, Sendable {
     case unknown
@@ -130,20 +135,33 @@ enum NutritionPendingGroup {
 }
 
 struct NutritionPayloadRevision: Equatable, Sendable {
-    let number: UInt64
-    let size: UInt64
-    let modified: Date
+    let device: dev_t
+    let inode: ino_t
+    let size: off_t
+    let modifiedSeconds: Int
+    let modifiedNanoseconds: Int
+    let changedSeconds: Int?
+    let changedNanoseconds: Int?
 
-    init(_ url: URL) throws {
-        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
-        guard let number = attributes[.systemFileNumber] as? NSNumber,
-              let size = attributes[.size] as? NSNumber,
-              let modified = attributes[.modificationDate] as? Date else {
+    init(_ url: URL, includeChangeTime: Bool = true) throws {
+        var metadata = stat()
+        guard stat(url.path, &metadata) == 0 else {
             throw CocoaError(.fileReadUnknown)
         }
-        self.number = number.uint64Value
-        self.size = size.uint64Value
-        self.modified = modified
+        device = metadata.st_dev
+        inode = metadata.st_ino
+        size = metadata.st_size
+        #if canImport(Darwin)
+        let modified = metadata.st_mtimespec
+        let changed = metadata.st_ctimespec
+        #else
+        let modified = metadata.st_mtim
+        let changed = metadata.st_ctim
+        #endif
+        modifiedSeconds = modified.tv_sec
+        modifiedNanoseconds = modified.tv_nsec
+        changedSeconds = includeChangeTime ? changed.tv_sec : nil
+        changedNanoseconds = includeChangeTime ? changed.tv_nsec : nil
     }
 }
 
@@ -162,10 +180,13 @@ struct PreparedNutritionPayload: Sendable {
 }
 
 extension FileOutbox {
-    private func nutritionStorageRevision() throws -> [String: NutritionPayloadRevision] {
+    private func nutritionStorageRevision(payloadNames: Set<String>) throws -> [String: NutritionPayloadRevision] {
         try Dictionary(uniqueKeysWithValues: FileManager.default.contentsOfDirectory(
             at: directoryURL, includingPropertiesForKeys: nil
-        ).map { ($0.lastPathComponent, try NutritionPayloadRevision($0)) })
+        ).map { url in
+            let name = url.lastPathComponent
+            return (name, try NutritionPayloadRevision(url, includeChangeTime: payloadNames.contains(name)))
+        })
     }
 
     /// Capture storage on its owner, transform immutable values off-actor, and
@@ -186,7 +207,8 @@ extension FileOutbox {
         try validate()
         try requireUploadAdmission()
         let pending = try pendingItems()
-        let revision = allowingTailAppend ? nil : try nutritionStorageRevision()
+        let payloadNames = Set(pending.map { $0.fileURL.lastPathComponent })
+        let revision = allowingTailAppend ? nil : try nutritionStorageRevision(payloadNames: payloadNames)
         let payloads = try pending.map { item in
             (item.id, try NutritionPayloadRevision(item.fileURL), try Data(contentsOf: item.fileURL))
         }
@@ -232,7 +254,7 @@ extension FileOutbox {
         try validate()
         try requireUploadAdmission()
         if let revision {
-            guard try nutritionStorageRevision() == revision else { throw CancellationError() }
+            guard try nutritionStorageRevision(payloadNames: payloadNames) == revision else { throw CancellationError() }
         } else {
             // The scoped ACK owns the prepared prefix, not files enqueued after it.
             guard try pendingItemsForNutritionValidation().starts(with: pending),
