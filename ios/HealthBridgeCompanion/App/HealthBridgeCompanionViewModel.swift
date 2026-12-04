@@ -4195,17 +4195,20 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             return .noPayload
         }
         let exactGeneration = [typeCode: generation]
-        var retirementGenerations: [String: Int]
+        let plannedRetirementGenerations: [String: Int]
         if typeCode != HealthBridgeHealthType.steps.typeCode,
            HealthBridgeBackgroundSync.dailyActivityTypeCodes.contains(typeCode) {
-            retirementGenerations = pendingGenerations.filter {
+            plannedRetirementGenerations = pendingGenerations.filter {
                 HealthBridgeBackgroundSync.dailyActivityTypeCodes.contains($0.key)
                     && $0.key != HealthBridgeHealthType.steps.typeCode
             }
         } else {
-            retirementGenerations = exactGeneration
+            plannedRetirementGenerations = exactGeneration
         }
+        var retirementGenerations = plannedRetirementGenerations
+        var generationsClearedWithoutCollection: [String: Int] = [:]
         guard let outbox else { return .blocked }
+        let usesMailbox = settingsStore.activeTransport == .mailbox
         let isRuntimeEligible: Bool
         do {
             if typeCode == HealthBridgeHealthType.sleepAnalysis.typeCode,
@@ -4218,26 +4221,40 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             #if !HEALTH_BRIDGE_MAILBOX_QA
             outbox.automaticSyncDiagnosticDraft?.noteAttempt(typeCode: typeCode)
             #endif
-            isRuntimeEligible = automaticSyncSelectedEligibleTypeCodes().contains(typeCode)
+            let runtimeEligibleTypeCodes = Set(automaticSyncSelectedEligibleTypeCodes())
+            isRuntimeEligible = runtimeEligibleTypeCodes.contains(typeCode)
             if let pendingTypes = automaticDirectPendingTypes,
                pendingTypes.contains(typeCode),
                typeCode == "steps" || !HealthBridgeBackgroundSync.dailyActivityTypeCodes.contains(typeCode) {
                 return deferAutomaticDirectTypes(exactGeneration)
             }
-            if settingsStore.activeTransport == .mailbox {
+            if usesMailbox {
                 let heldTypeCodes = try outbox.pendingGenerationRetirementTypeCodes(
                     intersecting: Set(retirementGenerations.keys)
                 )
                 retirementGenerations = retirementGenerations.filter {
                     !heldTypeCodes.contains($0.key)
                 }
-                if retirementGenerations.isEmpty {
-                    return .payloadEnqueued
+                generationsClearedWithoutCollection = retirementGenerations.filter {
+                    !runtimeEligibleTypeCodes.contains($0.key)
                 }
-            } else if try outbox.hasPendingGenerationRetirements(retirementGenerations) {
+                retirementGenerations = retirementGenerations.filter {
+                    runtimeEligibleTypeCodes.contains($0.key)
+                }
+                if retirementGenerations.isEmpty {
+                    if !generationsClearedWithoutCollection.isEmpty {
+                        return .noPayloadCovering(
+                            plannedRetirementGenerations,
+                            clearing: generationsClearedWithoutCollection
+                        )
+                    }
+                    return .payloadEnqueuedCovering(plannedRetirementGenerations)
+                }
+            } else if try outbox.hasPendingGenerationRetirements(plannedRetirementGenerations) {
                 return .payloadEnqueued
             }
-            if !isRuntimeEligible,
+            if !usesMailbox,
+               !isRuntimeEligible,
                try outbox.hasPendingGenerationRetirement(
                    typeCode: typeCode,
                    generation: generation
@@ -4252,9 +4269,12 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             )
             return .blocked
         }
-        guard isRuntimeEligible else {
+        guard usesMailbox || isRuntimeEligible else {
             return .noPayloadCovering(exactGeneration)
         }
+        let handledRetirementGenerations = usesMailbox
+            ? plannedRetirementGenerations
+            : retirementGenerations
         if automaticDirectPendingTypes != nil, automaticDirectReentryTypes == nil,
            NutritionCompatibility.isNutrition(typeCode) {
             // Receiver admission is a dependency, not part of independent collection.
@@ -4296,14 +4316,18 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 historyDepth: healthHistoryDepthStore.historyDepth,
                 pendingGenerationRetirements: retirementGenerations
             )
-            if admission == .heldForReceiverSupport { return .unknownAvailabilityCovering(retirementGenerations) }
+            if admission == .heldForReceiverSupport {
+                return .unknownAvailabilityCovering(handledRetirementGenerations)
+            }
         default:
             let admission = await syncBackgroundAutomaticQuantityMetrics(
                 typeCodes: [typeCode],
                 historyDepth: .lastDays(1),
                 pendingGenerationRetirements: retirementGenerations
             )
-            if admission == .heldForReceiverSupport { return .unknownAvailabilityCovering(retirementGenerations) }
+            if admission == .heldForReceiverSupport {
+                return .unknownAvailabilityCovering(handledRetirementGenerations)
+            }
         }
         do {
             if typeCode == HealthBridgeHealthType.sleepAnalysis.typeCode,
@@ -4323,7 +4347,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                failure.stage == .read,
                failure.category != .cancellation {
                 statusIsError = false
-                return .retryableReadFailureCovering(retirementGenerations)
+                return .retryableReadFailureCovering(handledRetirementGenerations)
             }
             return .blocked
         }
@@ -4337,7 +4361,10 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         }
         do {
             if try outbox.hasPendingGenerationRetirements(retirementGenerations) {
-                return .payloadEnqueuedCovering(retirementGenerations)
+                return .payloadEnqueuedCovering(
+                    handledRetirementGenerations,
+                    clearing: generationsClearedWithoutCollection
+                )
             }
         } catch {
             noteBackgroundAutomaticSyncFailure(
@@ -4349,13 +4376,23 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         }
         guard let pendingAfter else { return .blocked }
         if pendingAfter > (pendingBefore ?? pendingAfter) {
-            return .payloadEnqueuedCovering(retirementGenerations)
+            return .payloadEnqueuedCovering(
+                handledRetirementGenerations,
+                clearing: generationsClearedWithoutCollection
+            )
         }
         if backgroundAutomaticSyncUnknownStatistics {
-            return .unknownAvailabilityCovering(retirementGenerations)
+            return .unknownAvailabilityCovering(handledRetirementGenerations)
         }
         guard backgroundAutomaticSyncQuerySucceeded else { return .blocked }
-        return .noPayloadCovering(retirementGenerations)
+        let clearedGenerations = retirementGenerations.merging(
+            generationsClearedWithoutCollection,
+            uniquingKeysWith: { current, _ in current }
+        )
+        return .noPayloadCovering(
+            handledRetirementGenerations,
+            clearing: clearedGenerations
+        )
     }
 
     private enum QuantitySyncOutcome {
