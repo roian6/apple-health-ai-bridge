@@ -9496,12 +9496,95 @@ final class MailboxForegroundLaunchCatchUpTests: XCTestCase {
         let headPayload = try Data(contentsOf: head.fileURL)
         let eligibleTypeCodes = [heldTypeCode, independentTypeCode]
         try fixture.background.advanceAutomaticSyncContinuation(
-            after: independentTypeCode,
+            after: heldTypeCode,
             in: eligibleTypeCodes
         )
         XCTAssertEqual(
             fixture.background.automaticSyncTypeCodesInContinuationOrder(eligibleTypeCodes).first,
-            heldTypeCode
+            independentTypeCode
+        )
+
+        runtime.viewModel.requestBackgroundSyncEnabled(true)
+        await runtime.viewModel.waitForAutomaticSyncPreferenceWorkForTesting()
+        await fixture.join(runtime)
+
+        XCTAssertTrue(runtime.viewModel.backgroundSyncEnabled)
+        XCTAssertEqual(quantityReads, [independentTypeCode])
+        let after = try fixture.outbox.pendingItems()
+        XCTAssertGreaterThan(after.count, 1)
+        XCTAssertEqual(after.first?.id, head.id)
+        XCTAssertEqual(try Data(contentsOf: head.fileURL), headPayload)
+        XCTAssertEqual(try fixture.pending(), newerGenerations)
+        #endif
+    }
+
+    func testMailboxRuntimeIneligibleHeldDailyGenerationSurvivesEligibleSiblingPayload() async throws {
+        #if !HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+        throw XCTSkip("Build the App host and test target with HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST.")
+        #else
+        let heldTypeCode = "basal_energy"
+        let independentTypeCode = "distance_walking_running"
+        let fixture = try MailboxLaunchFixture(representation: .raw, enabled: false)
+        var quantityReads: [String] = []
+        let runtime = try fixture.makeRuntime(
+            cleanup: nil,
+            automaticSyncEligibleTypeCodesForTesting: [independentTypeCode],
+            readAnchoredQuantityChanges: { typeCode, anchor, start, now in
+                quantityReads.append(typeCode)
+                XCTAssertEqual(typeCode, independentTypeCode)
+                XCTAssertEqual(anchor, fixture.previousAnchor)
+                XCTAssertNil(start)
+                return HealthKitAnchoredQuantityChanges(
+                    typeCode: typeCode,
+                    samples: [],
+                    deletedSamples: [],
+                    anchorCursorValue: fixture.previousAnchor,
+                    windowStart: now,
+                    windowEnd: now
+                )
+            },
+            readDailyActivityAggregatesOverride: { typeCodes, _, _, _ in
+                XCTAssertEqual(typeCodes, [independentTypeCode])
+                return []
+            }
+        )
+        addTeardownBlock { @MainActor in
+            runtime.automaticSyncRuntime.stopAdmission()
+            await runtime.automaticSyncRuntime.cancelAndWait()
+            await runtime.viewModel.waitForBootstrapAndForegroundWork()
+            fixture.removeOwnedStores()
+        }
+        await runtime.viewModel.bootstrap()
+        await fixture.join(runtime)
+        XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty)
+        try fixture.cursors.saveCursorValue(
+            fixture.previousAnchor,
+            receiverBindingID: fixture.identity.opaqueBinding,
+            sourceKey: HealthBridgeAppleHealthSource.phone.sourceKey,
+            cursorKind: GenericQuantitySyncBatchFactory.automaticAnchoredCursorKind(
+                for: independentTypeCode
+            )
+        )
+        quantityReads.removeAll()
+
+        try fixture.background.markPendingObserverTypeCodes([heldTypeCode])
+        let heldGeneration = try fixture.pending()
+        let head = try fixture.enqueueWaitingQuantity(
+            typeCode: heldTypeCode,
+            pendingGenerationRetirements: heldGeneration
+        )
+        _ = try await fixture.delivery().publishPendingFIFOHead()
+        try fixture.background.markPendingObserverTypeCodes([heldTypeCode, independentTypeCode])
+        let newerGenerations = try fixture.pending()
+        let headPayload = try Data(contentsOf: head.fileURL)
+        let eligibleTypeCodes = [heldTypeCode, independentTypeCode]
+        try fixture.background.advanceAutomaticSyncContinuation(
+            after: heldTypeCode,
+            in: eligibleTypeCodes
+        )
+        XCTAssertEqual(
+            fixture.background.automaticSyncTypeCodesInContinuationOrder(eligibleTypeCodes).first,
+            independentTypeCode
         )
 
         runtime.viewModel.requestBackgroundSyncEnabled(true)

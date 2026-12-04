@@ -401,6 +401,38 @@ final class AutomaticSyncEngineContractTests: XCTestCase {
     }
 
     @MainActor
+    func testNoPayloadCoverageCanPreserveHeldSiblingWhileClearingProcessedGeneration() async throws {
+        let fixture = try PendingGenerationFixture()
+        defer { fixture.remove() }
+        try fixture.store.markPendingObserverTypeCodes(["basal_energy", "distance_walking_running"])
+        let observed = TypeCodeRecorder()
+        let engine = AutomaticSyncEngine(
+            pendingStore: fixture.store,
+            processType: { typeCode, generations in
+                await observed.append(typeCode)
+                XCTAssertEqual(typeCode, "basal_energy")
+                return .noPayloadCovering(
+                    generations,
+                    clearing: [
+                        "distance_walking_running": try XCTUnwrap(
+                            generations["distance_walking_running"]
+                        ),
+                    ]
+                )
+            }
+        )
+
+        try await engine.requestRun(reason: .launchCatchUp)
+        let processed = await observed.values
+
+        XCTAssertEqual(processed, ["basal_energy"])
+        XCTAssertEqual(
+            try fixture.store.loadPendingObserverTypeCodeGenerations(),
+            ["basal_energy": 1]
+        )
+    }
+
+    @MainActor
     func testSecondTriggerDoesNotDuplicateAlreadyStagedGenerations() async throws {
         let fixture = try PendingGenerationFixture()
         defer { fixture.remove() }
