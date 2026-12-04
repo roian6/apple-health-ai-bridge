@@ -1350,7 +1350,8 @@ public final class FileOutbox {
     public func pendingGenerationRetirementTypeCodes(
         intersecting typeCodes: Set<String>
     ) throws -> Set<String> {
-        try pendingProgressHolds(intersecting: typeCodes).generationRetirementTypeCodes
+        guard !typeCodes.isEmpty else { return [] }
+        return try pendingProgressHolds(intersecting: typeCodes).generationRetirementTypeCodes
     }
 
     public func pendingProgressHolds(
