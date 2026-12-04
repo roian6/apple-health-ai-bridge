@@ -1339,11 +1339,14 @@ public final class FileOutbox {
         }
     }
 
-    public func hasPendingGenerationRetirement(typeCode: String) throws -> Bool {
-        guard !typeCode.isEmpty else { return false }
+    public func hasPendingGenerationRetirement(typeCodes: Set<String>) throws -> Bool {
+        guard !typeCodes.isEmpty else { return false }
         _ = try reconciledManifest()
         return try loadEnqueueTransactions().contains {
-            $0.finalizationRecord?.eligiblePendingGenerationRetirements[typeCode] != nil
+            guard let retirements = $0.finalizationRecord?.eligiblePendingGenerationRetirements else {
+                return false
+            }
+            return retirements.keys.contains(where: typeCodes.contains)
         }
     }
 

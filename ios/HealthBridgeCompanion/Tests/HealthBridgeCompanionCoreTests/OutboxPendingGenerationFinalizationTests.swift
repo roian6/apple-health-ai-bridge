@@ -54,6 +54,13 @@ final class OutboxPendingGenerationFinalizationTests: XCTestCase {
             "steps": try XCTUnwrap(generations["steps"]),
         ]))
         XCTAssertFalse(try outbox.hasPendingGenerationRetirements(["steps": 2]))
+        XCTAssertTrue(try outbox.hasPendingGenerationRetirement(typeCodes: Set(["steps"])))
+        XCTAssertTrue(try outbox.hasPendingGenerationRetirement(
+            typeCodes: Set(["heart_rate", "sleep_analysis"])
+        ))
+        XCTAssertFalse(try outbox.hasPendingGenerationRetirement(
+            typeCodes: Set(["sleep_analysis"])
+        ))
 
         let cursorStore = try FileSyncCursorStore(fileURL: cursorURL)
         let finalizer = OutboxDeliveryCursorFinalizer(
@@ -105,6 +112,9 @@ final class OutboxPendingGenerationFinalizationTests: XCTestCase {
         )
         XCTAssertTrue(try pendingStore.loadPendingObserverTypeCodeGenerations().isEmpty)
         XCTAssertTrue(try outbox.pendingItems().isEmpty)
+        XCTAssertFalse(try outbox.hasPendingGenerationRetirement(
+            typeCodes: Set(["steps", "heart_rate"])
+        ))
     }
 
     func testLegacyCursorlessRawRetainsStepsAndProvenCursorlessDailyRetiresAfterRelaunch() throws {

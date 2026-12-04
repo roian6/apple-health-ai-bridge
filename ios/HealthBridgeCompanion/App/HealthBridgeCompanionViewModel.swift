@@ -4224,15 +4224,14 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                typeCode == "steps" || !HealthBridgeBackgroundSync.dailyActivityTypeCodes.contains(typeCode) {
                 return deferAutomaticDirectTypes(exactGeneration)
             }
-            if try outbox.hasPendingGenerationRetirements(retirementGenerations) {
-                return .payloadEnqueued
-            }
             if settingsStore.activeTransport == .mailbox {
-                for pendingTypeCode in retirementGenerations.keys {
-                    if try outbox.hasPendingGenerationRetirement(typeCode: pendingTypeCode) {
-                        return .payloadEnqueued
-                    }
+                if try outbox.hasPendingGenerationRetirement(
+                    typeCodes: Set(retirementGenerations.keys)
+                ) {
+                    return .payloadEnqueued
                 }
+            } else if try outbox.hasPendingGenerationRetirements(retirementGenerations) {
+                return .payloadEnqueued
             }
             if !isRuntimeEligible,
                try outbox.hasPendingGenerationRetirement(
