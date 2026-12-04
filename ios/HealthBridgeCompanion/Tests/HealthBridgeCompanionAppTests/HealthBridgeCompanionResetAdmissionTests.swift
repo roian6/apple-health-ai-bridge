@@ -9376,8 +9376,8 @@ final class MailboxForegroundLaunchCatchUpTests: XCTestCase {
             readAnchoredQuantityChanges: { typeCode, anchor, start, now in
                 quantityReads += 1
                 XCTAssertEqual(typeCode, "heart_rate")
-                XCTAssertEqual(anchor, fixture.previousAnchor)
-                XCTAssertNil(start)
+                XCTAssertNil(anchor)
+                XCTAssertNotNil(start, "A cursorless automatic quantity read must remain bounded.")
                 return HealthKitAnchoredQuantityChanges(
                     typeCode: typeCode,
                     samples: [HealthKitQuantitySampleSummary(
