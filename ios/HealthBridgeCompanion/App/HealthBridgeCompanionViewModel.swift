@@ -4195,7 +4195,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             return .noPayload
         }
         let exactGeneration = [typeCode: generation]
-        let retirementGenerations: [String: Int]
+        var retirementGenerations: [String: Int]
         if typeCode != HealthBridgeHealthType.steps.typeCode,
            HealthBridgeBackgroundSync.dailyActivityTypeCodes.contains(typeCode) {
             retirementGenerations = pendingGenerations.filter {
@@ -4225,9 +4225,13 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 return deferAutomaticDirectTypes(exactGeneration)
             }
             if settingsStore.activeTransport == .mailbox {
-                if try outbox.hasPendingGenerationRetirement(
-                    typeCodes: Set(retirementGenerations.keys)
-                ) {
+                let heldTypeCodes = try outbox.pendingGenerationRetirementTypeCodes(
+                    intersecting: Set(retirementGenerations.keys)
+                )
+                retirementGenerations = retirementGenerations.filter {
+                    !heldTypeCodes.contains($0.key)
+                }
+                if retirementGenerations.isEmpty {
                     return .payloadEnqueued
                 }
             } else if try outbox.hasPendingGenerationRetirements(retirementGenerations) {
@@ -4396,7 +4400,9 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             if mailbox {
                 // The opportunity reconciles the FIFO head before collection. A
                 // publication, failed ACK, or unrelated head cannot open this lane.
-                guard pendingBeforeRead == 0 else { return .blocked }
+                guard pendingBeforeRead == 0 else {
+                    return .deferredCovering(pendingGenerationRetirements)
+                }
             } else if pendingBeforeRead > 0, automaticDirectPendingTypes == nil {
                 // Direct collection normally classifies dependencies under its held gate.
                 guard let outbox else { return .blocked }
@@ -4436,6 +4442,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 case .noPayload, .accepted:
                     break
                 case .queued(_, let canProjectBehindRaw):
+                    if mailbox { return .payloadEnqueued }
                     guard automaticDirectPendingTypes != nil else { return .blocked }
                     if !canProjectBehindRaw {
                         automaticDirectRawStepsGeneration = pendingGeneration
@@ -4450,7 +4457,9 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             // A read failure must not consume another selected lane's pending transition.
             guard let pendingCount = trustedPendingOutboxCount() else { return .blocked }
             if mailbox {
-                guard pendingCount == 0 else { return .blocked }
+                guard pendingCount == 0 else {
+                    return .deferredCovering(pendingGenerationRetirements)
+                }
             } else if pendingCount > 0, automaticDirectPendingTypes == nil {
                 let flushed = try await flushAutomaticPendingOutbox()
                 try requireCurrentConnectionGeneration(expectedGeneration)

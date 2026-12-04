@@ -1339,15 +1339,20 @@ public final class FileOutbox {
         }
     }
 
-    public func hasPendingGenerationRetirement(typeCodes: Set<String>) throws -> Bool {
-        guard !typeCodes.isEmpty else { return false }
+    public func pendingGenerationRetirementTypeCodes(
+        intersecting typeCodes: Set<String>
+    ) throws -> Set<String> {
+        guard !typeCodes.isEmpty else { return [] }
         _ = try reconciledManifest()
-        return try loadEnqueueTransactions().contains {
-            guard let retirements = $0.finalizationRecord?.eligiblePendingGenerationRetirements else {
-                return false
+        var heldTypeCodes: Set<String> = []
+        for transaction in try loadEnqueueTransactions() {
+            guard let retirements = transaction.finalizationRecord?.eligiblePendingGenerationRetirements else {
+                continue
             }
-            return retirements.keys.contains(where: typeCodes.contains)
+            heldTypeCodes.formUnion(typeCodes.filter { retirements[$0] != nil })
+            if heldTypeCodes.count == typeCodes.count { break }
         }
+        return heldTypeCodes
     }
 
     func retirePlainDirectReceiptsForConnectionTransition(receiverBindingID: String?) throws -> Bool {

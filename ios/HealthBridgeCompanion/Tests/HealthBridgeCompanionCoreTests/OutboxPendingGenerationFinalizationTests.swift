@@ -54,13 +54,19 @@ final class OutboxPendingGenerationFinalizationTests: XCTestCase {
             "steps": try XCTUnwrap(generations["steps"]),
         ]))
         XCTAssertFalse(try outbox.hasPendingGenerationRetirements(["steps": 2]))
-        XCTAssertTrue(try outbox.hasPendingGenerationRetirement(typeCodes: Set(["steps"])))
-        XCTAssertTrue(try outbox.hasPendingGenerationRetirement(
-            typeCodes: Set(["heart_rate", "sleep_analysis"])
-        ))
-        XCTAssertFalse(try outbox.hasPendingGenerationRetirement(
-            typeCodes: Set(["sleep_analysis"])
-        ))
+        XCTAssertEqual(
+            try outbox.pendingGenerationRetirementTypeCodes(intersecting: Set(["steps"])),
+            Set(["steps"])
+        )
+        XCTAssertEqual(
+            try outbox.pendingGenerationRetirementTypeCodes(
+                intersecting: Set(["heart_rate", "sleep_analysis"])
+            ),
+            Set(["heart_rate"])
+        )
+        XCTAssertTrue(try outbox.pendingGenerationRetirementTypeCodes(
+            intersecting: Set(["sleep_analysis"])
+        ).isEmpty)
 
         let cursorStore = try FileSyncCursorStore(fileURL: cursorURL)
         let finalizer = OutboxDeliveryCursorFinalizer(
@@ -112,9 +118,9 @@ final class OutboxPendingGenerationFinalizationTests: XCTestCase {
         )
         XCTAssertTrue(try pendingStore.loadPendingObserverTypeCodeGenerations().isEmpty)
         XCTAssertTrue(try outbox.pendingItems().isEmpty)
-        XCTAssertFalse(try outbox.hasPendingGenerationRetirement(
-            typeCodes: Set(["steps", "heart_rate"])
-        ))
+        XCTAssertTrue(try outbox.pendingGenerationRetirementTypeCodes(
+            intersecting: Set(["steps", "heart_rate"])
+        ).isEmpty)
     }
 
     func testLegacyCursorlessRawRetainsStepsAndProvenCursorlessDailyRetiresAfterRelaunch() throws {

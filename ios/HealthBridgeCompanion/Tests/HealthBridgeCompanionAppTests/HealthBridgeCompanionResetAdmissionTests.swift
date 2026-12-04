@@ -9401,7 +9401,10 @@ final class MailboxForegroundLaunchCatchUpTests: XCTestCase {
             fixture.removeOwnedStores()
         }
         await runtime.viewModel.bootstrap()
+        await fixture.join(runtime)
         XCTAssertTrue(runtime.viewModel.automaticSyncRuntimeIsReady)
+        XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty)
+        quantityReads = 0
 
         try fixture.background.markPendingObserverTypeCodes(["heart_rate"])
         let queuedGeneration = try fixture.pending()
@@ -9414,6 +9417,8 @@ final class MailboxForegroundLaunchCatchUpTests: XCTestCase {
         let newerGeneration = try fixture.pending()
         XCTAssertEqual(newerGeneration["heart_rate"], (queuedGeneration["heart_rate"] ?? 0) + 1)
         let before = try fixture.outbox.pendingItems()
+        XCTAssertEqual(before.map(\.id), [head.id])
+        XCTAssertEqual(before.first?.deliveryState?.phase, .providerObserved)
         let payload = try Data(contentsOf: head.fileURL)
         let cursorBytes = try Data(contentsOf: fixture.cursors.fileURL)
 
@@ -9423,11 +9428,158 @@ final class MailboxForegroundLaunchCatchUpTests: XCTestCase {
         )
 
         XCTAssertEqual(result, .payloadEnqueued)
-        XCTAssertEqual(quantityReads, 0, "An older retained cursor range must block replay of the same lane.")
+        guard quantityReads == 0 else {
+            XCTFail("An older retained cursor range must block replay of the same lane.")
+            return
+        }
         XCTAssertEqual(try fixture.outbox.pendingItems(), before)
         XCTAssertEqual(try Data(contentsOf: head.fileURL), payload)
         XCTAssertEqual(try Data(contentsOf: fixture.cursors.fileURL), cursorBytes)
         XCTAssertEqual(try fixture.pending(), newerGeneration)
+        #endif
+    }
+
+    func testMailboxHeldDailyTypeLeavesIndependentDailyTypeProcessable() async throws {
+        #if !HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+        throw XCTSkip("Build the App host and test target with HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST.")
+        #else
+        let heldTypeCode = "basal_energy"
+        let independentTypeCode = "distance_walking_running"
+        let fixture = try MailboxLaunchFixture(representation: .raw, enabled: true)
+        var quantityReads: [String] = []
+        let runtime = try fixture.makeRuntime(
+            cleanup: nil,
+            automaticSyncEligibleTypeCodesForTesting: [heldTypeCode, independentTypeCode],
+            readAnchoredQuantityChanges: { typeCode, anchor, start, now in
+                quantityReads.append(typeCode)
+                XCTAssertEqual(typeCode, independentTypeCode)
+                XCTAssertNil(anchor)
+                XCTAssertNotNil(start)
+                return HealthKitAnchoredQuantityChanges(
+                    typeCode: typeCode,
+                    samples: [HealthKitQuantitySampleSummary(
+                        uuid: try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000174")),
+                        typeCode: typeCode,
+                        start: now.addingTimeInterval(-60),
+                        end: now,
+                        value: 1
+                    )],
+                    deletedSamples: [],
+                    anchorCursorValue: fixture.nextAnchor,
+                    windowStart: now.addingTimeInterval(-60),
+                    windowEnd: now
+                )
+            }
+        )
+        addTeardownBlock { @MainActor in
+            runtime.automaticSyncRuntime.stopAdmission()
+            await runtime.automaticSyncRuntime.cancelAndWait()
+            await runtime.viewModel.waitForBootstrapAndForegroundWork()
+            fixture.removeOwnedStores()
+        }
+        await runtime.viewModel.bootstrap()
+        await fixture.join(runtime)
+        XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty)
+        quantityReads.removeAll()
+
+        try fixture.background.markPendingObserverTypeCodes([heldTypeCode])
+        let heldGeneration = try fixture.pending()
+        let head = try fixture.enqueueWaitingQuantity(
+            typeCode: heldTypeCode,
+            pendingGenerationRetirements: heldGeneration
+        )
+        _ = try await fixture.delivery().publishPendingFIFOHead()
+        try fixture.background.markPendingObserverTypeCodes([heldTypeCode, independentTypeCode])
+        let newerGenerations = try fixture.pending()
+        let headPayload = try Data(contentsOf: head.fileURL)
+
+        let result = await runtime.viewModel.processAutomaticSyncType(
+            heldTypeCode,
+            pendingGenerations: newerGenerations
+        )
+
+        XCTAssertEqual(result, .payloadEnqueued)
+        XCTAssertEqual(quantityReads, [independentTypeCode])
+        let after = try fixture.outbox.pendingItems()
+        XCTAssertEqual(after.count, 2)
+        XCTAssertEqual(after.first?.id, head.id)
+        XCTAssertEqual(try Data(contentsOf: head.fileURL), headPayload)
+        XCTAssertEqual(try fixture.pending(), newerGenerations)
+        XCTAssertTrue(try fixture.outbox.hasPendingGenerationRetirements([
+            independentTypeCode: try XCTUnwrap(newerGenerations[independentTypeCode]),
+        ]))
+        #endif
+    }
+
+    func testMailboxWaitingStepsHeadDefersStepsWithoutStoppingIndependentQuantityLane() async throws {
+        #if !HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+        throw XCTSkip("Build the App host and test target with HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST.")
+        #else
+        let fixture = try MailboxLaunchFixture(representation: .raw, enabled: true)
+        var quantityReads = 0
+        let runtime = try fixture.makeRuntime(
+            cleanup: nil,
+            automaticSyncEligibleTypeCodesForTesting: ["heart_rate", "steps"],
+            readAnchoredQuantityChanges: { typeCode, anchor, start, now in
+                quantityReads += 1
+                XCTAssertEqual(typeCode, "heart_rate")
+                XCTAssertNil(anchor)
+                XCTAssertNotNil(start)
+                return HealthKitAnchoredQuantityChanges(
+                    typeCode: typeCode,
+                    samples: [HealthKitQuantitySampleSummary(
+                        uuid: try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000175")),
+                        typeCode: typeCode,
+                        start: now.addingTimeInterval(-60),
+                        end: now,
+                        value: 72
+                    )],
+                    deletedSamples: [],
+                    anchorCursorValue: fixture.nextAnchor,
+                    windowStart: now.addingTimeInterval(-60),
+                    windowEnd: now
+                )
+            }
+        )
+        addTeardownBlock { @MainActor in
+            runtime.automaticSyncRuntime.stopAdmission()
+            await runtime.automaticSyncRuntime.cancelAndWait()
+            await runtime.viewModel.waitForBootstrapAndForegroundWork()
+            fixture.removeOwnedStores()
+        }
+        await runtime.viewModel.bootstrap()
+        await fixture.join(runtime)
+        XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty)
+        quantityReads = 0
+
+        let eligibleTypeCodes = ["heart_rate", "steps"]
+        try fixture.background.markPendingObserverTypeCodes(eligibleTypeCodes)
+        let pending = try fixture.pending()
+        let head = try fixture.enqueueWaitingSteps()
+        _ = try await fixture.delivery().publishPendingFIFOHead()
+        let headPayload = try Data(contentsOf: head.fileURL)
+        try fixture.background.advanceAutomaticSyncContinuation(
+            after: "heart_rate",
+            in: eligibleTypeCodes
+        )
+        XCTAssertEqual(
+            fixture.background.automaticSyncTypeCodesInContinuationOrder(eligibleTypeCodes).first,
+            "steps"
+        )
+
+        await runtime.automaticSyncRuntime.runAutomaticSync(
+            reason: .launchCatchUp,
+            diagnosticRunID: UUID()
+        )
+        await fixture.join(runtime)
+
+        XCTAssertTrue(fixture.reads.isEmpty, "The retained FIFO must still defer Steps collection.")
+        XCTAssertEqual(quantityReads, 1, "Deferring Steps must not abort the independent lane snapshot.")
+        let after = try fixture.outbox.pendingItems()
+        XCTAssertEqual(after.count, 2)
+        XCTAssertEqual(after.first?.id, head.id)
+        XCTAssertEqual(try Data(contentsOf: head.fileURL), headPayload)
+        XCTAssertEqual(try fixture.pending(), pending)
         #endif
     }
 
