@@ -41,6 +41,18 @@ final class OutboxPendingGenerationFinalizationTests: XCTestCase {
         XCTAssertEqual(holds.cursorCheckpoints, [heartCheckpoint, basalCheckpoint])
     }
 
+    func testEmptyGenerationHoldQueryDoesNotTouchJournal() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("OutboxEmptyGenerationHoldTests-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let outbox = try FileOutbox(directory: root)
+        try Data("not-a-journal".utf8).write(
+            to: root.appendingPathComponent(".enqueue-transaction")
+        )
+
+        XCTAssertTrue(try outbox.pendingGenerationRetirementTypeCodes(intersecting: []).isEmpty)
+    }
+
     func testIndependentStagedSequencesFinalizeOwnProgressInFIFOOrder() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("OutboxPendingGenerationTests-\(UUID().uuidString)")
