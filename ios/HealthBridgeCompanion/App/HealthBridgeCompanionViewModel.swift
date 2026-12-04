@@ -4229,9 +4229,21 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 return deferAutomaticDirectTypes(exactGeneration)
             }
             if usesMailbox {
-                let heldTypeCodes = try outbox.pendingGenerationRetirementTypeCodes(
+                let generationHeldTypeCodes = try outbox.pendingGenerationRetirementTypeCodes(
                     intersecting: Set(retirementGenerations.keys)
                 )
+                let pendingCursorKinds = Set(try outbox.pendingCursorCheckpoints()
+                    .filter { $0.receiverIdentity == settingsStore.receiverBindingID }
+                    .map(\.cursorKind))
+                let cursorHeldTypeCodes = Set(retirementGenerations.keys.filter { typeCode in
+                    let quantityCursorKinds: Set<String> = [
+                        GenericQuantityForegroundSyncPolicy.cursorKind(for: typeCode),
+                        GenericQuantitySyncBatchFactory.anchoredCursorKind(for: typeCode),
+                        GenericQuantitySyncBatchFactory.automaticAnchoredCursorKind(for: typeCode),
+                    ]
+                    return !pendingCursorKinds.isDisjoint(with: quantityCursorKinds)
+                })
+                let heldTypeCodes = generationHeldTypeCodes.union(cursorHeldTypeCodes)
                 retirementGenerations = retirementGenerations.filter {
                     !heldTypeCodes.contains($0.key)
                 }

@@ -1314,8 +1314,12 @@ public final class FileOutbox {
     }
 
     public func pendingCursorCheckpoint() throws -> FileOutboxCursorCheckpoint? {
+        try pendingCursorCheckpoints().first
+    }
+
+    public func pendingCursorCheckpoints() throws -> [FileOutboxCursorCheckpoint] {
         _ = try reconciledManifest()
-        return try loadEnqueueTransactions().lazy.compactMap(\.cursorCheckpoint).first
+        return try loadEnqueueTransactions().compactMap(\.cursorCheckpoint)
     }
 
     public func hasPendingGenerationRetirements(
