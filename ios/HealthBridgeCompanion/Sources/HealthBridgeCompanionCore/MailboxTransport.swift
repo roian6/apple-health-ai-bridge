@@ -94,8 +94,17 @@ public final class MailboxTransport: DeliveryTransport {
     func observeEnvelope(itemID: String) throws -> DeliveryTransportResult {
         try checkCancellation()
         try validateContext()
-        guard let item = try outbox.pendingItem(id: itemID),
-              item.receiverIdentity == context.receiverBindingID,
+        guard let item = try outbox.pendingItem(id: itemID) else {
+            throw MailboxTransportError.itemUnavailable
+        }
+        return try observeEnvelope(item: item)
+    }
+
+    func observeEnvelope(item: FileOutboxItem) throws -> DeliveryTransportResult {
+        try checkCancellation()
+        try outbox.requireUploadAdmission()
+        try validateContext()
+        guard item.receiverIdentity == context.receiverBindingID,
               let binding = item.mailboxBinding else {
             throw MailboxTransportError.itemUnavailable
         }

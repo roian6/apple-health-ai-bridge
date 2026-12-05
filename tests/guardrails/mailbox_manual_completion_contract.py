@@ -274,7 +274,7 @@ def assert_new_mailbox_finalization_contract(delivery: str) -> None:
     assert generation_fence in bounded_tokens, (
         "Check the ACK owner's generation before consumption"
     )
-    assert len(re.findall(r"\bcoordinator\b", bounded)) == 24, (
+    assert len(re.findall(r"\bcoordinator\b", bounded)) == 27, (
         "Core must not synthesize or duplicate durable finalization evidence"
     )
     coordinator_factories = _function_executables(delivery, "coordinator")

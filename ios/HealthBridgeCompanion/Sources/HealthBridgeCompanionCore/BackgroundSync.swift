@@ -160,6 +160,17 @@ public struct AutomaticSyncTypeResult: Equatable, Sendable {
     public static func deferredCovering(_ generations: [String: Int]) -> Self {
         Self(disposition: .deferred, coveredGenerations: generations)
     }
+
+    public static func deferredCovering(
+        _ generations: [String: Int],
+        clearing clearedGenerations: [String: Int]
+    ) -> Self {
+        Self(
+            disposition: .deferred,
+            coveredGenerations: generations,
+            clearedGenerations: clearedGenerations
+        )
+    }
 }
 
 public final class AutomaticSyncEngine: @unchecked Sendable {

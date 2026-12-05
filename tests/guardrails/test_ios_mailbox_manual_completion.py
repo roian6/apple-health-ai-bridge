@@ -658,6 +658,63 @@ def test_journal_signals_between_atomic_write_and_hardening(before: str) -> None
         )
 
 
+def test_automatic_quantity_rechecks_lane_hold_atomically_with_enqueue() -> None:
+    source = Path(
+        "ios/HealthBridgeCompanion/App/HealthBridgeCompanionViewModel.swift"
+    ).read_text(encoding="utf-8")
+    enqueue_start = source.index("private func enqueuePayloads(")
+    enqueue_end = source.index("private func ", enqueue_start + 20)
+    enqueue = source[enqueue_start:enqueue_end]
+    validation = enqueue.index("try validateDurableEnqueue()")
+    write = enqueue.index("outbox.enqueueSequence(")
+    assert validation < write
+    assert "await" not in enqueue[validation:write]
+    assert "pendingCursorCheckpoint()" not in enqueue
+
+    hold_start = source.index(
+        "private func requireNoPendingAutomaticMailboxProgressHold("
+    )
+    hold_end = source.index("private func ", hold_start + 20)
+    hold = source[hold_start:hold_end]
+    assert "pendingProgressHolds(" in hold
+    assert "intersecting: [typeCode]" in hold
+    assert "receiverIdentity: settingsStore.receiverBindingID" in hold
+    assert ".filter { $0.receiverIdentity == settingsStore.receiverBindingID }" in hold
+    assert "GenericQuantityForegroundSyncPolicy.cursorKind(for: typeCode)" in hold
+    assert "GenericQuantitySyncBatchFactory.anchoredCursorKind(for: typeCode)" in hold
+    assert (
+        "GenericQuantitySyncBatchFactory.automaticAnchoredCursorKind(for: typeCode)"
+        in hold
+    )
+
+    quantity_start = source.index("private func syncQuantityMetrics(")
+    quantity_end = source.index("private func ", quantity_start + 20)
+    quantity = source[quantity_start:quantity_end]
+    assert "guard mode == .background, case .mailbox = target.route" in quantity
+    assert "validateDurableEnqueue:" in quantity
+    assert "case heldForProgress" in source
+    assert "return .deferredCovering(" in source
+    assert "handledRetirementGenerations" in source
+    assert "clearing: generationsClearedWithoutCollection" in source
+    assert "receiverIdentity: settingsStore.receiverBindingID" in source
+
+    app_tests = (
+        Path("ios/HealthBridgeCompanion/Tests/HealthBridgeCompanionAppTests")
+        / "HealthBridgeCompanionResetAdmissionTests.swift"
+    ).read_text(encoding="utf-8")
+    assert "testMailboxQuantityRechecksSameLaneHoldAfterAutomaticRead" in app_tests
+    assert (
+        "testMailboxGroupedQuantityClearsIneligibleGenerationWhileReadBecomesHeld"
+        in app_tests
+    )
+
+    core_tests = (
+        Path("ios/HealthBridgeCompanion/Tests/HealthBridgeCompanionCoreTests")
+        / "OutboxPendingGenerationFinalizationTests.swift"
+    ).read_text(encoding="utf-8")
+    assert "testPendingProgressHoldsScopeGenerationAndCursorToReceiver" in core_tests
+
+
 def test_manual_scan_failure_keeps_committed_head_and_full_scan_retry_distinct() -> (
     None
 ):

@@ -7,6 +7,162 @@ import XCTest
 #if os(macOS)
 @MainActor
 final class ProductionMailboxDeliveryReplayTests: XCTestCase {
+    func testForegroundPriorityObservesPublishedSnapshotBeforeLaterSplitRecoveryFault() async throws {
+        enum Interrupted: Error { case recovery }
+        let fixture = try ForegroundReplayFixture()
+        defer { fixture.removeTemporaryStores() }
+        try fixture.stage(fixture.first, through: .published)
+        _ = try fixture.publishAck(for: fixture.first)
+        let later = try XCTUnwrap(fixture.outbox.enqueueSequence(
+            [fixture.payload], receiverIdentity: fixture.binding
+        ).first)
+        try await fixture.outbox.prepareNutritionCompatibility()
+        fixture.outbox.nutritionSplitFault = { boundary in
+            if boundary == .intentPersisted { throw Interrupted.recovery }
+        }
+        XCTAssertThrowsError(try fixture.outbox.prepareNutritionProjection(
+            for: later, payloads: (fixture.payload, fixture.payload), cursors: []
+        ))
+        fixture.outbox.nutritionSplitFault = { boundary in
+            if boundary == .supportedPayloadInstalled { throw Interrupted.recovery }
+        }
+        var finalizationCount = 0
+
+        do {
+            _ = try await fixture.delivery().deliverPending { _ in finalizationCount += 1 }
+            XCTFail("Ordinary recovery must surface the injected later split fault")
+        } catch Interrupted.recovery {}
+
+        XCTAssertEqual(finalizationCount, 1)
+        let committed = try XCTUnwrap(
+            fixture.outbox.mailboxBoundItemsForAckScanning().first { $0.id == fixture.first.id }
+        )
+        XCTAssertEqual(committed.deliveryState?.phase, .committedFinalized)
+    }
+
+    func testForegroundPriorityFinalizesExactHeadBeforeLaterIncompleteNutritionSplitRecovery() async throws {
+        enum Interrupted: Error { case splitIntent }
+        let fixture = try ForegroundReplayFixture()
+        defer { fixture.removeTemporaryStores() }
+        try fixture.stage(fixture.first, through: .providerObserved)
+        _ = try fixture.publishAck(for: fixture.first)
+        let later = try XCTUnwrap(fixture.outbox.enqueueSequence(
+            [fixture.payload], receiverIdentity: fixture.binding
+        ).first)
+        try await fixture.outbox.prepareNutritionCompatibility()
+        fixture.outbox.nutritionSplitFault = { boundary in
+            if boundary == .intentPersisted { throw Interrupted.splitIntent }
+        }
+        XCTAssertThrowsError(try fixture.outbox.prepareNutritionProjection(
+            for: later,
+            payloads: (fixture.payload, fixture.payload),
+            cursors: []
+        )) { error in
+            XCTAssertTrue(error is Interrupted)
+        }
+        fixture.outbox.nutritionSplitFault = { _ in }
+        var finalizationCount = 0
+
+        _ = try await fixture.delivery().deliverPending { _ in
+            finalizationCount += 1
+        }
+
+        XCTAssertEqual(finalizationCount, 1)
+        XCTAssertEqual(
+            try fixture.outbox.deliveryState(for: fixture.first.id)?.phase,
+            .committedFinalized
+        )
+    }
+
+    func testForegroundPriorityAdvancesPublishedHeadBeforeExactAck() async throws {
+        let fixture = try ForegroundReplayFixture()
+        defer { fixture.removeTemporaryStores() }
+        try fixture.stage(fixture.first, through: .published)
+        _ = try fixture.publishAck(for: fixture.first)
+        var lifecycle: [String] = []
+        fixture.observe = { _, _ in
+            lifecycle.append("observed")
+            return true
+        }
+
+        _ = try await fixture.delivery().deliverPending { _ in
+            lifecycle.append("head-finalized")
+        }
+
+        XCTAssertEqual(lifecycle.first, "observed")
+        XCTAssertEqual(lifecycle.dropFirst().first, "head-finalized")
+        XCTAssertEqual(
+            try fixture.outbox.deliveryState(for: fixture.first.id)?.phase,
+            .committedFinalized
+        )
+    }
+
+    func testForegroundPriorityRejectsGenerationChangeBeforePublishedObservation() async throws {
+        let fixture = try ForegroundReplayFixture()
+        defer { fixture.removeTemporaryStores() }
+        try fixture.stage(fixture.first, through: .published)
+        let acknowledgment = try fixture.publishAck(for: fixture.first)
+        var generationChanges = 0
+        fixture.ackScanFault = { boundary in
+            guard boundary == .afterCandidateOpen else { return }
+            generationChanges += 1
+            try fixture.settings.invalidateReceiverSettingsGeneration()
+        }
+        var observations = 0
+        fixture.observe = { _, _ in
+            observations += 1
+            return true
+        }
+
+        do {
+            _ = try await fixture.delivery().deliverPending()
+            XCTFail("A stale receiver generation must fail before provider observation")
+        } catch is CancellationError {}
+
+        XCTAssertEqual(generationChanges, 1)
+        XCTAssertEqual(observations, 0)
+        XCTAssertEqual(
+            try fixture.outbox.deliveryState(for: fixture.first.id)?.phase,
+            .published
+        )
+        XCTAssertEqual(try Data(contentsOf: acknowledgment.url), acknowledgment.bytes)
+        XCTAssertTrue(fixture.cursors.writes.isEmpty)
+    }
+
+    func testForegroundPriorityProviderLagWaitsAndContinuesOrdinaryDelivery() async throws {
+        let fixture = try ForegroundReplayFixture()
+        defer { fixture.removeTemporaryStores() }
+        try fixture.stage(fixture.first, through: .published)
+        let acknowledgment = try fixture.publishAck(for: fixture.first)
+        var observations: [String: Int] = [:]
+        fixture.observe = { url, _ in
+            observations[url.lastPathComponent, default: 0] += 1
+            return false
+        }
+        var finalizationCount = 0
+
+        let summary = try await fixture.delivery().deliverPending { _ in
+            finalizationCount += 1
+        }
+
+        XCTAssertEqual(summary.attemptedCount, 2)
+        XCTAssertEqual(summary.finalizedCount, 0)
+        XCTAssertEqual(summary.waitingCount, 2)
+        XCTAssertEqual(finalizationCount, 0)
+        XCTAssertEqual(observations.values.sorted(), [2, 5])
+        XCTAssertEqual(
+            try fixture.outbox.deliveryState(for: fixture.first.id)?.phase,
+            .published
+        )
+        XCTAssertEqual(
+            try fixture.outbox.deliveryState(for: fixture.second.id)?.phase,
+            .published
+        )
+        XCTAssertNotNil(try fixture.outbox.mailboxBinding(for: fixture.second.id))
+        XCTAssertEqual(try Data(contentsOf: acknowledgment.url), acknowledgment.bytes)
+        XCTAssertTrue(fixture.cursors.writes.isEmpty)
+    }
+
     func testCommittedRemainderSnapshotAllowsPhysicallyEarlierNextLogicalHead() async throws {
         let fixture = try ForegroundReplayFixture()
         defer { fixture.removeTemporaryStores() }

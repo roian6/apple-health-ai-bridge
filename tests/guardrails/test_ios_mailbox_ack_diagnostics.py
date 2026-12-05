@@ -889,6 +889,8 @@ def test_fifo_head_snapshot_uses_metadata_only_logical_nutrition_head() -> None:
 
     logical_end = outbox.index("private func pendingFIFOHeadIndex(", logical_start)
     logical = outbox[logical_start:logical_end]
+    assert "splits.allSatisfy" not in logical
+    assert "return ordered" in logical
     for required in (
         "manifest.nutritionSplits",
         "supportedID",
@@ -941,6 +943,73 @@ def test_fifo_head_snapshot_uses_metadata_only_logical_nutrition_head() -> None:
         "testForegroundPrioritySelectsLogicalNutritionChildBeforeCorruptLaterSplitRecovery"
         in replay_tests
     )
+    assert (
+        "testForegroundPriorityFinalizesExactHeadBeforeLaterIncompleteNutritionSplitRecovery"
+        in replay_tests
+    )
+
+
+def test_foreground_priority_advances_published_exact_head() -> None:
+    delivery = Path(
+        "ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore/ProductionMailboxDelivery.swift"
+    ).read_text(encoding="utf-8")
+    start = delivery.index("func reconcilePendingFIFOHeadAcknowledgment(")
+    end = delivery.index("let ackLane: URL", start)
+    reconciliation = delivery[start:end]
+    assert "if phase == .published, policy == .background" in reconciliation
+    foreground = delivery[start : delivery.index("var finalizedItemIDs", start)]
+    classification = foreground.index("event.classification == .committed")
+    observation = foreground.index(
+        "coordinator.advance(itemID: item.id)", classification
+    )
+    assert classification < observation
+    assert (
+        "event.classification == .duplicateIdentical"
+        in foreground[classification:observation]
+    )
+    assert "try Task.checkCancellation()" in foreground[classification:observation]
+    assert re.search(
+        str.join(
+            "",
+            (
+                r"guard settingsStore\.receiverSettingsGenerationToken\s*",
+                r"== coordinator\.ownership\.receiverGeneration else \{\s*",
+                r"throw CancellationError\(\)\s*\}",
+            ),
+        ),
+        foreground[classification:observation],
+    )
+    waiting_after_observation = foreground.index(
+        "guard phase == .providerObserved else", observation
+    )
+    assert "return backgroundSummary(" in foreground[waiting_after_observation:]
+    assert "throw CancellationError()" not in foreground[waiting_after_observation:]
+    replay_tests = Path(
+        "ios/HealthBridgeCompanion/Tests/HealthBridgeCompanionCoreTests/ProductionMailboxDeliveryReplayTests.swift"
+    ).read_text(encoding="utf-8")
+    assert "testForegroundPriorityAdvancesPublishedHeadBeforeExactAck" in replay_tests
+    assert (
+        "testForegroundPriorityObservesPublishedSnapshotBeforeLaterSplitRecoveryFault"
+        in replay_tests
+    )
+    assert (
+        "testForegroundPriorityRejectsGenerationChangeBeforePublishedObservation"
+        in replay_tests
+    )
+    assert (
+        "testForegroundPriorityProviderLagWaitsAndContinuesOrdinaryDelivery"
+        in replay_tests
+    )
+
+    coordinator = Path(
+        "ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore/OutboxDeliveryCoordinator.swift"
+    ).read_text(encoding="utf-8")
+    observe_start = coordinator.index("private func observe(")
+    observe_end = coordinator.index("private func resume(", observe_start)
+    observe = coordinator[observe_start:observe_end]
+    assert "pendingItem(itemID: itemID)" in observe
+    assert "transport.observeEnvelope(item: item)" in observe
+    assert "transport.observeEnvelope(itemID:" not in observe
 
 
 def test_post_commit_snapshot_uses_logical_membership() -> None:

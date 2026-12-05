@@ -4230,7 +4230,8 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             }
             if usesMailbox {
                 let progressHolds = try outbox.pendingProgressHolds(
-                    intersecting: Set(retirementGenerations.keys)
+                    intersecting: Set(retirementGenerations.keys),
+                    receiverIdentity: settingsStore.receiverBindingID
                 )
                 let pendingCursorKinds = Set(progressHolds.cursorCheckpoints
                     .filter { $0.receiverIdentity == settingsStore.receiverBindingID }
@@ -4328,8 +4329,16 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 historyDepth: healthHistoryDepthStore.historyDepth,
                 pendingGenerationRetirements: retirementGenerations
             )
-            if admission == .heldForReceiverSupport {
+            switch admission {
+            case .heldForReceiverSupport:
                 return .unknownAvailabilityCovering(handledRetirementGenerations)
+            case .heldForProgress:
+                return .deferredCovering(
+                    handledRetirementGenerations,
+                    clearing: generationsClearedWithoutCollection
+                )
+            case .attempted:
+                break
             }
         default:
             let admission = await syncBackgroundAutomaticQuantityMetrics(
@@ -4337,8 +4346,16 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 historyDepth: .lastDays(1),
                 pendingGenerationRetirements: retirementGenerations
             )
-            if admission == .heldForReceiverSupport {
+            switch admission {
+            case .heldForReceiverSupport:
                 return .unknownAvailabilityCovering(handledRetirementGenerations)
+            case .heldForProgress:
+                return .deferredCovering(
+                    handledRetirementGenerations,
+                    clearing: generationsClearedWithoutCollection
+                )
+            case .attempted:
+                break
             }
         }
         do {
@@ -6450,6 +6467,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     private enum QuantityCollectionAdmission {
         case attempted
         case heldForReceiverSupport
+        case heldForProgress(typeCodes: Set<String>)
     }
 
     @discardableResult
@@ -6469,6 +6487,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
 
         #if canImport(HealthKit)
             var failureStage = AutomaticSyncDiagnosticFailureStage.store
+            var progressHeldTypeCodes: Set<String> = []
             let availableRawTypeCodes = HealthKitReadTypeCatalog.availableTypeCodes(
                 forTypeCodes: rawTypeCodes
             )
@@ -6703,6 +6722,12 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                         // Daily activity retains its raw-before-projection acceptance.
                         deferDirectDelivery: mode == .background
                             && !HealthBridgeBackgroundSync.dailyActivityTypeCodes.contains(typeCode),
+                        validateDurableEnqueue: {
+                            guard mode == .background, case .mailbox = target.route else { return }
+                            try self.requireNoPendingAutomaticMailboxProgressHold(
+                                typeCode: typeCode, outbox: outbox
+                            )
+                        },
                         // Nutrition has no separate daily-activity owner; its receipt retires this generation.
                         pendingGenerationRetirements: selectedEntries.first(where: { $0.typeCode == typeCode })?.aggregation == .sum
                             && !NutritionCompatibility.typeCodes.contains(typeCode)
@@ -6735,6 +6760,10 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                     totalDeletedCount += batches.reduce(0) { $0 + $1.deletedRecords.count }
                     totalBatchCount += batches.count
                 } catch let enqueueFailure as DurablePayloadEnqueueFailure {
+                    if enqueueFailure.underlyingError is AutomaticSyncProgressHold {
+                        progressHeldTypeCodes.insert(typeCode)
+                        continue
+                    }
                     noteBackgroundAutomaticSyncFailure(
                         stage: .store,
                         error: enqueueFailure.underlyingError,
@@ -6776,6 +6805,9 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 }
             }
 
+            if !progressHeldTypeCodes.isEmpty {
+                return .heldForProgress(typeCodes: progressHeldTypeCodes)
+            }
             guard !completedTypeCodes.isEmpty else {
                 if skippedMetricDescriptions.count == selectedTypeCodes.count {
                     statusIsError = true
@@ -6912,6 +6944,29 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         let connectionGeneration: String
     }
 
+    private struct AutomaticSyncProgressHold: Error {}
+
+    private func requireNoPendingAutomaticMailboxProgressHold(
+        typeCode: String, outbox: FileOutbox
+    ) throws {
+        let holds = try outbox.pendingProgressHolds(
+            intersecting: [typeCode],
+            receiverIdentity: settingsStore.receiverBindingID
+        )
+        let cursorKinds: Set<String> = [
+            GenericQuantityForegroundSyncPolicy.cursorKind(for: typeCode),
+            GenericQuantitySyncBatchFactory.anchoredCursorKind(for: typeCode),
+            GenericQuantitySyncBatchFactory.automaticAnchoredCursorKind(for: typeCode),
+        ]
+        let pendingCursorKinds = Set(holds.cursorCheckpoints
+            .filter { $0.receiverIdentity == settingsStore.receiverBindingID }
+            .map(\.cursorKind))
+        guard !holds.generationRetirementTypeCodes.contains(typeCode),
+              pendingCursorKinds.isDisjoint(with: cursorKinds) else {
+            throw AutomaticSyncProgressHold()
+        }
+    }
+
     private func deliveryStatusMessage(
         _ delivery: PayloadDelivery,
         uploadedDescription: String,
@@ -6944,6 +6999,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         cursorCheckpoint: FileOutboxCursorCheckpoint? = nil,
         executionMode: HealthBridgeSyncExecutionMode = .foreground,
         deferDirectDelivery: Bool = false,
+        validateDurableEnqueue: () throws -> Void = {},
         pendingGenerationRetirements: [String: Int] = [:],
         stepsRawAndDailyCoverage: Bool? = nil,
         onDurableEnqueue: () throws -> Void = {}
@@ -6970,6 +7026,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             into: outbox,
             expectedGeneration: expectedGeneration,
             cursorCheckpoint: cursorCheckpoint,
+            validateDurableEnqueue: validateDurableEnqueue,
             pendingGenerationRetirements: pendingGenerationRetirements,
             stepsRawAndDailyCoverage: stepsRawAndDailyCoverage
         )
@@ -7029,6 +7086,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         into outbox: FileOutbox,
         expectedGeneration: String,
         cursorCheckpoint: FileOutboxCursorCheckpoint?,
+        validateDurableEnqueue: () throws -> Void = {},
         pendingGenerationRetirements: [String: Int],
         stepsRawAndDailyCoverage: Bool? = nil
     ) throws {
@@ -7047,6 +7105,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 throw CancellationError()
             }
             try requireCurrentConnectionGeneration(expectedGeneration)
+            try validateDurableEnqueue()
             enqueueWasAttempted = true
             successfulEnqueueCount = try outbox.enqueueSequence(
                 payloads,

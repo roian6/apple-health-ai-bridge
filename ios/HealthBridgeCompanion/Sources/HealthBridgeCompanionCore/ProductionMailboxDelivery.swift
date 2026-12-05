@@ -381,7 +381,8 @@ public final class ProductionMailboxDelivery {
                 throw ProductionMailboxDeliveryPhaseError.consumeAck.forItem(item.id, ownership: coordinator.ownership)
             }
         }
-        guard phase == .providerObserved else {
+        guard phase == .providerObserved
+                || (phase == .published && policy == .foregroundCommittedOnly) else {
             return backgroundSummary(
                 phase: .reconcileFIFOHeadAcknowledgment,
                 attemptedCount: 1,
@@ -505,6 +506,51 @@ public final class ProductionMailboxDelivery {
         )
         let hydration = acknowledgment.hydration
         let report = acknowledgment.report
+        if phase == .published {
+            let exactEvent = pendingFIFOHeadRecord.flatMap { record in
+                report.events.first { event in
+                    event.envelopeID == record.envelopeID
+                        && (event.classification == .committed
+                            || event.classification == .duplicateIdentical)
+                }
+            }
+            guard exactEvent != nil else {
+                return backgroundSummary(
+                    phase: .reconcileFIFOHeadAcknowledgment,
+                    attemptedCount: 1,
+                    waitingCount: items.count,
+                    hydration: hydration,
+                    inspectedAcknowledgmentEntryCount: acknowledgment.inspectedEntryCount,
+                    report: report,
+                    nextAcknowledgmentCheckpoint: acknowledgment.nextCheckpoint
+                )
+            }
+            do {
+                try Task.checkCancellation()
+                guard settingsStore.receiverSettingsGenerationToken
+                    == coordinator.ownership.receiverGeneration else {
+                    throw CancellationError()
+                }
+                phase = try coordinator.advance(itemID: item.id).phase
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                throw ProductionMailboxDeliveryPhaseError.initialAdvance.forItem(
+                    item.id, ownership: coordinator.ownership
+                )
+            }
+            guard phase == .providerObserved else {
+                return backgroundSummary(
+                    phase: .reconcileFIFOHeadAcknowledgment,
+                    attemptedCount: 1,
+                    waitingCount: items.count,
+                    hydration: hydration,
+                    inspectedAcknowledgmentEntryCount: acknowledgment.inspectedEntryCount,
+                    report: report,
+                    nextAcknowledgmentCheckpoint: acknowledgment.nextCheckpoint
+                )
+            }
+        }
         var finalizedItemIDs: Set<String> = []
         var terminalCount = 0
         var ackCleanupFailureCount = 0

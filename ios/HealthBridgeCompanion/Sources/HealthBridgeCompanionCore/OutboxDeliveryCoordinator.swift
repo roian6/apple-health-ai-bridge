@@ -238,7 +238,10 @@ public final class OutboxDeliveryCoordinator: MailboxAckDurableFinalizationVerif
         itemID: String,
         current: FileOutboxDeliveryStateV1
     ) throws -> FileOutboxDeliveryStateV1 {
-        switch try transport.observeEnvelope(itemID: itemID) {
+        guard let item = try pendingItem(itemID: itemID) else {
+            throw OutboxDeliveryCoordinatorError.itemUnavailable
+        }
+        switch try transport.observeEnvelope(item: item) {
         case .observed:
             return try persist(
                 itemID: itemID,

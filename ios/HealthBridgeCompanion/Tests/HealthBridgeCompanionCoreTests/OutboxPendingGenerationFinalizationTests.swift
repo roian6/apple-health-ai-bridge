@@ -3,6 +3,35 @@ import XCTest
 @testable import HealthBridgeCompanionCore
 
 final class OutboxPendingGenerationFinalizationTests: XCTestCase {
+    func testPendingProgressHoldsScopeGenerationAndCursorToReceiver() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("OutboxReceiverProgressHoldsTests-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let outbox = try FileOutbox(directory: root)
+        let checkpoint = FileOutboxCursorCheckpoint(
+            receiverIdentity: "receiver-b", sourceKey: "synthetic-source",
+            cursorKind: GenericQuantityForegroundSyncPolicy.cursorKind(for: "heart_rate"),
+            cursorValue: "heart-b"
+        )
+        _ = try outbox.enqueueSequence(
+            [Data("synthetic-b".utf8)], receiverIdentity: "receiver-b",
+            cursorCheckpoint: checkpoint,
+            pendingGenerationRetirements: ["heart_rate": 1]
+        )
+
+        let receiverA = try outbox.pendingProgressHolds(
+            intersecting: ["heart_rate"], receiverIdentity: "receiver-a"
+        )
+        let receiverB = try outbox.pendingProgressHolds(
+            intersecting: ["heart_rate"], receiverIdentity: "receiver-b"
+        )
+
+        XCTAssertTrue(receiverA.generationRetirementTypeCodes.isEmpty)
+        XCTAssertTrue(receiverA.cursorCheckpoints.isEmpty)
+        XCTAssertEqual(receiverB.generationRetirementTypeCodes, ["heart_rate"])
+        XCTAssertEqual(receiverB.cursorCheckpoints, [checkpoint])
+    }
+
     func testPendingProgressHoldsCollectGenerationAndAllCursorsFromOneSnapshot() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("OutboxPendingProgressHoldsTests-\(UUID().uuidString)")

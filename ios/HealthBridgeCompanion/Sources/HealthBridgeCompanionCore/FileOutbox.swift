@@ -1414,16 +1414,22 @@ public final class FileOutbox {
     }
 
     public func pendingProgressHolds(
-        intersecting typeCodes: Set<String>
+        intersecting typeCodes: Set<String>,
+        receiverIdentity: String? = nil
     ) throws -> FileOutboxPendingProgressHolds {
         _ = try reconciledManifest()
         var heldTypeCodes: Set<String> = []
         var cursorCheckpoints: [FileOutboxCursorCheckpoint] = []
         for transaction in try loadEnqueueTransactions() {
-            if let checkpoint = transaction.cursorCheckpoint {
+            let belongsToReceiver = receiverIdentity.map { identity in
+                transaction.entries.contains { $0.receiverIdentity == identity }
+            } ?? true
+            if let checkpoint = transaction.cursorCheckpoint,
+               receiverIdentity.map({ checkpoint.receiverIdentity == $0 }) != false {
                 cursorCheckpoints.append(checkpoint)
             }
-            if let retirements = transaction.finalizationRecord?.eligiblePendingGenerationRetirements {
+            if belongsToReceiver,
+               let retirements = transaction.finalizationRecord?.eligiblePendingGenerationRetirements {
                 heldTypeCodes.formUnion(typeCodes.filter { retirements[$0] != nil })
             }
         }
@@ -3414,11 +3420,6 @@ public final class FileOutbox {
     ) throws -> [Int] {
         let splits = manifest.nutritionSplits ?? []
         guard !splits.isEmpty else { return admittedIndices }
-        guard splits.allSatisfy({
-            $0.supportedPayload == nil && $0.remainderPayload == nil && !$0.retiringParent
-        }) else {
-            throw CancellationError()
-        }
         let indexByID = Dictionary(
             uniqueKeysWithValues: manifest.entries.indices.map {
                 (manifest.entries[$0].id, $0)
@@ -3432,6 +3433,11 @@ public final class FileOutbox {
             guard let split = splits.first(where: { $0.parentID == entry.id }) else {
                 ordered.append(index)
                 continue
+            }
+            guard split.supportedPayload == nil,
+                  split.remainderPayload == nil,
+                  !split.retiringParent else {
+                return ordered
             }
             guard let supportedIndex = indexByID[split.supportedID],
                   let remainderIndex = indexByID[split.remainderID] else {
