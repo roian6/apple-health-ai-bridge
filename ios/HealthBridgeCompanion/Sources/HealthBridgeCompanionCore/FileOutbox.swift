@@ -285,6 +285,16 @@ public struct FileOutboxItem: Equatable, Identifiable, Sendable {
     }
 }
 
+struct FileOutboxFIFOHeadSnapshot: Equatable, Sendable {
+    let sequence: UInt64
+    let item: FileOutboxItem
+}
+
+enum FileOutboxFinalizationRecovery: Equatable, Sendable {
+    case immediate
+    case deferred
+}
+
 public struct FileOutboxMailboxBindingV1: Codable, Equatable, Sendable {
     public let payloadSHA256: String
     public let envelopeSHA256: String
@@ -1225,6 +1235,55 @@ public final class FileOutbox {
         )
     }
 
+    func pendingFIFOHeadSnapshot(
+        receiverIdentity: String
+    ) throws -> FileOutboxFIFOHeadSnapshot? {
+        try requireUploadAdmission()
+        guard !fileManager.fileExists(atPath: mailboxEnvelopeIntentURL.path) else {
+            throw FileOutboxMailboxError.finalizationConflict
+        }
+        guard var manifest = try loadManifest() else { return nil }
+        let loadedManifest = manifest
+        let transactions = try loadEnqueueTransactions()
+        guard let index = try pendingFIFOHeadIndex(
+            in: manifest,
+            transactions: transactions
+        ) else { return nil }
+        let headSequence = manifest.entries[index].sequence
+        try validateNoEarlierUnappliedTransactions(
+            before: headSequence,
+            manifest: manifest,
+            transactions: transactions
+        )
+        guard manifest.entries[index].receiverIdentity == receiverIdentity else {
+            return nil
+        }
+        let adoptsDeliveryState = manifest.isMailbox
+            && manifest.entries[index].deliveryState == nil
+        if adoptsDeliveryState {
+            manifest.entries[index].deliveryState = .stable(
+                manifest.entries[index].mailboxBinding == nil ? .collected : .encrypted,
+                ownership: nil
+            )
+        }
+        let entry = manifest.entries[index]
+        let item = try validateFIFOHeadArtifacts(entry)
+        if adoptsDeliveryState {
+            guard try loadManifest() == loadedManifest else { throw CancellationError() }
+            try persistManifest(manifest)
+        }
+        return FileOutboxFIFOHeadSnapshot(
+            sequence: entry.sequence,
+            item: item
+        )
+    }
+
+    func item(
+        for snapshot: FileOutboxFIFOHeadSnapshot
+    ) throws -> FileOutboxItem {
+        try validatedFIFOHeadSnapshot(snapshot).item
+    }
+
     public func pendingItems() throws -> [FileOutboxItem] {
         try pendingItems(in: reconciledManifest())
     }
@@ -1411,6 +1470,13 @@ public final class FileOutbox {
     public func acknowledgeFinalizationRecord(
         _ record: FileOutboxFinalizationRecord
     ) throws {
+        try acknowledgeFinalizationRecord(record, recovery: .immediate)
+    }
+
+    func acknowledgeFinalizationRecord(
+        _ record: FileOutboxFinalizationRecord,
+        recovery: FileOutboxFinalizationRecovery
+    ) throws {
         try requireUploadAdmission()
         var transactions = try loadEnqueueTransactions()
         guard let transactionIndex = transactions.firstIndex(where: {
@@ -1453,7 +1519,12 @@ public final class FileOutbox {
         }
         transactions.remove(at: transactionIndex)
         try persistEnqueueTransactions(transactions)
-        try recoverNutritionSplits()
+        switch recovery {
+        case .deferred:
+            break
+        case .immediate:
+            try recoverNutritionSplits()
+        }
     }
 
     public func acknowledgeCursorCheckpoint(
@@ -1945,7 +2016,10 @@ public final class FileOutbox {
     }
 
     private func recordNutritionChildAcceptance(
-        itemID: String, receiverIdentity: String, onNewAcceptance: () -> Void = {}
+        itemID: String,
+        receiverIdentity: String,
+        recovery: FileOutboxFinalizationRecovery = .immediate,
+        onNewAcceptance: () -> Void = {}
     ) throws {
         guard var manifest = try loadManifest(),
               let index = manifest.nutritionSplits?.firstIndex(where: {
@@ -1968,7 +2042,12 @@ public final class FileOutbox {
             if !alreadyAccepted { onNewAcceptance() }
         }
         try nutritionSplitFault(.acceptancePersisted)
-        try recoverNutritionSplits()
+        switch recovery {
+        case .deferred:
+            break
+        case .immediate:
+            try recoverNutritionSplits()
+        }
     }
 
     private func recoverNutritionSplits() throws {
@@ -2227,6 +2306,14 @@ public final class FileOutbox {
             .deliveryState
     }
 
+    func deliveryState(
+        for itemID: String,
+        fifoHeadSnapshot: FileOutboxFIFOHeadSnapshot
+    ) throws -> FileOutboxDeliveryStateV1? {
+        guard itemID == fifoHeadSnapshot.item.id else { return nil }
+        return try validatedFIFOHeadSnapshot(fifoHeadSnapshot).item.deliveryState
+    }
+
     func recoveredMailboxFinalizationIDs(
         matching expectedOwnership: [String: OutboxDeliveryOwnershipV1]
     ) throws -> Set<String> {
@@ -2247,15 +2334,28 @@ public final class FileOutbox {
     func compareAndSetDeliveryState(
         itemID: String,
         expected: FileOutboxDeliveryStateV1?,
-        updated: FileOutboxDeliveryStateV1
+        updated: FileOutboxDeliveryStateV1,
+        fifoHeadSnapshot: FileOutboxFIFOHeadSnapshot? = nil
     ) throws -> FileOutboxDeliveryStateV1 {
         try requireUploadAdmission()
         guard Self.isSafeItemID(itemID), updated.isStructurallyValid else {
             throw FileOutboxMailboxError.invalidDeliveryState
         }
-        var manifest = try reconciledManifest()
-        guard let index = manifest.entries.firstIndex(where: { $0.id == itemID }) else {
-            throw FileOutboxMailboxError.itemNotFound
+        var manifest: SequenceManifest
+        let index: Int
+        if let fifoHeadSnapshot {
+            let validated = try validatedFIFOHeadSnapshot(fifoHeadSnapshot)
+            guard validated.item.id == itemID else {
+                throw FileOutboxMailboxError.itemNotFound
+            }
+            manifest = validated.manifest
+            index = validated.index
+        } else {
+            manifest = try reconciledManifest()
+            guard let located = manifest.entries.firstIndex(where: { $0.id == itemID }) else {
+                throw FileOutboxMailboxError.itemNotFound
+            }
+            index = located
         }
         let entry = manifest.entries[index]
         guard entry.deliveryState == expected else {
@@ -2298,7 +2398,8 @@ public final class FileOutbox {
 
     func finalizationRecordReadyForDelivery(
         itemID: String,
-        ownership: OutboxDeliveryOwnershipV1
+        ownership: OutboxDeliveryOwnershipV1,
+        fifoHeadSnapshot: FileOutboxFIFOHeadSnapshot? = nil
     ) throws -> FileOutboxFinalizationRecord? {
         let ownerID = try nutritionCollectionOwner(itemID)
         let transactions = try loadEnqueueTransactions()
@@ -2320,7 +2421,11 @@ public final class FileOutbox {
               transaction.entries.contains(where: { $0.id == ownerID }) else {
             return nil
         }
-        let manifest = try reconciledManifest()
+        let manifest = if let fifoHeadSnapshot {
+            try validatedFIFOHeadSnapshot(fifoHeadSnapshot).manifest
+        } else {
+            try reconciledManifest()
+        }
         let states = Dictionary(
             uniqueKeysWithValues: manifest.entries.compactMap { entry in
                 entry.deliveryState.map { (entry.id, $0.phase) }
@@ -2340,6 +2445,7 @@ public final class FileOutbox {
         itemID: String,
         expected: FileOutboxDeliveryStateV1,
         committed: FileOutboxDeliveryStateV1,
+        fifoHeadSnapshot: FileOutboxFIFOHeadSnapshot? = nil,
         fault: (FileOutboxCommittedFinalizationBoundary) throws -> Void,
         onNewFinalization: @MainActor () -> Void
     ) throws -> FileOutboxDeliveryStateV1 {
@@ -2350,9 +2456,21 @@ public final class FileOutbox {
               expected.committedReceipt == committed.committedReceipt else {
             throw FileOutboxMailboxError.invalidDeliveryState
         }
-        var manifest = try reconciledManifest()
-        guard let index = manifest.entries.firstIndex(where: { $0.id == itemID }) else {
-            throw FileOutboxMailboxError.itemNotFound
+        var manifest: SequenceManifest
+        let index: Int
+        if let fifoHeadSnapshot {
+            let validated = try validatedFIFOHeadSnapshot(fifoHeadSnapshot)
+            guard validated.item.id == itemID else {
+                throw FileOutboxMailboxError.itemNotFound
+            }
+            manifest = validated.manifest
+            index = validated.index
+        } else {
+            manifest = try reconciledManifest()
+            guard let located = manifest.entries.firstIndex(where: { $0.id == itemID }) else {
+                throw FileOutboxMailboxError.itemNotFound
+            }
+            index = located
         }
         if manifest.entries[index].deliveryState == committed {
             try retireCommittedArtifacts(for: manifest.entries[index], fault: fault)
@@ -2367,7 +2485,11 @@ public final class FileOutbox {
         try fault(.statePersisted)
         try retireCommittedArtifacts(for: manifest.entries[index], fault: fault)
         if let identity = manifest.entries[index].receiverIdentity {
-            try recordNutritionChildAcceptance(itemID: itemID, receiverIdentity: identity)
+            try recordNutritionChildAcceptance(
+                itemID: itemID,
+                receiverIdentity: identity,
+                recovery: fifoHeadSnapshot == nil ? .immediate : .deferred
+            )
         }
         return committed
     }
@@ -3251,6 +3373,187 @@ public final class FileOutbox {
     private func removeIfExists(_ fileURL: URL) throws {
         guard fileManager.fileExists(atPath: fileURL.path) else { return }
         try fileManager.removeItem(at: fileURL)
+    }
+
+    private func pendingFIFOHeadIndices(
+        in manifest: SequenceManifest,
+        transactions: [EnqueueTransaction]
+    ) throws -> [Int] {
+        var evidenceIDs: Set<String> = []
+        for transaction in transactions where transaction.hasUncheckedDirectSleepAcknowledgment {
+            evidenceIDs.formUnion(transaction.uncheckedDirectAcknowledgmentIDs.filter {
+                $0 != transaction.directSleepCleanupIntent?.itemID
+            })
+        }
+        let barrier = transactions.compactMap { transaction in
+            transaction.directSleepCleanupIntent.flatMap { intent in
+                transaction.entries.first { $0.id == intent.itemID }?.sequence
+            }
+        }.min()
+        let selectableIndices = manifest.entries.indices
+            .sorted { manifest.entries[$0].sequence < manifest.entries[$1].sequence }
+            .filter { index in
+                let entry = manifest.entries[index]
+                return entry.deliveryState?.phase != .committedFinalized
+                    && !evidenceIDs.contains(entry.id)
+            }
+        let admittedIndices = selectableIndices.filter { index in
+            barrier.map { manifest.entries[index].sequence < $0 } != false
+        }
+        return try logicalNutritionPendingFIFOHeadIndices(
+            admittedIndices,
+            selectableIndices: Set(selectableIndices),
+            in: manifest
+        )
+    }
+
+    private func logicalNutritionPendingFIFOHeadIndices(
+        _ admittedIndices: [Int],
+        selectableIndices: Set<Int>,
+        in manifest: SequenceManifest
+    ) throws -> [Int] {
+        let splits = manifest.nutritionSplits ?? []
+        guard !splits.isEmpty else { return admittedIndices }
+        guard splits.allSatisfy({
+            $0.supportedPayload == nil && $0.remainderPayload == nil && !$0.retiringParent
+        }) else {
+            throw CancellationError()
+        }
+        let indexByID = Dictionary(
+            uniqueKeysWithValues: manifest.entries.indices.map {
+                (manifest.entries[$0].id, $0)
+            }
+        )
+        let childIDs = Set(splits.flatMap { [$0.supportedID, $0.remainderID] })
+        var ordered: [Int] = []
+        for index in admittedIndices {
+            let entry = manifest.entries[index]
+            guard !childIDs.contains(entry.id) else { continue }
+            guard let split = splits.first(where: { $0.parentID == entry.id }) else {
+                ordered.append(index)
+                continue
+            }
+            guard let supportedIndex = indexByID[split.supportedID],
+                  let remainderIndex = indexByID[split.remainderID] else {
+                throw FileOutboxNutritionError.invalidSplit
+            }
+            let supportedCommitted = manifest.entries[supportedIndex]
+                .deliveryState?.phase == .committedFinalized
+            if !split.supportedAccepted && !supportedCommitted {
+                guard selectableIndices.contains(supportedIndex) else { return ordered }
+                ordered.append(supportedIndex)
+                continue
+            }
+            let remainderCommitted = manifest.entries[remainderIndex]
+                .deliveryState?.phase == .committedFinalized
+            if !split.remainderAccepted && !remainderCommitted {
+                let remainder = manifest.entries[remainderIndex]
+                guard remainder.mailboxBinding != nil || remainder.deliveryState != nil else {
+                    return ordered
+                }
+                guard selectableIndices.contains(remainderIndex) else { return ordered }
+                ordered.append(remainderIndex)
+            }
+        }
+        return ordered
+    }
+
+    private func pendingFIFOHeadIndex(
+        in manifest: SequenceManifest,
+        transactions: [EnqueueTransaction]
+    ) throws -> Int? {
+        try pendingFIFOHeadIndices(in: manifest, transactions: transactions).first
+    }
+
+    private func validateNoEarlierUnappliedTransactions(
+        before sequence: UInt64,
+        manifest: SequenceManifest,
+        transactions: [EnqueueTransaction]
+    ) throws {
+        let manifestIDs = Set(manifest.entries.map(\.id))
+        guard transactions.allSatisfy({ transaction in
+            transaction.entries.allSatisfy { entry in
+                entry.sequence > sequence
+                    || manifestIDs.contains(entry.id)
+                    || transaction.directAcknowledgedIDs.contains(entry.id)
+            }
+        }) else {
+            throw FileOutboxCursorCheckpointError.pendingCommit
+        }
+    }
+
+    private func validatedFIFOHeadSnapshot(
+        _ snapshot: FileOutboxFIFOHeadSnapshot
+    ) throws -> (manifest: SequenceManifest, index: Int, item: FileOutboxItem) {
+        try requireUploadAdmission()
+        guard !fileManager.fileExists(atPath: mailboxEnvelopeIntentURL.path),
+              let manifest = try loadManifest(),
+              let index = manifest.entries.firstIndex(where: {
+                  $0.id == snapshot.item.id && $0.sequence == snapshot.sequence
+              }) else {
+            throw CancellationError()
+        }
+        let transactions = try loadEnqueueTransactions()
+        try validateNoEarlierUnappliedTransactions(
+            before: snapshot.sequence,
+            manifest: manifest,
+            transactions: transactions
+        )
+        let eligible = try pendingFIFOHeadIndices(in: manifest, transactions: transactions)
+        let entry = manifest.entries[index]
+        if entry.deliveryState?.phase == .committedFinalized {
+            guard !eligible.contains(index) else {
+                throw CancellationError()
+            }
+        } else {
+            guard eligible.first == index else { throw CancellationError() }
+        }
+        guard entry.receiverIdentity == snapshot.item.receiverIdentity,
+              entry.mailboxBinding == snapshot.item.mailboxBinding,
+              entry.deliveryState?.ownership == snapshot.item.deliveryState?.ownership else {
+            throw CancellationError()
+        }
+        return (
+            manifest: manifest,
+            index: index,
+            item: try validateFIFOHeadArtifacts(entry)
+        )
+    }
+
+    private func validateFIFOHeadArtifacts(
+        _ entry: SequenceEntry
+    ) throws -> FileOutboxItem {
+        let payloadURL = finalPayloadURL(for: entry.id)
+        let item = FileOutboxItem(
+            id: entry.id,
+            fileURL: payloadURL,
+            receiverIdentity: entry.receiverIdentity,
+            mailboxBinding: entry.mailboxBinding,
+            deliveryState: entry.deliveryState
+        )
+        guard entry.deliveryState?.phase != .committedFinalized else { return item }
+        do {
+            let payload = try MailboxRegularFileReader.read(
+                payloadURL,
+                maximumBytes: Int64(DeliveryProtocolV1.maxPayloadBytes)
+            )
+            guard let binding = entry.mailboxBinding else { return item }
+            let envelopeURL = directory.appendingPathComponent(binding.envelopeFilename)
+            let envelope = try MailboxRegularFileReader.read(
+                envelopeURL,
+                maximumBytes: MailboxLayoutV1.maximumDeliveryBytes
+            )
+            guard Self.sha256(payload) == binding.payloadSHA256,
+                  Self.sha256(envelope) == binding.envelopeSHA256 else {
+                throw FileOutboxMailboxError.finalizationConflict
+            }
+            try hardenFinalEnvelope(envelopeURL)
+            return item
+        } catch is FileOutboxMailboxError {
+            throw FileOutboxMailboxError.finalizationConflict
+        } catch {
+            throw FileOutboxMailboxError.finalizationConflict
+        }
     }
 
     private func reconciledManifest() throws -> SequenceManifest {

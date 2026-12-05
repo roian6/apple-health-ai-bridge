@@ -21,6 +21,8 @@ public final class OutboxDeliveryCursorFinalizer: OutboxDeliveryCommitFinalizing
     private let cursorStore: any SyncCursorStoring
     private let proofStore: CoreLaneUploadProofStore?
     private let pendingGenerationStore: BackgroundSyncSettingsStore?
+    private let fifoHeadSnapshot: FileOutboxFIFOHeadSnapshot?
+    private let finalizationRecovery: FileOutboxFinalizationRecovery
 
     public init(
         outbox: FileOutbox,
@@ -32,6 +34,23 @@ public final class OutboxDeliveryCursorFinalizer: OutboxDeliveryCommitFinalizing
         self.cursorStore = cursorStore
         self.proofStore = proofStore
         self.pendingGenerationStore = pendingGenerationStore
+        fifoHeadSnapshot = nil
+        finalizationRecovery = .immediate
+    }
+
+    init(
+        outbox: FileOutbox,
+        cursorStore: any SyncCursorStoring,
+        proofStore: CoreLaneUploadProofStore?,
+        pendingGenerationStore: BackgroundSyncSettingsStore?,
+        fifoHeadSnapshot: FileOutboxFIFOHeadSnapshot
+    ) {
+        self.outbox = outbox
+        self.cursorStore = cursorStore
+        self.proofStore = proofStore
+        self.pendingGenerationStore = pendingGenerationStore
+        self.fifoHeadSnapshot = fifoHeadSnapshot
+        finalizationRecovery = .deferred
     }
 
     public func isFinalized(
@@ -481,7 +500,9 @@ public final class OutboxDeliveryCursorFinalizer: OutboxDeliveryCommitFinalizing
                 typeCodes: retirements.keys.sorted()
             )
         }
-        try outbox.acknowledgeFinalizationRecord(record)
+        try outbox.acknowledgeFinalizationRecord(
+            record, recovery: finalizationRecovery
+        )
     }
 
     private func finalizeCursor(_ checkpoint: FileOutboxCursorCheckpoint) throws {
@@ -505,7 +526,8 @@ public final class OutboxDeliveryCursorFinalizer: OutboxDeliveryCommitFinalizing
     ) throws -> FileOutboxFinalizationRecord? {
         try outbox.finalizationRecordReadyForDelivery(
             itemID: context.itemID,
-            ownership: context.ownership
+            ownership: context.ownership,
+            fifoHeadSnapshot: fifoHeadSnapshot
         )
     }
 

@@ -656,3 +656,50 @@ def test_journal_signals_between_atomic_write_and_hardening(before: str) -> None
         assert_mailbox_journal_finalization_contract(
             coordinator, source[:start] + mutant + source[end:]
         )
+
+
+def test_manual_scan_failure_keeps_committed_head_and_full_scan_retry_distinct() -> (
+    None
+):
+    source = Path(
+        "ios/HealthBridgeCompanion/Tests/HealthBridgeCompanionAppTests/"
+        "CompanionSyncPresentationAppTests.swift"
+    ).read_text(encoding="utf-8")
+    start = source.index(
+        "func testManualMailboxScanFailureRequiresSuccessfulFullScanEvenWithEmptyFIFO()"
+    )
+    end = source.index("func testMailboxCommitRecordsAcceptedTransfer", start)
+    test = source[start:end]
+    scheduled = test.index("await runtime.runAutomaticSync(reason: .scheduledRefresh)")
+    manual_retry = test.index("rejectFullScan = false", scheduled)
+    first_failure = test[:scheduled]
+    scheduled_pass = test[scheduled:manual_retry]
+    retry_pass = test[manual_retry:]
+
+    assert (
+        "XCTAssertTrue(try fixture.base.outbox.pendingItems().isEmpty)" in first_failure
+    )
+    assert (
+        "let acceptance = try XCTUnwrap(viewModel.lastAcceptedTransferObservation)"
+        in first_failure
+    )
+    assert "XCTAssertEqual(acceptance.evidenceKind, .mailboxCommit)" in first_failure
+    assert "pendingItems().map(\\.id), [item.id]" not in first_failure
+    assert (
+        "XCTAssertNil(viewModel.lastAcceptedTransferObservation)" not in first_failure
+    )
+    assert "XCTAssertFalse(fullScanOpened" in scheduled_pass
+    assert (
+        "XCTAssertEqual(viewModel.activityMailboxFailureMessage, failure)"
+        in scheduled_pass
+    )
+    assert (
+        "XCTAssertEqual(viewModel.lastAcceptedTransferObservation, acceptance)"
+        in scheduled_pass
+    )
+    assert "XCTAssertTrue(fullScanOpened" in retry_pass
+    assert "XCTAssertNil(viewModel.activityMailboxFailureMessage)" in retry_pass
+    assert (
+        "XCTAssertEqual(viewModel.lastAcceptedTransferObservation, acceptance)"
+        in retry_pass
+    )
