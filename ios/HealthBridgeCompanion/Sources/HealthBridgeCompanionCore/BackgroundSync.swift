@@ -98,22 +98,38 @@ public struct AutomaticSyncTypeResult: Equatable, Sendable {
 
     fileprivate let disposition: Disposition
     fileprivate let coveredGenerations: [String: Int]?
+    fileprivate let clearedGenerations: [String: Int]?
 
-    public static let noPayload = Self(disposition: .noPayload, coveredGenerations: nil)
-    public static let retryableReadFailure = Self(
-        disposition: .retryableReadFailure,
-        coveredGenerations: nil
-    )
-    public static let payloadEnqueued = Self(
-        disposition: .payloadEnqueued,
-        coveredGenerations: nil
-    )
-    public static let blocked = Self(disposition: .blocked, coveredGenerations: nil)
+    private init(
+        disposition: Disposition,
+        coveredGenerations: [String: Int]? = nil,
+        clearedGenerations: [String: Int]? = nil
+    ) {
+        self.disposition = disposition
+        self.coveredGenerations = coveredGenerations
+        self.clearedGenerations = clearedGenerations
+    }
+
+    public static let noPayload = Self(disposition: .noPayload)
+    public static let retryableReadFailure = Self(disposition: .retryableReadFailure)
+    public static let payloadEnqueued = Self(disposition: .payloadEnqueued)
+    public static let blocked = Self(disposition: .blocked)
 
     public static func noPayloadCovering(
         _ generations: [String: Int]
     ) -> Self {
         Self(disposition: .noPayload, coveredGenerations: generations)
+    }
+
+    public static func noPayloadCovering(
+        _ generations: [String: Int],
+        clearing clearedGenerations: [String: Int]
+    ) -> Self {
+        Self(
+            disposition: .noPayload,
+            coveredGenerations: generations,
+            clearedGenerations: clearedGenerations
+        )
     }
 
     public static func retryableReadFailureCovering(
@@ -126,8 +142,34 @@ public struct AutomaticSyncTypeResult: Equatable, Sendable {
         Self(disposition: .unknownAvailability, coveredGenerations: generations)
     }
 
+    public static func payloadEnqueuedCovering(_ generations: [String: Int]) -> Self {
+        Self(disposition: .payloadEnqueued, coveredGenerations: generations)
+    }
+
+    public static func payloadEnqueuedCovering(
+        _ generations: [String: Int],
+        clearing clearedGenerations: [String: Int]
+    ) -> Self {
+        Self(
+            disposition: .payloadEnqueued,
+            coveredGenerations: generations,
+            clearedGenerations: clearedGenerations
+        )
+    }
+
     public static func deferredCovering(_ generations: [String: Int]) -> Self {
         Self(disposition: .deferred, coveredGenerations: generations)
+    }
+
+    public static func deferredCovering(
+        _ generations: [String: Int],
+        clearing clearedGenerations: [String: Int]
+    ) -> Self {
+        Self(
+            disposition: .deferred,
+            coveredGenerations: generations,
+            clearedGenerations: clearedGenerations
+        )
     }
 }
 
@@ -418,12 +460,19 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
             let coveredGenerations = (result.coveredGenerations ?? [typeCode: generation])
                 .filter { snapshot[$0.key] == $0.value }
             handled.formUnion(coveredGenerations.keys)
+            let clearedGenerations = (
+                result.clearedGenerations
+                    ?? (result.disposition == .noPayload ? coveredGenerations : [:])
+            ).filter { snapshot[$0.key] == $0.value }
+            if !clearedGenerations.isEmpty {
+                try pendingStore.clearPendingObserverTypeCodes(
+                    matching: clearedGenerations,
+                    typeCodes: clearedGenerations.keys.sorted()
+                )
+            }
             switch result.disposition {
             case .noPayload:
-                try pendingStore.clearPendingObserverTypeCodes(
-                    matching: coveredGenerations,
-                    typeCodes: coveredGenerations.keys.sorted()
-                )
+                break
             case .retryableReadFailure:
                 break
             case .unknownAvailability:

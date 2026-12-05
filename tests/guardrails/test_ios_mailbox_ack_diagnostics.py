@@ -254,6 +254,7 @@ def _assert_shared_engine_ack_backpressure(
             "",
             (
                 r"case \.queued\(_, let canProjectBehindRaw\):\s*",
+                r"if mailbox \{ return \.payloadEnqueued \}\s*",
                 r"guard automaticDirectPendingTypes != nil else ",
                 r"\{ return \.blocked \}\s*",
                 r"if !canProjectBehindRaw \{\s*",
@@ -801,6 +802,362 @@ def test_background_ack_prefers_exact_head_before_bounded_fallback() -> None:
         "testExplicitMissingCandidateIsSkippedWithoutWeakeningReplacementSafety"
         in hydration_tests
     )
+
+
+def test_foreground_ack_priority_is_committed_only_and_merges_accounting() -> None:
+    delivery = Path(
+        "ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore/ProductionMailboxDelivery.swift"
+    ).read_text(encoding="utf-8")
+    public_start = delivery.index("public func reconcilePendingFIFOHeadAcknowledgment(")
+    internal_start = delivery.index(
+        "\n    @MainActor\n    func reconcilePendingFIFOHeadAcknowledgment(",
+        public_start,
+    )
+    public_reconciliation = delivery[public_start:internal_start]
+    assert "policy: .background" in public_reconciliation
+    internal_end = delivery.index("public func deliverPending()", internal_start)
+    reconciliation = delivery[internal_start:internal_end]
+    assert "if policy == .background" in reconciliation
+    assert "exactIndex != nil || policy == .foregroundCommittedOnly" in reconciliation
+    assert reconciliation.count("guard policy == .background else { break }") == 2
+    assert (
+        "policy == .foregroundCommittedOnly || !acknowledgment.usedExactCandidate"
+        in reconciliation
+    )
+
+    foreground_start = delivery.index(
+        "func deliverPending(\n        onNewFinalization:"
+    )
+    foreground_end = delivery.index(
+        "private func finalizeVerifiedForegroundHeads(", foreground_start
+    )
+    foreground = delivery[foreground_start:foreground_end]
+    priority = foreground.index("reconcilePendingFIFOHeadAcknowledgment(")
+    nutrition = foreground.index("refreshNutritionSupport()")
+    assert priority < nutrition
+    assert "policy: .foregroundCommittedOnly" in foreground[priority:nutrition]
+    assert "prioritizedHead.terminalCount" not in foreground
+    for field in (
+        "hydration",
+        "scannedFinalCount",
+        "scannedByteCount",
+        "ignoredTemporaryCount",
+        "quarantine",
+        "ackCleanupFailureCount",
+    ):
+        assert f"prioritizedHead.{field}" in foreground
+
+
+def test_foreground_priority_uses_head_snapshot_without_global_reconciliation() -> None:
+    core = Path("ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore")
+    outbox = (core / "FileOutbox.swift").read_text(encoding="utf-8")
+    snapshot_start = outbox.index("func pendingFIFOHeadSnapshot(")
+    snapshot_end = outbox.index("public func pendingItems()", snapshot_start)
+    snapshot = outbox[snapshot_start:snapshot_end]
+    assert "loadManifest()" in snapshot
+    for forbidden in (
+        "reconciledManifest()",
+        "payloadFileURLs()",
+        "validateEnvelopeArtifacts",
+        "recoverNutritionSplits",
+        "recoverEnqueueTransactionsIfNeeded",
+    ):
+        assert forbidden not in snapshot
+
+    delivery = (core / "ProductionMailboxDelivery.swift").read_text(encoding="utf-8")
+    reconciliation_start = delivery.index(
+        "func reconcilePendingFIFOHeadAcknowledgment("
+    )
+    reconciliation_end = delivery.index(
+        "public func deliverPending()", reconciliation_start
+    )
+    reconciliation = delivery[reconciliation_start:reconciliation_end]
+    assert "pendingFIFOHeadSnapshot(" in reconciliation
+    assert "fifoHeadSnapshot:" in reconciliation
+    assert "pendingAcknowledgmentItems(" not in reconciliation
+
+
+def test_fifo_head_snapshot_uses_metadata_only_logical_nutrition_head() -> None:
+    core = Path("ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore")
+    outbox = (core / "FileOutbox.swift").read_text(encoding="utf-8")
+    physical_start = outbox.index("private func pendingFIFOHeadIndices(")
+    logical_start = outbox.index(
+        "private func logicalNutritionPendingFIFOHeadIndices(", physical_start
+    )
+    physical = outbox[physical_start:logical_start]
+    assert "return try logicalNutritionPendingFIFOHeadIndices(" in physical
+
+    logical_end = outbox.index("private func pendingFIFOHeadIndex(", logical_start)
+    logical = outbox[logical_start:logical_end]
+    assert "splits.allSatisfy" not in logical
+    assert "return ordered" in logical
+    for required in (
+        "manifest.nutritionSplits",
+        "supportedID",
+        "remainderID",
+        "supportedAccepted",
+        "remainderAccepted",
+        "supportedPayload == nil",
+        "remainderPayload == nil",
+        "retiringParent",
+        "mailboxBinding",
+        "deliveryState",
+        ".committedFinalized",
+    ):
+        assert required in logical
+    for forbidden in (
+        "reconciledManifest()",
+        "recoverNutritionSplits",
+        "recoverEnqueueTransactionsIfNeeded",
+        "prepareNutrition",
+        "payloadFileURLs",
+        "Data(contentsOf:",
+        "validateFIFOHeadArtifacts",
+    ):
+        assert forbidden not in logical
+
+    snapshot_start = outbox.index("func pendingFIFOHeadSnapshot(")
+    snapshot_end = outbox.index("public func pendingItems()", snapshot_start)
+    snapshot = outbox[snapshot_start:snapshot_end]
+    assert "validateFIFOHeadArtifacts(entry)" in snapshot
+
+    finalization_start = outbox.index("func finalizeCommittedMailboxDelivery(")
+    finalization_end = outbox.index(
+        "public func mailboxBoundItemsForAckScanning()", finalization_start
+    )
+    finalization = outbox[finalization_start:finalization_end]
+    assert "recordNutritionChildAcceptance(" in finalization
+    assert "recovery: fifoHeadSnapshot == nil ? .immediate : .deferred" in finalization
+    acceptance_start = outbox.index("private func recordNutritionChildAcceptance(")
+    acceptance_end = outbox.index(
+        "private func recoverNutritionSplits()", acceptance_start
+    )
+    acceptance = outbox[acceptance_start:acceptance_end]
+    assert "recovery: FileOutboxFinalizationRecovery" in acceptance
+    assert "case .deferred:" in acceptance
+
+    replay_tests = Path(
+        "ios/HealthBridgeCompanion/Tests/HealthBridgeCompanionCoreTests/ProductionMailboxDeliveryReplayTests.swift"
+    ).read_text(encoding="utf-8")
+    assert (
+        "testForegroundPrioritySelectsLogicalNutritionChildBeforeCorruptLaterSplitRecovery"
+        in replay_tests
+    )
+    assert (
+        "testForegroundPriorityFinalizesExactHeadBeforeLaterIncompleteNutritionSplitRecovery"
+        in replay_tests
+    )
+
+
+def test_foreground_priority_advances_published_exact_head() -> None:
+    delivery = Path(
+        "ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore/ProductionMailboxDelivery.swift"
+    ).read_text(encoding="utf-8")
+    start = delivery.index("func reconcilePendingFIFOHeadAcknowledgment(")
+    end = delivery.index("let ackLane: URL", start)
+    reconciliation = delivery[start:end]
+    assert "if phase == .published, policy == .background" in reconciliation
+    foreground = delivery[start : delivery.index("var finalizedItemIDs", start)]
+    classification = foreground.index("event.classification == .committed")
+    observation = foreground.index(
+        "coordinator.advance(itemID: item.id)", classification
+    )
+    assert classification < observation
+    assert (
+        "event.classification == .duplicateIdentical"
+        in foreground[classification:observation]
+    )
+    assert "try Task.checkCancellation()" in foreground[classification:observation]
+    assert re.search(
+        str.join(
+            "",
+            (
+                r"guard settingsStore\.receiverSettingsGenerationToken\s*",
+                r"== coordinator\.ownership\.receiverGeneration else \{\s*",
+                r"throw CancellationError\(\)\s*\}",
+            ),
+        ),
+        foreground[classification:observation],
+    )
+    waiting_after_observation = foreground.index(
+        "guard phase == .providerObserved else", observation
+    )
+    assert "return backgroundSummary(" in foreground[waiting_after_observation:]
+    assert "throw CancellationError()" not in foreground[waiting_after_observation:]
+    replay_tests = Path(
+        "ios/HealthBridgeCompanion/Tests/HealthBridgeCompanionCoreTests/ProductionMailboxDeliveryReplayTests.swift"
+    ).read_text(encoding="utf-8")
+    assert "testForegroundPriorityAdvancesPublishedHeadBeforeExactAck" in replay_tests
+    assert (
+        "testForegroundPriorityObservesPublishedSnapshotBeforeLaterSplitRecoveryFault"
+        in replay_tests
+    )
+    assert (
+        "testForegroundPriorityRejectsGenerationChangeBeforePublishedObservation"
+        in replay_tests
+    )
+    assert (
+        "testForegroundPriorityProviderLagWaitsAndContinuesOrdinaryDelivery"
+        in replay_tests
+    )
+
+    coordinator = Path(
+        "ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore/OutboxDeliveryCoordinator.swift"
+    ).read_text(encoding="utf-8")
+    observe_start = coordinator.index("private func observe(")
+    observe_end = coordinator.index("private func resume(", observe_start)
+    observe = coordinator[observe_start:observe_end]
+    assert "pendingItem(itemID: itemID)" in observe
+    assert "transport.observeEnvelope(item: item)" in observe
+    assert "transport.observeEnvelope(itemID:" not in observe
+
+
+def test_post_commit_snapshot_uses_logical_membership() -> None:
+    outbox = Path(
+        "ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore/FileOutbox.swift"
+    ).read_text(encoding="utf-8")
+    validation_start = outbox.index("private func validatedFIFOHeadSnapshot(")
+    validation_end = outbox.index(
+        "private func validateFIFOHeadArtifacts(", validation_start
+    )
+    validation = outbox[validation_start:validation_end]
+    committed_start = validation.index(
+        "if entry.deliveryState?.phase == .committedFinalized"
+    )
+    committed_end = validation.index("} else {", committed_start)
+    committed = validation[committed_start:committed_end]
+    assert "!eligible.contains(index)" in committed
+    assert "sequence > snapshot.sequence" not in committed
+    assert "guard eligible.first == index" in validation[committed_end:]
+    for identity_check in (
+        "entry.receiverIdentity == snapshot.item.receiverIdentity",
+        "entry.mailboxBinding == snapshot.item.mailboxBinding",
+        "entry.deliveryState?.ownership == snapshot.item.deliveryState?.ownership",
+    ):
+        assert identity_check in validation
+
+    replay_tests = Path(
+        "ios/HealthBridgeCompanion/Tests/HealthBridgeCompanionCoreTests/ProductionMailboxDeliveryReplayTests.swift"
+    ).read_text(encoding="utf-8")
+    test_start = replay_tests.index(
+        "func testCommittedRemainderSnapshotAllowsPhysicallyEarlierNextLogicalHead()"
+    )
+    test_end = replay_tests.index("\n    func ", test_start)
+    regression = replay_tests[test_start:test_end]
+    assert "fixture.stage(supported, through: .providerObserved)" in regression
+    assert "fixture.publishAck(for: supported)" in regression
+    assert "policy: .foregroundCommittedOnly" in regression
+    assert "recordDirectReceiverAcceptance" not in regression
+    assert "XCTAssertLessThan(parentSequence, ordinarySequence)" in regression
+    assert "XCTAssertLessThan(ordinarySequence, remainderSequence)" in regression
+
+
+def test_foreground_priority_deduplicates_mapped_exact_scan_diagnostics() -> None:
+    delivery = Path(
+        "ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore/ProductionMailboxDelivery.swift"
+    ).read_text(encoding="utf-8")
+    foreground_start = delivery.index(
+        "func deliverPending(\n        onNewFinalization:"
+    )
+    foreground_end = delivery.index(
+        "private func finalizeVerifiedForegroundHeads(", foreground_start
+    )
+    foreground = delivery[foreground_start:foreground_end]
+    mapping = foreground.index("mappedEvents")
+    dedupe = foreground.index("broadMappedPriorityItemIDs")
+    priority_count = foreground.index("prioritizedHead.scannedFinalCount", dedupe)
+    assert mapping < dedupe < priority_count
+    assert "prioritizedHead.scannedByteCount" in foreground[dedupe:]
+
+
+def test_foreground_priority_defers_split_recovery() -> None:
+    core = Path("ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore")
+    outbox = (core / "FileOutbox.swift").read_text(encoding="utf-8")
+    public_start = outbox.index("public func acknowledgeFinalizationRecord(")
+    cursor_start = outbox.index(
+        "public func acknowledgeCursorCheckpoint(", public_start
+    )
+    acknowledgment = outbox[public_start:cursor_start]
+    persist = acknowledgment.index("persistEnqueueTransactions(transactions)")
+    recovery = acknowledgment.index("recoverNutritionSplits()", persist)
+    assert persist < recovery
+    assert "recovery: .immediate" in acknowledgment
+    assert "case .deferred:" in acknowledgment[persist:recovery]
+
+    finalizer = (core / "OutboxDeliveryFinalizers.swift").read_text(encoding="utf-8")
+    start = finalizer.index("public final class OutboxDeliveryCursorFinalizer")
+    public_init = finalizer.index("public init(", start)
+    snapshot_init = finalizer.index("\n    init(\n", public_init)
+    is_finalized = finalizer.index("public func isFinalized(", snapshot_init)
+    assert "finalizationRecovery = .immediate" in finalizer[public_init:snapshot_init]
+    assert (
+        "finalizationRecovery = .deferred" not in finalizer[public_init:snapshot_init]
+    )
+    assert (
+        "fifoHeadSnapshot: FileOutboxFIFOHeadSnapshot"
+        in finalizer[snapshot_init:is_finalized]
+    )
+    assert "finalizationRecovery = .deferred" in finalizer[snapshot_init:is_finalized]
+    end = finalizer.index("private func finalizeCursor(", start)
+    cursor_finalizer = finalizer[start:end]
+    assert "acknowledgeFinalizationRecord(" in cursor_finalizer
+    assert "record, recovery: finalizationRecovery" in cursor_finalizer
+
+    delivery = (core / "ProductionMailboxDelivery.swift").read_text(encoding="utf-8")
+    foreground_start = delivery.index(
+        "func deliverPending(\n        onNewFinalization:"
+    )
+    foreground_end = delivery.index(
+        "private func finalizeVerifiedForegroundHeads(", foreground_start
+    )
+    foreground = delivery[foreground_start:foreground_end]
+    assert foreground.index(
+        "reconcilePendingFIFOHeadAcknowledgment("
+    ) < foreground.index("refreshNutritionSupport()")
+
+
+def test_foreground_priority_dedupes_hydration_with_scan_intersection() -> None:
+    delivery = Path(
+        "ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore/ProductionMailboxDelivery.swift"
+    ).read_text(encoding="utf-8")
+    foreground_start = delivery.index(
+        "func deliverPending(\n        onNewFinalization:"
+    )
+    foreground_end = delivery.index(
+        "private func finalizeVerifiedForegroundHeads(", foreground_start
+    )
+    foreground = delivery[foreground_start:foreground_end]
+    dedupe = foreground.index("broadMappedPriorityItemIDs")
+    aggregation = foreground.index("aggregateForegroundDiagnostics(", dedupe)
+    assert "prioritizedHead.hydration" not in foreground[:dedupe]
+    assert (
+        "includePrioritized: broadMappedPriorityItemIDs.isEmpty"
+        in foreground[aggregation:]
+    )
+    helper_start = delivery.index("static func aggregateForegroundDiagnostics(")
+    helper_end = delivery.index(
+        "static func orderedAcknowledgmentIndices(", helper_start
+    )
+    helper = delivery[helper_start:helper_end]
+    for field in (
+        "eligibleCandidateCount",
+        "requestedDownloadCount",
+        "remainingUnavailableCount",
+        "skippedUnverifiableIdentityCount",
+        "scannedFinalCount",
+        "scannedByteCount",
+    ):
+        assert field in helper
+    hydration_tests = Path(
+        "ios/HealthBridgeCompanion/Tests/HealthBridgeCompanionCoreTests/MailboxAckHydrationTests.swift"
+    ).read_text(encoding="utf-8")
+    test_start = hydration_tests.index(
+        "testForegroundDiagnosticAggregationDeduplicatesSameItemAndSumsDisjointItems"
+    )
+    test_end = hydration_tests.index("func testExplicitMissingCandidate", test_start)
+    aggregation_test = hydration_tests[test_start:test_end]
+    assert "includePrioritized: false" in aggregation_test
+    assert "includePrioritized: true" in aggregation_test
 
 
 def test_background_phase_diagnostics_are_lane_specific_and_secret_free() -> None:

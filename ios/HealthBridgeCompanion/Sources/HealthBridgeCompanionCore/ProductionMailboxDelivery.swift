@@ -79,6 +79,12 @@ public struct ProductionMailboxDeliverySummary: Equatable, Sendable {
     }
 }
 
+struct ProductionMailboxDiagnosticCounts: Equatable, Sendable {
+    let hydration: MailboxAckHydrationReport
+    let scannedFinalCount: Int
+    let scannedByteCount: Int64
+}
+
 public enum ProductionMailboxBackgroundPhase: String, Equatable, Sendable {
     case none
     case publishFIFOHead = "publish_fifo_head"
@@ -121,6 +127,11 @@ public struct ProductionMailboxBackgroundDeliverySummary: Equatable, Sendable {
 
 public final class ProductionMailboxDelivery {
     public static let backgroundAcknowledgmentFileLimit = 8
+
+    enum FIFOHeadAcknowledgmentPolicy: Equatable, Sendable {
+        case background
+        case foregroundCommittedOnly
+    }
 
     private let settingsStore: ReceiverSettingsStore
     private let outbox: FileOutbox
@@ -283,6 +294,7 @@ public final class ProductionMailboxDelivery {
             return try await reconcilePendingFIFOHeadAcknowledgment(
                 afterAcknowledgmentCheckpoint: afterAcknowledgmentCheckpoint,
                 maximumAcknowledgmentFiles: maximumAcknowledgmentFiles,
+                policy: .background,
                 onNewFinalization: { _ in }
             )
         } catch let error as ProductionMailboxItemDeliveryError {
@@ -294,12 +306,32 @@ public final class ProductionMailboxDelivery {
     func reconcilePendingFIFOHeadAcknowledgment(
         afterAcknowledgmentCheckpoint: String?,
         maximumAcknowledgmentFiles: Int = ProductionMailboxDelivery.backgroundAcknowledgmentFileLimit,
+        policy: FIFOHeadAcknowledgmentPolicy = .background,
         onNewFinalization: @MainActor (OutboxDeliveryOwnershipV1) -> Void
     ) async throws -> ProductionMailboxBackgroundDeliverySummary {
         try Task.checkCancellation()
-        try await refreshNutritionSupport()
+        if policy == .background {
+            try await refreshNutritionSupport()
+        }
         let components = try backgroundComponents()
-        let items = try backgroundPendingItems(components: components)
+        let fifoHeadSnapshot: FileOutboxFIFOHeadSnapshot?
+        let items: [FileOutboxItem]
+        switch policy {
+        case .background:
+            fifoHeadSnapshot = nil
+            items = try backgroundPendingItems(components: components)
+        case .foregroundCommittedOnly:
+            do {
+                fifoHeadSnapshot = try outbox.pendingFIFOHeadSnapshot(
+                    receiverIdentity: components.identity.opaqueBinding
+                )
+                items = fifoHeadSnapshot.map { [$0.item] } ?? []
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                throw ProductionMailboxDeliveryPhaseError.loadPending
+            }
+        }
         guard let item = items.first else {
             return backgroundSummary(
                 phase: .reconcileFIFOHeadAcknowledgment,
@@ -310,14 +342,18 @@ public final class ProductionMailboxDelivery {
         let coordinator: OutboxDeliveryCoordinator
         var phase: OutboxDeliveryPhase?
         do {
-            coordinator = try await self.coordinator(components: components, itemID: item.id)
+            coordinator = try await self.acknowledgmentCoordinator(
+                components: components,
+                itemID: item.id,
+                fifoHeadSnapshot: fifoHeadSnapshot
+            )
             phase = try coordinator.state(itemID: item.id)?.phase
         } catch is CancellationError {
             throw CancellationError()
         } catch {
             throw ProductionMailboxDeliveryPhaseError.loadPending.forItem(item.id, ownership: item.deliveryState?.ownership)
         }
-        if phase == .published {
+        if phase == .published, policy == .background {
             do {
                 try Task.checkCancellation()
                 phase = try coordinator.advance(itemID: item.id).phase
@@ -345,7 +381,8 @@ public final class ProductionMailboxDelivery {
                 throw ProductionMailboxDeliveryPhaseError.consumeAck.forItem(item.id, ownership: coordinator.ownership)
             }
         }
-        guard phase == .providerObserved else {
+        guard phase == .providerObserved
+                || (phase == .published && policy == .foregroundCommittedOnly) else {
             return backgroundSummary(
                 phase: .reconcileFIFOHeadAcknowledgment,
                 attemptedCount: 1,
@@ -371,6 +408,13 @@ public final class ProductionMailboxDelivery {
             throw CancellationError()
         } catch {
             throw ProductionMailboxDeliveryPhaseError.mapAckItem.forItem(item.id, ownership: coordinator.ownership)
+        }
+        if pendingFIFOHeadRecord == nil, policy == .foregroundCommittedOnly {
+            return backgroundSummary(
+                phase: .reconcileFIFOHeadAcknowledgment,
+                attemptedCount: 1,
+                waitingCount: items.count
+            )
         }
         let acknowledgment: (
             hydration: MailboxAckHydrationReport,
@@ -403,10 +447,11 @@ public final class ProductionMailboxDelivery {
                 } catch {
                     throw ProductionMailboxDeliveryPhaseError.scanAck.forItem(item.id, ownership: coordinator.ownership)
                 }
-                guard Self.acknowledgmentIndexForPendingFIFOHead(
+                let exactIndex = Self.acknowledgmentIndexForPendingFIFOHead(
                     eventEnvelopeIDs: report.events.map(\.envelopeID),
                     pendingFIFOHeadEnvelopeID: pendingFIFOHeadEnvelopeID
-                ) != nil else {
+                )
+                guard exactIndex != nil || policy == .foregroundCommittedOnly else {
                     return nil
                 }
                 return (
@@ -461,6 +506,51 @@ public final class ProductionMailboxDelivery {
         )
         let hydration = acknowledgment.hydration
         let report = acknowledgment.report
+        if phase == .published {
+            let exactEvent = pendingFIFOHeadRecord.flatMap { record in
+                report.events.first { event in
+                    event.envelopeID == record.envelopeID
+                        && (event.classification == .committed
+                            || event.classification == .duplicateIdentical)
+                }
+            }
+            guard exactEvent != nil else {
+                return backgroundSummary(
+                    phase: .reconcileFIFOHeadAcknowledgment,
+                    attemptedCount: 1,
+                    waitingCount: items.count,
+                    hydration: hydration,
+                    inspectedAcknowledgmentEntryCount: acknowledgment.inspectedEntryCount,
+                    report: report,
+                    nextAcknowledgmentCheckpoint: acknowledgment.nextCheckpoint
+                )
+            }
+            do {
+                try Task.checkCancellation()
+                guard settingsStore.receiverSettingsGenerationToken
+                    == coordinator.ownership.receiverGeneration else {
+                    throw CancellationError()
+                }
+                phase = try coordinator.advance(itemID: item.id).phase
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                throw ProductionMailboxDeliveryPhaseError.initialAdvance.forItem(
+                    item.id, ownership: coordinator.ownership
+                )
+            }
+            guard phase == .providerObserved else {
+                return backgroundSummary(
+                    phase: .reconcileFIFOHeadAcknowledgment,
+                    attemptedCount: 1,
+                    waitingCount: items.count,
+                    hydration: hydration,
+                    inspectedAcknowledgmentEntryCount: acknowledgment.inspectedEntryCount,
+                    report: report,
+                    nextAcknowledgmentCheckpoint: acknowledgment.nextCheckpoint
+                )
+            }
+        }
         var finalizedItemIDs: Set<String> = []
         var terminalCount = 0
         var ackCleanupFailureCount = 0
@@ -486,15 +576,17 @@ public final class ProductionMailboxDelivery {
                         finalizedItemIDs.insert(item.id)
                     }
                     if try coordinator.state(itemID: item.id)?.phase == .committedFinalized,
-                       !acknowledgment.usedExactCandidate,
+                       (policy == .foregroundCommittedOnly || !acknowledgment.usedExactCandidate),
                        !Self.deleteAcknowledgmentAfterDurableCommit({
                            try coordinator.deleteAcknowledgment(for: event, itemID: item.id)
                        }) {
                         ackCleanupFailureCount = 1
                     }
                 case .retryableNack:
+                    guard policy == .background else { break }
                     _ = try coordinator.consume(event, itemID: item.id)
                 case .terminalNack:
+                    guard policy == .background else { break }
                     if try coordinator.consume(event, itemID: item.id) == .terminalHold {
                         terminalCount = 1
                     }
@@ -534,6 +626,11 @@ public final class ProductionMailboxDelivery {
     func deliverPending(
         onNewFinalization: @MainActor (OutboxDeliveryOwnershipV1) -> Void
     ) async throws -> ProductionMailboxDeliverySummary {
+        let prioritizedHead = try await reconcilePendingFIFOHeadAcknowledgment(
+            afterAcknowledgmentCheckpoint: nil,
+            policy: .foregroundCommittedOnly,
+            onNewFinalization: onNewFinalization
+        )
         try await refreshNutritionSupport()
         let receiverGeneration = settingsStore.receiverSettingsGenerationToken
         let components: ProductionMailboxComponents
@@ -589,6 +686,7 @@ public final class ProductionMailboxDelivery {
         var finalizedItemIDs = try await finalizeVerifiedForegroundHeads(
             components: components, onNewFinalization: onNewFinalization
         )
+        finalizedItemIDs.formUnion(prioritizedHead.finalizedItemIDs)
         let ackLane: URL
         do {
             let locator = try components.locate()
@@ -698,7 +796,7 @@ public final class ProductionMailboxDelivery {
                 ignoredTemporaryCount: report.ignoredTemporaryCount + exactReport.ignoredTemporaryCount
             )
         }
-        var ackCleanupFailureCount = 0
+        var ackCleanupFailureCount = prioritizedHead.ackCleanupFailureCount
         var mappedEvents: [(event: MailboxAckEvent, itemID: String)] = []
         for event in report.events {
             let mappedItemID: String?
@@ -714,6 +812,36 @@ public final class ProductionMailboxDelivery {
             }
             guard let itemID = mappedItemID else { continue }
             mappedEvents.append((event, itemID))
+        }
+        let broadMappedPriorityItemIDs = Set(mappedEvents.map(\.itemID))
+            .intersection(prioritizedHead.finalizedItemIDs)
+        if prioritizedHead.finalizedCount > 0 {
+            let diagnostics = Self.aggregateForegroundDiagnostics(
+                broad: ProductionMailboxDiagnosticCounts(
+                    hydration: hydration,
+                    scannedFinalCount: report.scannedFinalCount,
+                    scannedByteCount: report.scannedByteCount
+                ),
+                prioritized: ProductionMailboxDiagnosticCounts(
+                    hydration: prioritizedHead.hydration,
+                    scannedFinalCount: prioritizedHead.scannedFinalCount,
+                    scannedByteCount: prioritizedHead.scannedByteCount
+                ),
+                includePrioritized: broadMappedPriorityItemIDs.isEmpty
+            )
+            hydration = diagnostics.hydration
+            var quarantine = report.quarantine
+            for reason in prioritizedHead.quarantine.records {
+                quarantine.append(reason)
+            }
+            report = MailboxAckScanReport(
+                events: report.events,
+                quarantine: quarantine,
+                scannedFinalCount: diagnostics.scannedFinalCount,
+                scannedByteCount: diagnostics.scannedByteCount,
+                ignoredTemporaryCount: report.ignoredTemporaryCount
+                    + prioritizedHead.ignoredTemporaryCount
+            )
         }
         let pendingItemIDs = items.map(\.id)
         let pendingItemIDSet = Set(pendingItemIDs)
@@ -731,6 +859,9 @@ public final class ProductionMailboxDelivery {
                 )
                 ownership = coordinator.ownership
                 guard pendingItemIDSet.contains(itemID) else {
+                    if prioritizedHead.finalizedItemIDs.contains(itemID) {
+                        continue
+                    }
                     if try coordinator.state(itemID: itemID)?.phase == .committedFinalized {
                         let deleted = Self.deleteAcknowledgmentAfterDurableCommit {
                             try coordinator.deleteAcknowledgment(for: event, itemID: itemID)
@@ -789,7 +920,7 @@ public final class ProductionMailboxDelivery {
             throw ProductionMailboxDeliveryPhaseError.remainingCount
         }
         return ProductionMailboxDeliverySummary(
-            attemptedCount: items.count,
+            attemptedCount: items.count + prioritizedHead.finalizedItemIDs.count,
             finalizedItemIDs: finalizedItemIDs,
             waitingCount: remaining,
             terminalCount: terminalCount,
@@ -835,6 +966,28 @@ public final class ProductionMailboxDelivery {
                 throw ProductionMailboxDeliveryPhaseError.consumeAck.forItem(item.id, ownership: item.deliveryState?.ownership)
             }
         }
+    }
+
+    static func aggregateForegroundDiagnostics(
+        broad: ProductionMailboxDiagnosticCounts,
+        prioritized: ProductionMailboxDiagnosticCounts,
+        includePrioritized: Bool
+    ) -> ProductionMailboxDiagnosticCounts {
+        guard includePrioritized else { return broad }
+        return ProductionMailboxDiagnosticCounts(
+            hydration: MailboxAckHydrationReport(
+                eligibleCandidateCount: broad.hydration.eligibleCandidateCount
+                    + prioritized.hydration.eligibleCandidateCount,
+                requestedDownloadCount: broad.hydration.requestedDownloadCount
+                    + prioritized.hydration.requestedDownloadCount,
+                remainingUnavailableCount: broad.hydration.remainingUnavailableCount
+                    + prioritized.hydration.remainingUnavailableCount,
+                skippedUnverifiableIdentityCount: broad.hydration.skippedUnverifiableIdentityCount
+                    + prioritized.hydration.skippedUnverifiableIdentityCount
+            ),
+            scannedFinalCount: broad.scannedFinalCount + prioritized.scannedFinalCount,
+            scannedByteCount: broad.scannedByteCount + prioritized.scannedByteCount
+        )
     }
 
     static func orderedAcknowledgmentIndices(
@@ -961,20 +1114,51 @@ public final class ProductionMailboxDelivery {
         components: ProductionMailboxComponents,
         itemID: String
     ) async throws -> OutboxDeliveryCoordinator {
+        try await acknowledgmentCoordinator(
+            components: components,
+            itemID: itemID,
+            fifoHeadSnapshot: nil
+        )
+    }
+
+    @MainActor
+    private func acknowledgmentCoordinator(
+        components: ProductionMailboxComponents,
+        itemID: String,
+        fifoHeadSnapshot: FileOutboxFIFOHeadSnapshot?
+    ) async throws -> OutboxDeliveryCoordinator {
         let generation = settingsStore.receiverSettingsGenerationToken
-        let pending = try outbox.pendingItems()
+        let pending: [FileOutboxItem]?
+        if fifoHeadSnapshot == nil {
+            pending = try outbox.pendingItems()
+        } else {
+            pending = nil
+        }
         let validate = { @MainActor in
             try self.validateSleepConnection(components: components, generation: generation)
-            guard try self.outbox.pendingItems() == pending else { throw CancellationError() }
+            if let fifoHeadSnapshot {
+                _ = try self.outbox.item(for: fifoHeadSnapshot)
+            } else {
+                guard try self.outbox.pendingItems() == pending else { throw CancellationError() }
+            }
         }
         let transition = try await sleepStore?.loadPendingForSync(validate: validate)
         try validate()
+        let currentState: FileOutboxDeliveryStateV1?
+        if let fifoHeadSnapshot {
+            currentState = try outbox.deliveryState(
+                for: itemID,
+                fifoHeadSnapshot: fifoHeadSnapshot
+            )
+        } else {
+            currentState = try outbox.deliveryState(for: itemID)
+        }
         let resetEpoch: UInt64?
         let retainedSleepReplay: Bool
         if let transition, transition.outboxItemID == itemID {
             resetEpoch = transition.manifest.baselineResetEpoch
             retainedSleepReplay = false
-        } else if sleepStore != nil, let state = try outbox.deliveryState(for: itemID),
+        } else if sleepStore != nil, let state = currentState,
                   let epoch = state.ownership?.resetEpoch, state.committedReceipt != nil,
                   state.phase == .committedFinalized || state.phase == .ackVerified {
             // A verified Sleep item keeps its exact epoch in durable ownership after
@@ -987,11 +1171,8 @@ public final class ProductionMailboxDelivery {
         }
         let finalizer: any OutboxDeliveryCommitFinalizing
         if let sleepStore, let transition, transition.outboxItemID == itemID {
-            let transactionFinalizer = OutboxDeliveryCursorFinalizer(
-                outbox: outbox,
-                cursorStore: cursorStore,
-                proofStore: proofStore,
-                pendingGenerationStore: pendingGenerationStore
+            let transactionFinalizer = cursorFinalizer(
+                fifoHeadSnapshot: fifoHeadSnapshot
             )
             finalizer = OutboxDeliverySleepFinalizer(
                 store: sleepStore,
@@ -999,7 +1180,10 @@ public final class ProductionMailboxDelivery {
                 transactionFinalizer: transactionFinalizer,
                 validateOwner: {
                     try self.validateSleepConnection(components: components, generation: generation)
-                    guard let head = try self.backgroundPendingItems(components: components).first,
+                    guard let head = try self.validatedAcknowledgmentHead(
+                        components: components,
+                        fifoHeadSnapshot: fifoHeadSnapshot
+                    ),
                           head.id == itemID, let state = head.deliveryState,
                           state.phase == .ackVerified,
                           state.ownership?.receiverGeneration == generation,
@@ -1007,11 +1191,8 @@ public final class ProductionMailboxDelivery {
                 }
             )
         } else if let sleepStore, retainedSleepReplay {
-            let transactionFinalizer = OutboxDeliveryCursorFinalizer(
-                outbox: outbox,
-                cursorStore: cursorStore,
-                proofStore: proofStore,
-                pendingGenerationStore: pendingGenerationStore
+            let transactionFinalizer = cursorFinalizer(
+                fifoHeadSnapshot: fifoHeadSnapshot
             )
             finalizer = OutboxDeliverySleepReplayFinalizer(
                 store: sleepStore,
@@ -1019,7 +1200,10 @@ public final class ProductionMailboxDelivery {
                 transactionFinalizer: transactionFinalizer,
                 validateOwner: {
                     try self.validateSleepConnection(components: components, generation: generation)
-                    guard let head = try self.backgroundPendingItems(components: components).first,
+                    guard let head = try self.validatedAcknowledgmentHead(
+                        components: components,
+                        fifoHeadSnapshot: fifoHeadSnapshot
+                    ),
                           head.id == itemID, let state = head.deliveryState,
                           state.phase == .ackVerified,
                           state.ownership?.receiverGeneration == generation,
@@ -1027,24 +1211,62 @@ public final class ProductionMailboxDelivery {
                 }
             )
         } else {
-            finalizer = OutboxDeliveryCursorFinalizer(
+            finalizer = cursorFinalizer(
+                fifoHeadSnapshot: fifoHeadSnapshot
+            )
+        }
+        let ownership = OutboxDeliveryOwnershipV1(
+            receiverGeneration: settingsStore.receiverSettingsGenerationToken,
+            resetEpoch: resetEpoch,
+            ackContext: components.ackContext
+        )
+        if let fifoHeadSnapshot {
+            return OutboxDeliveryCoordinator(
                 outbox: outbox,
-                cursorStore: cursorStore,
-                proofStore: proofStore,
-                pendingGenerationStore: pendingGenerationStore
+                transport: components.transport,
+                scanner: components.scanner,
+                ownership: ownership,
+                finalizer: finalizer,
+                fifoHeadSnapshot: fifoHeadSnapshot
             )
         }
         return OutboxDeliveryCoordinator(
             outbox: outbox,
             transport: components.transport,
             scanner: components.scanner,
-            ownership: OutboxDeliveryOwnershipV1(
-                receiverGeneration: settingsStore.receiverSettingsGenerationToken,
-                resetEpoch: resetEpoch,
-                ackContext: components.ackContext
-            ),
+            ownership: ownership,
             finalizer: finalizer
         )
+    }
+
+    private func cursorFinalizer(
+        fifoHeadSnapshot: FileOutboxFIFOHeadSnapshot?
+    ) -> OutboxDeliveryCursorFinalizer {
+        if let fifoHeadSnapshot {
+            return OutboxDeliveryCursorFinalizer(
+                outbox: outbox,
+                cursorStore: cursorStore,
+                proofStore: proofStore,
+                pendingGenerationStore: pendingGenerationStore,
+                fifoHeadSnapshot: fifoHeadSnapshot
+            )
+        }
+        return OutboxDeliveryCursorFinalizer(
+            outbox: outbox,
+            cursorStore: cursorStore,
+            proofStore: proofStore,
+            pendingGenerationStore: pendingGenerationStore
+        )
+    }
+
+    private func validatedAcknowledgmentHead(
+        components: ProductionMailboxComponents,
+        fifoHeadSnapshot: FileOutboxFIFOHeadSnapshot?
+    ) throws -> FileOutboxItem? {
+        if let fifoHeadSnapshot {
+            return try outbox.item(for: fifoHeadSnapshot)
+        }
+        return try backgroundPendingItems(components: components).first
     }
 
     @MainActor

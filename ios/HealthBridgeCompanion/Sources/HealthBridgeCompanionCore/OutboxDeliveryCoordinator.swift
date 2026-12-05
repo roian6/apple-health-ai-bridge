@@ -21,8 +21,9 @@ public final class OutboxDeliveryCoordinator: MailboxAckDurableFinalizationVerif
     let ownership: OutboxDeliveryOwnershipV1
     let finalizer: any OutboxDeliveryCommitFinalizing
     let fault: Fault
+    let fifoHeadSnapshot: FileOutboxFIFOHeadSnapshot?
 
-    public init(
+    public convenience init(
         outbox: FileOutbox,
         transport: MailboxTransport,
         scanner: MailboxAckScanner,
@@ -30,16 +31,51 @@ public final class OutboxDeliveryCoordinator: MailboxAckDurableFinalizationVerif
         finalizer: any OutboxDeliveryCommitFinalizing,
         fault: @escaping Fault = { _ in }
     ) {
+        self.init(
+            outbox: outbox,
+            transport: transport,
+            scanner: scanner,
+            ownership: ownership,
+            finalizer: finalizer,
+            fifoHeadSnapshot: nil,
+            fault: fault
+        )
+    }
+
+    init(
+        outbox: FileOutbox,
+        transport: MailboxTransport,
+        scanner: MailboxAckScanner,
+        ownership: OutboxDeliveryOwnershipV1,
+        finalizer: any OutboxDeliveryCommitFinalizing,
+        fifoHeadSnapshot: FileOutboxFIFOHeadSnapshot?,
+        fault: @escaping Fault = { _ in }
+    ) {
         self.outbox = outbox
         self.transport = transport
         self.scanner = scanner
         self.ownership = ownership
         self.finalizer = finalizer
+        self.fifoHeadSnapshot = fifoHeadSnapshot
         self.fault = fault
     }
 
     public func state(itemID: String) throws -> FileOutboxDeliveryStateV1? {
-        try outbox.deliveryState(for: itemID)
+        if let fifoHeadSnapshot {
+            return try outbox.deliveryState(
+                for: itemID,
+                fifoHeadSnapshot: fifoHeadSnapshot
+            )
+        }
+        return try outbox.deliveryState(for: itemID)
+    }
+
+    func pendingItem(itemID: String) throws -> FileOutboxItem? {
+        if let fifoHeadSnapshot {
+            guard itemID == fifoHeadSnapshot.item.id else { return nil }
+            return try outbox.item(for: fifoHeadSnapshot)
+        }
+        return try outbox.pendingItem(id: itemID)
     }
 
     @discardableResult
@@ -81,9 +117,16 @@ public final class OutboxDeliveryCoordinator: MailboxAckDurableFinalizationVerif
     }
 
     func ownedState(itemID: String) throws -> FileOutboxDeliveryStateV1 {
-        guard let item = try outbox.pendingItem(id: itemID)
-            ?? outbox.mailboxBoundItemsForAckScanning().first(where: { $0.id == itemID })
-        else {
+        let pending = try pendingItem(itemID: itemID)
+        let retained: FileOutboxItem?
+        if fifoHeadSnapshot == nil {
+            retained = try outbox.mailboxBoundItemsForAckScanning().first {
+                $0.id == itemID
+            }
+        } else {
+            retained = nil
+        }
+        guard let item = pending ?? retained else {
             throw OutboxDeliveryCoordinatorError.itemUnavailable
         }
         guard item.receiverIdentity == ownership.receiverBindingID else {
@@ -98,7 +141,7 @@ public final class OutboxDeliveryCoordinator: MailboxAckDurableFinalizationVerif
         }
         if current.ownership == nil {
             if current.phase == .encrypted {
-                _ = try transport.finalizedEnvelopeID(itemID: itemID)
+                _ = try transport.finalizedEnvelopeID(item: item)
             }
             return try persist(
                 itemID: itemID,
@@ -195,7 +238,10 @@ public final class OutboxDeliveryCoordinator: MailboxAckDurableFinalizationVerif
         itemID: String,
         current: FileOutboxDeliveryStateV1
     ) throws -> FileOutboxDeliveryStateV1 {
-        switch try transport.observeEnvelope(itemID: itemID) {
+        guard let item = try pendingItem(itemID: itemID) else {
+            throw OutboxDeliveryCoordinatorError.itemUnavailable
+        }
+        switch try transport.observeEnvelope(item: item) {
         case .observed:
             return try persist(
                 itemID: itemID,
@@ -249,7 +295,8 @@ public final class OutboxDeliveryCoordinator: MailboxAckDurableFinalizationVerif
         let persisted = try outbox.compareAndSetDeliveryState(
             itemID: itemID,
             expected: expected,
-            updated: updated
+            updated: updated,
+            fifoHeadSnapshot: fifoHeadSnapshot
         )
         try fault(.afterStateWrite(updated.phase))
         return persisted
