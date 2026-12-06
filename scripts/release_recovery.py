@@ -7,22 +7,26 @@ from pathlib import Path
 from typing import Literal
 
 from pydantic import TypeAdapter, ValidationError
-from release_authority import canonical_json
-from release_provenance import ProvenanceError
+from release_authority import canonical_json, git
+from release_provenance import ProvenanceError, verify_execution
 from release_publication import continue_publication
 from release_publication_inputs import PublicationRequest
 from release_reconciliation import (
     ExpectedRelease,
     RecoveryPlan,
     RemoteRelease,
+    publication_preflight,
     reconcile,
 )
 from release_versions import ReleaseError
 
 
 class Arguments(argparse.Namespace):
-    phase: Literal["plan", "fetch", "stage", "prepare-final", "publish"] = "plan"
+    phase: Literal[
+        "plan", "preflight", "fetch", "stage", "prepare-final", "publish"
+    ] = "plan"
     repo: Path = Path()
+    tag: str = ""
     dist_dir: Path | None = None
     candidate_record: Path | None = None
     candidate_artifact: int = 0
@@ -33,7 +37,15 @@ class Arguments(argparse.Namespace):
     release_id: int | None = None
 
 
-def execute(args: Arguments) -> RecoveryPlan:
+def execute(args: Arguments) -> RecoveryPlan | None:
+    if args.phase == "preflight":
+        if args.release_id is None or args.release_id < 1:
+            message = "HOLD: publication preflight requires a pinned release ID"
+            raise ReleaseError(message)
+        commit = git(args.repo, "rev-parse", "HEAD")
+        verify_execution(args.tag, commit, "publish-release.yml")
+        _ = publication_preflight(args.repo, args.tag, commit, args.release_id)
+        return None
     if args.phase == "plan":
         if args.expected is None or args.snapshot is None:
             message = "plan requires expected packet and remote snapshot files"
@@ -75,13 +87,14 @@ def main() -> int:
     )
     _ = parser.add_argument(
         "--phase",
-        choices=("plan", "fetch", "stage", "prepare-final", "publish"),
+        choices=("plan", "preflight", "fetch", "stage", "prepare-final", "publish"),
         required=True,
     )
     _ = parser.add_argument("--expected", type=Path)
     _ = parser.add_argument("--snapshot", type=Path)
     _ = parser.add_argument("--release-id", type=int)
     _ = parser.add_argument("--repo", type=Path, default=Path())
+    _ = parser.add_argument("--tag", default="")
     _ = parser.add_argument("--dist-dir", type=Path)
     _ = parser.add_argument("--candidate-record", type=Path)
     _ = parser.add_argument("--candidate-artifact", type=int, default=0)
@@ -93,7 +106,8 @@ def main() -> int:
     except (ReleaseError, ProvenanceError, ValidationError, OSError) as exc:
         _ = sys.stderr.write(f"{exc}\n")
         return 1
-    _ = sys.stdout.write(canonical_json(result))
+    if result is not None:
+        _ = sys.stdout.write(canonical_json(result))
     return 0
 
 

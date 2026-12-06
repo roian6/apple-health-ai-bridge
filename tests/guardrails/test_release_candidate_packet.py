@@ -8,11 +8,24 @@ import sys
 import zipfile
 from typing import TYPE_CHECKING
 
+import pytest
 from pydantic import JsonValue, TypeAdapter
 
-from tests.guardrails.release_policy_fixtures import REPOSITORY, TAG
+from tests.guardrails.release_policy_fixtures import (
+    REPOSITORY,
+    TAG,
+    obj,
+    policy_document,
+)
 from tests.guardrails.release_version_fixtures import ROOT, git_output
-from tests.guardrails.test_release_candidate import SignedCandidate, prepare, signed
+from tests.guardrails.test_release_candidate import (
+    SignedCandidate,
+    download,
+    download_release,
+    prepare,
+    signed,
+)
+from tests.guardrails.test_release_maintenance_policy import publish_policy
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -20,10 +33,11 @@ if TYPE_CHECKING:
 __all__ = ["signed"]
 
 
-def test_original_candidate_packet_round_trip_before_public_tag(
+@pytest.fixture
+def candidate_packet(
     tmp_path: Path,
     signed: SignedCandidate,
-) -> None:
+) -> SignedCandidate:
     graph = signed.graph
     prepared = prepare(signed)
     assert prepared.returncode == 0, prepared.stderr
@@ -145,32 +159,51 @@ def test_original_candidate_packet_round_trip_before_public_tag(
         "synthetic_binary": base64.b64encode(archive.read_bytes()).decode(),
     }
     graph.write(payload)
+    return signed
+
+
+@pytest.mark.parametrize("mode", ["local", "local-missing-ref", "draft", "published"])
+def test_original_candidate_packet_round_trip(
+    tmp_path: Path, candidate_packet: SignedCandidate, mode: str
+) -> None:
+    signed = candidate_packet
+    graph = signed.graph
+    sealed = tmp_path / "sealed.json"
+    core = tmp_path / "core"
+    payload = graph.read()
+    local = mode.startswith("local")
+    if mode == "local-missing-ref":
+        _ = git_output(graph.repo, "tag", "-d", TAG)
+    if not local:
+        prefix = f"/repos/{REPOSITORY}"
+        releases = payload[prefix + "/releases?per_page=100&page=1"]
+        assert isinstance(releases, list)
+        releases.append(download_release(graph, published=mode == "published"))
+        ref = obj(obj(payload[prefix + f"/git/ref/tags/{TAG}"])["object"])
+        original = obj(payload[prefix + f"/git/tags/{ref['sha']}"])
+        ref["sha"] = graph.tag_object
+        payload[prefix + f"/git/tags/{graph.tag_object}"] = original | {
+            "sha": graph.tag_object
+        }
+        graph.write(payload)
     output = tmp_path / "downloaded.json"
     downloaded = tmp_path / "downloaded"
-    result = subprocess.run(
-        [
-            sys.executable,
-            str(ROOT / "scripts/release_candidate.py"),
-            "--phase",
-            "download",
-            "--local",
-            "--repo",
-            str(graph.repo),
-            "--run-id",
-            "1234",
-            "--attempt",
-            "2",
-            "--artifact-id",
-            "456",
-            "--dist-dir",
-            str(downloaded),
-            "--output",
-            str(output),
-        ],
-        env=signed.environment,
-        capture_output=True,
-        text=True,
-        check=False,
+    environment = signed.environment
+    if not local:
+        environment = environment | {
+            "GITHUB_ACTIONS": "true",
+            "GITHUB_REF": f"refs/tags/{TAG}",
+            "GITHUB_WORKFLOW_REF": (
+                f"{REPOSITORY}/.github/workflows/publish-release.yml@refs/tags/{TAG}"
+            ),
+        }
+    pins = (
+        ("--local", "--tag-object", graph.tag_object)
+        if local
+        else ("--release-id", "17")
+    )
+    result = download(
+        graph.repo, downloaded, output, "--tag", TAG, *pins, environment=environment
     )
     assert result.returncode == 0, result.stderr
     assert output.read_bytes() == sealed.read_bytes()
@@ -208,3 +241,147 @@ verify_candidate_artifact_receipt(Path(sys.argv[1]), record, 456)
     )
     assert rejected.returncode == 1
     assert "differs from immutable execution artifact" in rejected.stderr
+
+
+@pytest.mark.parametrize("signature", ["invalid", "untrusted", "revoked", "trusted"])
+def test_local_download_verifies_signer_before_artifacts(
+    tmp_path: Path, candidate_packet: SignedCandidate, signature: str
+) -> None:
+    graph = candidate_packet.graph
+    oid = graph.tag_object
+    if signature == "invalid":
+        raw = base64.b64decode(candidate_packet.encoded)
+        changed = raw.replace(b"Synthetic signing test", b"Changed signing test")
+        assert changed != raw
+        oid = (
+            subprocess.run(
+                ["git", "hash-object", "-w", "-t", "tag", "--stdin"],
+                cwd=graph.repo,
+                input=changed,
+                capture_output=True,
+                check=True,
+            )
+            .stdout.decode()
+            .strip()
+        )
+        _ = git_output(graph.repo, "tag", "-d", TAG)
+    elif signature == "untrusted":
+        other = tmp_path / "other-synthetic-key"
+        _ = subprocess.run(
+            ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(other)],
+            capture_output=True,
+            check=True,
+        )
+        payload = graph.read()
+        payload["/users/roian6/ssh_signing_keys?per_page=100"] = [
+            {"key": " ".join(other.with_suffix(".pub").read_text().split()[:2])}
+        ]
+        graph.write(payload)
+    elif signature == "revoked":
+        policy = policy_document()
+        policy["revoked_tag_objects"] = [oid]
+        graph = publish_policy(graph, json.dumps(policy))
+    calls_file = graph.transport.with_suffix(".calls")
+    _ = calls_file.write_text("")
+    refs = git_output(graph.repo, "show-ref")
+    dist, output = tmp_path / "downloaded", tmp_path / "downloaded.json"
+    result = download(
+        graph.repo,
+        dist,
+        output,
+        "--tag",
+        TAG,
+        "--local",
+        "--tag-object",
+        oid,
+        environment=candidate_packet.environment,
+    )
+    calls = calls_file.read_text().splitlines()
+    listing = f"/repos/{REPOSITORY}/actions/runs/1234/artifacts?per_page=100&page=1"
+    archive = f"/repos/{REPOSITORY}/actions/artifacts/456/zip"
+    assert git_output(graph.repo, "show-ref") == refs
+    if signature == "trusted":
+        assert result.returncode == 0, result.stderr
+        assert calls.index("/users/roian6/ssh_signing_keys?per_page=100") < calls.index(
+            listing
+        )
+        assert archive in calls
+        assert output.is_file()
+        assert dist.is_dir()
+    else:
+        assert result.returncode == 1
+        assert listing not in calls
+        assert archive not in calls
+        if signature == "revoked":
+            assert "revoked or retired" in result.stderr
+        else:
+            assert "/users/roian6/ssh_signing_keys?per_page=100" in calls
+            assert "release git failed" in result.stderr
+        assert not output.exists()
+        assert not dist.exists()
+
+
+@pytest.mark.parametrize(
+    "wrong",
+    ["tag", "commit", "tree", "helper_tree", "tag_object", "run_id", "run_attempt"],
+)
+def test_archive_identity_holds_before_extraction(
+    tmp_path: Path, candidate_packet: SignedCandidate, wrong: str
+) -> None:
+    graph = candidate_packet.graph
+    archive = tmp_path / "candidate.zip"
+    modified = tmp_path / "modified.zip"
+    with zipfile.ZipFile(archive) as source, zipfile.ZipFile(modified, "w") as target:
+        record = TypeAdapter(dict[str, JsonValue]).validate_json(
+            source.read("candidate.json")
+        )
+        if wrong in {"run_attempt", "run_id"}:
+            record[wrong] = 3
+        else:
+            value = "receiver-v9.9.9" if wrong == "tag" else "9" * 40
+            obj(record["identity"])[wrong] = value
+            fields = {
+                "tag": "source_tag",
+                "commit": "source_commit",
+                "tree": "source_tree",
+                "tag_object": "tag_object",
+            }
+            if wrong in fields:
+                obj(record["source"])[fields[wrong]] = value
+        for name in source.namelist():
+            target.writestr(
+                name,
+                json.dumps(record).encode()
+                if name == "candidate.json"
+                else source.read(name),
+            )
+    archive_bytes = modified.read_bytes()
+    prefix = f"/repos/{REPOSITORY}"
+    payload = graph.read()
+    artifacts = obj(
+        payload[prefix + "/actions/runs/1234/artifacts?per_page=100&page=1"]
+    )["artifacts"]
+    assert isinstance(artifacts, list)
+    obj(artifacts[0])["digest"] = "sha256:" + hashlib.sha256(archive_bytes).hexdigest()
+    payload[prefix + "/actions/artifacts/456/zip"] = {
+        "synthetic_binary": base64.b64encode(archive_bytes).decode()
+    }
+    graph.write(payload)
+    result = download(
+        graph.repo,
+        tmp_path / "dist",
+        tmp_path / "result.json",
+        "--local",
+        "--tag",
+        TAG,
+        "--tag-object",
+        graph.tag_object,
+        environment=candidate_packet.environment,
+    )
+    assert result.returncode == 1, result.stderr
+    assert (
+        prefix + "/actions/artifacts/456/zip"
+        in graph.transport.with_suffix(".calls").read_text().splitlines()
+    )
+    assert not (tmp_path / "dist").exists()
+    assert not (tmp_path / "result.json").exists()
