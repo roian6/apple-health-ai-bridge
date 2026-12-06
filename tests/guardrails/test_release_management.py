@@ -377,7 +377,7 @@ def test_component_version_index_matches_current_release_surfaces() -> None:
             "schema_id": "health_bridge.batch.v1",
             "version": "1.0.0",
         },
-        "ios_companion": {"build": "52", "marketing_version": "1.2.1"},
+        "ios_companion": {"build": "53", "marketing_version": "1.2.1"},
         "receiver_cli": {
             "release_tag": f"receiver-v{__version__}",
             "version": __version__,

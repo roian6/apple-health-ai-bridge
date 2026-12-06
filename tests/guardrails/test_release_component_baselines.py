@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from dataclasses import replace
@@ -31,6 +32,96 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 PREFIX = f"/repos/{REPOSITORY}"
+LEGACY_IOS_TAG = "ios-v1.1.1-build.50"
+LEGACY_IOS_TAG_OBJECT = "15983035a95d3424f3fa32d356be71a227b49b72"
+LEGACY_IOS_COMMIT = "a33218e3f4186a8cee140eb7fb7b1727959008cd"
+
+
+def public_tagger_is_trusted(**identity: str) -> bool:
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            str.join(
+                "",
+                (
+                    "import json,sys; ",
+                    "from release_authority import public_tagger_is_trusted; ",
+                    "print(json.dumps(public_tagger_is_trusted(**json.load(sys.stdin))))",
+                ),
+            ),
+        ],
+        input=json.dumps(identity),
+        cwd=ROOT,
+        env=os.environ | {"PYTHONPATH": str(ROOT / "scripts")},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    return TypeAdapter(bool).validate_json(completed.stdout)
+
+
+def test_exact_legacy_ios_checkpoint_tagger_remains_trusted() -> None:
+    assert public_tagger_is_trusted(
+        tag=LEGACY_IOS_TAG,
+        tag_object=LEGACY_IOS_TAG_OBJECT,
+        commit=LEGACY_IOS_COMMIT,
+        name="roian6",
+        email="23256775+roian6" + "@users.noreply.github.com",
+    )
+
+
+@pytest.mark.parametrize(
+    ("tag", "tag_object", "commit", "name", "email"),
+    [
+        (
+            "ios-v1.1.1-build.51",
+            LEGACY_IOS_TAG_OBJECT,
+            LEGACY_IOS_COMMIT,
+            "roian6",
+            "23256775+roian6" + "@users.noreply.github.com",
+        ),
+        (
+            LEGACY_IOS_TAG,
+            "0" * 40,
+            LEGACY_IOS_COMMIT,
+            "roian6",
+            "23256775+roian6" + "@users.noreply.github.com",
+        ),
+        (
+            LEGACY_IOS_TAG,
+            LEGACY_IOS_TAG_OBJECT,
+            "0" * 40,
+            "roian6",
+            "23256775+roian6" + "@users.noreply.github.com",
+        ),
+        (
+            LEGACY_IOS_TAG,
+            LEGACY_IOS_TAG_OBJECT,
+            LEGACY_IOS_COMMIT,
+            "other-maintainer",
+            "23256775+roian6" + "@users.noreply.github.com",
+        ),
+        (
+            LEGACY_IOS_TAG,
+            LEGACY_IOS_TAG_OBJECT,
+            LEGACY_IOS_COMMIT,
+            "roian6",
+            "other.invalid",
+        ),
+    ],
+)
+def test_legacy_ios_checkpoint_tagger_exception_rejects_near_misses(
+    tag: str, tag_object: str, commit: str, name: str, email: str
+) -> None:
+    assert not public_tagger_is_trusted(
+        tag=tag,
+        tag_object=tag_object,
+        commit=commit,
+        name=name,
+        email=email,
+    )
 
 
 @pytest.mark.parametrize("retirement", ["exact", "missing", "wrong-object"])
