@@ -9753,6 +9753,7 @@ final class MailboxForegroundLaunchCatchUpTests: XCTestCase {
         let fixture = try MailboxLaunchFixture(representation: .raw, enabled: false)
         let type = "basal_energy"
         let laterAnchor = try HealthKitAnchorCursorCodec.encode(HKQueryAnchor(fromValue: 43))
+        let finalAnchor = try HealthKitAnchorCursorCodec.encode(HKQueryAnchor(fromValue: 44))
         var readAnchors: [String?] = []
         var statisticsReads = 0
         var unrelatedHead: FileOutboxItem?
@@ -9766,19 +9767,25 @@ final class MailboxForegroundLaunchCatchUpTests: XCTestCase {
                     unrelatedHead = nil
                 }
                 let start = now.addingTimeInterval(-60)
+                if statisticsReads == 1 {
+                    return HealthKitAnchoredQuantityChanges(
+                        typeCode: code, samples: [], deletedSamples: [], anchorCursorValue: fixture.nextAnchor,
+                        windowStart: start, windowEnd: now
+                    )
+                }
                 let samples = [HealthKitQuantitySampleSummary(
                     uuid: UUID(), typeCode: code, start: start, end: now, value: 1
                 )]
                 return HealthKitAnchoredQuantityChanges(
                     typeCode: code, samples: samples, deletedSamples: [],
-                    anchorCursorValue: anchor == nil ? fixture.nextAnchor : laterAnchor,
+                    anchorCursorValue: anchor == nil ? fixture.nextAnchor : (anchor == laterAnchor ? finalAnchor : laterAnchor),
                     windowStart: start, windowEnd: now
                 )
             },
             readDailyActivityAggregatesOverride: { codes, _, end, calendar in
                 XCTAssertEqual(codes, [type])
                 statisticsReads += 1
-                if statisticsReads == 1 { throw CocoaError(.fileReadUnknown) }
+                if statisticsReads <= 2 { throw CocoaError(.fileReadUnknown) }
                 return try fixture.completedDailyTotal(for: type, end: end, calendar: calendar)
             }
         )
@@ -9842,14 +9849,38 @@ final class MailboxForegroundLaunchCatchUpTests: XCTestCase {
         XCTAssertEqual(turn.observerGeneration, generation[type])
         XCTAssertEqual(try fixture.pending(), generation)
         _ = await model.processAutomaticSyncType(type, pendingGenerations: generation)
-        XCTAssertEqual(readAnchors, [nil])
+        XCTAssertEqual(readAnchors, [nil, fixture.nextAnchor])
         XCTAssertEqual(statisticsReads, 1)
         XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty)
         XCTAssertEqual(try reopenedTurn(), turn)
         XCTAssertEqual(try fixture.pending(), generation)
         _ = await model.processAutomaticSyncType(type, pendingGenerations: generation)
-        XCTAssertEqual(readAnchors, [nil])
+        let fallbackReads: [String?] = [nil, fixture.nextAnchor, fixture.nextAnchor]
+        XCTAssertEqual(readAnchors, fallbackReads)
         XCTAssertEqual(statisticsReads, 2)
+        _ = try await fixture.delivery().deliverPending()
+        let fallbackItems = try fixture.outbox.pendingItems()
+        XCTAssertEqual(fallbackItems.count, 1)
+        let fallbackRaw = try XCTUnwrap(fallbackItems.first)
+        let fallbackBatch = try JSONDecoder().decode(HealthBridgeBatchV1.self, from: Data(contentsOf: fallbackRaw.fileURL))
+        XCTAssertEqual(fallbackBatch.samples.map { $0.metadata["sample_kind"] }, ["raw_quantity"])
+        XCTAssertEqual(fallbackBatch.sync.cursors.first { $0.cursorKind == rawKind }?.cursorValue, laterAnchor)
+        _ = await model.processAutomaticSyncType(type, pendingGenerations: generation)
+        XCTAssertEqual(readAnchors, fallbackReads)
+        XCTAssertEqual(statisticsReads, 2)
+        XCTAssertEqual(try fixture.outbox.pendingItems().map(\.id), [fallbackRaw.id])
+        XCTAssertEqual(try rawCursor(), fixture.nextAnchor)
+        XCTAssertEqual(try reopenedTurn(), turn)
+        XCTAssertFalse(try fixture.outbox.hasPendingGenerationRetirements(generation))
+        try await fixture.acknowledge(fallbackRaw)
+        let replacement = try XCTUnwrap(reopenedTurn())
+        XCTAssertEqual(replacement.rawItemID, fallbackRaw.id)
+        XCTAssertEqual(try rawCursor(), laterAnchor)
+        XCTAssertEqual(try fixture.pending(), generation)
+
+        _ = await model.processAutomaticSyncType(type, pendingGenerations: generation)
+        XCTAssertEqual(readAnchors, fallbackReads)
+        XCTAssertEqual(statisticsReads, 3)
         _ = try await fixture.delivery().deliverPending()
         let projectedItems = try fixture.outbox.pendingItems()
         XCTAssertEqual(projectedItems.count, 1)
@@ -9860,23 +9891,23 @@ final class MailboxForegroundLaunchCatchUpTests: XCTestCase {
         XCTAssertTrue(try fixture.outbox.hasPendingGenerationRetirements(generation))
         XCTAssertEqual(try fixture.pending(), generation)
         _ = await model.processAutomaticSyncType(type, pendingGenerations: generation)
-        XCTAssertEqual(readAnchors, [nil])
-        XCTAssertEqual(statisticsReads, 2)
+        XCTAssertEqual(readAnchors, fallbackReads)
+        XCTAssertEqual(statisticsReads, 3)
         XCTAssertEqual(try fixture.outbox.pendingItems().map(\.id), [projection.id])
-        XCTAssertEqual(try reopenedTurn(), turn)
+        XCTAssertEqual(try reopenedTurn(), replacement)
         try await fixture.acknowledge(projection)
         XCTAssertNil(try reopenedTurn())
         XCTAssertTrue(try fixture.pending().isEmpty)
         try fixture.background.markPendingObserverTypeCodes([type])
         _ = await model.processAutomaticSyncType(type, pendingGenerations: try fixture.pending())
-        XCTAssertEqual(readAnchors, [nil, fixture.nextAnchor])
-        XCTAssertEqual(statisticsReads, 2)
+        XCTAssertEqual(readAnchors, fallbackReads + [laterAnchor])
+        XCTAssertEqual(statisticsReads, 3)
         let laterItems = try fixture.outbox.pendingItems()
         XCTAssertEqual(laterItems.count, 1)
         let laterRaw = try XCTUnwrap(laterItems.first)
         let laterBatch = try JSONDecoder().decode(HealthBridgeBatchV1.self, from: Data(contentsOf: laterRaw.fileURL))
         XCTAssertEqual(laterBatch.samples.map { $0.metadata["sample_kind"] }, ["raw_quantity"])
-        XCTAssertEqual(laterBatch.sync.cursors.first { $0.cursorKind == rawKind }?.cursorValue, laterAnchor)
+        XCTAssertEqual(laterBatch.sync.cursors.first { $0.cursorKind == rawKind }?.cursorValue, finalAnchor)
         #endif
     }
 

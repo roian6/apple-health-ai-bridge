@@ -6604,10 +6604,16 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                         try requireCurrentReceiverSyncProgressScope(progressScope)
                         try requireCurrentPayloadDeliveryTarget(target)
                         switch projection {
-                        case .failed, .heldForProgress: progressHeldTypeCodes.insert(typeCode)
-                        case .noPayload, .accepted, .queued: admission = .enqueuedMailboxWork
+                        case .failed:
+                            progressHeldTypeCodes.insert(typeCode)
+                            try validateMailboxProgress()
+                        case .heldForProgress:
+                            progressHeldTypeCodes.insert(typeCode)
+                            continue
+                        case .noPayload, .accepted, .queued:
+                            admission = .enqueuedMailboxWork
+                            continue
                         }
-                        continue
                     }
                     let sharedCursorValue = try cursorStore.cursorValue(
                         receiverBindingID: receiverBindingID,
@@ -6717,6 +6723,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                         end: now, calendar: .current
                     )
                     guard !batches.isEmpty else {
+                        if turn != nil { continue }
                         let projection = await reaggregateActivityIfNeeded(
                             typeCode: typeCode, executionMode: mode.executionMode,
                             retirements: pendingGenerationRetirements, validateDurableEnqueue: validateMailboxProgress

@@ -602,6 +602,37 @@ public final class FileOutbox {
                 && cursorCheckpoint.workoutHistoryStart == nil
             #endif
         }
+
+        func validatePayload(_ payload: Data) throws {
+            #if HEALTH_BRIDGE_MAILBOX_QA
+            throw SequenceError.invalidManifest
+            #else
+            let batch = try JSONDecoder().decode(HealthBridgeBatchV1.self, from: payload)
+            let source = HealthBridgeAppleHealthSource.phone.sourceKey
+            let dailyKind = DailyActivityAggregateSyncPolicy.cursorKind
+            guard batch.healthTypes.map(\.typeCode) == [turn.typeCode], batch.sources.map(\.sourceKey) == [source],
+                  batch.workouts.isEmpty, batch.sleepSessions.isEmpty, batch.deletedRecords.isEmpty,
+                  batch.samples.allSatisfy({
+                      $0.typeCode == turn.typeCode && $0.sourceKey == source && $0.metadata["sample_kind"] == "daily_aggregate"
+                          && $0.metadata["aggregation_completeness"] == "complete"
+                  }), !batch.samples.isEmpty || (cursorCheckpoint == nil && retirements.isEmpty)
+            else { throw SequenceError.invalidManifest }
+            let cursors = batch.sync.cursors
+            guard !cursors.isEmpty, cursors.allSatisfy({ $0.sourceKey == source }) else { throw SequenceError.invalidManifest }
+            for cursor in cursors where cursor.cursorKind != dailyKind {
+                guard cursor.cursorKind == DailyProjectionObservation.cursorPrefix + turn.typeCode else { throw SequenceError.invalidManifest }
+                let observation = try JSONDecoder().decode(DailyProjectionObservation.self, from: Data(cursor.cursorValue.utf8))
+                guard observation.typeCode == turn.typeCode, observation.statisticsWindow != nil else { throw SequenceError.invalidManifest }
+            }
+            if let checkpoint = cursorCheckpoint {
+                let daily = cursors.filter { $0.cursorKind == dailyKind }
+                guard daily == [HealthBridgeSyncCursor(sourceKey: checkpoint.sourceKey, cursorKind: checkpoint.cursorKind,
+                                                       cursorValue: checkpoint.cursorValue)] else {
+                    throw FileOutboxCursorCheckpointError.checkpointMismatch
+                }
+            }
+            #endif
+        }
     }
 
     private struct DailyProjectionConsumption: Codable, Equatable {
@@ -723,6 +754,17 @@ public final class FileOutbox {
         var projectionIntent: DailyProjectionIntent? {
             guard case .projection(let turn) = mailboxDailyProjectionWork else { return nil }
             return DailyProjectionIntent(turn: turn, cursorCheckpoint: cursorCheckpoint, retirements: pendingGenerationRetirements ?? [:])
+        }
+
+        func canReplace(_ turn: MailboxDailyProjectionTurn, in manifest: SequenceManifest) -> Bool {
+            guard case let .raw(typeCode, _, connection) = mailboxDailyProjectionWork,
+                  typeCode == turn.typeCode, let raw = entries.last, raw.receiverIdentity == turn.receiverIdentity,
+                  raw.id != turn.rawItemID, raw.rawCheckpointBinding != nil, directAcknowledgedIDs.isEmpty else { return false }
+            let ids = Set(entries.map(\.id))
+            return !manifest.entries.contains { entry in
+                guard ids.contains(entry.id), let owner = entry.deliveryState?.ownership else { return false }
+                return owner.receiverGeneration != connection
+            }
         }
 
         var finalizationRecord: FileOutboxFinalizationRecord? {
@@ -3173,11 +3215,13 @@ public final class FileOutbox {
             work = .raw(typeCode: lane, observerGeneration: generation, connectionGeneration: connection)
             projectionIntent = nil
         case .projection(let turn):
-            guard payloads.count == 1, manifest.mailboxDailyProjectionTurns?.contains(turn) == true,
-                  !transactions.contains(where: { $0.projectionIntent?.turn == turn }) else {
+            guard payloads.count == 1, let payload = payloads.first, manifest.mailboxDailyProjectionTurns?.contains(turn) == true,
+                  !transactions.contains(where: { $0.projectionIntent?.turn == turn || $0.canReplace(turn, in: manifest) }) else {
                 throw FileOutboxCursorCheckpointError.checkpointMismatch
             }
-            projectionIntent = DailyProjectionIntent(turn: turn, cursorCheckpoint: cursorCheckpoint, retirements: pendingGenerationRetirements)
+            let intent = DailyProjectionIntent(turn: turn, cursorCheckpoint: cursorCheckpoint, retirements: pendingGenerationRetirements)
+            try intent.validatePayload(payload)
+            projectionIntent = intent
         case nil:
             projectionIntent = nil
         }
