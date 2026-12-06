@@ -420,9 +420,9 @@ def test_current_component_identities_are_explicit() -> None:
     assert f'__version__: Final = "{__version__}"' in package_init
     assert f'"version": "{__version__}"' in server_manifest
     assert xcode_project.count("MARKETING_VERSION = 1.2.1;") == 2
-    assert xcode_project.count("CURRENT_PROJECT_VERSION = 53;") == 2
+    assert xcode_project.count("CURRENT_PROJECT_VERSION = 54;") == 2
     assert '?? "1.2.1"' in content_view
-    assert '?? "53"' in content_view
+    assert '?? "54"' in content_view
     assert "pre-1.0" not in security
 
 

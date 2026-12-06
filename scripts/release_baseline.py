@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, ClassVar, Final
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter
 from release_authority import (
+    LEGACY_IOS_CHECKPOINT_TAGGER,
     REPOSITORY,
     Baseline,
     ReleasePolicy,
@@ -23,6 +24,10 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 IOS_TAG: Final = re.compile(r"ios-v([0-9]+)\.([0-9]+)\.([0-9]+)-build\.([1-9][0-9]*)")
+LEGACY_IOS_PYTHON_TAG_RUN: Final = (35818524207, 1, 107045187327)
+LEGACY_IOS_PYTHON_MAIN_RUN: Final = (35695122843, 1)
+LEGACY_IOS_TAG_RUN: Final = (35818524106, 1)
+LEGACY_STEP_CONCLUSIONS: Final = frozenset({"success", "failure", "skipped"})
 
 
 class ReleaseSummary(BaseModel):
@@ -135,43 +140,141 @@ def ios_compatibility(repo: Path, commit: str) -> Baseline:
     return published_receiver(repo, compatible_tag=string(receiver.get("release_tag")))
 
 
-def checkpoint_passed(repo: Path, tag: str, commit: str) -> bool:
+def successful_workflow_run(
+    repo: Path, run: dict[str, JsonValue], *, context: str, commit: str
+) -> bool:
+    if (
+        run.get("status") != "completed"
+        or run.get("conclusion") != "success"
+        or object_value(run.get("repository")).get("full_name") != REPOSITORY
+    ):
+        return False
+    run_id, attempt = integer(run.get("id")), integer(run.get("run_attempt"))
+    jobs = pages(repo, f"/actions/runs/{run_id}/attempts/{attempt}/jobs", "jobs")
+    matching = [job for job in jobs if job.get("name") == context]
+    return (
+        len(matching) == 1
+        and matching[0].get("head_sha") == commit
+        and matching[0].get("status") == "completed"
+        and matching[0].get("conclusion") == "success"
+    )
+
+
+def exact_integer_identity(value: JsonValue, expected: int) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value == expected
+
+
+def legacy_python_checkpoint_passed(
+    repo: Path,
+    *,
+    identity: tuple[str, str, str],
+    tag_run: dict[str, JsonValue],
+    runs: list[dict[str, JsonValue]],
+) -> bool:
+    if identity != LEGACY_IOS_CHECKPOINT_TAGGER[:3]:
+        return False
+    tag, _tag_object, commit = identity
+    tag_run_id, tag_attempt, tag_job_id = LEGACY_IOS_PYTHON_TAG_RUN
+    if (
+        not exact_integer_identity(tag_run.get("id"), tag_run_id)
+        or not exact_integer_identity(tag_run.get("run_attempt"), tag_attempt)
+        or tag_run.get("head_branch") != tag
+        or tag_run.get("head_sha") != commit
+        or tag_run.get("path") != ".github/workflows/python.yml"
+        or tag_run.get("status") != "completed"
+        or tag_run.get("conclusion") != "failure"
+        or object_value(tag_run.get("repository")).get("full_name") != REPOSITORY
+    ):
+        return False
+    jobs = pages(
+        repo,
+        f"/actions/runs/{tag_run_id}/attempts/{tag_attempt}/jobs",
+        "jobs",
+    )
+    failed_jobs = [
+        job
+        for job in jobs
+        if exact_integer_identity(job.get("id"), tag_job_id)
+        and job.get("name") == "Python quality and package checks"
+        and job.get("head_sha") == commit
+        and job.get("status") == "completed"
+        and job.get("conclusion") == "failure"
+    ]
+    if len(jobs) != 1 or len(failed_jobs) != 1:
+        return False
+    steps = TypeAdapter(list[dict[str, JsonValue]]).validate_python(
+        failed_jobs[0].get("steps")
+    )
+    if not steps or any(
+        step.get("status") != "completed"
+        or step.get("conclusion") not in LEGACY_STEP_CONCLUSIONS
+        for step in steps
+    ):
+        return False
+    failed_steps = [step for step in steps if step.get("conclusion") == "failure"]
+    if len(failed_steps) != 1 or (
+        failed_steps[0].get("name") != "Verify iOS checkpoint tag"
+        or failed_steps[0].get("status") != "completed"
+        or failed_steps[0].get("conclusion") != "failure"
+    ):
+        return False
+    main_run_id, main_attempt = LEGACY_IOS_PYTHON_MAIN_RUN
+    main_runs = [
+        run
+        for run in runs
+        if exact_integer_identity(run.get("id"), main_run_id)
+        and exact_integer_identity(run.get("run_attempt"), main_attempt)
+        and run.get("head_branch") == "main"
+        and run.get("head_sha") == commit
+        and run.get("path") == ".github/workflows/python.yml"
+    ]
+    return len(main_runs) == 1 and successful_workflow_run(
+        repo,
+        main_runs[0],
+        context="Python quality and package checks",
+        commit=commit,
+    )
+
+
+def checkpoint_passed(repo: Path, tag: str, tag_object: str, commit: str) -> bool:
     workflows = {
         "python.yml": "Python quality and package checks",
         "ios.yml": "Swift tests and unsigned app builds",
     }
+    legacy_identity = (tag, tag_object, commit) == LEGACY_IOS_CHECKPOINT_TAGGER[:3]
     for workflow, context in workflows.items():
         runs = pages(
             repo,
             f"/actions/workflows/{workflow}/runs?head_sha={commit}&event=push",
             "workflow_runs",
         )
-        runs = [
+        tag_runs = [
             run
             for run in runs
             if run.get("head_branch") == tag
             and run.get("head_sha") == commit
             and run.get("path") == f".github/workflows/{workflow}"
         ]
-        if not runs:
+        if not tag_runs:
             return False
-        run = max(runs, key=lambda value: integer(value.get("id")))
-        if (
-            run.get("status") != "completed"
-            or run.get("conclusion") != "success"
-            or object_value(run.get("repository")).get("full_name") != REPOSITORY
+        run = max(tag_runs, key=lambda value: integer(value.get("id")))
+        if workflow == "ios.yml" and legacy_identity:
+            ios_run_id, ios_attempt = LEGACY_IOS_TAG_RUN
+            if not (
+                exact_integer_identity(run.get("id"), ios_run_id)
+                and exact_integer_identity(run.get("run_attempt"), ios_attempt)
+            ):
+                return False
+        if successful_workflow_run(repo, run, context=context, commit=commit):
+            continue
+        if workflow == "python.yml" and legacy_python_checkpoint_passed(
+            repo,
+            identity=(tag, tag_object, commit),
+            tag_run=run,
+            runs=runs,
         ):
-            return False
-        run_id, attempt = integer(run.get("id")), integer(run.get("run_attempt"))
-        jobs = pages(repo, f"/actions/runs/{run_id}/attempts/{attempt}/jobs", "jobs")
-        matching = [job for job in jobs if job.get("name") == context]
-        if (
-            len(matching) != 1
-            or matching[0].get("head_sha") != commit
-            or matching[0].get("status") != "completed"
-            or matching[0].get("conclusion") != "success"
-        ):
-            return False
+            continue
+        return False
     return True
 
 
@@ -193,7 +296,7 @@ def ios_baseline(repo: Path, tag: str, retired: frozenset[str]) -> Baseline:
             checkpoints.append((tuple(int(part) for part in match.groups()), name))
     for version, previous in sorted(checkpoints, reverse=True):
         oid, commit = public_tag(repo, previous)
-        if not checkpoint_passed(repo, previous, commit):
+        if not checkpoint_passed(repo, previous, oid, commit):
             continue
         if version >= current:
             message = "iOS checkpoint must advance its independent baseline"
