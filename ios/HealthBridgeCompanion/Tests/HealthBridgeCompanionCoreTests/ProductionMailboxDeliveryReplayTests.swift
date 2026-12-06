@@ -203,22 +203,102 @@ final class ProductionMailboxDeliveryReplayTests: XCTestCase {
         }
     }
 
+    private func dailyBatch(for type: String, empty: Bool = false) throws -> HealthBridgeBatchV1 {
+        let start = Date(timeIntervalSince1970: 172_800)
+        let end = start.addingTimeInterval(86_400)
+        return try XCTUnwrap(DailyActivityAggregateSyncBatchFactory.makeDailyActivityAggregateBatch(
+            aggregates: empty ? [] : [HealthKitDailyActivityAggregate(typeCode: type, dayStart: start, dayEnd: end,
+                                                                      value: 1, timeZoneIdentifier: "UTC")],
+            typeCodes: [type], windowStart: start, windowEnd: end, generatedAt: end
+        ))
+    }
+
+    func testProjectionEnqueueRequiresDailyPayloadForTurnAndExactClaimedCursor() async throws {
+        let fixture = try ForegroundReplayFixture()
+        defer { fixture.removeTemporaryStores() }
+        let turn = try await fixture.acceptDailyRaw()
+        let batch = try dailyBatch(for: turn.typeCode)
+        let cursor = try XCTUnwrap(batch.sync.cursors.first)
+        let checkpoint = FileOutboxCursorCheckpoint(receiverIdentity: fixture.binding, sourceKey: cursor.sourceKey,
+                                                    cursorKind: cursor.cursorKind, cursorValue: cursor.cursorValue)
+        func enqueue(_ batch: HealthBridgeBatchV1, claiming checkpoint: FileOutboxCursorCheckpoint?,
+                     retirements: [String: Int] = [:]) throws {
+            _ = try fixture.outbox.enqueueSequence(
+                [HealthBridgeBatchEncoder().encode(batch)], receiverIdentity: fixture.binding, cursorCheckpoint: checkpoint,
+                pendingGenerationRetirements: retirements, mailboxDailyProjectionWork: .projection(turn)
+            )
+        }
+        let otherLane = try dailyBatch(for: "distance_walking_running")
+        XCTAssertThrowsError(try enqueue(otherLane, claiming: checkpoint))
+        let mixed = HealthBridgeBatchV1(
+            generatedAt: batch.generatedAt, exportWindow: batch.exportWindow, sources: batch.sources,
+            healthTypes: batch.healthTypes, samples: otherLane.samples, workouts: [], sleepSessions: [], deletedRecords: [],
+            sync: batch.sync
+        )
+        XCTAssertThrowsError(try enqueue(mixed, claiming: checkpoint))
+        for altered in [
+            HealthBridgeSyncCursor(sourceKey: "other-source", cursorKind: cursor.cursorKind, cursorValue: cursor.cursorValue),
+            HealthBridgeSyncCursor(sourceKey: cursor.sourceKey, cursorKind: "other-kind", cursorValue: cursor.cursorValue),
+            HealthBridgeSyncCursor(sourceKey: cursor.sourceKey, cursorKind: cursor.cursorKind, cursorValue: batch.exportWindow.startTime),
+        ] {
+            let mismatched = HealthBridgeBatchV1(
+                generatedAt: batch.generatedAt, exportWindow: batch.exportWindow, sources: batch.sources,
+                healthTypes: batch.healthTypes, samples: batch.samples, workouts: [], sleepSessions: [], deletedRecords: [],
+                sync: HealthBridgeSyncContext(syncWindow: batch.sync.syncWindow, cursors: [altered])
+            )
+            XCTAssertThrowsError(try enqueue(mismatched, claiming: checkpoint))
+        }
+        let order = try fixture.outbox.reserveDailyProjectionObservation()
+        let emptyBatch = try dailyBatch(for: turn.typeCode, empty: true)
+        let otherObservation = try DailyProjectionObservation(
+            order: order, typeCode: "distance_walking_running", statisticsWindow: batch.exportWindow
+        ).appending(to: emptyBatch)
+        XCTAssertThrowsError(try enqueue(otherObservation, claiming: nil))
+        let empty = try DailyProjectionObservation(
+            order: order, typeCode: turn.typeCode, statisticsWindow: batch.exportWindow
+        ).appending(to: emptyBatch)
+        XCTAssertThrowsError(try enqueue(empty, claiming: checkpoint))
+        XCTAssertThrowsError(try enqueue(empty, claiming: nil, retirements: [turn.typeCode: turn.observerGeneration]))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.outbox.directoryURL.appendingPathComponent(".enqueue-transaction").path))
+        XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty)
+        XCTAssertNoThrow(try enqueue(empty, claiming: nil))
+    }
+
+    func testProjectionEnqueueBehindRawDependsOnWhetherRawCanReplaceTurn() async throws {
+        for pendingType in ["basal_energy", "distance_walking_running"] {
+            let fixture = try ForegroundReplayFixture()
+            defer { fixture.removeTemporaryStores() }
+            let turn = try await fixture.acceptDailyRaw()
+            let raw = try fixture.enqueueDailyRaw(type: pendingType, observer: turn.observerGeneration + 1)
+            let payload = try HealthBridgeBatchEncoder().encode(dailyBatch(for: turn.typeCode))
+            func enqueue() throws -> FileOutboxItem {
+                try XCTUnwrap(fixture.outbox.enqueueSequence(
+                    [payload], receiverIdentity: fixture.binding, cursorCheckpoint: nil, mailboxDailyProjectionWork: .projection(turn)
+                ).first)
+            }
+            if pendingType == turn.typeCode {
+                let journal = fixture.outbox.directoryURL.appendingPathComponent(".enqueue-transaction")
+                let original = try Data(contentsOf: journal)
+                XCTAssertThrowsError(try enqueue())
+                XCTAssertEqual(try Data(contentsOf: journal), original)
+                XCTAssertEqual(try fixture.outbox.pendingItems().map(\.id), [raw.id])
+            } else {
+                let projection = try enqueue()
+                XCTAssertEqual(try fixture.outbox.pendingItems().map(\.id), [raw.id, projection.id])
+            }
+        }
+    }
+
     private func publishDailyProjectionACK(
         _ fixture: ForegroundReplayFixture, turn: MailboxDailyProjectionTurn
     ) throws -> FileOutboxItem {
-        let start = Date(timeIntervalSince1970: 172_800)
-        let end = start.addingTimeInterval(86_400)
-        let batch = try XCTUnwrap(DailyActivityAggregateSyncBatchFactory.makeDailyActivityAggregateBatch(
-            aggregates: [HealthKitDailyActivityAggregate(typeCode: turn.typeCode, dayStart: start, dayEnd: end,
-                                                        value: 1, timeZoneIdentifier: "UTC")],
-            typeCodes: [turn.typeCode], windowStart: start, windowEnd: end, generatedAt: end
-        ))
+        let batch = try dailyBatch(for: turn.typeCode)
         let payload = try HealthBridgeBatchEncoder().encode(batch)
         let projection = try XCTUnwrap(fixture.outbox.enqueueSequence(
             [payload], receiverIdentity: fixture.binding,
             cursorCheckpoint: FileOutboxCursorCheckpoint(
                 receiverIdentity: fixture.binding, sourceKey: HealthBridgeAppleHealthSource.phone.sourceKey,
-                cursorKind: DailyActivityAggregateSyncPolicy.cursorKind, cursorValue: HealthBridgeUTCFormatter.string(from: end)
+                cursorKind: DailyActivityAggregateSyncPolicy.cursorKind, cursorValue: batch.exportWindow.endTime
             ),
             pendingGenerationRetirements: [turn.typeCode: turn.observerGeneration],
             mailboxDailyProjectionWork: .projection(turn)
@@ -2320,6 +2400,14 @@ private final class ForegroundReplayFixture {
         let type = "basal_energy"
         try pendingGenerations.markPendingObserverTypeCodes([type])
         let observer = try XCTUnwrap(pendingGenerations.loadPendingObserverTypeCodeGenerations()[type])
+        let raw = try enqueueDailyRaw(type: type, observer: observer)
+        let bytes = try Data(contentsOf: raw.fileURL)
+        try stage(raw, through: .providerObserved)
+        _ = try publishAck(for: raw, receipt: committedReceipt(payload: bytes))
+        return raw
+    }
+
+    func enqueueDailyRaw(type: String, observer: Int) throws -> FileOutboxItem {
         let connection = settings.receiverSettingsGenerationToken
         let start = Date(timeIntervalSince1970: 172_800)
         let end = start.addingTimeInterval(60)
@@ -2331,16 +2419,13 @@ private final class ForegroundReplayFixture {
         ).first)
         let bytes = try HealthBridgeBatchEncoder().encode(batch)
         let cursor = try XCTUnwrap(batch.sync.cursors.first)
-        let raw = try XCTUnwrap(outbox.enqueueSequence(
+        return try XCTUnwrap(outbox.enqueueSequence(
             [bytes], receiverIdentity: binding,
             cursorCheckpoint: FileOutboxCursorCheckpoint(
                 receiverIdentity: binding, sourceKey: cursor.sourceKey, cursorKind: cursor.cursorKind, cursorValue: cursor.cursorValue
             ),
             mailboxDailyProjectionWork: .raw(typeCode: type, observerGeneration: observer, connectionGeneration: connection)
         ).first)
-        try stage(raw, through: .providerObserved)
-        _ = try publishAck(for: raw, receipt: committedReceipt(payload: bytes))
-        return raw
     }
 
     func acceptDailyRaw() async throws -> MailboxDailyProjectionTurn {
