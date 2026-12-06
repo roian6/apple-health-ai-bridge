@@ -4,7 +4,7 @@
 
 This candidate combines the Receiver and matching macOS helper with Companion
 sync and recovery fixes. The public install baseline remains Receiver/CLI
-`1.2.0` with Companion `1.2.0 (51)`. The draft proposes Companion `1.2.1 (52)`
+`1.2.0` with Companion `1.2.0 (51)`. The draft proposes Companion `1.2.1 (53)`
 for these newer iOS sources. Confirm version and build eligibility in App Store
 Connect before distribution; the draft does not reserve a build number.
 
@@ -27,7 +27,7 @@ Connect before distribution; the draft does not reserve a build number.
 
 ## Compatibility
 
-Compatible iOS Companion: `1.2.1 (52)` (proposed)
+Compatible iOS Companion: `1.2.1 (53)` (proposed)
 
 Compatible Batch Protocol: `health_bridge.batch.v1 (1.0.0)`
 
