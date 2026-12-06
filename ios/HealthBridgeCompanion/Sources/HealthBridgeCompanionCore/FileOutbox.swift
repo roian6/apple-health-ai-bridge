@@ -615,15 +615,20 @@ public final class FileOutbox {
                   batch.samples.allSatisfy({
                       $0.typeCode == turn.typeCode && $0.sourceKey == source && $0.metadata["sample_kind"] == "daily_aggregate"
                           && $0.metadata["aggregation_completeness"] == "complete"
-                  }), !batch.samples.isEmpty || (cursorCheckpoint == nil && retirements.isEmpty)
+                  })
             else { throw SequenceError.invalidManifest }
             let cursors = batch.sync.cursors
             guard !cursors.isEmpty, cursors.allSatisfy({ $0.sourceKey == source }) else { throw SequenceError.invalidManifest }
+            var hasLaneObservation = false
             for cursor in cursors where cursor.cursorKind != dailyKind {
                 guard cursor.cursorKind == DailyProjectionObservation.cursorPrefix + turn.typeCode else { throw SequenceError.invalidManifest }
                 let observation = try JSONDecoder().decode(DailyProjectionObservation.self, from: Data(cursor.cursorValue.utf8))
-                guard observation.typeCode == turn.typeCode, observation.statisticsWindow != nil else { throw SequenceError.invalidManifest }
+                guard observation.typeCode == turn.typeCode, observation.rawIntervals.isEmpty,
+                      observation.statisticsWindow != nil else { throw SequenceError.invalidManifest }
+                hasLaneObservation = true
             }
+            guard !batch.samples.isEmpty || (hasLaneObservation && cursorCheckpoint == nil && retirements.isEmpty)
+            else { throw SequenceError.invalidManifest }
             if let checkpoint = cursorCheckpoint {
                 let daily = cursors.filter { $0.cursorKind == dailyKind }
                 guard daily == [HealthBridgeSyncCursor(sourceKey: checkpoint.sourceKey, cursorKind: checkpoint.cursorKind,

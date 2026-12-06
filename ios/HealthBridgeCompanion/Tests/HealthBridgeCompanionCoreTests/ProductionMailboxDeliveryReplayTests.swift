@@ -213,6 +213,39 @@ final class ProductionMailboxDeliveryReplayTests: XCTestCase {
         ))
     }
 
+    func testProjectionEnqueueRejectsEmptyBatchWithoutLaneObservation() async throws {
+        let fixture = try ForegroundReplayFixture()
+        defer { fixture.removeTemporaryStores() }
+        let turn = try await fixture.acceptDailyRaw()
+        let batch = try dailyBatch(for: turn.typeCode, empty: true)
+        XCTAssertThrowsError(try fixture.outbox.enqueueSequence(
+            [HealthBridgeBatchEncoder().encode(batch)],
+            receiverIdentity: fixture.binding,
+            mailboxDailyProjectionWork: .projection(turn)
+        ))
+        XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty)
+    }
+
+    func testProjectionEnqueueRejectsStatisticsObservationWithRawIntervals() async throws {
+        let fixture = try ForegroundReplayFixture()
+        defer { fixture.removeTemporaryStores() }
+        let turn = try await fixture.acceptDailyRaw()
+        let batch = try dailyBatch(for: turn.typeCode, empty: true)
+        let start = Date(timeIntervalSince1970: 172_800)
+        let observation = try DailyProjectionObservation(
+            order: fixture.outbox.reserveDailyProjectionObservation(),
+            typeCode: turn.typeCode,
+            rawIntervals: [.init(clientRecordID: "mixed-raw", start: start, end: start.addingTimeInterval(60))],
+            statisticsWindow: batch.exportWindow
+        ).appending(to: batch)
+        XCTAssertThrowsError(try fixture.outbox.enqueueSequence(
+            [HealthBridgeBatchEncoder().encode(observation)],
+            receiverIdentity: fixture.binding,
+            mailboxDailyProjectionWork: .projection(turn)
+        ))
+        XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty)
+    }
+
     func testProjectionEnqueueRequiresDailyPayloadForTurnAndExactClaimedCursor() async throws {
         let fixture = try ForegroundReplayFixture()
         defer { fixture.removeTemporaryStores() }

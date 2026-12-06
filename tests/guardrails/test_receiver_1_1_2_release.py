@@ -55,14 +55,14 @@ def test_ios_checkpoint_metadata_matches_current_component_versions() -> None:
     assert component_versions["release_scope"] == "ios"
     assert helper_info["CFBundleShortVersionString"] == __version__
     assert helper_info["CFBundleVersion"] == "1"
-    assert ios == {"build": "55", "marketing_version": "1.2.1"}
+    assert ios == {"build": "56", "marketing_version": "1.2.1"}
     assert ios_project.count("MARKETING_VERSION = 1.2.1;") == 2
-    assert ios_project.count("CURRENT_PROJECT_VERSION = 55;") == 2
+    assert ios_project.count("CURRENT_PROJECT_VERSION = 56;") == 2
     notes = (ROOT / f".github/release/notes-receiver-v{__version__}.md").read_text(
         encoding="utf-8"
     )
     assert "Coordinated release" in notes
-    assert "Compatible iOS Companion: `1.2.1 (55)`" in notes
+    assert "Compatible iOS Companion: `1.2.1 (56)`" in notes
     assert "Compatible Batch Protocol: `health_bridge.batch.v1 (1.0.0)`" in notes
     assert f"@receiver-v{__version__}" in notes
     assert set(re.findall(r"^- `([^`]+)`[.;]?", notes, re.MULTILINE)) == {
