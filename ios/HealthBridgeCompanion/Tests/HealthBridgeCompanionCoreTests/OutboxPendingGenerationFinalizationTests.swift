@@ -3,6 +3,85 @@ import XCTest
 @testable import HealthBridgeCompanionCore
 
 final class OutboxPendingGenerationFinalizationTests: XCTestCase {
+    func testPendingProgressHoldsScopeGenerationAndCursorToReceiver() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("OutboxReceiverProgressHoldsTests-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let outbox = try FileOutbox(directory: root)
+        let checkpoint = FileOutboxCursorCheckpoint(
+            receiverIdentity: "receiver-b", sourceKey: "synthetic-source",
+            cursorKind: GenericQuantityForegroundSyncPolicy.cursorKind(for: "heart_rate"),
+            cursorValue: "heart-b"
+        )
+        _ = try outbox.enqueueSequence(
+            [Data("synthetic-b".utf8)], receiverIdentity: "receiver-b",
+            cursorCheckpoint: checkpoint,
+            pendingGenerationRetirements: ["heart_rate": 1]
+        )
+
+        let receiverA = try outbox.pendingProgressHolds(
+            intersecting: ["heart_rate"], receiverIdentity: "receiver-a"
+        )
+        let receiverB = try outbox.pendingProgressHolds(
+            intersecting: ["heart_rate"], receiverIdentity: "receiver-b"
+        )
+
+        XCTAssertTrue(receiverA.generationRetirementTypeCodes.isEmpty)
+        XCTAssertTrue(receiverA.cursorCheckpoints.isEmpty)
+        XCTAssertEqual(receiverB.generationRetirementTypeCodes, ["heart_rate"])
+        XCTAssertEqual(receiverB.cursorCheckpoints, [checkpoint])
+    }
+
+    func testPendingProgressHoldsCollectGenerationAndAllCursorsFromOneSnapshot() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("OutboxPendingProgressHoldsTests-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let outbox = try FileOutbox(directory: root)
+        let heartCheckpoint = FileOutboxCursorCheckpoint(
+            receiverIdentity: "receiver-a",
+            sourceKey: "synthetic-source",
+            cursorKind: "heart-anchor",
+            cursorValue: "heart-v1"
+        )
+        let basalCheckpoint = FileOutboxCursorCheckpoint(
+            receiverIdentity: "receiver-a",
+            sourceKey: "synthetic-source",
+            cursorKind: "basal-anchor",
+            cursorValue: "basal-v1"
+        )
+        _ = try outbox.enqueueSequence(
+            [Data("heart".utf8)],
+            receiverIdentity: "receiver-a",
+            cursorCheckpoint: heartCheckpoint,
+            pendingGenerationRetirements: ["heart_rate": 1]
+        )
+        _ = try outbox.enqueueSequence(
+            [Data("basal".utf8)],
+            receiverIdentity: "receiver-a",
+            cursorCheckpoint: basalCheckpoint,
+            pendingGenerationRetirements: [:]
+        )
+
+        let holds = try outbox.pendingProgressHolds(
+            intersecting: Set(["heart_rate", "basal_energy", "sleep_analysis"])
+        )
+
+        XCTAssertEqual(holds.generationRetirementTypeCodes, Set(["heart_rate"]))
+        XCTAssertEqual(holds.cursorCheckpoints, [heartCheckpoint, basalCheckpoint])
+    }
+
+    func testEmptyGenerationHoldQueryDoesNotTouchJournal() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("OutboxEmptyGenerationHoldTests-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let outbox = try FileOutbox(directory: root)
+        try Data("not-a-journal".utf8).write(
+            to: root.appendingPathComponent(".enqueue-transaction")
+        )
+
+        XCTAssertTrue(try outbox.pendingGenerationRetirementTypeCodes(intersecting: []).isEmpty)
+    }
+
     func testIndependentStagedSequencesFinalizeOwnProgressInFIFOOrder() throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("OutboxPendingGenerationTests-\(UUID().uuidString)")
@@ -54,6 +133,19 @@ final class OutboxPendingGenerationFinalizationTests: XCTestCase {
             "steps": try XCTUnwrap(generations["steps"]),
         ]))
         XCTAssertFalse(try outbox.hasPendingGenerationRetirements(["steps": 2]))
+        XCTAssertEqual(
+            try outbox.pendingGenerationRetirementTypeCodes(intersecting: Set(["steps"])),
+            Set(["steps"])
+        )
+        XCTAssertEqual(
+            try outbox.pendingGenerationRetirementTypeCodes(
+                intersecting: Set(["heart_rate", "sleep_analysis"])
+            ),
+            Set(["heart_rate"])
+        )
+        XCTAssertTrue(try outbox.pendingGenerationRetirementTypeCodes(
+            intersecting: Set(["sleep_analysis"])
+        ).isEmpty)
 
         let cursorStore = try FileSyncCursorStore(fileURL: cursorURL)
         let finalizer = OutboxDeliveryCursorFinalizer(
@@ -105,6 +197,9 @@ final class OutboxPendingGenerationFinalizationTests: XCTestCase {
         )
         XCTAssertTrue(try pendingStore.loadPendingObserverTypeCodeGenerations().isEmpty)
         XCTAssertTrue(try outbox.pendingItems().isEmpty)
+        XCTAssertTrue(try outbox.pendingGenerationRetirementTypeCodes(
+            intersecting: Set(["steps", "heart_rate"])
+        ).isEmpty)
     }
 
     func testLegacyCursorlessRawRetainsStepsAndProvenCursorlessDailyRetiresAfterRelaunch() throws {

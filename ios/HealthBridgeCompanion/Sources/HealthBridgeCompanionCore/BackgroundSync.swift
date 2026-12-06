@@ -98,22 +98,38 @@ public struct AutomaticSyncTypeResult: Equatable, Sendable {
 
     fileprivate let disposition: Disposition
     fileprivate let coveredGenerations: [String: Int]?
+    fileprivate let clearedGenerations: [String: Int]?
 
-    public static let noPayload = Self(disposition: .noPayload, coveredGenerations: nil)
-    public static let retryableReadFailure = Self(
-        disposition: .retryableReadFailure,
-        coveredGenerations: nil
-    )
-    public static let payloadEnqueued = Self(
-        disposition: .payloadEnqueued,
-        coveredGenerations: nil
-    )
-    public static let blocked = Self(disposition: .blocked, coveredGenerations: nil)
+    private init(
+        disposition: Disposition,
+        coveredGenerations: [String: Int]? = nil,
+        clearedGenerations: [String: Int]? = nil
+    ) {
+        self.disposition = disposition
+        self.coveredGenerations = coveredGenerations
+        self.clearedGenerations = clearedGenerations
+    }
+
+    public static let noPayload = Self(disposition: .noPayload)
+    public static let retryableReadFailure = Self(disposition: .retryableReadFailure)
+    public static let payloadEnqueued = Self(disposition: .payloadEnqueued)
+    public static let blocked = Self(disposition: .blocked)
 
     public static func noPayloadCovering(
         _ generations: [String: Int]
     ) -> Self {
         Self(disposition: .noPayload, coveredGenerations: generations)
+    }
+
+    public static func noPayloadCovering(
+        _ generations: [String: Int],
+        clearing clearedGenerations: [String: Int]
+    ) -> Self {
+        Self(
+            disposition: .noPayload,
+            coveredGenerations: generations,
+            clearedGenerations: clearedGenerations
+        )
     }
 
     public static func retryableReadFailureCovering(
@@ -126,8 +142,34 @@ public struct AutomaticSyncTypeResult: Equatable, Sendable {
         Self(disposition: .unknownAvailability, coveredGenerations: generations)
     }
 
+    public static func payloadEnqueuedCovering(_ generations: [String: Int]) -> Self {
+        Self(disposition: .payloadEnqueued, coveredGenerations: generations)
+    }
+
+    public static func payloadEnqueuedCovering(
+        _ generations: [String: Int],
+        clearing clearedGenerations: [String: Int]
+    ) -> Self {
+        Self(
+            disposition: .payloadEnqueued,
+            coveredGenerations: generations,
+            clearedGenerations: clearedGenerations
+        )
+    }
+
     public static func deferredCovering(_ generations: [String: Int]) -> Self {
         Self(disposition: .deferred, coveredGenerations: generations)
+    }
+
+    public static func deferredCovering(
+        _ generations: [String: Int],
+        clearing clearedGenerations: [String: Int]
+    ) -> Self {
+        Self(
+            disposition: .deferred,
+            coveredGenerations: generations,
+            clearedGenerations: clearedGenerations
+        )
     }
 }
 
@@ -418,12 +460,19 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
             let coveredGenerations = (result.coveredGenerations ?? [typeCode: generation])
                 .filter { snapshot[$0.key] == $0.value }
             handled.formUnion(coveredGenerations.keys)
+            let clearedGenerations = (
+                result.clearedGenerations
+                    ?? (result.disposition == .noPayload ? coveredGenerations : [:])
+            ).filter { snapshot[$0.key] == $0.value }
+            if !clearedGenerations.isEmpty {
+                try pendingStore.clearPendingObserverTypeCodes(
+                    matching: clearedGenerations,
+                    typeCodes: clearedGenerations.keys.sorted()
+                )
+            }
             switch result.disposition {
             case .noPayload:
-                try pendingStore.clearPendingObserverTypeCodes(
-                    matching: coveredGenerations,
-                    typeCodes: coveredGenerations.keys.sorted()
-                )
+                break
             case .retryableReadFailure:
                 break
             case .unknownAvailability:
@@ -845,12 +894,22 @@ public protocol BackgroundObserverDirtinessStoring: AnyObject {
     func saveGenerations(_ generations: [String: Int]) throws
 }
 
+private func canonicalObserverGenerations(_ generations: [String: Int]) -> [String: Int] {
+    var result: [String: Int] = [:]
+    for (typeCode, value) in generations where value > 0 {
+        let lane = GenericQuantityCoveragePolicy.canonicalTypeCode(for: typeCode)
+        result[lane] = max(result[lane] ?? 0, value)
+    }
+    return result
+}
+
 public final class FileBackgroundObserverDirtinessStore:
     BackgroundObserverDirtinessStoring
 {
-    private struct Snapshot: Codable {
+    fileprivate struct Snapshot: Codable {
         let version: Int
         let generations: [String: Int]
+        let retiredGenerations: [String: Int]?
     }
 
     public let fileURL: URL
@@ -874,20 +933,39 @@ public final class FileBackgroundObserverDirtinessStore:
         )
     }
 
-    public func loadGenerations() throws -> [String: Int] {
-        guard fileManager.fileExists(atPath: fileURL.path) else { return [:] }
+    fileprivate func loadSnapshot() throws -> Snapshot {
+        guard fileManager.fileExists(atPath: fileURL.path) else {
+            return Snapshot(version: 1, generations: [:], retiredGenerations: nil)
+        }
         let snapshot = try JSONDecoder().decode(
             Snapshot.self,
             from: Data(contentsOf: fileURL)
         )
-        guard snapshot.version == 1 else {
+        guard snapshot.version == 1,
+              snapshot.retiredGenerations?.values.allSatisfy({ $0 > 0 }) != false else {
             throw BackgroundSyncSettingsStoreError.persistenceFailed
         }
-        return snapshot.generations
+        return snapshot
+    }
+
+    public func loadGenerations() throws -> [String: Int] {
+        try loadSnapshot().generations
     }
 
     public func saveGenerations(_ generations: [String: Int]) throws {
-        if generations.isEmpty {
+        let previous = try loadSnapshot()
+        let pending = canonicalObserverGenerations(generations)
+        let old = canonicalObserverGenerations(previous.generations)
+        let retired = canonicalObserverGenerations(previous.retiredGenerations ?? [:])
+            .merging(old.filter { pending[$0.key] == nil }, uniquingKeysWith: max)
+        guard pending.allSatisfy({ $0.value > (retired[$0.key] ?? 0) && $0.value >= (old[$0.key] ?? 0) }) else {
+            throw BackgroundSyncSettingsStoreError.persistenceFailed
+        }
+        try saveGenerations(pending, retired: retired)
+    }
+
+    fileprivate func saveGenerations(_ generations: [String: Int], retired: [String: Int]) throws {
+        if generations.isEmpty && retired.isEmpty {
             guard fileManager.fileExists(atPath: fileURL.path) else { return }
             try fileManager.removeItem(at: fileURL)
             return
@@ -901,7 +979,7 @@ public final class FileBackgroundObserverDirtinessStore:
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let data = try encoder.encode(
-            Snapshot(version: 1, generations: generations)
+            Snapshot(version: 1, generations: generations, retiredGenerations: retired.isEmpty ? nil : retired)
         )
         try data.write(to: fileURL, options: .atomic)
         try fileManager.setAttributes(
@@ -1007,6 +1085,7 @@ public final class BackgroundSyncSettingsStore {
         static let lastWakeSummary = "healthBridge.backgroundWake.lastSummary"
         static let pendingObserverTypeCodeGenerations =
             "healthBridge.backgroundSync.pendingObserverTypeCodeGenerations"
+        static let retiredObserverGenerations = "healthBridge.backgroundSync.retiredObserverGenerations"
         static let automaticSyncContinuationTypeCode =
             "healthBridge.backgroundSync.nextScheduledWorkLaneID"
         static let mailboxAckScanCheckpoint =
@@ -1140,28 +1219,36 @@ public final class BackgroundSyncSettingsStore {
     }
 
     public func loadPendingObserverTypeCodeGenerations() throws -> [String: Int] {
-        var persisted = try observerDirtinessStore.loadGenerations()
+        try observerGenerationState().pending
+    }
+
+    private func observerGenerationState() throws -> (pending: [String: Int], retired: [String: Int]) {
+        let file = observerDirtinessStore as? FileBackgroundObserverDirtinessStore
+        let snapshot = try file?.loadSnapshot()
+        var persisted = try snapshot?.generations ?? observerDirtinessStore.loadGenerations()
+        let defaultsRetired: [String: Int]
+        if let value = userDefaults.object(forKey: Key.retiredObserverGenerations) {
+            guard let floors = value as? [String: Int], floors.values.allSatisfy({ $0 > 0 }) else {
+                throw BackgroundSyncSettingsStoreError.persistenceFailed
+            }
+            defaultsRetired = floors
+        } else {
+            defaultsRetired = [:]
+        }
+        let retired = canonicalObserverGenerations((snapshot?.retiredGenerations ?? [:]).merging(defaultsRetired, uniquingKeysWith: max))
         if !observerDirtinessUsesUserDefaults {
             let legacyStore = UserDefaultsBackgroundObserverDirtinessStore(
                 userDefaults: userDefaults,
                 key: Key.pendingObserverTypeCodeGenerations
             )
             for (typeCode, generation) in try legacyStore.loadGenerations() {
-                persisted[typeCode] = max(generation, persisted[typeCode] ?? 0)
+                let canonical = GenericQuantityCoveragePolicy.canonicalTypeCode(for: typeCode)
+                if generation > (retired[canonical] ?? 0) {
+                    persisted[typeCode] = max(generation, persisted[typeCode] ?? 0)
+                }
             }
         }
-        var normalized: [String: Int] = [:]
-        for (typeCode, generation) in persisted {
-            guard generation > 0 else { continue }
-            let canonicalTypeCode = GenericQuantityCoveragePolicy.canonicalTypeCode(
-                for: typeCode
-            )
-            normalized[canonicalTypeCode] = max(
-                generation,
-                normalized[canonicalTypeCode] ?? 0
-            )
-        }
-        return normalized
+        return (canonicalObserverGenerations(persisted), retired)
     }
 
     public var pendingObserverTypeCodeGenerations: [String: Int] {
@@ -1197,27 +1284,31 @@ public final class BackgroundSyncSettingsStore {
     }
 
     public func markPendingObserverTypeCodes(_ typeCodes: [String]) throws {
-        var generations = try loadPendingObserverTypeCodeGenerations()
+        var state = try observerGenerationState()
         for typeCode in GenericQuantityCoveragePolicy.canonicalTypeCodes(for: typeCodes) {
-            let current = generations[typeCode] ?? 0
-            generations[typeCode] = current == Int.max ? Int.max : current + 1
+            let current = max(state.pending[typeCode] ?? 0, state.retired[typeCode] ?? 0)
+            guard current < Int.max else { throw BackgroundSyncSettingsStoreError.persistenceFailed }
+            state.pending[typeCode] = current + 1
         }
-        try savePendingObserverTypeCodeGenerations(generations)
+        try saveObserverGenerationState(state.pending, retired: state.retired)
     }
 
     public func clearPendingObserverTypeCodes(
         matching expectedGenerations: [String: Int],
         typeCodes: [String]
     ) throws {
-        var generations = try loadPendingObserverTypeCodeGenerations()
+        var state = try observerGenerationState()
+        var changed = false
         for typeCode in GenericQuantityCoveragePolicy.canonicalTypeCodes(for: typeCodes) {
             guard let expectedGeneration = expectedGenerations[typeCode],
-                  generations[typeCode] == expectedGeneration else {
+                  state.pending[typeCode] == expectedGeneration else {
                 continue
             }
-            generations.removeValue(forKey: typeCode)
+            state.retired[typeCode] = max(state.retired[typeCode] ?? 0, expectedGeneration)
+            state.pending.removeValue(forKey: typeCode)
+            changed = true
         }
-        try savePendingObserverTypeCodeGenerations(generations)
+        if changed { try saveObserverGenerationState(state.pending, retired: state.retired) }
     }
 
     func automaticSyncTypeCodesInContinuationOrder(
@@ -1248,19 +1339,27 @@ public final class BackgroundSyncSettingsStore {
         }
     }
 
-    private func savePendingObserverTypeCodeGenerations(
-        _ generations: [String: Int]
-    ) throws {
-        try observerDirtinessStore.saveGenerations(generations)
+    private func saveObserverGenerationState(_ pending: [String: Int], retired: [String: Int]) throws {
+        if let file = observerDirtinessStore as? FileBackgroundObserverDirtinessStore {
+            try file.saveGenerations(pending, retired: retired)
+            userDefaults.removeObject(forKey: Key.retiredObserverGenerations)
+        } else {
+            if !retired.isEmpty {
+                userDefaults.set(retired, forKey: Key.retiredObserverGenerations)
+                guard userDefaults.synchronize() else { throw BackgroundSyncSettingsStoreError.persistenceFailed }
+            }
+            try observerDirtinessStore.saveGenerations(pending)
+        }
         guard !observerDirtinessUsesUserDefaults else { return }
         userDefaults.removeObject(forKey: Key.pendingObserverTypeCodeGenerations)
         _ = userDefaults.synchronize()
     }
 
     public func resetPendingObserverDirtiness() throws {
-        try savePendingObserverTypeCodeGenerations([:])
+        try saveObserverGenerationState([:], retired: [:])
+        userDefaults.removeObject(forKey: Key.retiredObserverGenerations)
         userDefaults.removeObject(forKey: Key.automaticSyncContinuationTypeCode)
-        _ = userDefaults.synchronize()
+        guard userDefaults.synchronize() else { throw BackgroundSyncSettingsStoreError.persistenceFailed }
     }
 
     public func setEnabled(_ enabled: Bool) {

@@ -6,6 +6,55 @@ import XCTest
 #endif
 
 final class MailboxAckHydrationTests: XCTestCase {
+    func testForegroundDiagnosticAggregationDeduplicatesSameItemAndSumsDisjointItems() {
+        let broad = ProductionMailboxDiagnosticCounts(
+            hydration: MailboxAckHydrationReport(
+                eligibleCandidateCount: 7,
+                requestedDownloadCount: 6,
+                remainingUnavailableCount: 2,
+                skippedUnverifiableIdentityCount: 1
+            ),
+            scannedFinalCount: 4,
+            scannedByteCount: 2_048
+        )
+        let priority = ProductionMailboxDiagnosticCounts(
+            hydration: MailboxAckHydrationReport(
+                eligibleCandidateCount: 1,
+                requestedDownloadCount: 1,
+                remainingUnavailableCount: 1,
+                skippedUnverifiableIdentityCount: 1
+            ),
+            scannedFinalCount: 1,
+            scannedByteCount: 512
+        )
+
+        XCTAssertEqual(
+            ProductionMailboxDelivery.aggregateForegroundDiagnostics(
+                broad: broad,
+                prioritized: priority,
+                includePrioritized: false
+            ),
+            broad
+        )
+        XCTAssertEqual(
+            ProductionMailboxDelivery.aggregateForegroundDiagnostics(
+                broad: broad,
+                prioritized: priority,
+                includePrioritized: true
+            ),
+            ProductionMailboxDiagnosticCounts(
+                hydration: MailboxAckHydrationReport(
+                    eligibleCandidateCount: 8,
+                    requestedDownloadCount: 7,
+                    remainingUnavailableCount: 3,
+                    skippedUnverifiableIdentityCount: 2
+                ),
+                scannedFinalCount: 5,
+                scannedByteCount: 2_560
+            )
+        )
+    }
+
     func testExplicitMissingCandidateIsSkippedWithoutWeakeningReplacementSafety() {
         XCTAssertEqual(
             ProductionMailboxAckHydration.identityFailureDisposition(

@@ -198,6 +198,16 @@ def assert_new_mailbox_finalization_contract(delivery: str) -> None:
             onNewFinalization(coordinator.ownership)
         }
     """)
+    prioritized_reconciliation = swift_tokens("""
+        let prioritizedHead = try await reconcilePendingFIFOHeadAcknowledgment(
+            afterAcknowledgmentCheckpoint: nil,
+            policy: .foregroundCommittedOnly,
+            onNewFinalization: onNewFinalization
+        )
+    """)
+    prioritized_finalization = swift_tokens(
+        "finalizedItemIDs.formUnion(prioritizedHead.finalizedItemIDs)"
+    )
     initial_foreground = swift_tokens("""
         var finalizedItemIDs = try await finalizeVerifiedForegroundHeads(
             components: components, onNewFinalization: onNewFinalization
@@ -244,8 +254,10 @@ def assert_new_mailbox_finalization_contract(delivery: str) -> None:
     bounded = bounded_candidates[0]
     bounded_tokens = swift_tokens(bounded)
     bounded_load = swift_tokens(
-        """coordinator = try await self.coordinator(
-            components: components, itemID: item.id
+        """coordinator = try await self.acknowledgmentCoordinator(
+                components: components,
+                itemID: item.id,
+                fifoHeadSnapshot: fifoHeadSnapshot
         )
         phase = try coordinator.state(itemID: item.id)?.phase"""
     )
@@ -262,7 +274,7 @@ def assert_new_mailbox_finalization_contract(delivery: str) -> None:
     assert generation_fence in bounded_tokens, (
         "Check the ACK owner's generation before consumption"
     )
-    assert len(re.findall(r"\bcoordinator\b", bounded)) == 25, (
+    assert len(re.findall(r"\bcoordinator\b", bounded)) == 27, (
         "Core must not synthesize or duplicate durable finalization evidence"
     )
     coordinator_factories = _function_executables(delivery, "coordinator")
@@ -286,6 +298,8 @@ def assert_new_mailbox_finalization_contract(delivery: str) -> None:
         (commit, 3),
         (forwarded, 3),
         (no_op, 2),
+        (prioritized_reconciliation, 1),
+        (prioritized_finalization, 1),
         (initial_foreground, 1),
         (additional_foreground, 1),
     )
@@ -308,6 +322,7 @@ def assert_mailbox_journal_finalization_contract(coordinator: str, outbox: str) 
         r"""
         \breturn\s+try\s+outbox\.finalizeCommittedMailboxDelivery\(\s*
         itemID:\s*itemID,\s*expected:\s*current,\s*committed:\s*committed,\s*
+        fifoHeadSnapshot:\s*fifoHeadSnapshot,\s*
         fault:\s*(\{)
         """,
         views.structure,
@@ -341,7 +356,9 @@ def assert_mailbox_journal_finalization_contract(coordinator: str, outbox: str) 
         try retireCommittedArtifacts(for: manifest.entries[index], fault: fault)
         if let identity = manifest.entries[index].receiverIdentity {
             try recordNutritionChildAcceptance(
-                itemID: itemID, receiverIdentity: identity
+                    itemID: itemID,
+                    receiverIdentity: identity,
+                    recovery: fifoHeadSnapshot == nil ? .immediate : .deferred
             )
         }
         return committed

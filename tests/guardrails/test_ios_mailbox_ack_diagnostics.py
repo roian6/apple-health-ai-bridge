@@ -254,6 +254,7 @@ def _assert_shared_engine_ack_backpressure(
             "",
             (
                 r"case \.queued\(_, let canProjectBehindRaw\):\s*",
+                r"if mailbox \{ return \.payloadEnqueued \}\s*",
                 r"guard automaticDirectPendingTypes != nil else ",
                 r"\{ return \.blocked \}\s*",
                 r"if !canProjectBehindRaw \{\s*",
