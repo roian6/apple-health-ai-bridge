@@ -23,7 +23,7 @@ class ProjectLock(BaseModel):
     package: list[LockedPackage]
 
 
-def test_coordinated_receiver_metadata_matches_current_component_versions() -> None:
+def test_ios_checkpoint_metadata_matches_current_component_versions() -> None:
     with (ROOT / "pyproject.toml").open("rb") as handle:
         project = cast("dict[str, object]", tomllib.load(handle)["project"])
     component_versions = cast(
@@ -52,7 +52,7 @@ def test_coordinated_receiver_metadata_matches_current_component_versions() -> N
         "release_tag": f"receiver-v{__version__}",
         "version": __version__,
     }
-    assert component_versions["release_scope"] == "coordinated"
+    assert component_versions["release_scope"] == "ios"
     assert helper_info["CFBundleShortVersionString"] == __version__
     assert helper_info["CFBundleVersion"] == "1"
     assert ios == {"build": "54", "marketing_version": "1.2.1"}
