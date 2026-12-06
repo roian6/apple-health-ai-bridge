@@ -67,6 +67,17 @@ def _current_ios_setting(setting: str) -> str:
     return values.pop()
 
 
+def _current_ios_tag() -> str:
+    return "".join(
+        (
+            "ios-v",
+            _current_ios_setting("MARKETING_VERSION"),
+            "-build.",
+            _current_ios_setting("CURRENT_PROJECT_VERSION"),
+        )
+    )
+
+
 class ValidateOutput(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid", strict=True)
 
@@ -277,12 +288,13 @@ def _mutate_release_metadata(payload: dict[str, object], mutation: str) -> None:
 
 
 def test_release_validate_accepts_exact_component_scoped_project_version() -> None:
+    ios_tag = _current_ios_tag()
     completed = _run_release_tool(
         "validate",
         "--repo",
         str(ROOT),
         "--tag",
-        f"receiver-v{__version__}",
+        ios_tag,
     )
 
     assert completed.returncode == 0, completed.stderr
@@ -291,8 +303,8 @@ def test_release_validate_accepts_exact_component_scoped_project_version() -> No
         "ios_build": _current_ios_setting("CURRENT_PROJECT_VERSION"),
         "ios_marketing_version": _current_ios_setting("MARKETING_VERSION"),
         "project_version": __version__,
-        "release_scope": "coordinated",
-        "tag": f"receiver-v{__version__}",
+        "release_scope": "ios",
+        "tag": ios_tag,
     }
 
 
@@ -382,7 +394,7 @@ def test_component_version_index_matches_current_release_surfaces() -> None:
             "release_tag": f"receiver-v{__version__}",
             "version": __version__,
         },
-        "release_scope": "coordinated",
+        "release_scope": "ios",
         "schema_id": "health_bridge.component_versions.v1",
     }
 
@@ -438,13 +450,15 @@ def test_release_validate_rejects_component_version_index_drift(
     assert "component version index" in completed.stderr
 
 
-@pytest.mark.parametrize("tag", ["1.1.0", "v1.0.0", "receiver-v1.1.1", "main"])
+@pytest.mark.parametrize(
+    "tag", ["1.1.0", "v1.0.0", f"receiver-v{__version__}", "receiver-v1.1.1", "main"]
+)
 def test_release_validate_rejects_noncanonical_or_mismatched_tag(tag: str) -> None:
     completed = _run_release_tool("validate", "--repo", str(ROOT), "--tag", tag)
 
     assert completed.returncode == 1
     assert completed.stdout == ""
-    assert f"receiver-v{__version__}" in completed.stderr
+    assert _current_ios_tag() in completed.stderr
 
 
 def test_receiver_and_ios_semver_order_does_not_define_compatibility(
