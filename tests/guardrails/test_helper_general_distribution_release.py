@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import plistlib
+import shlex
 import subprocess
 import sys
 import zipfile
@@ -316,7 +317,25 @@ def test_publish_requires_clean_macos_distribution_gate() -> None:
         == 1
     )
     assert workflow.count("--helper-manifest-sha256") == 4
-    assert workflow.count('--release-id "$DRAFT_RELEASE_ID"') == 4
+    pinned_phases: list[str] = []
+    for line in workflow.replace("\\\n", " ").splitlines():
+        if line.lstrip().startswith(
+            (
+                "uv run python scripts/release_recovery.py ",
+                "uv run python scripts/release_candidate.py --phase download ",
+            )
+        ):
+            assert '--release-id "$DRAFT_RELEASE_ID"' in line
+            args = shlex.split(line)
+            pinned_phases.append(args[args.index("--phase") + 1])
+    assert pinned_phases == [
+        "download",
+        "fetch",
+        "download",
+        "fetch",
+        "prepare-final",
+        "publish",
+    ]
     assert "request.helper_manifest_sha256" in inputs
     assert "request.helper_sha256" in inputs
     assert "ditto -x -k" not in workflow

@@ -17,6 +17,7 @@ from typing import Any, Final, Literal, assert_never, cast
 
 from pydantic import ValidationError
 from release_authority import SourceReceipt
+from release_note_wording import provisional_release_notes
 from release_provenance import (
     BUILD_PROVENANCE,
     FINAL_PROVENANCE,
@@ -268,7 +269,21 @@ def _validate_release_notes(
         raise ReleaseError(message)
 
 
-def validate_tag(repo: Path, tag: str) -> ReleaseVersions:
+def read_release_notes(repo: Path, tag: str, *, candidate: bool) -> str:
+    notes_path = repo / ".github/release" / f"notes-{tag}.md"
+    if not notes_path.is_file():
+        message = f"versioned release notes are missing: {notes_path}"
+        raise ReleaseError(message)
+    notes = notes_path.read_text(encoding="utf-8")
+    if candidate and provisional_release_notes(notes):
+        message = "HOLD: selected release notes contain provisional wording"
+        raise ReleaseError(message)
+    return notes
+
+
+def validate_tag_and_notes(
+    repo: Path, tag: str, *, candidate: bool
+) -> tuple[ReleaseVersions, str]:
     versions = read_versions(repo)
     expected = canonical_receiver_tag(versions.project_version)
     if tag != expected:
@@ -278,15 +293,16 @@ def validate_tag(repo: Path, tag: str) -> ReleaseVersions:
         message = "iOS CURRENT_PROJECT_VERSION must be a positive integer"
         raise ReleaseError(message)
     _validate_component_version_index(repo, versions, release_tag=tag)
-    notes_path = repo / ".github/release" / f"notes-{tag}.md"
-    if not notes_path.is_file():
-        message = f"versioned release notes are missing: {notes_path}"
-        raise ReleaseError(message)
-    notes = notes_path.read_text(encoding="utf-8")
+    notes = read_release_notes(repo, tag, candidate=candidate)
     if f"@{tag}" not in notes:
         message = f"release notes must contain the exact install tag: @{tag}"
         raise ReleaseError(message)
     _validate_release_notes(versions, tag, notes)
+    return versions, notes
+
+
+def validate_tag(repo: Path, tag: str, *, candidate: bool = False) -> ReleaseVersions:
+    versions, _ = validate_tag_and_notes(repo, tag, candidate=candidate)
     return versions
 
 
@@ -307,7 +323,7 @@ def validate_source_checkpoint(repo: Path, tag: str) -> ReleaseVersions:
             )
             return versions
         case "receiver" | "coordinated":
-            return validate_tag(repo, tag)
+            return validate_tag(repo, tag, candidate=True)
         case unreachable:
             assert_never(unreachable)
 
