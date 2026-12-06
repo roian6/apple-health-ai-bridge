@@ -7,6 +7,468 @@ import XCTest
 #if os(macOS)
 @MainActor
 final class ProductionMailboxDeliveryReplayTests: XCTestCase {
+    func testRawProjectionWorkRequiresTheCanonicalAppleHealthCheckpoint() throws {
+        let fixture = try ForegroundReplayFixture()
+        defer { fixture.removeTemporaryStores() }
+        let journal = fixture.outbox.directoryURL.appendingPathComponent(".enqueue-transaction")
+        let original = try Data(contentsOf: journal)
+        let type = "basal_energy"
+        let source = HealthBridgeAppleHealthSource.phone.sourceKey
+        func enqueue(_ lane: String, _ kind: String, _ sourceKey: String, batchType: String? = nil) throws {
+            let date = Date(timeIntervalSince1970: 172_800)
+            let batch = try XCTUnwrap(GenericQuantitySyncBatchFactory.makeAnchoredQuantityBatches(
+                changes: HealthKitAnchoredQuantityChanges(
+                    typeCode: batchType ?? lane, samples: [], deletedSamples: [], anchorCursorValue: "synthetic-anchor",
+                    windowStart: date, windowEnd: date.addingTimeInterval(60)
+                ), generatedAt: date.addingTimeInterval(60), cursorKind: kind
+            ).first)
+            _ = try fixture.outbox.enqueueSequence(
+                [HealthBridgeBatchEncoder().encode(batch)], receiverIdentity: fixture.binding,
+                cursorCheckpoint: FileOutboxCursorCheckpoint(
+                    receiverIdentity: fixture.binding, sourceKey: sourceKey, cursorKind: kind, cursorValue: "synthetic-anchor"
+                ),
+                mailboxDailyProjectionWork: .raw(typeCode: lane, observerGeneration: 1,
+                                                connectionGeneration: fixture.settings.receiverSettingsGenerationToken)
+            )
+        }
+        for kind in [GenericQuantitySyncBatchFactory.anchoredCursorKind(for: "distance_walking_running"),
+                     GenericQuantitySyncBatchFactory.automaticAnchoredCursorKind(for: "distance_walking_running"),
+                     WorkoutSyncBatchFactory.anchoredCursorKind, DailyActivityAggregateSyncPolicy.cursorKind] {
+            XCTAssertThrowsError(try enqueue(type, kind, source))
+        }
+        XCTAssertThrowsError(try enqueue(type, GenericQuantitySyncBatchFactory.anchoredCursorKind(for: type), "other-source"))
+        XCTAssertThrowsError(try enqueue(type, GenericQuantitySyncBatchFactory.anchoredCursorKind(for: type), source,
+                                         batchType: "distance_walking_running"))
+        XCTAssertEqual(try Data(contentsOf: journal), original)
+        XCTAssertNoThrow(try enqueue(type, GenericQuantitySyncBatchFactory.anchoredCursorKind(for: type), source))
+        XCTAssertNoThrow(try enqueue(type, GenericQuantitySyncBatchFactory.automaticAnchoredCursorKind(for: type), source))
+        XCTAssertNoThrow(try enqueue("active_energy", GenericQuantitySyncBatchFactory.anchoredCursorKind(for: "energy"), source))
+    }
+
+    func testRawReceiptCannotAdvanceACoherentlySubstitutedQuantityLane() async throws {
+        let files = ProjectionJournalUnlinkFault()
+        let fixture = try ForegroundReplayFixture(fileManager: files)
+        defer { fixture.removeTemporaryStores() }
+        let raw = try await fixture.stageDailyRaw()
+        let coordinator = try verifiedCoordinator(fixture, item: raw)
+        let root = fixture.outbox.directoryURL
+        let journal = root.appendingPathComponent(".enqueue-transaction")
+        let sequence = root.appendingPathComponent(".fifo-sequence")
+        let original = try Data(contentsOf: journal)
+        let lane = "basal_energy", other = "distance_walking_running"
+        let source = HealthBridgeAppleHealthSource.phone.sourceKey
+        let otherKind = GenericQuantitySyncBatchFactory.anchoredCursorKind(for: other)
+        let captured = try fixture.pendingGenerations.loadPendingObserverTypeCodeGenerations()
+        XCTAssertEqual(captured, [lane: 1])
+        let substituted = Data(String(decoding: original, as: UTF8.self)
+            .replacingOccurrences(of: lane, with: other).utf8)
+        func assertHeld() async throws {
+            try substituted.write(to: journal, options: .atomic)
+            do {
+                _ = try await coordinator.finalizeCommitted(itemID: raw.id)
+                XCTFail("The accepted raw payload cannot finalize a different lane")
+            } catch {}
+            XCTAssertNil(try fixture.cursors.cursorValue(receiverBindingID: fixture.binding, sourceKey: source, cursorKind: otherKind))
+            XCTAssertEqual(try fixture.pendingGenerations.loadPendingObserverTypeCodeGenerations(), captured)
+            XCTAssertEqual(try Data(contentsOf: journal), substituted)
+        }
+        try await assertHeld()
+        try original.write(to: journal, options: .atomic)
+        XCTAssertNil(try fixture.outbox.mailboxDailyProjectionTurn(
+            typeCode: other, receiverIdentity: fixture.binding, connectionGeneration: fixture.settings.receiverSettingsGenerationToken
+        ))
+        files.failUnlink = true
+        do {
+            _ = try await coordinator.finalizeCommitted(itemID: raw.id)
+            XCTFail("Expected interrupted raw journal cleanup")
+        } catch {
+            XCTAssertTrue(files.attemptedUnlink)
+        }
+        files.failUnlink = false
+        let saved = try Data(contentsOf: sequence)
+        var manifest = try XCTUnwrap(JSONSerialization.jsonObject(with: saved) as? [String: Any])
+        var entries = try XCTUnwrap(manifest["entries"] as? [[String: Any]])
+        let index = try XCTUnwrap(entries.firstIndex { $0["id"] as? String == raw.id })
+        var grant = try XCTUnwrap(entries[index]["dailyProjectionGrant"] as? [String: Any])
+        grant["typeCode"] = other
+        grant["sourceKey"] = source
+        grant["cursorKind"] = otherKind
+        entries[index]["dailyProjectionGrant"] = grant
+        manifest["entries"] = entries
+        var turns = try XCTUnwrap(manifest["mailboxDailyProjectionTurns"] as? [[String: Any]])
+        turns[0]["typeCode"] = other
+        manifest["mailboxDailyProjectionTurns"] = turns
+        try JSONSerialization.data(withJSONObject: manifest).write(to: sequence, options: .atomic)
+        try await assertHeld()
+        XCTAssertThrowsError(try FileOutbox(directory: root))
+        try original.write(to: journal, options: .atomic)
+        try saved.write(to: sequence, options: .atomic)
+        _ = try await coordinator.finalizeCommitted(itemID: raw.id)
+        XCTAssertEqual(try fixture.cursors.cursorValue(
+            receiverBindingID: fixture.binding, sourceKey: source, cursorKind: GenericQuantitySyncBatchFactory.anchoredCursorKind(for: lane)
+        ), "synthetic-raw")
+        XCTAssertEqual(try fixture.outbox.mailboxDailyProjectionTurn(
+            typeCode: lane, receiverIdentity: fixture.binding, connectionGeneration: fixture.settings.receiverSettingsGenerationToken
+        )?.rawItemID, raw.id)
+    }
+
+    func testLegacyAcceptedRawCanCompleteItsCheckpointWithoutGrantingProjection() async throws {
+        let fixture = try ForegroundReplayFixture()
+        defer { fixture.removeTemporaryStores() }
+        let raw = try await fixture.stageDailyRaw()
+        let coordinator = try verifiedCoordinator(fixture, item: raw)
+        let root = fixture.outbox.directoryURL
+        let manifest = root.appendingPathComponent(".fifo-sequence")
+        let journal = root.appendingPathComponent(".enqueue-transaction")
+        func legacyEntries(_ document: [String: Any]) throws -> [String: Any] {
+            var entries = try XCTUnwrap(document["entries"] as? [[String: Any]])
+            let index = try XCTUnwrap(entries.firstIndex { $0["id"] as? String == raw.id })
+            entries[index].removeValue(forKey: "rawCheckpointBinding")
+            return document.merging(["entries": entries]) { _, new in new }
+        }
+        let original = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: manifest)) as? [String: Any])
+        try JSONSerialization.data(withJSONObject: legacyEntries(original)).write(to: manifest, options: .atomic)
+        var document = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: journal)) as? [String: Any])
+        document["transactions"] = try XCTUnwrap(document["transactions"] as? [[String: Any]]).map(legacyEntries)
+        try JSONSerialization.data(withJSONObject: document).write(to: journal, options: .atomic)
+        XCTAssertNoThrow(try FileOutbox(directory: root))
+        _ = try await coordinator.finalizeCommitted(itemID: raw.id)
+        XCTAssertEqual(try fixture.outbox.deliveryState(for: raw.id)?.phase, .committedFinalized)
+        XCTAssertEqual(try fixture.cursors.cursorValue(
+            receiverBindingID: fixture.binding, sourceKey: HealthBridgeAppleHealthSource.phone.sourceKey,
+            cursorKind: GenericQuantitySyncBatchFactory.anchoredCursorKind(for: "basal_energy")
+        ), "synthetic-raw")
+        XCTAssertNil(try fixture.outbox.mailboxDailyProjectionTurn(
+            typeCode: "basal_energy", receiverIdentity: fixture.binding, connectionGeneration: fixture.settings.receiverSettingsGenerationToken
+        ))
+        XCTAssertEqual(try fixture.pendingGenerations.loadPendingObserverTypeCodeGenerations(), ["basal_energy": 1])
+    }
+
+    private func verifiedCoordinator(_ fixture: ForegroundReplayFixture, item: FileOutboxItem) throws -> OutboxDeliveryCoordinator {
+        let components = try fixture.components()
+        let envelope = try components.transport.finalizedEnvelopeID(itemID: item.id)
+        let event = try XCTUnwrap(components.scanner.scan().events.first { $0.handle.envelopeID == envelope })
+        let coordinator = OutboxDeliveryCoordinator(
+            outbox: fixture.outbox, transport: components.transport, scanner: components.scanner,
+            ownership: OutboxDeliveryOwnershipV1(receiverGeneration: fixture.settings.receiverSettingsGenerationToken, resetEpoch: nil,
+                                                 ackContext: components.ackContext),
+            finalizer: OutboxDeliveryCursorFinalizer(outbox: fixture.outbox, cursorStore: fixture.cursors,
+                                                     pendingGenerationStore: fixture.pendingGenerations)
+        )
+        XCTAssertEqual(try coordinator.consume(event, itemID: item.id), .ackVerified)
+        return coordinator
+    }
+
+    func testVerifiedProjectionCannotRetireWorkUsingSubstitutedRawItem() async throws {
+        let fixture = try ForegroundReplayFixture()
+        defer { fixture.removeTemporaryStores() }
+        let turn = try await fixture.acceptDailyRaw()
+        let captured = [turn.typeCode: turn.observerGeneration]
+        let projection = try publishDailyProjectionACK(fixture, turn: turn)
+        let coordinator = try verifiedCoordinator(fixture, item: projection)
+        let journal = fixture.outbox.directoryURL.appendingPathComponent(".enqueue-transaction")
+        let original = try Data(contentsOf: journal)
+        var document = try XCTUnwrap(JSONSerialization.jsonObject(with: original) as? [String: Any])
+        var transactions = try XCTUnwrap(document["transactions"] as? [[String: Any]])
+        XCTAssertEqual(transactions.count, 1)
+        var stale = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(turn)) as? [String: Any])
+        stale["rawItemID"] = fixture.first.id
+        transactions[0]["mailboxDailyProjectionWork"] = ["projection": ["_0": stale]]
+        for replaceJournalIntent in [false, true] {
+            if replaceJournalIntent {
+                var entries = try XCTUnwrap(transactions[0]["entries"] as? [[String: Any]])
+                var intent = try XCTUnwrap(entries.first?["dailyProjectionIntent"] as? [String: Any])
+                intent["turn"] = stale
+                entries[0]["dailyProjectionIntent"] = intent
+                transactions[0]["entries"] = entries
+            }
+            document["transactions"] = transactions
+            let substituted = try JSONSerialization.data(withJSONObject: document)
+            try substituted.write(to: journal, options: .atomic)
+            do {
+                _ = try await coordinator.finalizeCommitted(itemID: projection.id)
+                XCTFail("An exact payload ACK cannot retire a different raw turn")
+            } catch {}
+            XCTAssertEqual(try Data(contentsOf: journal), substituted)
+            XCTAssertEqual(try fixture.pendingGenerations.loadPendingObserverTypeCodeGenerations(), captured)
+        }
+        try original.write(to: journal, options: .atomic)
+        _ = try await coordinator.finalizeCommitted(itemID: projection.id)
+        XCTAssertTrue(try fixture.pendingGenerations.loadPendingObserverTypeCodeGenerations().isEmpty)
+    }
+
+    func testProjectionACKReplayAfterJournalUnlinkFailurePreservesNewObserverSignal() async throws {
+        for fileBacked in [true, false] {
+            try await assertObserverSignalSurvivesProjectionReplay(fileBacked: fileBacked)
+        }
+    }
+
+    private func dailyBatch(for type: String, empty: Bool = false) throws -> HealthBridgeBatchV1 {
+        let start = Date(timeIntervalSince1970: 172_800)
+        let end = start.addingTimeInterval(86_400)
+        return try XCTUnwrap(DailyActivityAggregateSyncBatchFactory.makeDailyActivityAggregateBatch(
+            aggregates: empty ? [] : [HealthKitDailyActivityAggregate(typeCode: type, dayStart: start, dayEnd: end,
+                                                                      value: 1, timeZoneIdentifier: "UTC")],
+            typeCodes: [type], windowStart: start, windowEnd: end, generatedAt: end
+        ))
+    }
+
+    func testProjectionEnqueueRequiresDailyPayloadForTurnAndExactClaimedCursor() async throws {
+        let fixture = try ForegroundReplayFixture()
+        defer { fixture.removeTemporaryStores() }
+        let turn = try await fixture.acceptDailyRaw()
+        let batch = try dailyBatch(for: turn.typeCode)
+        let cursor = try XCTUnwrap(batch.sync.cursors.first)
+        let checkpoint = FileOutboxCursorCheckpoint(receiverIdentity: fixture.binding, sourceKey: cursor.sourceKey,
+                                                    cursorKind: cursor.cursorKind, cursorValue: cursor.cursorValue)
+        func enqueue(_ batch: HealthBridgeBatchV1, claiming checkpoint: FileOutboxCursorCheckpoint?,
+                     retirements: [String: Int] = [:]) throws {
+            _ = try fixture.outbox.enqueueSequence(
+                [HealthBridgeBatchEncoder().encode(batch)], receiverIdentity: fixture.binding, cursorCheckpoint: checkpoint,
+                pendingGenerationRetirements: retirements, mailboxDailyProjectionWork: .projection(turn)
+            )
+        }
+        let otherLane = try dailyBatch(for: "distance_walking_running")
+        XCTAssertThrowsError(try enqueue(otherLane, claiming: checkpoint))
+        let mixed = HealthBridgeBatchV1(
+            generatedAt: batch.generatedAt, exportWindow: batch.exportWindow, sources: batch.sources,
+            healthTypes: batch.healthTypes, samples: otherLane.samples, workouts: [], sleepSessions: [], deletedRecords: [],
+            sync: batch.sync
+        )
+        XCTAssertThrowsError(try enqueue(mixed, claiming: checkpoint))
+        for altered in [
+            HealthBridgeSyncCursor(sourceKey: "other-source", cursorKind: cursor.cursorKind, cursorValue: cursor.cursorValue),
+            HealthBridgeSyncCursor(sourceKey: cursor.sourceKey, cursorKind: "other-kind", cursorValue: cursor.cursorValue),
+            HealthBridgeSyncCursor(sourceKey: cursor.sourceKey, cursorKind: cursor.cursorKind, cursorValue: batch.exportWindow.startTime),
+        ] {
+            let mismatched = HealthBridgeBatchV1(
+                generatedAt: batch.generatedAt, exportWindow: batch.exportWindow, sources: batch.sources,
+                healthTypes: batch.healthTypes, samples: batch.samples, workouts: [], sleepSessions: [], deletedRecords: [],
+                sync: HealthBridgeSyncContext(syncWindow: batch.sync.syncWindow, cursors: [altered])
+            )
+            XCTAssertThrowsError(try enqueue(mismatched, claiming: checkpoint))
+        }
+        let order = try fixture.outbox.reserveDailyProjectionObservation()
+        let emptyBatch = try dailyBatch(for: turn.typeCode, empty: true)
+        let otherObservation = try DailyProjectionObservation(
+            order: order, typeCode: "distance_walking_running", statisticsWindow: batch.exportWindow
+        ).appending(to: emptyBatch)
+        XCTAssertThrowsError(try enqueue(otherObservation, claiming: nil))
+        let empty = try DailyProjectionObservation(
+            order: order, typeCode: turn.typeCode, statisticsWindow: batch.exportWindow
+        ).appending(to: emptyBatch)
+        XCTAssertThrowsError(try enqueue(empty, claiming: checkpoint))
+        XCTAssertThrowsError(try enqueue(empty, claiming: nil, retirements: [turn.typeCode: turn.observerGeneration]))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.outbox.directoryURL.appendingPathComponent(".enqueue-transaction").path))
+        XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty)
+        XCTAssertNoThrow(try enqueue(empty, claiming: nil))
+    }
+
+    func testProjectionEnqueueBehindRawDependsOnWhetherRawCanReplaceTurn() async throws {
+        for pendingType in ["basal_energy", "distance_walking_running"] {
+            let fixture = try ForegroundReplayFixture()
+            defer { fixture.removeTemporaryStores() }
+            let turn = try await fixture.acceptDailyRaw()
+            let raw = try fixture.enqueueDailyRaw(type: pendingType, observer: turn.observerGeneration + 1)
+            let payload = try HealthBridgeBatchEncoder().encode(dailyBatch(for: turn.typeCode))
+            func enqueue() throws -> FileOutboxItem {
+                let items = try fixture.outbox.enqueueSequence(
+                    [payload], receiverIdentity: fixture.binding, cursorCheckpoint: nil, mailboxDailyProjectionWork: .projection(turn)
+                )
+                guard let item = items.first else { throw CocoaError(.fileReadUnknown) }
+                return item
+            }
+            if pendingType == turn.typeCode {
+                let journal = fixture.outbox.directoryURL.appendingPathComponent(".enqueue-transaction")
+                let original = try Data(contentsOf: journal)
+                XCTAssertThrowsError(try enqueue())
+                XCTAssertEqual(try Data(contentsOf: journal), original)
+                XCTAssertEqual(try fixture.outbox.pendingItems().map(\.id), [raw.id])
+            } else {
+                let projection = try enqueue()
+                XCTAssertEqual(try fixture.outbox.pendingItems().map(\.id), [raw.id, projection.id])
+            }
+        }
+    }
+
+    private func publishDailyProjectionACK(
+        _ fixture: ForegroundReplayFixture, turn: MailboxDailyProjectionTurn
+    ) throws -> FileOutboxItem {
+        let batch = try dailyBatch(for: turn.typeCode)
+        let payload = try HealthBridgeBatchEncoder().encode(batch)
+        let projection = try XCTUnwrap(fixture.outbox.enqueueSequence(
+            [payload], receiverIdentity: fixture.binding,
+            cursorCheckpoint: FileOutboxCursorCheckpoint(
+                receiverIdentity: fixture.binding, sourceKey: HealthBridgeAppleHealthSource.phone.sourceKey,
+                cursorKind: DailyActivityAggregateSyncPolicy.cursorKind, cursorValue: batch.exportWindow.endTime
+            ),
+            pendingGenerationRetirements: [turn.typeCode: turn.observerGeneration],
+            mailboxDailyProjectionWork: .projection(turn)
+        ).first)
+        try fixture.stage(projection, through: .providerObserved)
+        _ = try fixture.publishAck(for: projection, receipt: committedReceipt(payload: payload))
+        return projection
+    }
+
+    private func assertObserverSignalSurvivesProjectionReplay(fileBacked: Bool) async throws {
+        let files = ProjectionJournalUnlinkFault()
+        let fixture = try ForegroundReplayFixture(fileManager: files, fileBackedObservers: fileBacked)
+        defer { fixture.removeTemporaryStores() }
+        let turn = try await fixture.acceptDailyRaw()
+        let projection = try publishDailyProjectionACK(fixture, turn: turn)
+        files.failUnlink = true
+        do {
+            _ = try await fixture.delivery().deliverPending()
+            XCTFail("Projection finalization must encounter the injected journal unlink failure")
+        } catch {
+            XCTAssertTrue(files.attemptedUnlink)
+        }
+        XCTAssertEqual(try fixture.outbox.deliveryState(for: projection.id)?.phase, .ackVerified)
+        XCTAssertTrue(try fixture.pendingGenerations.loadPendingObserverTypeCodeGenerations().isEmpty)
+        if fileBacked {
+            try assertConsumptionProofBindings(fixture, turn: turn, projection: projection)
+        }
+
+        let reopened = BackgroundSyncSettingsStore(
+            userDefaults: fixture.defaults,
+            observerDirtinessStore: fileBacked
+                ? FileBackgroundObserverDirtinessStore(fileURL: fixture.root.appendingPathComponent("pending-generations.json"))
+                : nil
+        )
+        try reopened.markPendingObserverTypeCodes([turn.typeCode])
+        let later = try reopened.loadPendingObserverTypeCodeGenerations()
+        XCTAssertGreaterThan(try XCTUnwrap(later[turn.typeCode]), turn.observerGeneration)
+        try fixture.reopenOutbox()
+        _ = try await fixture.delivery().deliverPending()
+        XCTAssertEqual(try fixture.outbox.deliveryState(for: projection.id)?.phase, .committedFinalized)
+        XCTAssertEqual(try reopened.loadPendingObserverTypeCodeGenerations(), later)
+        try reopened.resetPendingObserverDirtiness()
+        try reopened.markPendingObserverTypeCodes([turn.typeCode])
+        XCTAssertEqual(try reopened.loadPendingObserverTypeCodeGenerations(), [turn.typeCode: 1])
+    }
+
+    private func assertConsumptionProofBindings(
+        _ fixture: ForegroundReplayFixture, turn: MailboxDailyProjectionTurn, projection: FileOutboxItem
+    ) throws {
+        let root = fixture.outbox.directoryURL
+        let url = root.appendingPathComponent(".fifo-sequence")
+        let original = try Data(contentsOf: url)
+        let manifest = try XCTUnwrap(JSONSerialization.jsonObject(with: original) as? [String: Any])
+        let entries = try XCTUnwrap(manifest["entries"] as? [[String: Any]])
+        let i = try XCTUnwrap(entries.firstIndex { $0["id"] as? String == turn.rawItemID })
+        let grant = try XCTUnwrap(entries[i]["dailyProjectionGrant"] as? [String: Any])
+        let proof = try XCTUnwrap(grant["consumption"] as? [String: Any])
+        XCTAssertEqual(proof["projectionItemID"] as? String, projection.id)
+        XCTAssertNil(try FileOutbox(directory: root).mailboxDailyProjectionTurn(
+            typeCode: turn.typeCode, receiverIdentity: turn.receiverIdentity, connectionGeneration: turn.connectionGeneration
+        ))
+        func replacing(_ path: ArraySlice<String>, in object: [String: Any], with value: Any) throws -> [String: Any] {
+            let key = try XCTUnwrap(path.first)
+            XCTAssertNotNil(object[key])
+            var result = object
+            if path.count == 1 { result[key] = value }
+            else { result[key] = try replacing(path.dropFirst(), in: XCTUnwrap(object[key] as? [String: Any]), with: value) }
+            return result
+        }
+        let wrongID = Data(repeating: 0xfe, count: 16).base64EncodedString()
+        let corruptions: [([String], Any)] = [
+            (["projectionItemID"], fixture.first.id),
+            (["projectionReceipt", "envelopeID"], wrongID),
+            (["projectionReceipt", "payloadSHA256"], String(repeating: "0", count: 64)),
+            (["rawReceipt", "envelopeID"], wrongID),
+            (["rawReceipt", "payloadSHA256"], String(repeating: "0", count: 64)),
+            (["intent", "turn", "rawItemID"], fixture.second.id),
+            (["intent", "turn", "typeCode"], "distance_walking_running"),
+            (["intent", "turn", "observerGeneration"], turn.observerGeneration + 1),
+            (["intent", "turn", "receiverIdentity"], "other-receiver"),
+            (["intent", "turn", "connectionGeneration"], "other-generation"),
+            (["intent", "retirements"], [String: Int]()),
+            (["intent", "cursorCheckpoint", "cursorKind"], "other-kind"),
+        ]
+        for (path, value) in corruptions {
+            var damaged = entries
+            var witness = grant
+            witness["consumption"] = try replacing(path[...], in: proof, with: value)
+            damaged[i]["dailyProjectionGrant"] = witness
+            let altered = manifest.merging(["entries": damaged]) { _, new in new }
+            try JSONSerialization.data(withJSONObject: altered).write(to: url, options: .atomic)
+            XCTAssertThrowsError(try FileOutbox(directory: root), path.joined(separator: "."))
+        }
+        try original.write(to: url, options: .atomic)
+    }
+
+    func testReopenedDailyTurnRequiresItsOwnCommittedRawReceipt() async throws {
+        let fixture = try ForegroundReplayFixture()
+        defer { fixture.removeTemporaryStores() }
+        let root = fixture.outbox.directoryURL
+        let url = root.appendingPathComponent(".fifo-sequence")
+        XCTAssertNil(try FileOutbox(directory: root).mailboxDailyProjectionTurn(
+            typeCode: "basal_energy", receiverIdentity: fixture.binding,
+            connectionGeneration: fixture.settings.receiverSettingsGenerationToken
+        ))
+        let turn = try await fixture.acceptDailyRaw()
+        let waiting = try fixture.outbox.enqueue(fixture.payload, receiverIdentity: fixture.binding)
+        try fixture.stage(waiting, through: .providerObserved)
+        let original = try Data(contentsOf: url)
+        let manifest = try XCTUnwrap(JSONSerialization.jsonObject(with: original) as? [String: Any])
+        let claim = try XCTUnwrap((manifest["mailboxDailyProjectionTurns"] as? [[String: Any]])?.first)
+        func reopen() throws -> MailboxDailyProjectionTurn? {
+            try FileOutbox(directory: root).mailboxDailyProjectionTurn(
+                typeCode: turn.typeCode, receiverIdentity: fixture.binding, connectionGeneration: turn.connectionGeneration
+            )
+        }
+        XCTAssertEqual(try reopen(), turn)
+        XCTAssertEqual(try fixture.outbox.deliveryState(for: turn.rawItemID)?.phase, .committedFinalized)
+
+        var variants: [(String, [String: Any])] = []
+        for (field, value): (String, Any) in [
+            ("rawItemID", "00000000000000000999-00000000-0000-0000-0000-000000000999"),
+            ("rawItemID", waiting.id), ("rawItemID", fixture.first.id), ("receiverIdentity", "other-receiver"),
+            ("connectionGeneration", "other-generation"), ("connectionGeneration", ""),
+            ("typeCode", "../invalid"), ("typeCode", "distance_walking_running"),
+            ("observerGeneration", 0), ("observerGeneration", turn.observerGeneration + 1),
+        ] {
+            var altered = claim
+            altered[field] = value
+            variants.append(("\(field)=\(value)", manifest.merging(["mailboxDailyProjectionTurns": [altered]]) { _, new in new }))
+        }
+        variants.append(("duplicate", manifest.merging(["mailboxDailyProjectionTurns": [claim, claim]]) { _, new in new }))
+        let entries = try XCTUnwrap(manifest["entries"] as? [[String: Any]])
+        let index = try XCTUnwrap(entries.firstIndex { $0["id"] as? String == turn.rawItemID })
+        let grant = try XCTUnwrap(entries[index]["dailyProjectionGrant"] as? [String: Any])
+        for (field, value) in [("sourceKey", "other-source"),
+                               ("cursorKind", GenericQuantitySyncBatchFactory.anchoredCursorKind(for: "distance_walking_running"))] {
+            var altered = entries
+            altered[index]["dailyProjectionGrant"] = grant.merging([field: value]) { _, new in new }
+            variants.append((field, manifest.merging(["entries": altered]) { _, new in new }))
+        }
+        let state = try XCTUnwrap(entries[index]["deliveryState"] as? [String: Any])
+        var observed = state
+        observed["phase"] = OutboxDeliveryPhase.providerObserved.rawValue
+        observed.removeValue(forKey: "committedReceipt")
+        var badDigest = state
+        var receipt = try XCTUnwrap(state["committedReceipt"] as? [String: Any])
+        var otherReceipt = receipt
+        otherReceipt["envelopeID"] = Data(repeating: 0xff, count: 16).base64EncodedString()
+        var otherEnvelope = state
+        otherEnvelope["committedReceipt"] = otherReceipt
+        receipt["payloadSHA256"] = String(repeating: "0", count: 64)
+        badDigest["committedReceipt"] = receipt
+        for (name, alteredState) in [
+            ("unacknowledged", observed), ("mismatched receipt digest", badDigest), ("substituted receipt", otherEnvelope),
+        ] {
+            var altered = entries
+            altered[index]["deliveryState"] = alteredState
+            variants.append((name, manifest.merging(["entries": altered]) { _, new in new }))
+        }
+        for (name, malformed) in variants {
+            try JSONSerialization.data(withJSONObject: malformed).write(to: url, options: .atomic)
+            XCTAssertThrowsError(try reopen(), name)
+        }
+        try original.write(to: url, options: .atomic)
+        XCTAssertEqual(try reopen(), turn)
+    }
+
     func testForegroundPriorityObservesPublishedSnapshotBeforeLaterSplitRecoveryFault() async throws {
         enum Interrupted: Error { case recovery }
         let fixture = try ForegroundReplayFixture()
@@ -1795,7 +2257,8 @@ private final class ForegroundReplayFixture {
         isCancelled: @escaping () -> Bool = { false },
         fileManager: FileManager = .default,
         includesPendingGenerationRetirement: Bool = false,
-        pendingGenerationRetirementTypeCode: String = "steps"
+        pendingGenerationRetirementTypeCode: String = "steps",
+        fileBackedObservers: Bool = true
     ) throws {
         self.publisher = publisher
         self.isCancelled = isCancelled
@@ -1813,9 +2276,9 @@ private final class ForegroundReplayFixture {
         proofs = CoreLaneUploadProofStore(userDefaults: defaults)
         let pendingGenerations = BackgroundSyncSettingsStore(
             userDefaults: defaults,
-            observerDirtinessStore: FileBackgroundObserverDirtinessStore(
+            observerDirtinessStore: fileBackedObservers ? FileBackgroundObserverDirtinessStore(
                 fileURL: root.appendingPathComponent("pending-generations.json")
-            )
+            ) : nil
         )
         self.pendingGenerations = pendingGenerations
         keyStore = MailboxKeyStore(
@@ -1929,6 +2392,52 @@ private final class ForegroundReplayFixture {
         outbox.automaticSyncDiagnosticStore = AutomaticSyncDiagnosticStore(
             fileURL: root.appendingPathComponent("diagnostics.json")
         )
+    }
+
+    func stageDailyRaw() async throws -> FileOutboxItem {
+        try await publishPending()
+        _ = try publishAck(for: first)
+        _ = try publishAck(for: second)
+        _ = try await delivery().deliverPending()
+        let type = "basal_energy"
+        try pendingGenerations.markPendingObserverTypeCodes([type])
+        let observer = try XCTUnwrap(pendingGenerations.loadPendingObserverTypeCodeGenerations()[type])
+        let raw = try enqueueDailyRaw(type: type, observer: observer)
+        let bytes = try Data(contentsOf: raw.fileURL)
+        try stage(raw, through: .providerObserved)
+        _ = try publishAck(for: raw, receipt: committedReceipt(payload: bytes))
+        return raw
+    }
+
+    func enqueueDailyRaw(type: String, observer: Int) throws -> FileOutboxItem {
+        let connection = settings.receiverSettingsGenerationToken
+        let start = Date(timeIntervalSince1970: 172_800)
+        let end = start.addingTimeInterval(60)
+        let batch = try XCTUnwrap(GenericQuantitySyncBatchFactory.makeAnchoredQuantityBatches(
+            changes: HealthKitAnchoredQuantityChanges(
+                typeCode: type, samples: [HealthKitQuantitySampleSummary(uuid: UUID(), typeCode: type, start: start, end: end, value: 1)],
+                deletedSamples: [], anchorCursorValue: "synthetic-raw", windowStart: start, windowEnd: end
+            ), generatedAt: end
+        ).first)
+        let bytes = try HealthBridgeBatchEncoder().encode(batch)
+        let cursor = try XCTUnwrap(batch.sync.cursors.first)
+        return try XCTUnwrap(outbox.enqueueSequence(
+            [bytes], receiverIdentity: binding,
+            cursorCheckpoint: FileOutboxCursorCheckpoint(
+                receiverIdentity: binding, sourceKey: cursor.sourceKey, cursorKind: cursor.cursorKind, cursorValue: cursor.cursorValue
+            ),
+            mailboxDailyProjectionWork: .raw(typeCode: type, observerGeneration: observer, connectionGeneration: connection)
+        ).first)
+    }
+
+    func acceptDailyRaw() async throws -> MailboxDailyProjectionTurn {
+        let raw = try await stageDailyRaw()
+        _ = try await delivery().deliverPending()
+        let turn = try XCTUnwrap(outbox.mailboxDailyProjectionTurn(
+            typeCode: "basal_energy", receiverIdentity: binding, connectionGeneration: settings.receiverSettingsGenerationToken
+        ))
+        XCTAssertEqual(turn.rawItemID, raw.id)
+        return turn
     }
 
     func components() throws -> ProductionMailboxComponents {
@@ -2368,6 +2877,19 @@ final class ProductionMailboxPerformanceTests: XCTestCase {
         XCTAssertEqual(observations, 1)
         XCTAssertEqual(try fixture.outbox.deliveryState(for: fixture.first.id), competing)
         XCTAssertEqual(fixture.cursors.writes, [])
+    }
+}
+
+private final class ProjectionJournalUnlinkFault: FileManager, @unchecked Sendable {
+    var failUnlink = false
+    private(set) var attemptedUnlink = false
+
+    override func removeItem(at url: URL) throws {
+        if failUnlink && url.lastPathComponent == ".enqueue-transaction" {
+            attemptedUnlink = true
+            throw CocoaError(.fileWriteUnknown)
+        }
+        try super.removeItem(at: url)
     }
 }
 

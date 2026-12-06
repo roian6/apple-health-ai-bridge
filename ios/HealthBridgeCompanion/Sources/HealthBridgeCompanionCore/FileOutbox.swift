@@ -393,6 +393,20 @@ public struct FileOutboxCursorCheckpoint: Codable, Equatable, Sendable {
 public struct FileOutboxPendingProgressHolds: Equatable, Sendable {
     public let generationRetirementTypeCodes: Set<String>
     public let cursorCheckpoints: [FileOutboxCursorCheckpoint]
+    public let pendingProjectionTypeCodes: Set<String>
+}
+
+public struct MailboxDailyProjectionTurn: Codable, Equatable, Sendable {
+    public let typeCode: String
+    public let observerGeneration: Int
+    public let receiverIdentity: String
+    public let connectionGeneration: String
+    public let rawItemID: String
+}
+
+public enum MailboxDailyProjectionWork: Codable, Equatable, Sendable {
+    case raw(typeCode: String, observerGeneration: Int, connectionGeneration: String)
+    case projection(MailboxDailyProjectionTurn)
 }
 
 public struct FileOutboxFinalizationRecord: Equatable, Sendable {
@@ -546,6 +560,86 @@ public final class FileOutbox {
         var deliveryState: FileOutboxDeliveryStateV1?
         var nutritionProjectionPrepared: Bool? = nil
         var nutritionOrderingVersion: Int? = nil
+        var dailyProjectionGrant: DailyProjectionGrant? = nil
+        var dailyProjectionIntent: DailyProjectionIntent? = nil
+        let rawCheckpointBinding: RawCheckpointBinding?
+    }
+
+    private struct RawCheckpointBinding: Codable, Equatable {
+        let cursorKind: String
+        let cursorValueSHA256: String
+        let payloadSHA256: String
+
+        func matches(_ checkpoint: FileOutboxCursorCheckpoint) -> Bool {
+            cursorKind == checkpoint.cursorKind && cursorValueSHA256 == FileOutbox.sha256(Data(checkpoint.cursorValue.utf8))
+        }
+    }
+
+    private struct DailyProjectionGrant: Codable, Equatable {
+        let typeCode: String
+        let observerGeneration: Int
+        let sourceKey: String
+        let cursorKind: String
+        let receipt: OutboxDeliveryCommittedReceiptV1
+        var consumption: DailyProjectionConsumption? = nil
+    }
+
+    private struct DailyProjectionIntent: Codable, Equatable {
+        let turn: MailboxDailyProjectionTurn
+        let cursorCheckpoint: FileOutboxCursorCheckpoint?
+        let retirements: [String: Int]
+
+        var hasValidProgress: Bool {
+            guard retirements.isEmpty || retirements == [turn.typeCode: turn.observerGeneration] else { return false }
+            guard let cursorCheckpoint else { return true }
+            #if HEALTH_BRIDGE_MAILBOX_QA
+            return false
+            #else
+            return cursorCheckpoint.receiverIdentity == turn.receiverIdentity
+                && cursorCheckpoint.sourceKey == HealthBridgeAppleHealthSource.phone.sourceKey
+                && cursorCheckpoint.cursorKind == DailyActivityAggregateSyncPolicy.cursorKind
+                && !cursorCheckpoint.cursorValue.isEmpty && cursorCheckpoint.coreLaneUploadProof == nil
+                && cursorCheckpoint.workoutHistoryStart == nil
+            #endif
+        }
+
+        func validatePayload(_ payload: Data) throws {
+            #if HEALTH_BRIDGE_MAILBOX_QA
+            throw SequenceError.invalidManifest
+            #else
+            let batch = try JSONDecoder().decode(HealthBridgeBatchV1.self, from: payload)
+            let source = HealthBridgeAppleHealthSource.phone.sourceKey
+            let dailyKind = DailyActivityAggregateSyncPolicy.cursorKind
+            guard batch.healthTypes.map(\.typeCode) == [turn.typeCode], batch.sources.map(\.sourceKey) == [source],
+                  batch.workouts.isEmpty, batch.sleepSessions.isEmpty, batch.deletedRecords.isEmpty,
+                  batch.samples.allSatisfy({
+                      $0.typeCode == turn.typeCode && $0.sourceKey == source && $0.metadata["sample_kind"] == "daily_aggregate"
+                          && $0.metadata["aggregation_completeness"] == "complete"
+                  }), !batch.samples.isEmpty || (cursorCheckpoint == nil && retirements.isEmpty)
+            else { throw SequenceError.invalidManifest }
+            let cursors = batch.sync.cursors
+            guard !cursors.isEmpty, cursors.allSatisfy({ $0.sourceKey == source }) else { throw SequenceError.invalidManifest }
+            for cursor in cursors where cursor.cursorKind != dailyKind {
+                guard cursor.cursorKind == DailyProjectionObservation.cursorPrefix + turn.typeCode else { throw SequenceError.invalidManifest }
+                let observation = try JSONDecoder().decode(DailyProjectionObservation.self, from: Data(cursor.cursorValue.utf8))
+                guard observation.typeCode == turn.typeCode, observation.statisticsWindow != nil else { throw SequenceError.invalidManifest }
+            }
+            if let checkpoint = cursorCheckpoint {
+                let daily = cursors.filter { $0.cursorKind == dailyKind }
+                guard daily == [HealthBridgeSyncCursor(sourceKey: checkpoint.sourceKey, cursorKind: checkpoint.cursorKind,
+                                                       cursorValue: checkpoint.cursorValue)] else {
+                    throw FileOutboxCursorCheckpointError.checkpointMismatch
+                }
+            }
+            #endif
+        }
+    }
+
+    private struct DailyProjectionConsumption: Codable, Equatable {
+        let intent: DailyProjectionIntent
+        let projectionItemID: String
+        let projectionReceipt: OutboxDeliveryCommittedReceiptV1
+        let rawReceipt: OutboxDeliveryCommittedReceiptV1
     }
 
     private struct SequenceManifest: Codable, Equatable {
@@ -562,6 +656,7 @@ public final class FileOutbox {
         var projectionRepairs: [String: [ProjectionRepair]]? = nil
         var projectionHistory: [String: Date]? = nil
         var projectionCompleted: [String: [ProjectionRepair]]? = nil
+        var mailboxDailyProjectionTurns: [MailboxDailyProjectionTurn]? = nil
         var nutritionSplits: [NutritionSplit]? = nil
 
         var isMailbox: Bool {
@@ -629,6 +724,7 @@ public final class FileOutbox {
         let cursorCheckpoint: FileOutboxCursorCheckpoint?
         let pendingGenerationRetirements: [String: Int]?
         let stepsRawAndDailyCoverage: Bool?
+        let mailboxDailyProjectionWork: MailboxDailyProjectionWork?
         let directAcknowledgedItemIDs: [String]?
         // Older Direct writers could acknowledge an item without checking Sleep.
         let directSleepCheckedItemIDs: [String]?
@@ -641,6 +737,7 @@ public final class FileOutbox {
             cursorCheckpoint: FileOutboxCursorCheckpoint?,
             pendingGenerationRetirements: [String: Int]? = nil,
             stepsRawAndDailyCoverage: Bool? = nil,
+            mailboxDailyProjectionWork: MailboxDailyProjectionWork? = nil,
             directAcknowledgedItemIDs: [String]? = nil,
             directSleepCheckedItemIDs: [String]? = nil
         ) {
@@ -649,13 +746,30 @@ public final class FileOutbox {
             self.cursorCheckpoint = cursorCheckpoint
             self.pendingGenerationRetirements = pendingGenerationRetirements
             self.stepsRawAndDailyCoverage = stepsRawAndDailyCoverage
+            self.mailboxDailyProjectionWork = mailboxDailyProjectionWork
             self.directAcknowledgedItemIDs = directAcknowledgedItemIDs
             self.directSleepCheckedItemIDs = directSleepCheckedItemIDs
         }
 
+        var projectionIntent: DailyProjectionIntent? {
+            guard case .projection(let turn) = mailboxDailyProjectionWork else { return nil }
+            return DailyProjectionIntent(turn: turn, cursorCheckpoint: cursorCheckpoint, retirements: pendingGenerationRetirements ?? [:])
+        }
+
+        func canReplace(_ turn: MailboxDailyProjectionTurn, in manifest: SequenceManifest) -> Bool {
+            guard case let .raw(typeCode, _, connection) = mailboxDailyProjectionWork,
+                  typeCode == turn.typeCode, let raw = entries.last, raw.receiverIdentity == turn.receiverIdentity,
+                  raw.id != turn.rawItemID, raw.rawCheckpointBinding != nil, directAcknowledgedIDs.isEmpty else { return false }
+            let ids = Set(entries.map(\.id))
+            return !manifest.entries.contains { entry in
+                guard ids.contains(entry.id), let owner = entry.deliveryState?.ownership else { return false }
+                return owner.receiverGeneration != connection
+            }
+        }
+
         var finalizationRecord: FileOutboxFinalizationRecord? {
             let retirements = pendingGenerationRetirements ?? [:]
-            guard cursorCheckpoint != nil || !retirements.isEmpty
+            guard cursorCheckpoint != nil || !retirements.isEmpty || mailboxDailyProjectionWork != nil
                 || directSleepCleanupIntent != nil || directSleepCheckedItemIDs?.isEmpty == false else { return nil }
             return FileOutboxFinalizationRecord(
                 itemIDs: entries.map(\.id),
@@ -689,6 +803,7 @@ public final class FileOutbox {
                 cursorCheckpoint: cursorCheckpoint,
                 pendingGenerationRetirements: pendingGenerationRetirements,
                 stepsRawAndDailyCoverage: stepsRawAndDailyCoverage,
+                mailboxDailyProjectionWork: mailboxDailyProjectionWork,
                 directAcknowledgedItemIDs: acknowledged.sorted(),
                 directSleepCheckedItemIDs: checked.isEmpty ? nil : checked.sorted()
             )
@@ -1148,7 +1263,8 @@ public final class FileOutbox {
                 receiverIdentity: receiverIdentity,
                 mailboxBinding: nil,
                 deliveryState: nil,
-                nutritionOrderingVersion: 1
+                nutritionOrderingVersion: 1,
+                rawCheckpointBinding: nil
             )
         )
         manifest.nextSequence = sequence + 1
@@ -1172,7 +1288,8 @@ public final class FileOutbox {
         receiverIdentity: String,
         cursorCheckpoint: FileOutboxCursorCheckpoint? = nil,
         pendingGenerationRetirements: [String: Int] = [:],
-        stepsRawAndDailyCoverage: Bool? = nil
+        stepsRawAndDailyCoverage: Bool? = nil,
+        mailboxDailyProjectionWork: MailboxDailyProjectionWork? = nil
     ) throws -> [FileOutboxItem] {
         guard !payloads.isEmpty else { return [] }
         let prepared = try prepareEnqueueTransaction(
@@ -1181,6 +1298,7 @@ public final class FileOutbox {
             cursorCheckpoint: cursorCheckpoint,
             pendingGenerationRetirements: pendingGenerationRetirements,
             stepsRawAndDailyCoverage: stepsRawAndDailyCoverage,
+            mailboxDailyProjectionWork: mailboxDailyProjectionWork,
             stagedPayloadCount: payloads.count
         )
         let items = try commitEnqueueTransaction(
@@ -1419,6 +1537,7 @@ public final class FileOutbox {
     ) throws -> FileOutboxPendingProgressHolds {
         _ = try reconciledManifest()
         var heldTypeCodes: Set<String> = []
+        var pendingProjectionTypeCodes: Set<String> = []
         var cursorCheckpoints: [FileOutboxCursorCheckpoint] = []
         for transaction in try loadEnqueueTransactions() {
             let belongsToReceiver = receiverIdentity.map { identity in
@@ -1432,11 +1551,25 @@ public final class FileOutbox {
                let retirements = transaction.finalizationRecord?.eligiblePendingGenerationRetirements {
                 heldTypeCodes.formUnion(typeCodes.filter { retirements[$0] != nil })
             }
+            if belongsToReceiver, case .projection(let turn) = transaction.mailboxDailyProjectionWork,
+               typeCodes.contains(turn.typeCode) {
+                pendingProjectionTypeCodes.insert(turn.typeCode)
+            }
         }
         return FileOutboxPendingProgressHolds(
             generationRetirementTypeCodes: heldTypeCodes,
-            cursorCheckpoints: cursorCheckpoints
+            cursorCheckpoints: cursorCheckpoints,
+            pendingProjectionTypeCodes: pendingProjectionTypeCodes
         )
+    }
+
+    public func mailboxDailyProjectionTurn(
+        typeCode: String, receiverIdentity: String, connectionGeneration: String
+    ) throws -> MailboxDailyProjectionTurn? {
+        try loadManifest()?.mailboxDailyProjectionTurns?.first {
+            $0.typeCode == typeCode && $0.receiverIdentity == receiverIdentity
+                && $0.connectionGeneration == connectionGeneration
+        }
     }
 
     func retirePlainDirectReceiptsForConnectionTransition(receiverBindingID: String?) throws -> Bool {
@@ -1457,6 +1590,7 @@ public final class FileOutbox {
         // A checked standalone ACK can outlive its payload if journal unlink failed.
         // Only remove receipts for the current binding and never skip another transaction.
         guard transaction.cursorCheckpoint == nil,
+              transaction.mailboxDailyProjectionWork == nil,
               transaction.pendingGenerationRetirements?.isEmpty != false,
               transaction.directSleepCleanupIntent == nil,
               transaction.entries.count == 1, let entry = transaction.entries.first,
@@ -1481,7 +1615,8 @@ public final class FileOutbox {
 
     func acknowledgeFinalizationRecord(
         _ record: FileOutboxFinalizationRecord,
-        recovery: FileOutboxFinalizationRecovery
+        recovery: FileOutboxFinalizationRecovery,
+        finalizeProgress: ((FileOutboxFinalizationRecord) throws -> Void)? = nil
     ) throws {
         try requireUploadAdmission()
         var transactions = try loadEnqueueTransactions()
@@ -1497,7 +1632,7 @@ public final class FileOutbox {
         guard transaction.directSleepCleanupIntent == nil, !transaction.hasUncheckedDirectSleepAcknowledgment else {
             throw FileOutboxCursorCheckpointError.pendingCommit
         }
-        guard let manifest = try loadManifest() else {
+        guard var manifest = try loadManifest() else {
             throw FileOutboxCursorCheckpointError.pendingCommit
         }
         try Self.validate(manifest)
@@ -1523,6 +1658,105 @@ public final class FileOutbox {
         }) else {
             throw FileOutboxCursorCheckpointError.pendingCommit
         }
+        var manifestChanged = false
+        var progressAlreadyFinalized = false
+        let intent = transaction.projectionIntent
+        guard transaction.entries.allSatisfy({ entry in
+            let current = manifestEntries[entry.id]
+            return entry.dailyProjectionIntent == intent && current?.dailyProjectionIntent == intent
+                && (directAcknowledgedIDs.contains(entry.id) || current?.rawCheckpointBinding == entry.rawCheckpointBinding)
+        }), intent == nil || directAcknowledgedIDs.isEmpty else {
+            throw FileOutboxCursorCheckpointError.checkpointMismatch
+        }
+        if let work = transaction.mailboxDailyProjectionWork, directAcknowledgedIDs.isEmpty {
+            guard let last = transaction.entries.last, let owner = manifestEntries[last.id]?.deliveryState?.ownership,
+                  transaction.entries.allSatisfy({ entry in
+                      guard let current = manifestEntries[entry.id] else { return false }
+                      return entry.receiverIdentity == owner.receiverBindingID && current.deliveryState?.ownership == owner
+                          && Self.hasAcceptedMailboxReceipt(current)
+                  }) else { throw FileOutboxCursorCheckpointError.pendingCommit }
+            let turns = manifest.mailboxDailyProjectionTurns ?? []
+            switch work {
+            case let .raw(typeCode, generation, connection):
+                guard let checkpoint = transaction.cursorCheckpoint,
+                      Self.rawProjectionLane(typeCode, checkpoint: checkpoint) == typeCode,
+                      let accepted = manifestEntries[last.id], let receipt = accepted.deliveryState?.committedReceipt else {
+                    throw FileOutboxCursorCheckpointError.checkpointMismatch
+                }
+                guard let binding = accepted.rawCheckpointBinding else {
+                    let url = finalPayloadURL(for: last.id)
+                    if accepted.deliveryState?.phase == .committedFinalized && !fileManager.fileExists(atPath: url.path) {
+                        progressAlreadyFinalized = true
+                    } else {
+                        let payload = try MailboxRegularFileReader.read(url, maximumBytes: Int64(DeliveryProtocolV1.maxPayloadBytes))
+                        let original = try Self.rawCheckpointBinding(for: payload, lane: typeCode, checkpoint: checkpoint)
+                        guard original.payloadSHA256 == receipt.payloadSHA256 else { throw FileOutboxCursorCheckpointError.checkpointMismatch }
+                    }
+                    break
+                }
+                guard binding.matches(checkpoint), binding.payloadSHA256 == receipt.payloadSHA256 else {
+                    throw FileOutboxCursorCheckpointError.checkpointMismatch
+                }
+                guard connection == owner.receiverGeneration else { break }
+                let next = MailboxDailyProjectionTurn(
+                    typeCode: typeCode, observerGeneration: generation, receiverIdentity: owner.receiverBindingID,
+                    connectionGeneration: connection, rawItemID: last.id
+                )
+                if turns.contains(next) {
+                    let grant = manifestEntries[last.id]?.dailyProjectionGrant
+                    guard grant?.sourceKey == checkpoint.sourceKey, grant?.cursorKind == checkpoint.cursorKind else {
+                        throw FileOutboxCursorCheckpointError.checkpointMismatch
+                    }
+                } else {
+                    var updated = turns
+                    if let previous = updated.firstIndex(where: { $0.typeCode == typeCode && $0.receiverIdentity == next.receiverIdentity }) {
+                        let previousID = updated.remove(at: previous).rawItemID
+                        guard let index = manifest.entries.firstIndex(where: { $0.id == previousID }) else {
+                            throw FileOutboxCursorCheckpointError.checkpointMismatch
+                        }
+                        manifest.entries[index].dailyProjectionGrant = nil
+                    }
+                    guard let index = manifest.entries.firstIndex(where: { $0.id == last.id }) else {
+                        throw FileOutboxCursorCheckpointError.pendingCommit
+                    }
+                    manifest.entries[index].dailyProjectionGrant = DailyProjectionGrant(
+                        typeCode: typeCode, observerGeneration: generation, sourceKey: checkpoint.sourceKey,
+                        cursorKind: checkpoint.cursorKind, receipt: receipt
+                    )
+                    manifest.mailboxDailyProjectionTurns = updated + [next]
+                    manifestChanged = true
+                }
+            case .projection(let turn):
+                guard let intent, transaction.entries.count == 1,
+                      owner.receiverBindingID == turn.receiverIdentity, owner.receiverGeneration == turn.connectionGeneration,
+                      let index = manifest.entries.firstIndex(where: { $0.id == turn.rawItemID }),
+                      let grant = manifest.entries[index].dailyProjectionGrant,
+                      let receipt = manifestEntries[last.id]?.deliveryState?.committedReceipt else {
+                    throw FileOutboxCursorCheckpointError.checkpointMismatch
+                }
+                let proof = DailyProjectionConsumption(
+                    intent: intent, projectionItemID: last.id, projectionReceipt: receipt, rawReceipt: grant.receipt
+                )
+                if let consumed = grant.consumption {
+                    guard consumed == proof else { throw FileOutboxCursorCheckpointError.checkpointMismatch }
+                    progressAlreadyFinalized = true
+                } else {
+                    guard turns.contains(turn) else { throw FileOutboxCursorCheckpointError.checkpointMismatch }
+                    manifest.entries[index].dailyProjectionGrant?.consumption = proof
+                    let remaining = turns.filter { $0 != turn }
+                    manifest.mailboxDailyProjectionTurns = remaining.isEmpty ? nil : remaining
+                    manifestChanged = true
+                }
+            }
+        }
+        if manifestChanged { try Self.validate(manifest) }
+        if !progressAlreadyFinalized {
+            guard finalizeProgress != nil || transaction.mailboxDailyProjectionWork == nil else {
+                throw FileOutboxCursorCheckpointError.pendingCommit
+            }
+            try finalizeProgress?(record)
+        }
+        if manifestChanged { try persistManifest(manifest) }
         transactions.remove(at: transactionIndex)
         try persistEnqueueTransactions(transactions)
         switch recovery {
@@ -1918,7 +2152,7 @@ public final class FileOutbox {
             let id = String(format: "%020llu-%@", sequence, UUID().uuidString.lowercased())
             manifest.entries.append(SequenceEntry(
                 sequence: sequence, id: id, receiverIdentity: identity,
-                mailboxBinding: nil, deliveryState: nil, nutritionOrderingVersion: 1
+                mailboxBinding: nil, deliveryState: nil, nutritionOrderingVersion: 1, rawCheckpointBinding: nil
             ))
             manifest.nextSequence += 1
             childIDs.append(id)
@@ -2478,6 +2712,15 @@ public final class FileOutbox {
             }
             index = located
         }
+        if let intent = manifest.entries[index].dailyProjectionIntent {
+            guard let rawIndex = manifest.entries.firstIndex(where: { $0.id == intent.turn.rawItemID }),
+                  manifest.entries[rawIndex].dailyProjectionGrant?.consumption?.projectionItemID == itemID,
+                  try !loadEnqueueTransactions().contains(where: { $0.entries.contains { $0.id == itemID } }) else {
+                throw FileOutboxCursorCheckpointError.pendingCommit
+            }
+            manifest.entries[rawIndex].dailyProjectionGrant = nil
+            manifest.entries[index].dailyProjectionIntent = nil
+        }
         if manifest.entries[index].deliveryState == committed {
             try retireCommittedArtifacts(for: manifest.entries[index], fault: fault)
             return committed
@@ -2540,6 +2783,9 @@ public final class FileOutbox {
         let journalURL = directory.appendingPathComponent(enqueueTransactionFilename)
         guard fileManager.fileExists(atPath: journalURL.path) else { return .ready }
         let transactions = try decodeEnqueueTransactions(at: journalURL)
+        if transactions.contains(where: { $0.mailboxDailyProjectionWork != nil }) {
+            return .hold(.finalizationIntent)
+        }
         // A legacy reader could release an unchecked Sleep ACK even with a readable cursor.
         if transactions.contains(where: { $0.directSleepCleanupIntent != nil || $0.hasUncheckedDirectSleepAcknowledgment }) {
             return .hold(.finalizationIntent)
@@ -2944,6 +3190,7 @@ public final class FileOutbox {
         cursorCheckpoint: FileOutboxCursorCheckpoint?,
         pendingGenerationRetirements: [String: Int],
         stepsRawAndDailyCoverage: Bool? = nil,
+        mailboxDailyProjectionWork: MailboxDailyProjectionWork? = nil,
         stagedPayloadCount: Int
     ) throws -> (transaction: EnqueueTransaction, manifest: SequenceManifest) {
         try requireUploadAdmission()
@@ -2957,8 +3204,29 @@ public final class FileOutbox {
         }) else {
             throw SequenceError.invalidManifest
         }
+        let projectionIntent: DailyProjectionIntent?
+        var rawBinding: RawCheckpointBinding?
+        var work = mailboxDailyProjectionWork
+        switch work {
+        case let .raw(type, generation, connection):
+            guard let checkpoint = cursorCheckpoint, let lane = Self.rawProjectionLane(type, checkpoint: checkpoint),
+                  let payload = payloads.last else { throw SequenceError.invalidManifest }
+            rawBinding = try Self.rawCheckpointBinding(for: payload, lane: lane, checkpoint: checkpoint)
+            work = .raw(typeCode: lane, observerGeneration: generation, connectionGeneration: connection)
+            projectionIntent = nil
+        case .projection(let turn):
+            guard payloads.count == 1, let payload = payloads.first, manifest.mailboxDailyProjectionTurns?.contains(turn) == true,
+                  !transactions.contains(where: { $0.projectionIntent?.turn == turn || $0.canReplace(turn, in: manifest) }) else {
+                throw FileOutboxCursorCheckpointError.checkpointMismatch
+            }
+            let intent = DailyProjectionIntent(turn: turn, cursorCheckpoint: cursorCheckpoint, retirements: pendingGenerationRetirements)
+            try intent.validatePayload(payload)
+            projectionIntent = intent
+        case nil:
+            projectionIntent = nil
+        }
         var entries: [SequenceEntry] = []
-        for _ in payloads {
+        for index in payloads.indices {
             let sequence = manifest.nextSequence
             guard sequence < UInt64.max else { throw SequenceError.exhausted }
             let id = String(
@@ -2973,7 +3241,9 @@ public final class FileOutbox {
                     receiverIdentity: receiverIdentity,
                     mailboxBinding: nil,
                     deliveryState: nil,
-                    nutritionOrderingVersion: 1
+                    nutritionOrderingVersion: 1,
+                    dailyProjectionIntent: projectionIntent,
+                    rawCheckpointBinding: index == payloads.count - 1 ? rawBinding : nil
                 )
             )
             manifest.nextSequence = sequence + 1
@@ -2986,6 +3256,7 @@ public final class FileOutbox {
                 ? nil
                 : pendingGenerationRetirements,
             stepsRawAndDailyCoverage: stepsRawAndDailyCoverage,
+            mailboxDailyProjectionWork: work,
             directAcknowledgedItemIDs: nil
         )
         transactions.append(transaction)
@@ -3129,6 +3400,37 @@ public final class FileOutbox {
             let entryIDs = Set(transaction.entries.map(\.id))
             let sequences = Set(transaction.entries.map(\.sequence))
             let acknowledgedIDs = transaction.directAcknowledgedIDs
+            if transaction.entries.contains(where: { $0.rawCheckpointBinding != nil }) {
+                guard case .raw = transaction.mailboxDailyProjectionWork, let checkpoint = transaction.cursorCheckpoint,
+                      transaction.entries.dropLast().allSatisfy({ $0.rawCheckpointBinding == nil }),
+                      transaction.entries.last?.rawCheckpointBinding?.matches(checkpoint) == true else {
+                    throw SequenceError.invalidManifest
+                }
+            }
+            guard transaction.entries.allSatisfy({ $0.dailyProjectionIntent == transaction.projectionIntent }) else {
+                throw SequenceError.invalidManifest
+            }
+            switch transaction.mailboxDailyProjectionWork {
+            case let .raw(typeCode, generation, connection):
+                guard Self.isSafeTurnIdentifier(typeCode), generation > 0, Self.isSafeTurnIdentifier(connection),
+                      let checkpoint = transaction.cursorCheckpoint,
+                      Self.rawProjectionLane(typeCode, checkpoint: checkpoint) == typeCode,
+                      Self.isSafeTurnIdentifier(checkpoint.receiverIdentity),
+                      transaction.entries.allSatisfy({ $0.receiverIdentity == checkpoint.receiverIdentity }),
+                      transaction.pendingGenerationRetirements?.isEmpty != false else {
+                    throw SequenceError.invalidManifest
+                }
+            case .projection(let turn):
+                guard transaction.projectionIntent?.hasValidProgress == true, transaction.entries.count == 1, acknowledgedIDs.isEmpty,
+                      Self.isSafeItemID(turn.rawItemID), turn.observerGeneration > 0,
+                      Self.isSafeTurnIdentifier(turn.receiverIdentity),
+                      Self.isSafeTurnIdentifier(turn.typeCode), Self.isSafeTurnIdentifier(turn.connectionGeneration),
+                      transaction.entries.allSatisfy({ $0.receiverIdentity == turn.receiverIdentity }) else {
+                    throw SequenceError.invalidManifest
+                }
+            case nil:
+                break
+            }
             if let intent = transaction.directSleepCleanupIntent {
                 // An intent owns one unchecked ACK, not the status of its siblings.
                 guard !intent.journalID.isEmpty, !intent.receiverBindingID.isEmpty, !intent.receiverGeneration.isEmpty,
@@ -3183,6 +3485,14 @@ public final class FileOutbox {
         var manifestEntries = Dictionary(
             uniqueKeysWithValues: manifest.entries.map { ($0.id, $0) }
         )
+        if !destructiveRecoveryIsRequested {
+            for entry in transactions.flatMap(\.entries) {
+                if let current = manifestEntries[entry.id],
+                   current.dailyProjectionIntent != entry.dailyProjectionIntent || current.rawCheckpointBinding != entry.rawCheckpointBinding {
+                    throw SequenceError.invalidManifest
+                }
+            }
+        }
         var unreadableEvidence: Set<String> = []
         #if !HEALTH_BRIDGE_MAILBOX_QA
         if !destructiveRecoveryIsRequested {
@@ -3640,7 +3950,8 @@ public final class FileOutbox {
                     mailboxBinding: nil,
                     deliveryState: manifest.isMailbox
                         ? .stable(.collected, ownership: nil)
-                        : nil
+                        : nil,
+                    rawCheckpointBinding: nil
                 )
             )
             manifest.nextSequence = sequence + 1
@@ -3708,6 +4019,7 @@ public final class FileOutbox {
               }) else {
             throw SequenceError.invalidManifest
         }
+        try validateDailyProjectionTurns(in: manifest)
         let splits = manifest.nutritionSplits ?? []
         let parentIDs = Set(splits.map(\.parentID))
         let childIDs = splits.flatMap { [$0.supportedID, $0.remainderID] }
@@ -3741,6 +4053,122 @@ public final class FileOutbox {
                     throw FileOutboxNutritionError.invalidSplit
                 }
             }
+        }
+    }
+
+    private static func rawCheckpointBinding(
+        for payload: Data, lane: String, checkpoint: FileOutboxCursorCheckpoint
+    ) throws -> RawCheckpointBinding {
+        #if HEALTH_BRIDGE_MAILBOX_QA
+        throw SequenceError.invalidManifest
+        #else
+        let batch = try JSONDecoder().decode(HealthBridgeBatchV1.self, from: payload)
+        guard batch.healthTypes.count == 1, let type = batch.healthTypes.first?.typeCode,
+              GenericQuantityCoveragePolicy.canonicalTypeCode(for: type) == lane else { throw SequenceError.invalidManifest }
+        let anchors = batch.sync.cursors.filter { rawProjectionLane(lane, sourceKey: $0.sourceKey, cursorKind: $0.cursorKind) == lane }
+        guard anchors.count == 1, let anchor = anchors.first, anchor.sourceKey == checkpoint.sourceKey,
+              anchor.cursorKind == checkpoint.cursorKind, anchor.cursorValue == checkpoint.cursorValue else {
+            throw FileOutboxCursorCheckpointError.checkpointMismatch
+        }
+        return RawCheckpointBinding(
+            cursorKind: anchor.cursorKind, cursorValueSHA256: sha256(Data(anchor.cursorValue.utf8)), payloadSHA256: sha256(payload)
+        )
+        #endif
+    }
+
+    private static func rawProjectionLane(_ typeCode: String, checkpoint: FileOutboxCursorCheckpoint?) -> String? {
+        guard let checkpoint, !checkpoint.cursorValue.isEmpty,
+              checkpoint.coreLaneUploadProof == nil, checkpoint.workoutHistoryStart == nil else { return nil }
+        return rawProjectionLane(typeCode, sourceKey: checkpoint.sourceKey, cursorKind: checkpoint.cursorKind)
+    }
+
+    private static func rawProjectionLane(_ typeCode: String, sourceKey: String, cursorKind: String) -> String? {
+        #if HEALTH_BRIDGE_MAILBOX_QA
+        return nil
+        #else
+        let canonical = GenericQuantityCoveragePolicy.canonicalTypeCode(for: typeCode)
+        guard let lane = HealthKitTypeCatalog.entry(for: canonical), lane.objectKind == .quantity,
+              !lane.usesDedicatedSyncLane, lane.aggregation == .sum,
+              HealthKitTypeCatalog.healthType(from: lane).category == .activity,
+              sourceKey == HealthBridgeAppleHealthSource.phone.sourceKey,
+              cursorKind == GenericQuantitySyncBatchFactory.anchoredCursorKind(for: canonical)
+                || cursorKind == GenericQuantitySyncBatchFactory.automaticAnchoredCursorKind(for: canonical)
+        else { return nil }
+        return canonical
+        #endif
+    }
+
+    private static func validateDailyProjectionTurns(in manifest: SequenceManifest) throws {
+        let turns = manifest.mailboxDailyProjectionTurns ?? []
+        var activeByRaw: [String: MailboxDailyProjectionTurn] = [:]
+        var lanesByReceiver: [String: Set<String>] = [:]
+        for turn in turns {
+            guard activeByRaw.updateValue(turn, forKey: turn.rawItemID) == nil,
+                  lanesByReceiver[turn.receiverIdentity, default: []].insert(turn.typeCode).inserted
+            else { throw SequenceError.invalidManifest }
+        }
+        var projectionsByRaw: [String: SequenceEntry] = [:]
+        for entry in manifest.entries {
+            guard let intent = entry.dailyProjectionIntent else { continue }
+            guard entry.receiverIdentity == intent.turn.receiverIdentity,
+                  entry.deliveryState?.phase != .committedFinalized,
+                  entry.deliveryState?.ownership.map({
+                      $0.receiverBindingID == intent.turn.receiverIdentity && $0.receiverGeneration == intent.turn.connectionGeneration
+                  }) != false,
+                  intent.hasValidProgress,
+                  projectionsByRaw.updateValue(entry, forKey: intent.turn.rawItemID) == nil
+            else { throw SequenceError.invalidManifest }
+        }
+        for raw in manifest.entries {
+            if let binding = raw.rawCheckpointBinding {
+                guard isSHA256(binding.cursorValueSHA256), isSHA256(binding.payloadSHA256),
+                      raw.mailboxBinding.map({ $0.payloadSHA256 == binding.payloadSHA256 }) != false else {
+                    throw SequenceError.invalidManifest
+                }
+            }
+            guard let grant = raw.dailyProjectionGrant else { continue }
+            guard grant.observerGeneration > 0, isSafeTurnIdentifier(grant.typeCode),
+                  let binding = raw.rawCheckpointBinding, grant.cursorKind == binding.cursorKind,
+                  grant.receipt.payloadSHA256 == binding.payloadSHA256,
+                  rawProjectionLane(grant.typeCode, sourceKey: grant.sourceKey, cursorKind: grant.cursorKind) == grant.typeCode,
+                  let owner = raw.deliveryState?.ownership, isSafeTurnIdentifier(owner.receiverBindingID),
+                  isSafeTurnIdentifier(owner.receiverGeneration), raw.receiverIdentity == owner.receiverBindingID,
+                  hasAcceptedMailboxReceipt(raw), grant.receipt == raw.deliveryState?.committedReceipt
+            else { throw SequenceError.invalidManifest }
+            let expected = MailboxDailyProjectionTurn(
+                typeCode: grant.typeCode, observerGeneration: grant.observerGeneration,
+                receiverIdentity: owner.receiverBindingID, connectionGeneration: owner.receiverGeneration, rawItemID: raw.id
+            )
+            let active = activeByRaw.removeValue(forKey: raw.id)
+            let projection = projectionsByRaw.removeValue(forKey: raw.id)
+            if let projection {
+                guard projection.sequence > raw.sequence, projection.dailyProjectionIntent?.turn == expected else {
+                    throw SequenceError.invalidManifest
+                }
+            }
+            if let consumed = grant.consumption {
+                guard active == nil, let projection, consumed.projectionItemID == projection.id,
+                      consumed.intent == projection.dailyProjectionIntent, consumed.rawReceipt == grant.receipt,
+                      projection.deliveryState?.ownership == owner, hasAcceptedMailboxReceipt(projection),
+                      consumed.projectionReceipt.envelopeID != consumed.rawReceipt.envelopeID,
+                      consumed.projectionReceipt == projection.deliveryState?.committedReceipt
+                else { throw SequenceError.invalidManifest }
+            } else if active != expected {
+                throw SequenceError.invalidManifest
+            }
+        }
+        guard activeByRaw.isEmpty && projectionsByRaw.isEmpty else { throw SequenceError.invalidManifest }
+    }
+
+    private static func hasAcceptedMailboxReceipt(_ entry: SequenceEntry) -> Bool {
+        guard let state = entry.deliveryState, state.phase == .ackVerified || state.phase == .committedFinalized,
+              let receipt = state.committedReceipt, receipt.envelopeID.count == 16 else { return false }
+        return receipt.payloadSHA256 == entry.mailboxBinding?.payloadSHA256
+    }
+
+    private static func isSafeTurnIdentifier(_ value: String) -> Bool {
+        (1...256).contains(value.utf8.count) && value.utf8.allSatisfy {
+            (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 95
         }
     }
 

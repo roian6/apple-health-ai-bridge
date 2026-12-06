@@ -471,6 +471,10 @@ public final class OutboxDeliveryCursorFinalizer: OutboxDeliveryCommitFinalizing
     }
 
     private func finalize(_ record: FileOutboxFinalizationRecord) throws {
+        try outbox.acknowledgeFinalizationRecord(record, recovery: finalizationRecovery, finalizeProgress: finalizeProgress)
+    }
+
+    private func finalizeProgress(_ record: FileOutboxFinalizationRecord) throws {
         if let checkpoint = record.cursorCheckpoint {
             try finalizeCursor(checkpoint)
             if let start = checkpoint.workoutHistoryStart {
@@ -500,9 +504,6 @@ public final class OutboxDeliveryCursorFinalizer: OutboxDeliveryCommitFinalizing
                 typeCodes: retirements.keys.sorted()
             )
         }
-        try outbox.acknowledgeFinalizationRecord(
-            record, recovery: finalizationRecovery
-        )
     }
 
     private func finalizeCursor(_ checkpoint: FileOutboxCursorCheckpoint) throws {
