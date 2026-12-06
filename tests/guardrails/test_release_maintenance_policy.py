@@ -235,21 +235,117 @@ def test_review_skip_is_never_approval(graph: ReleaseGraph, state: str) -> None:
     assert run_source(graph).returncode == 1
 
 
+def reviews_requiring_two_approvals(payload: dict[str, JsonValue]) -> list[JsonValue]:
+    rules = payload[PREFIX + "/rules/branches/release?per_page=100&page=1"]
+    assert isinstance(rules, list)
+    review_rule = next(
+        obj(rule) for rule in rules if obj(rule)["type"] == "pull_request"
+    )
+    obj(review_rule["parameters"])["required_approving_review_count"] = 2
+    reviews = payload[PREFIX + "/pulls/42/reviews?per_page=100&page=1"]
+    assert isinstance(reviews, list)
+    return reviews
+
+
 @pytest.mark.parametrize(
-    ("reviewer", "sha"), [("synthetic-author", "target"), ("reviewer", "base")]
+    ("reviewer", "sha", "accepted"),
+    [
+        ("synthetic-author", "target", False),
+        ("reviewer", "base", False),
+        ("reviewer", "target", True),
+    ],
 )
 def test_review_must_approve_latest_head_by_other_author(
-    graph: ReleaseGraph, reviewer: str, sha: str
+    graph: ReleaseGraph, reviewer: str, sha: str, accepted: bool
 ) -> None:
     payload = graph.read()
-    payload[PREFIX + "/pulls/42/reviews?per_page=100&page=1"] = [
+    reviews_requiring_two_approvals(payload).append(
         {
             "state": "APPROVED",
             "commit_id": getattr(graph, sha),
             "author_association": "COLLABORATOR",
-            "user": {"login": reviewer},
+            "user": {"login": reviewer, "type": "User"},
+        }
+    )
+    graph.write(payload)
+    result = run_source(graph)
+    if accepted:
+        assert result.returncode == 0, result.stderr
+    else:
+        assert result.returncode == 1
+        assert "PR requires current-head approval" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("reviewer", "reviewer_type", "accepted"),
+    [
+        ("greptile-apps[bot]", "Bot", True),
+        ("greptile-apps[bot]", "User", False),
+        ("untrusted-reviewer[bot]", "Bot", False),
+    ],
+)
+def test_only_named_review_app_bots_can_supply_release_approval(
+    graph: ReleaseGraph,
+    reviewer: str,
+    reviewer_type: str,
+    accepted: bool,
+) -> None:
+    payload = graph.read()
+    reviews_requiring_two_approvals(payload).append(
+        {
+            "state": "APPROVED",
+            "commit_id": graph.target,
+            "author_association": "NONE",
+            "user": {"login": reviewer, "type": reviewer_type},
+        }
+    )
+    graph.write(payload)
+    assert (run_source(graph).returncode == 0) is accepted
+
+
+@pytest.mark.parametrize(
+    ("state", "kind", "current"),
+    [
+        ("absent", "Bot", True),
+        ("APPROVED", "User", True),
+        ("APPROVED", "Bot", False),
+        ("COMMENTED", "Bot", True),
+        ("SKIPPED", "Bot", True),
+        ("DISMISSED", "Bot", True),
+        ("CHANGES_REQUESTED", "Bot", True),
+    ],
+)
+def test_other_approval_cannot_replace_current_coderabbit_bot_review(
+    graph: ReleaseGraph, state: str, kind: str, current: bool
+) -> None:
+    payload = graph.read()
+    reviews: list[JsonValue] = [
+        {
+            "state": "APPROVED",
+            "commit_id": graph.target,
+            "author_association": "NONE",
+            "user": {"login": "greptile-apps[bot]", "type": "Bot"},
         }
     ]
+    if state != "absent":
+        if state in {"COMMENTED", "SKIPPED", "DISMISSED", "CHANGES_REQUESTED"}:
+            reviews.append(
+                {
+                    "state": "APPROVED",
+                    "commit_id": graph.target,
+                    "author_association": "NONE",
+                    "user": {"login": "coderabbitai[bot]", "type": "Bot"},
+                }
+            )
+        reviews.append(
+            {
+                "state": state,
+                "commit_id": graph.target if current else graph.base,
+                "author_association": "COLLABORATOR",
+                "user": {"login": "coderabbitai[bot]", "type": kind},
+            }
+        )
+    payload[PREFIX + "/pulls/42/reviews?per_page=100&page=1"] = reviews
     graph.write(payload)
     assert run_source(graph).returncode == 1
 
@@ -348,7 +444,7 @@ def test_frozen_source_uses_published_baseline_across_reviewed_graphs(
                 "state": "APPROVED",
                 "author_association": "COLLABORATOR",
                 "commit_id": graph.main,
-                "user": {"login": "reviewer"},
+                "user": {"login": "coderabbitai[bot]", "type": "Bot"},
             }
         ]
         graph.write(payload)

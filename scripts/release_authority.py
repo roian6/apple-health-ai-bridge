@@ -18,6 +18,17 @@ POLICY_PATH: Final = ".github/release/release-policy.json"
 GitSha = Annotated[str, Field(pattern=r"^[0-9a-f]{40}$")]
 Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 PAGE_SIZE: Final = 100
+MAINTAINER_TAGGER: Final = (
+    "Chanhyo Jung",
+    "23256775+roian6" + "@users.noreply.github.com",
+)
+LEGACY_IOS_CHECKPOINT_TAGGER: Final = (
+    "ios-v1.1.1-build.50",
+    "15983035a95d3424f3fa32d356be71a227b49b72",
+    "a33218e3f4186a8cee140eb7fb7b1727959008cd",
+    "roian6",
+    "23256775+roian6" + "@users.noreply.github.com",
+)
 
 
 class Document(BaseModel):
@@ -234,6 +245,18 @@ def trusted_policy(repo: Path) -> tuple[str, ReleasePolicy]:
     return main, policy
 
 
+def public_tagger_is_trusted(
+    *, tag: str, tag_object: str, commit: str, name: str, email: str
+) -> bool:
+    return (name, email) == MAINTAINER_TAGGER or (
+        tag,
+        tag_object,
+        commit,
+        name,
+        email,
+    ) == LEGACY_IOS_CHECKPOINT_TAGGER
+
+
 def public_tag(repo: Path, tag: str) -> tuple[str, str]:
     ref = object_value(repository_api(repo, f"/git/ref/tags/{tag}").get("object"))
     oid = TypeAdapter[str](GitSha).validate_python(ref.get("sha"))
@@ -249,13 +272,16 @@ def public_tag(repo: Path, tag: str) -> tuple[str, str]:
         raise ReleaseError(msg)
     verified(record.get("verification"))
     tagger = object_value(record.get("tagger"))
-    if (
-        tagger.get("name") != "Chanhyo Jung"
-        or tagger.get("email") != "23256775+roian6" + "@users.noreply.github.com"
+    commit = TypeAdapter[str](GitSha).validate_python(target.get("sha"))
+    if not public_tagger_is_trusted(
+        tag=tag,
+        tag_object=oid,
+        commit=commit,
+        name=string(tagger.get("name")),
+        email=string(tagger.get("email")),
     ):
         message = "public signed tag maintainer identity mismatch"
         raise ReleaseError(message)
-    commit = TypeAdapter[str](GitSha).validate_python(target.get("sha"))
     _ = git(repo, "fetch", "--no-tags", "origin", oid)
     if git(repo, "rev-parse", f"{oid}^{{commit}}") != commit:
         msg = "public tag object target mismatch"

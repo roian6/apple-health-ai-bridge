@@ -26,7 +26,7 @@ Replace the scope placeholder with `Coordinated release` when the component inde
 
 Compatible iOS Companion: `<ios_version> (<build>)`
 
-[State whether the matching iPhone build is available in the App Store, available to external TestFlight testers, or still awaiting review. A published Receiver artifact does not mean the app can already be installed.]
+[Give the final compatible version and build. State the matching iPhone build's actual distribution status separately, including whether it is available in the App Store, available to external TestFlight testers, or waiting for review. Remove draft wording and proposed compatibility values before signing.]
 
 ## Install or upgrade
 

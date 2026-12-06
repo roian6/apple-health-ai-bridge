@@ -268,7 +268,15 @@ def _validate_release_notes(
         raise ReleaseError(message)
 
 
-def validate_tag(repo: Path, tag: str) -> ReleaseVersions:
+def read_release_notes(repo: Path, tag: str) -> str:
+    notes_path = repo / ".github/release" / f"notes-{tag}.md"
+    if not notes_path.is_file():
+        message = f"versioned release notes are missing: {notes_path}"
+        raise ReleaseError(message)
+    return notes_path.read_text(encoding="utf-8")
+
+
+def validate_tag_and_notes(repo: Path, tag: str) -> tuple[ReleaseVersions, str]:
     versions = read_versions(repo)
     expected = canonical_receiver_tag(versions.project_version)
     if tag != expected:
@@ -278,15 +286,16 @@ def validate_tag(repo: Path, tag: str) -> ReleaseVersions:
         message = "iOS CURRENT_PROJECT_VERSION must be a positive integer"
         raise ReleaseError(message)
     _validate_component_version_index(repo, versions, release_tag=tag)
-    notes_path = repo / ".github/release" / f"notes-{tag}.md"
-    if not notes_path.is_file():
-        message = f"versioned release notes are missing: {notes_path}"
-        raise ReleaseError(message)
-    notes = notes_path.read_text(encoding="utf-8")
+    notes = read_release_notes(repo, tag)
     if f"@{tag}" not in notes:
         message = f"release notes must contain the exact install tag: @{tag}"
         raise ReleaseError(message)
     _validate_release_notes(versions, tag, notes)
+    return versions, notes
+
+
+def validate_tag(repo: Path, tag: str) -> ReleaseVersions:
+    versions, _ = validate_tag_and_notes(repo, tag)
     return versions
 
 

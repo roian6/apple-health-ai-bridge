@@ -6,13 +6,15 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from typing import Literal, assert_never
+from typing import Literal, Protocol, assert_never
 
 import pytest
 from pydantic import JsonValue, TypeAdapter
+from ruamel.yaml import YAML
 from typing_extensions import TypedDict
 
 from tests.guardrails.release_cli import run_release_tool as run_tool
+from tests.guardrails.release_policy_fixtures import obj
 from tests.guardrails.release_version_fixtures import (
     ReleaseTree,
     commit_release_tree,
@@ -308,6 +310,11 @@ if args[0] == 'api':
     if '/git/ref/' in endpoint: print('3' * 40)
     elif '/git/tags/' in endpoint: print('1' * 40)
     elif '/branches/' in endpoint: print('1' * 40)
+    elif '/actions/runs/1/attempts/1' in endpoint:
+        sys.exit('synthetic candidate run lookup reached')
+    elif '/releases?per_page=100&page=1' in endpoint:
+        record = pathlib.Path(os.environ['PROVENANCE_RELEASE_JSON']).read_text()
+        print('[' + record + ']')
     elif endpoint.endswith('?per_page=100'): print('17')
     elif '/releases/assets/' in endpoint:
         record_path = pathlib.Path(os.environ['PROVENANCE_RELEASE_JSON'])
@@ -1211,6 +1218,7 @@ import os
 from pydantic import TypeAdapter
 sys.path.insert(0, {str(ROOT / "scripts")!r})
 import release_publication as publication
+import release_reconciliation as reconciliation
 import release_publication_inputs as qualification
 from release_authority import Baseline, SourceReceipt
 from release_reconciliation import RemoteRelease
@@ -1241,12 +1249,17 @@ record_path.write_text(record.model_dump_json())
 qualification.verify_candidate = lambda *args, **kwargs: None
 qualification.verify_candidate_artifact_receipt = lambda *args: None
 qualification.verify_execution = lambda *args: None
+def fetch_receipt(*args):
+    (dist.parent / "receipt-download").touch()
+if sys.argv[-1] == "fetch":
+    publication.verify_execution = qualification.verify_execution
+    publication.verify_candidate_artifact_receipt = fetch_receipt
 snapshot = os.environ.get("SYNTHETIC_PUBLICATION_SNAPSHOT")
 releases = (
     [RemoteRelease.model_validate_json(Path(snapshot).read_bytes())]
     if snapshot else []
 )
-publication.snapshot = lambda *args: releases
+reconciliation.snapshot = lambda *args: releases
 request = publication.PublicationRequest(
     repo, dist, record_path, 1, sys.argv[3], sys.argv[4],
     sys.argv[5] if len(sys.argv) > 5 else "publish",
@@ -1340,11 +1353,113 @@ def test_remote_assets_must_match_downloaded_bytes(
     assert "GitHub release" in result.stderr or "remote asset" in result.stderr
 
 
-def workflow_run(name: str) -> str:
-    text = (ROOT / ".github/workflows/publish-release.yml").read_text()
-    step = text.split(f"      - name: {name}\n", 1)[1].split("\n      - name:", 1)[0]
-    lines = step.split("        run: |\n", 1)[1].splitlines()
-    return "\n".join(line.removeprefix("          ") for line in lines)
+class WorkflowLoader(Protocol):
+    def load(self, stream: str) -> JsonValue: ...
+
+
+def workflow_through_download(job: str, loader: WorkflowLoader) -> str:
+    workflow = obj(
+        loader.load((ROOT / ".github/workflows/publish-release.yml").read_text())
+    )
+    jobs = obj(workflow["jobs"])
+    steps = obj(jobs[job])["steps"]
+    assert isinstance(steps, list)
+    commands: list[str] = []
+    for entry in steps:
+        step = obj(entry)
+        if "uses" in step:
+            assert "download-artifact" not in str(step["uses"])
+            continue
+        assert "if" not in step
+        assert not step.get("continue-on-error")
+        command = step["run"]
+        assert isinstance(command, str)
+        commands.append(command)
+        if "scripts/release_candidate.py --phase download" in command:
+            return "\n".join(commands)
+    pytest.fail(f"missing candidate download in {job}")
+
+
+@pytest.mark.parametrize("job", ["verify_helper_on_macos", "publish"])
+@pytest.mark.parametrize("state", ["published-drift", "published-exact", "final"])
+def test_workflow_qualifies_notes_before_downloading_candidate(
+    future_repo: Path, native_transport_mock: Path, job: str, state: str
+) -> None:
+    controls = native_transport_mock
+    _ = (controls / "calls.jsonl").write_text("")
+    notes = future_repo / f".github/release/notes-{TAG}.md"
+    if state != "final":
+        with notes.open("a") as stream:
+            _ = stream.write("**Draft: Receiver-only release.**\n")
+        _ = commit_release_tree(future_repo, "synthetic release notes")
+    published = state.startswith("published")
+    commit = git_output(future_repo, "rev-parse", "HEAD")
+    remote = controls / "release.json"
+    _ = remote.write_text(
+        json.dumps(
+            {
+                "id": 17,
+                "tag_name": TAG,
+                "name": TAG,
+                "target_commitish": commit,
+                "body": notes.read_text()
+                + ("\n" if state == "published-drift" else ""),
+                "draft": not published,
+                "prerelease": False,
+                "assets": [],
+                "published_at": "2026-01-01T00:00:00Z" if published else None,
+            }
+        )
+    )
+    script = workflow_through_download(job, YAML(typ="safe"))
+    assert "--phase preflight" not in script
+    spy = """
+uv() {
+  if [[ "$1" = sync ]]; then return 0; fi
+  test "$1 $2" = "run python"
+  shift 2
+  "$TEST_PYTHON" "$TEST_ROOT/$1" "${@:2}"
+}
+"""
+    result = subprocess.run(
+        ["bash", "-eu", "-o", "pipefail", "-c", spy + script],
+        cwd=future_repo,
+        capture_output=True,
+        text=True,
+        check=False,
+        env=os.environ
+        | {
+            "TEST_ROOT": str(ROOT),
+            "TEST_PYTHON": sys.executable,
+            "RUNNER_TEMP": str(controls),
+            "PROVENANCE_RELEASE_JSON": str(remote),
+            "DRAFT_RELEASE_ID": "17",
+            "GITHUB_ACTIONS": "true",
+            "RELEASE_TAG": TAG,
+            "CANDIDATE_RUN_ID": "1",
+            "CANDIDATE_ATTEMPT": "1",
+            "CANDIDATE_ARTIFACT_ID": "1",
+            "GITHUB_REPOSITORY": REPOSITORY,
+            "GITHUB_REF": f"refs/tags/{TAG}",
+            "GITHUB_SHA": commit,
+            "GITHUB_WORKFLOW_SHA": commit,
+            "GITHUB_WORKFLOW_REF": (
+                f"{REPOSITORY}/.github/workflows/publish-release.yml@refs/tags/{TAG}"
+            ),
+        },
+    )
+    assert result.returncode == 1, result.stderr
+    assert not (future_repo / "dist").exists()
+    assert not (controls / "candidate.json").exists()
+    routes = [f"/repos/{REPOSITORY}/releases?per_page=100&page=1"]
+    if state in {"published-exact", "final"}:
+        assert "synthetic candidate run lookup reached" in result.stderr
+        routes.append(f"/repos/{REPOSITORY}/actions/runs/1/attempts/1")
+    else:
+        assert "HOLD:" in result.stderr
+    assert (controls / "calls.jsonl").read_text().splitlines() == [
+        json.dumps(["api", route]) for route in routes
+    ]
 
 
 @pytest.mark.parametrize("bundle", [BUILD, FINAL])
@@ -1380,21 +1495,16 @@ def test_workflow_proof_failure_prevents_publish(
     assert all(call[:2] != ["release", "upload"] for call in calls)
 
 
-@pytest.mark.parametrize("published", [False, True])
-def test_valid_existing_final_proof_is_reused_without_signing_or_mutation(
-    tmp_path: Path,
-    future_repo: Path,
-    final_packet: tuple[str, ...],
-    monkeypatch: pytest.MonkeyPatch,
-    published: bool,
-) -> None:
-    dist = tmp_path / "dist"
-    remote_dist = tmp_path / "remote-bytes"
-    remote_dist.mkdir()
-    for path in dist.iterdir():
-        _ = (remote_dist / path.name).write_bytes(path.read_bytes())
-    original_proof = (dist / FINAL).read_bytes()
-    remote = tmp_path / "release.json"
+def staged_release_snapshot(
+    dist: Path, future_repo: Path, *, published: bool, mutation: str
+) -> Path:
+    remote = dist.parent / "release.json"
+    if mutation == "source-notes":
+        selected = future_repo / f".github/release/notes-{TAG}.md"
+        _ = selected.write_text(selected.read_text().replace(f"@{TAG}", "@other-tag"))
+    if published:
+        with (future_repo / f".github/release/notes-{TAG}.md").open("a") as stream:
+            _ = stream.write("**Draft: Receiver-only release.**\n")
     remote_release(dist, future_repo, remote)
     payload = TypeAdapter(dict[str, JsonValue]).validate_json(remote.read_bytes())
     payload.update(
@@ -1406,11 +1516,66 @@ def test_valid_existing_final_proof_is_reused_without_signing_or_mutation(
         }
     )
     assets = payload["assets"]
+    if mutation == "body":
+        payload["body"] = str(payload["body"]) + "\n"
+    elif mutation == "title":
+        payload["name"] = "Changed title"
+    elif mutation == "prerelease":
+        payload["prerelease"] = True
+    elif mutation == "source":
+        payload["target_commitish"] = "9" * 40
+    elif mutation == "state":
+        payload["draft"] = published
+    elif mutation == "timestamp":
+        payload["published_at"] = ""
     assert isinstance(assets, list)
     for identity, asset in enumerate(assets, 1):
         assert isinstance(asset, dict)
         asset["id"] = identity
     _ = remote.write_text(json.dumps(payload))
+    return remote
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        pytest.param(("prepare-final", False, ""), id="draft"),
+        pytest.param(("publish", True, ""), id="published"),
+        pytest.param(("fetch", True, ""), id="fetch-published"),
+        pytest.param(("fetch", False, ""), id="fetch-final-draft"),
+        pytest.param(("fetch", True, "timestamp"), id="published-invalid-timestamp"),
+        *(
+            pytest.param(("fetch", published, mutation), id=f"{state}-{mutation}")
+            for state, published in (("draft", False), ("published", True))
+            for mutation in (
+                "body",
+                "title",
+                "prerelease",
+                "source",
+                "state",
+                "source-notes",
+            )
+        ),
+    ],
+)
+def test_valid_existing_final_proof_is_reused_without_signing_or_mutation(
+    tmp_path: Path,
+    future_repo: Path,
+    final_packet: tuple[str, ...],
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: tuple[str, bool, str],
+) -> None:
+    phase, published, mutation = scenario
+    fetch = phase == "fetch"
+    dist = tmp_path / "dist"
+    remote_dist = tmp_path / "remote-bytes"
+    remote_dist.mkdir()
+    for path in dist.iterdir():
+        _ = (remote_dist / path.name).write_bytes(path.read_bytes())
+    original_proof = (dist / FINAL).read_bytes()
+    remote = staged_release_snapshot(
+        dist, future_repo, published=published, mutation=mutation
+    )
     (dist / FINAL).unlink()
     monkeypatch.setenv("SYNTHETIC_PUBLICATION_SNAPSHOT", str(remote))
     monkeypatch.setenv("PROVENANCE_RELEASE_JSON", str(remote))
@@ -1425,13 +1590,27 @@ def test_valid_existing_final_proof_is_reused_without_signing_or_mutation(
             str(dist),
             final_packet[final_packet.index("--helper-sha256") + 1],
             final_packet[final_packet.index("--helper-manifest-sha256") + 1],
-            "publish" if published else "prepare-final",
+            phase,
         ],
         capture_output=True,
         text=True,
         check=False,
     )
+    if mutation:
+        assert (
+            result.returncode,
+            (dist / FINAL).exists(),
+            (tmp_path / "receipt-download").exists(),
+            (tmp_path / "calls.jsonl").read_text(),
+        ) == (1, False, False, "")
+        if mutation == "source-notes":
+            assert "exact install tag" in result.stderr
+        else:
+            assert "HOLD:" in result.stderr
+        return
     assert result.returncode == 0, result.stderr
+    if fetch:
+        assert (tmp_path / "receipt-download").exists()
     assert json.loads(result.stdout)["action"] == (
         "verify-only" if published else "ready"
     )

@@ -37,6 +37,7 @@ Record the successful run ID, attempt and artifact database ID from Actions. Set
 candidate_dist="$release_workspace/candidate-dist"
 candidate_record="$release_workspace/candidate.json"
 uv run python scripts/release_candidate.py --phase download --local --repo . \
+  --tag "$tag" --tag-object "$tag_object" \
   --run-id "$candidate_run_id" --attempt "$candidate_attempt" \
   --artifact-id "$candidate_artifact_id" --dist-dir "$candidate_dist" \
   --output "$candidate_record"
