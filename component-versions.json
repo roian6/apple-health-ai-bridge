@@ -4,7 +4,7 @@
     "version": "1.0.0"
   },
   "ios_companion": {
-    "build": "53",
+    "build": "54",
     "marketing_version": "1.2.1"
   },
   "receiver_cli": {

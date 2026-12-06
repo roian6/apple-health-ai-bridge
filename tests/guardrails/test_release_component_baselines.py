@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import copy
+import importlib
 import json
 import os
 import subprocess
 import sys
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol, cast
 
 import pytest
 from pydantic import JsonValue, TypeAdapter
@@ -29,7 +31,17 @@ from tests.guardrails.release_version_fixtures import (
 from tests.guardrails.test_release_maintenance_policy import publish_policy, run_source
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
+
+
+class ReleaseBaselineModule(Protocol):
+    pages: Callable[[Path, str, str | None], list[dict[str, JsonValue]]]
+
+    def checkpoint_passed(
+        self, repo: Path, tag: str, tag_object: str, commit: str
+    ) -> bool: ...
+
 
 PREFIX = f"/repos/{REPOSITORY}"
 LEGACY_IOS_TAG = "ios-v1.1.1-build.50"
@@ -122,6 +134,247 @@ def test_legacy_ios_checkpoint_tagger_exception_rejects_near_misses(
         name=name,
         email=email,
     )
+
+
+def legacy_checkpoint_evidence() -> dict[str, list[dict[str, JsonValue]]]:
+    return {
+        "python_runs": [
+            {
+                "id": 35818524207,
+                "run_attempt": 1,
+                "head_sha": LEGACY_IOS_COMMIT,
+                "head_branch": LEGACY_IOS_TAG,
+                "path": ".github/workflows/python.yml",
+                "status": "completed",
+                "conclusion": "failure",
+                "repository": {"full_name": REPOSITORY},
+            },
+            {
+                "id": 35695122843,
+                "run_attempt": 1,
+                "head_sha": LEGACY_IOS_COMMIT,
+                "head_branch": "main",
+                "path": ".github/workflows/python.yml",
+                "status": "completed",
+                "conclusion": "success",
+                "repository": {"full_name": REPOSITORY},
+            },
+        ],
+        "python_tag_jobs": [
+            {
+                "id": 107045187327,
+                "name": "Python quality and package checks",
+                "head_sha": LEGACY_IOS_COMMIT,
+                "status": "completed",
+                "conclusion": "failure",
+                "steps": [
+                    {
+                        "name": "Verify iOS checkpoint tag",
+                        "status": "completed",
+                        "conclusion": "failure",
+                    }
+                ],
+            }
+        ],
+        "python_main_jobs": [
+            {
+                "name": "Python quality and package checks",
+                "head_sha": LEGACY_IOS_COMMIT,
+                "status": "completed",
+                "conclusion": "success",
+            }
+        ],
+        "ios_runs": [
+            {
+                "id": 35818524106,
+                "run_attempt": 1,
+                "head_sha": LEGACY_IOS_COMMIT,
+                "head_branch": LEGACY_IOS_TAG,
+                "path": ".github/workflows/ios.yml",
+                "status": "completed",
+                "conclusion": "success",
+                "repository": {"full_name": REPOSITORY},
+            }
+        ],
+        "ios_jobs": [
+            {
+                "name": "Swift tests and unsigned app builds",
+                "head_sha": LEGACY_IOS_COMMIT,
+                "status": "completed",
+                "conclusion": "success",
+            }
+        ],
+    }
+
+
+def checkpoint_passed_with_evidence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    evidence: dict[str, list[dict[str, JsonValue]]],
+    *,
+    identity: tuple[str, str, str] = (
+        LEGACY_IOS_TAG,
+        LEGACY_IOS_TAG_OBJECT,
+        LEGACY_IOS_COMMIT,
+    ),
+) -> bool:
+    tag, tag_object, commit = identity
+    scripts = str(ROOT / "scripts")
+    inserted = scripts not in sys.path
+    if inserted:
+        sys.path.insert(0, scripts)
+    try:
+        baseline = cast(
+            "ReleaseBaselineModule",
+            cast("object", importlib.import_module("release_baseline")),
+        )
+    finally:
+        if inserted:
+            sys.path.remove(scripts)
+
+    def fake_pages(_repo: Path, route: str, key: str) -> list[dict[str, JsonValue]]:
+        assert key in {"workflow_runs", "jobs"}
+        if "/workflows/python.yml/runs?" in route:
+            return evidence["python_runs"]
+        if "/runs/35818524207/attempts/1/jobs" in route:
+            return evidence["python_tag_jobs"]
+        if "/runs/35695122843/attempts/1/jobs" in route:
+            return evidence["python_main_jobs"]
+        if "/workflows/ios.yml/runs?" in route:
+            return evidence["ios_runs"]
+        if "/runs/35818524106/attempts/1/jobs" in route:
+            return evidence["ios_jobs"]
+        raise AssertionError(route)
+
+    monkeypatch.setattr(baseline, "pages", fake_pages)
+    return bool(baseline.checkpoint_passed(tmp_path, tag, tag_object, commit))
+
+
+def test_exact_legacy_ios_checkpoint_accepts_bound_ci_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert checkpoint_passed_with_evidence(
+        tmp_path, monkeypatch, legacy_checkpoint_evidence()
+    )
+
+
+@pytest.mark.parametrize(
+    ("mutation", "value"),
+    [
+        ("tag_object", "0" * 40),
+        ("python_tag_run_id", 35818524208),
+        ("python_tag_job_id", 107045187328),
+        ("python_failed_step", "Run public release audit"),
+        ("python_extra_failed_job", "Unexpected extra job"),
+        ("python_main_run_id", 35695122844),
+        ("python_main_conclusion", "failure"),
+        ("ios_conclusion", "failure"),
+    ],
+)
+def test_legacy_ios_checkpoint_ci_exception_rejects_near_misses(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mutation: str,
+    value: str | int,
+) -> None:
+    evidence = copy.deepcopy(legacy_checkpoint_evidence())
+    tag_object = LEGACY_IOS_TAG_OBJECT
+    if mutation == "tag_object":
+        assert isinstance(value, str)
+        tag_object = value
+    elif mutation == "python_tag_run_id":
+        obj(evidence["python_runs"][0])["id"] = value
+    elif mutation == "python_tag_job_id":
+        obj(evidence["python_tag_jobs"][0])["id"] = value
+    elif mutation == "python_failed_step":
+        tag_job = obj(evidence["python_tag_jobs"][0])
+        steps = tag_job["steps"]
+        assert isinstance(steps, list)
+        obj(steps[0])["name"] = value
+
+    elif mutation == "python_extra_failed_job":
+        evidence["python_tag_jobs"].append(
+            {
+                "id": 107045187329,
+                "name": value,
+                "head_sha": LEGACY_IOS_COMMIT,
+                "status": "completed",
+                "conclusion": "failure",
+            }
+        )
+    elif mutation == "python_main_run_id":
+        obj(evidence["python_runs"][1])["id"] = value
+    elif mutation == "python_main_conclusion":
+        obj(evidence["python_runs"][1])["conclusion"] = value
+    elif mutation == "ios_conclusion":
+        obj(evidence["ios_runs"][0])["conclusion"] = value
+    else:
+        raise AssertionError(mutation)
+    assert not checkpoint_passed_with_evidence(
+        tmp_path,
+        monkeypatch,
+        evidence,
+        identity=(LEGACY_IOS_TAG, tag_object, LEGACY_IOS_COMMIT),
+    )
+
+
+def test_legacy_ios_checkpoint_rejects_newer_failed_python_tag_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    evidence = legacy_checkpoint_evidence()
+    evidence["python_runs"].append(
+        {
+            "id": 35818524208,
+            "run_attempt": 1,
+            "head_sha": LEGACY_IOS_COMMIT,
+            "head_branch": LEGACY_IOS_TAG,
+            "path": ".github/workflows/python.yml",
+            "status": "completed",
+            "conclusion": "failure",
+            "repository": {"full_name": REPOSITORY},
+        }
+    )
+    assert not checkpoint_passed_with_evidence(tmp_path, monkeypatch, evidence)
+
+
+@pytest.mark.parametrize(
+    ("collection", "index"),
+    [("python_runs", 0), ("python_runs", 1), ("ios_runs", 0)],
+)
+def test_legacy_ios_checkpoint_rejects_boolean_run_attempts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    collection: str,
+    index: int,
+) -> None:
+    evidence = legacy_checkpoint_evidence()
+    obj(evidence[collection][index])["run_attempt"] = True
+    assert not checkpoint_passed_with_evidence(tmp_path, monkeypatch, evidence)
+
+
+def test_legacy_ios_checkpoint_rejects_incomplete_failed_run_steps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    evidence = legacy_checkpoint_evidence()
+    tag_job = obj(evidence["python_tag_jobs"][0])
+    steps = tag_job["steps"]
+    assert isinstance(steps, list)
+    steps.append(
+        {
+            "name": "Unexpected incomplete step",
+            "status": "in_progress",
+            "conclusion": None,
+        }
+    )
+    assert not checkpoint_passed_with_evidence(tmp_path, monkeypatch, evidence)
+
+
+def test_legacy_ios_checkpoint_pins_the_historical_ios_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    evidence = legacy_checkpoint_evidence()
+    obj(evidence["ios_runs"][0])["id"] = 35818524107
+    assert not checkpoint_passed_with_evidence(tmp_path, monkeypatch, evidence)
 
 
 @pytest.mark.parametrize("retirement", ["exact", "missing", "wrong-object"])
