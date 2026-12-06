@@ -132,7 +132,12 @@ def replace_target(graph: ReleaseGraph, parents: tuple[str, ...]) -> ReleaseGrap
 
 def install_transport(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     executable = tmp_path / "gh"
-    _ = executable.write_text('#!/bin/sh\n. "${SOURCE_TRANSPORT%.json}.sh"\n')
+    _ = executable.write_text(
+        """#!/bin/sh
+printf '%s\\n' "$2" >> "${SOURCE_TRANSPORT%.json}.calls"
+. "${SOURCE_TRANSPORT%.json}.sh"
+"""
+    )
     executable.chmod(0o700)
     monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
 
@@ -240,9 +245,9 @@ def release_graph(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ReleaseGra
         prefix + "/pulls/42/reviews?per_page=100&page=1": [
             {
                 "state": "APPROVED",
-                "author_association": "COLLABORATOR",
+                "author_association": "NONE",
                 "commit_id": target,
-                "user": {"login": "synthetic-reviewer"},
+                "user": {"login": "coderabbitai[bot]", "type": "Bot"},
             }
         ],
         prefix + "/releases?per_page=100&page=1": [

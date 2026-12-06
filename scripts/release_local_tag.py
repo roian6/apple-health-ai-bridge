@@ -104,6 +104,17 @@ def owned_checkout(repo: Path, identity: CandidateIdentity) -> Path:
 
 
 def import_local_tag(repo: Path, identity: CandidateIdentity, encoded: str) -> None:
+    _verify_local_tag(repo, identity, encoded, install=True)
+
+
+def verify_local_tag(repo: Path, identity: CandidateIdentity) -> None:
+    raw = command(repo, "git", "cat-file", "tag", identity.tag_object)
+    _verify_local_tag(repo, identity, base64.b64encode(raw).decode(), install=False)
+
+
+def _verify_local_tag(
+    repo: Path, identity: CandidateIdentity, encoded: str, *, install: bool
+) -> None:
     raw = decode_signed_tag(identity, encoded)
     common = owned_checkout(repo, identity)
     if (
@@ -126,7 +137,8 @@ def import_local_tag(repo: Path, identity: CandidateIdentity, encoded: str) -> N
     if ssh_keygen is None:
         message = "native SSH signature verifier is required"
         raise ReleaseError(message)
-    _ = command(repo, "git", "hash-object", "-w", "-t", "tag", "--stdin", data=raw)
+    if install:
+        _ = command(repo, "git", "hash-object", "-w", "-t", "tag", "--stdin", data=raw)
     with tempfile.NamedTemporaryFile(mode="w", dir=common, encoding="utf-8") as signers:
         _ = signers.write(allowed)
         signers.flush()
@@ -144,7 +156,7 @@ def import_local_tag(repo: Path, identity: CandidateIdentity, encoded: str) -> N
     if git(repo, "rev-parse", f"{identity.tag_object}^{{commit}}") != identity.commit:
         message = "signed tag does not peel to candidate source"
         raise ReleaseError(message)
-    if not existing:
+    if install and not existing:
         _ = git(
             repo,
             "update-ref",

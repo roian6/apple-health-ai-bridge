@@ -36,6 +36,7 @@ class Arguments(argparse.Namespace):
     run_id: int = 0
     attempt: int = 0
     artifact_id: int = 0
+    release_id: int | None = None
     local: bool = False
 
 
@@ -57,13 +58,13 @@ def prepare(args: Arguments) -> CandidateRecord:
             args.repo, "rev-parse", "HEAD:macos/HealthBridgeMailboxAckPublisher"
         ),
     )
+    versions = validate_tag(args.repo, args.tag)
     import_local_tag(args.repo, identity, os.environ.get(args.tag_base64_env, ""))
     source = resolve_release_source(
         SourceRequest(args.repo, args.tag, args.commit, args.tag_object, local=True)
     )
     source_output = required_path(args.source_output)
     _ = source_output.write_text(canonical_json(source), encoding="utf-8")
-    versions = validate_tag(args.repo, args.tag)
     validate_component_transition(
         TransitionRequest(
             args.repo,
@@ -120,7 +121,10 @@ def execute(args: Arguments) -> CandidateRecord:
                     args.attempt,
                     args.artifact_id,
                     required_path(args.dist_dir),
-                    args.local,
+                    tag=args.tag,
+                    release_id=args.release_id,
+                    local=args.local,
+                    tag_object=args.tag_object or None,
                 )
             )
     assert_never(args.phase)
@@ -145,6 +149,7 @@ def main() -> int:
     _ = parser.add_argument("--run-id", type=int, default=0)
     _ = parser.add_argument("--attempt", type=int, default=0)
     _ = parser.add_argument("--artifact-id", type=int, default=0)
+    _ = parser.add_argument("--release-id", type=int)
     _ = parser.add_argument("--local", action="store_true")
     args = parser.parse_args(namespace=Arguments())
     try:
