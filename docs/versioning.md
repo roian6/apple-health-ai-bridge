@@ -16,7 +16,7 @@ The authoritative machine-readable source mapping is [`component-versions.json`]
 
 The [Receiver/CLI 1.2.1 candidate notes](../.github/release/notes-receiver-v1.2.1.md)
 describe the coordinated source draft, including the proposed Companion version
-`1.2.1 (54)`. The published install pins are unchanged. App Store Connect
+`1.2.1 (55)`. The published install pins are unchanged. App Store Connect
 eligibility for the proposed build remains unverified.
 
 ### One stable release branch
