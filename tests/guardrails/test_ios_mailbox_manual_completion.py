@@ -676,15 +676,26 @@ def test_automatic_quantity_rechecks_lane_hold_atomically_with_enqueue() -> None
     )
     hold_end = source.index("private func ", hold_start + 20)
     hold = source[hold_start:hold_end]
-    assert "pendingProgressHolds(" in hold
-    assert "intersecting: [typeCode]" in hold
-    assert "receiverIdentity: settingsStore.receiverBindingID" in hold
-    assert ".filter { $0.receiverIdentity == settingsStore.receiverBindingID }" in hold
-    assert "GenericQuantityForegroundSyncPolicy.cursorKind(for: typeCode)" in hold
-    assert "GenericQuantitySyncBatchFactory.anchoredCursorKind(for: typeCode)" in hold
+    assert "automaticMailboxHeldTypeCodes([typeCode], in: outbox)" in hold
+
+    held_codes_start = source.index("private func automaticMailboxHeldTypeCodes(")
+    held_codes_end = source.index("private func ", held_codes_start + 20)
+    held_codes = source[held_codes_start:held_codes_end]
+    assert "pendingProgressHolds(" in held_codes
+    assert "intersecting: typeCodes" in held_codes
+    assert "receiverIdentity: settingsStore.receiverBindingID" in held_codes
+    assert (
+        ".filter { $0.receiverIdentity == settingsStore.receiverBindingID }"
+        in held_codes
+    )
+    assert "GenericQuantityForegroundSyncPolicy.cursorKind(for: typeCode)" in held_codes
+    assert (
+        "GenericQuantitySyncBatchFactory.anchoredCursorKind(for: typeCode)"
+        in held_codes
+    )
     assert (
         "GenericQuantitySyncBatchFactory.automaticAnchoredCursorKind(for: typeCode)"
-        in hold
+        in held_codes
     )
 
     quantity_start = source.index("private func syncQuantityMetrics(")
