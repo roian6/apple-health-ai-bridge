@@ -1254,37 +1254,9 @@ public final class FileOutbox {
         _ payload: Data,
         receiverIdentity: String
     ) throws -> FileOutboxItem {
-        try requireUploadAdmission()
-        var manifest = try reconciledManifest()
-        let sequence = manifest.nextSequence
-        guard sequence < UInt64.max else { throw SequenceError.exhausted }
-        let id = String(format: "%020llu-%@", sequence, UUID().uuidString.lowercased())
-        let fileURL = directory.appendingPathComponent(id).appendingPathExtension("json")
-
-        manifest.entries.append(
-            SequenceEntry(
-                sequence: sequence,
-                id: id,
-                receiverIdentity: receiverIdentity,
-                mailboxBinding: nil,
-                deliveryState: nil,
-                nutritionOrderingVersion: 1,
-                rawCheckpointBinding: nil
-            )
-        )
-        manifest.nextSequence = sequence + 1
-        try persistManifest(manifest)
-        try payload.write(to: fileURL, options: [.atomic])
-        try Self.applySensitiveFileAttributes(to: fileURL, fileManager: fileManager)
-        let item = FileOutboxItem(
-            id: id,
-            fileURL: fileURL,
-            receiverIdentity: receiverIdentity,
-            deliveryState: nil
-        )
-        #if !HEALTH_BRIDGE_MAILBOX_QA
-        noteDiagnosticEnqueue([item], complete: true)
-        #endif
+        guard let item = try enqueueSequence([payload], receiverIdentity: receiverIdentity).first else {
+            throw SequenceError.invalidManifest
+        }
         return item
     }
 
@@ -3304,15 +3276,7 @@ public final class FileOutbox {
             let finalURL = finalPayloadURL(for: entry.id)
             let existing = manifest.entries.first { $0.id == entry.id }
             if fileManager.fileExists(atPath: stagedURL.path) {
-                try Self.applySensitiveFileAttributes(
-                    to: stagedURL,
-                    fileManager: fileManager
-                )
-                if fileManager.fileExists(atPath: finalURL.path) {
-                    try fileManager.removeItem(at: stagedURL)
-                } else {
-                    try fileManager.moveItem(at: stagedURL, to: finalURL)
-                }
+                try publishStagedPayload(entryID: entry.id, stagedURL: stagedURL, finalURL: finalURL)
             }
             guard fileManager.fileExists(atPath: finalURL.path)
                 || existing?.deliveryState?.phase == .committedFinalized else {
@@ -3343,6 +3307,17 @@ public final class FileOutbox {
                 deliveryState: entry.deliveryState
             )
         }
+    }
+
+    private func publishStagedPayload(entryID: String, stagedURL: URL, finalURL: URL) throws {
+        try Self.applySensitiveFileAttributes(to: stagedURL, fileManager: fileManager)
+        if fileManager.fileExists(atPath: finalURL.path) {
+            let conflictURL = directory.appendingPathComponent(
+                ".recovery-conflict-\(entryID)-\(UUID().uuidString.lowercased())"
+            )
+            try fileManager.moveItem(at: finalURL, to: conflictURL)
+        }
+        try fileManager.moveItem(at: stagedURL, to: finalURL)
     }
 
     private func persistEnqueueTransactions(
@@ -3579,12 +3554,7 @@ public final class FileOutbox {
                         continue
                     }
                     if payload.staged {
-                        try Self.applySensitiveFileAttributes(to: stagedURL, fileManager: fileManager)
-                        if payload.final {
-                            try fileManager.removeItem(at: stagedURL)
-                        } else {
-                            try fileManager.moveItem(at: stagedURL, to: finalURL)
-                        }
+                        try publishStagedPayload(entryID: entry.id, stagedURL: stagedURL, finalURL: finalURL)
                     }
                     let hasFinalPayload = fileManager.fileExists(atPath: finalURL.path)
                     guard hasFinalPayload

@@ -1248,7 +1248,8 @@ public final class BackgroundSyncSettingsStore {
                 }
             }
         }
-        return (canonicalObserverGenerations(persisted), retired)
+        let pending = canonicalObserverGenerations(persisted).filter { $0.value > (retired[$0.key] ?? 0) }
+        return (pending, retired)
     }
 
     public var pendingObserverTypeCodeGenerations: [String: Int] {
