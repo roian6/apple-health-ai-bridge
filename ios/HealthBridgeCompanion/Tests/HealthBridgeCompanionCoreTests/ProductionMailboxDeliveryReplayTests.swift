@@ -272,9 +272,11 @@ final class ProductionMailboxDeliveryReplayTests: XCTestCase {
             let raw = try fixture.enqueueDailyRaw(type: pendingType, observer: turn.observerGeneration + 1)
             let payload = try HealthBridgeBatchEncoder().encode(dailyBatch(for: turn.typeCode))
             func enqueue() throws -> FileOutboxItem {
-                try XCTUnwrap(fixture.outbox.enqueueSequence(
+                let items = try fixture.outbox.enqueueSequence(
                     [payload], receiverIdentity: fixture.binding, cursorCheckpoint: nil, mailboxDailyProjectionWork: .projection(turn)
-                ).first)
+                )
+                guard let item = items.first else { throw CocoaError(.fileReadUnknown) }
+                return item
             }
             if pendingType == turn.typeCode {
                 let journal = fixture.outbox.directoryURL.appendingPathComponent(".enqueue-transaction")
