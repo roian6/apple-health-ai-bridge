@@ -9364,6 +9364,965 @@ final class MailboxForegroundLaunchCatchUpTests: XCTestCase {
         try fixture.assertOldProgress()
     }
 
+    func testMailboxQuantityDoesNotReplayWhileOlderSameLaneHeadAwaitsACK() async throws {
+        #if !HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+        throw XCTSkip("Build the App host and test target with HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST.")
+        #else
+        let fixture = try MailboxLaunchFixture(representation: .raw, enabled: false)
+        var quantityReads = 0
+        let runtime = try fixture.makeRuntime(
+            cleanup: nil,
+            automaticSyncEligibleTypeCodesForTesting: ["heart_rate"],
+            readAnchoredQuantityChanges: { typeCode, anchor, start, now in
+                quantityReads += 1
+                XCTAssertEqual(typeCode, "heart_rate")
+                XCTAssertNil(anchor)
+                XCTAssertNotNil(start, "A cursorless automatic quantity read must remain bounded.")
+                return HealthKitAnchoredQuantityChanges(
+                    typeCode: typeCode,
+                    samples: [HealthKitQuantitySampleSummary(
+                        uuid: try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000173")),
+                        typeCode: typeCode,
+                        start: now.addingTimeInterval(-60),
+                        end: now,
+                        value: 71
+                    )],
+                    deletedSamples: [],
+                    anchorCursorValue: fixture.nextAnchor,
+                    windowStart: now.addingTimeInterval(-60),
+                    windowEnd: now
+                )
+            }
+        )
+        addTeardownBlock { @MainActor in
+            runtime.automaticSyncRuntime.stopAdmission()
+            await runtime.automaticSyncRuntime.cancelAndWait()
+            await runtime.viewModel.waitForBootstrapAndForegroundWork()
+            fixture.removeOwnedStores()
+        }
+        await runtime.viewModel.bootstrap()
+        await fixture.join(runtime)
+        XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty)
+        quantityReads = 0
+
+        try fixture.background.markPendingObserverTypeCodes(["heart_rate"])
+        let queuedGeneration = try fixture.pending()
+        let head = try fixture.enqueueWaitingQuantity(
+            typeCode: "heart_rate",
+            pendingGenerationRetirements: queuedGeneration
+        )
+        _ = try await fixture.delivery().publishPendingFIFOHead()
+        try fixture.background.markPendingObserverTypeCodes(["heart_rate"])
+        let newerGeneration = try fixture.pending()
+        XCTAssertEqual(newerGeneration["heart_rate"], (queuedGeneration["heart_rate"] ?? 0) + 1)
+        let before = try fixture.outbox.pendingItems()
+        XCTAssertEqual(before.map(\.id), [head.id])
+        XCTAssertEqual(before.first?.deliveryState?.phase, .providerObserved)
+        let payload = try Data(contentsOf: head.fileURL)
+        let cursorBytes = try Data(contentsOf: fixture.cursors.fileURL)
+
+        runtime.viewModel.requestBackgroundSyncEnabled(true)
+        await runtime.viewModel.waitForAutomaticSyncPreferenceWorkForTesting()
+        await fixture.join(runtime)
+
+        XCTAssertTrue(runtime.viewModel.backgroundSyncEnabled)
+        guard quantityReads == 0 else {
+            XCTFail("An older retained cursor range must block replay of the same lane.")
+            return
+        }
+        XCTAssertEqual(try fixture.outbox.pendingItems(), before)
+        XCTAssertEqual(try Data(contentsOf: head.fileURL), payload)
+        XCTAssertEqual(try Data(contentsOf: fixture.cursors.fileURL), cursorBytes)
+        XCTAssertEqual(try fixture.pending(), newerGeneration)
+        #endif
+    }
+
+    func testMailboxQuantityRechecksSameLaneHoldAfterAutomaticRead() async throws {
+        #if !HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+        throw XCTSkip("Build the App host and test target with HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST.")
+        #else
+        let fixture = try MailboxLaunchFixture(representation: .raw, enabled: false)
+        var quantityReads = 0
+        var foregroundItem: FileOutboxItem?
+        var unrelatedItem: FileOutboxItem?
+        let runtime = try fixture.makeRuntime(
+            cleanup: nil,
+            automaticSyncEligibleTypeCodesForTesting: ["heart_rate"],
+            readAnchoredQuantityChanges: { typeCode, anchor, start, now in
+                quantityReads += 1
+                XCTAssertNil(anchor)
+                XCTAssertNotNil(start)
+                if foregroundItem == nil {
+                    try await fixture.acknowledge(try XCTUnwrap(unrelatedItem))
+                    foregroundItem = try fixture.enqueueWaitingQuantity(
+                        typeCode: typeCode,
+                        cursorKind: GenericQuantityForegroundSyncPolicy.cursorKind(for: typeCode),
+                        pendingGenerationRetirements: [:]
+                    )
+                }
+                return HealthKitAnchoredQuantityChanges(
+                    typeCode: typeCode,
+                    samples: [HealthKitQuantitySampleSummary(
+                        uuid: try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000174")),
+                        typeCode: typeCode, start: now.addingTimeInterval(-60), end: now, value: 72
+                    )],
+                    deletedSamples: [], anchorCursorValue: fixture.nextAnchor,
+                    windowStart: now.addingTimeInterval(-60), windowEnd: now
+                )
+            }
+        )
+        addTeardownBlock { @MainActor in
+            runtime.automaticSyncRuntime.stopAdmission()
+            await runtime.automaticSyncRuntime.cancelAndWait()
+            await runtime.viewModel.waitForBootstrapAndForegroundWork()
+            fixture.removeOwnedStores()
+        }
+        await runtime.viewModel.bootstrap()
+        await fixture.join(runtime)
+        try fixture.background.markPendingObserverTypeCodes(["heart_rate"])
+        unrelatedItem = try fixture.enqueueWaitingQuantity(
+            typeCode: "basal_energy", pendingGenerationRetirements: [:]
+        )
+        _ = try await fixture.delivery().publishPendingFIFOHead()
+        let pendingBefore = try fixture.pending()
+        XCTAssertEqual(try fixture.outbox.pendingItems().count, 1)
+
+        runtime.viewModel.requestBackgroundSyncEnabled(true)
+        await runtime.viewModel.waitForAutomaticSyncPreferenceWorkForTesting()
+        await fixture.join(runtime)
+
+        XCTAssertEqual(quantityReads, 1)
+        let expected = try XCTUnwrap(foregroundItem)
+        XCTAssertEqual(try fixture.outbox.pendingItems().map(\.id), [expected.id])
+        XCTAssertEqual(try fixture.pending(), pendingBefore)
+        XCTAssertEqual(
+            try fixture.outbox.pendingProgressHolds(intersecting: ["heart_rate"])
+                .cursorCheckpoints.map(\.cursorKind),
+            [GenericQuantityForegroundSyncPolicy.cursorKind(for: "heart_rate")]
+        )
+        #endif
+    }
+
+    func testMailboxGroupedQuantityClearsIneligibleGenerationWhileReadBecomesHeld() async throws {
+        #if !HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+        throw XCTSkip("Build the App host and test target with HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST.")
+        #else
+        let heldType = "basal_energy"
+        let ineligibleType = "distance_walking_running"
+        let fixture = try MailboxLaunchFixture(representation: .raw, enabled: false)
+        var foregroundItem: FileOutboxItem?
+        let runtime = try fixture.makeRuntime(
+            cleanup: nil,
+            automaticSyncEligibleTypeCodesForTesting: [heldType],
+            readAnchoredQuantityChanges: { typeCode, _, _, now in
+                if foregroundItem == nil {
+                    foregroundItem = try fixture.enqueueWaitingQuantity(
+                        typeCode: typeCode,
+                        cursorKind: GenericQuantityForegroundSyncPolicy.cursorKind(for: typeCode),
+                        pendingGenerationRetirements: [:]
+                    )
+                }
+                return HealthKitAnchoredQuantityChanges(
+                    typeCode: typeCode,
+                    samples: [HealthKitQuantitySampleSummary(
+                        uuid: try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000175")),
+                        typeCode: typeCode, start: now.addingTimeInterval(-60), end: now, value: 1
+                    )], deletedSamples: [], anchorCursorValue: fixture.nextAnchor,
+                    windowStart: now.addingTimeInterval(-60), windowEnd: now
+                )
+            },
+            readDailyActivityAggregatesOverride: { _, _, _, _ in [] }
+        )
+        addTeardownBlock { @MainActor in
+            runtime.automaticSyncRuntime.stopAdmission()
+            await runtime.automaticSyncRuntime.cancelAndWait()
+            fixture.removeOwnedStores()
+        }
+        await runtime.viewModel.bootstrap()
+        await fixture.join(runtime)
+        try fixture.background.markPendingObserverTypeCodes([heldType, ineligibleType])
+
+        runtime.viewModel.requestBackgroundSyncEnabled(true)
+        await runtime.viewModel.waitForAutomaticSyncPreferenceWorkForTesting()
+        await fixture.join(runtime)
+
+        XCTAssertNotNil(foregroundItem)
+        XCTAssertEqual(Set(try fixture.pending().keys), [heldType])
+        XCTAssertNil(try fixture.cursors.cursorValue(
+            receiverBindingID: fixture.identity.opaqueBinding,
+            sourceKey: HealthBridgeAppleHealthSource.phone.sourceKey,
+            cursorKind: GenericQuantitySyncBatchFactory.automaticAnchoredCursorKind(for: heldType)
+        ))
+        #endif
+    }
+
+    func testMailboxEmptyAutomaticRawReadCannotProjectPastForegroundCheckpoint() async throws {
+        #if !HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+        throw XCTSkip("Build the App host and test target with HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST.")
+        #else
+        let fixture = try MailboxLaunchFixture(representation: .raw, enabled: false)
+        let type = "basal_energy"
+        let cursorKind = GenericQuantitySyncBatchFactory.anchoredCursorKind(for: type)
+        let entered = expectation(description: "automatic anchored quantity read")
+        let suspension = MailboxLaunchReadSuspension { entered.fulfill() }
+        var readAnchors: [String?] = []
+        let runtime = try fixture.makeRuntime(
+            cleanup: nil,
+            automaticSyncEligibleTypeCodesForTesting: [type],
+            readAnchoredQuantityChanges: { code, anchor, _, now in
+                XCTAssertEqual(code, type)
+                readAnchors.append(anchor)
+                await fixture.readSuspension?.wait()
+                return HealthKitAnchoredQuantityChanges(
+                    typeCode: code, samples: [], deletedSamples: [],
+                    anchorCursorValue: anchor ?? fixture.nextAnchor,
+                    windowStart: now.addingTimeInterval(-60), windowEnd: now
+                )
+            },
+            readDailyActivityAggregatesOverride: { codes, _, end, calendar in
+                XCTAssertEqual(codes, [type])
+                let today = calendar.startOfDay(for: end)
+                let yesterday = try XCTUnwrap(calendar.date(byAdding: .day, value: -1, to: today))
+                return [HealthKitDailyActivityAggregate(
+                    typeCode: type, dayStart: yesterday, dayEnd: today, value: 1,
+                    timeZoneIdentifier: calendar.timeZone.identifier
+                )]
+            }
+        )
+        addTeardownBlock { @MainActor in
+            suspension.release()
+            runtime.automaticSyncRuntime.stopAdmission()
+            await runtime.automaticSyncRuntime.cancelAndWait()
+            await runtime.viewModel.waitForBootstrapAndForegroundWork()
+            fixture.removeOwnedStores()
+        }
+        await runtime.viewModel.bootstrap()
+        await fixture.join(runtime)
+        try fixture.background.markPendingObserverTypeCodes([type])
+        let generation = try fixture.pending()
+        fixture.readSuspension = suspension
+        runtime.viewModel.requestBackgroundSyncEnabled(true)
+        await fulfillment(of: [entered], timeout: 5)
+        XCTAssertEqual(suspension.returnedCount, 0)
+        let now = Date()
+        let start = now.addingTimeInterval(-60)
+        let changes = HealthKitAnchoredQuantityChanges(
+            typeCode: type, samples: [HealthKitQuantitySampleSummary(
+                uuid: UUID(), typeCode: type, start: start, end: now, value: 1
+            )], deletedSamples: [], anchorCursorValue: fixture.nextAnchor, windowStart: start, windowEnd: now
+        )
+        let raw = try XCTUnwrap(GenericQuantitySyncBatchFactory.makeAnchoredQuantityBatches(
+            changes: changes, generatedAt: now, cursorKind: cursorKind
+        ).first)
+        let cursor = try XCTUnwrap(raw.sync.cursors.first)
+        let foreground = try XCTUnwrap(fixture.outbox.enqueueSequence(
+            [try HealthBridgeBatchEncoder().encode(raw)], receiverIdentity: fixture.identity.opaqueBinding,
+            cursorCheckpoint: FileOutboxCursorCheckpoint(
+                receiverIdentity: fixture.identity.opaqueBinding, sourceKey: cursor.sourceKey,
+                cursorKind: cursor.cursorKind, cursorValue: cursor.cursorValue
+            )
+        ).first)
+        fixture.readSuspension = nil
+        suspension.release()
+        await runtime.viewModel.waitForAutomaticSyncPreferenceWorkForTesting()
+        await fixture.join(runtime)
+
+        XCTAssertEqual(readAnchors, [nil])
+        XCTAssertEqual(try fixture.outbox.pendingItems().map(\.id), [foreground.id])
+        XCTAssertFalse(try fixture.outbox.hasPendingGenerationRetirements(generation))
+        XCTAssertEqual(try fixture.pending(), generation)
+        _ = try await fixture.delivery().publishPendingFIFOHead()
+        try await fixture.acknowledge(foreground)
+        XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty)
+        XCTAssertEqual(try fixture.pending(), generation)
+
+        _ = await runtime.viewModel.processAutomaticSyncType(type, pendingGenerations: generation)
+        XCTAssertEqual(readAnchors, [nil, fixture.nextAnchor])
+        let projected = try fixture.outbox.pendingItems()
+        XCTAssertEqual(projected.count, 1)
+        let item = try XCTUnwrap(projected.first)
+        let batch = try JSONDecoder().decode(HealthBridgeBatchV1.self, from: Data(contentsOf: item.fileURL))
+        XCTAssertEqual(batch.samples.map { $0.metadata["sample_kind"] }, ["daily_aggregate"])
+        XCTAssertTrue(try fixture.outbox.hasPendingGenerationRetirements(generation))
+        XCTAssertEqual(try fixture.pending(), generation)
+        _ = try await fixture.delivery().publishPendingFIFOHead()
+        try await fixture.acknowledge(item)
+        XCTAssertTrue(try fixture.pending().isEmpty)
+        #endif
+    }
+
+    func testMailboxForegroundDailyCheckpointHoldsAutomaticProjectionUntilExactACK() async throws {
+        for type in ["basal_energy", "distance_walking_running"] {
+            try await assertForegroundDailyCheckpointHolds(automaticType: type)
+        }
+    }
+
+    private func assertForegroundDailyCheckpointHolds(automaticType type: String) async throws {
+        #if !HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+        throw XCTSkip("Build the App host and test target with HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST.")
+        #else
+        let fixture = try MailboxLaunchFixture(representation: .raw, enabled: false)
+        let foregroundType = "basal_energy"
+        let entered = expectation(description: "automatic anchored read suspended")
+        let suspension = MailboxLaunchReadSuspension { entered.fulfill() }
+        var rawReads = 0
+        var statisticsStarts: [Date] = []
+        let runtime = try fixture.makeRuntime(
+            cleanup: nil, authorizationOverride: { XCTAssertEqual($0, [foregroundType]) },
+            automaticSyncEligibleTypeCodesForTesting: [type],
+            readAnchoredQuantityChanges: { code, anchor, _, now in
+                XCTAssertEqual(code, type)
+                rawReads += 1
+                await fixture.readSuspension?.wait()
+                return HealthKitAnchoredQuantityChanges(
+                    typeCode: code, samples: [], deletedSamples: [], anchorCursorValue: anchor ?? fixture.nextAnchor,
+                    windowStart: now.addingTimeInterval(-60), windowEnd: now
+                )
+            },
+            readDailyActivityAggregatesOverride: { codes, start, end, calendar in
+                let expectedType = statisticsStarts.isEmpty ? foregroundType : type
+                XCTAssertEqual(codes, [expectedType])
+                statisticsStarts.append(start)
+                return try fixture.completedDailyTotal(for: expectedType, end: end, calendar: calendar)
+            }
+        )
+        addTeardownBlock { @MainActor in
+            suspension.release()
+            runtime.automaticSyncRuntime.stopAdmission()
+            await runtime.automaticSyncRuntime.cancelAndWait()
+            await runtime.viewModel.waitForBootstrapAndForegroundWork()
+            fixture.removeOwnedStores()
+        }
+        let model = runtime.viewModel
+        func dailyCursor() throws -> String? {
+            try fixture.cursors.cursorValue(receiverBindingID: fixture.identity.opaqueBinding,
+                                           sourceKey: HealthBridgeAppleHealthSource.phone.sourceKey,
+                                           cursorKind: DailyActivityAggregateSyncPolicy.cursorKind)
+        }
+        await model.bootstrap()
+        await fixture.join(runtime)
+        try fixture.background.markPendingObserverTypeCodes([type])
+        let generation = try fixture.pending()
+        fixture.readSuspension = suspension
+        model.requestBackgroundSyncEnabled(true)
+        await fulfillment(of: [entered], timeout: 5)
+        XCTAssertEqual(suspension.returnedCount, 0)
+        let collected = await model.syncDailyActivityAggregates(typeCodes: [foregroundType])
+        XCTAssertTrue(collected)
+        let foreground = try XCTUnwrap(fixture.outbox.pendingItems().first)
+        let checkpoint = try XCTUnwrap(fixture.outbox.pendingCursorCheckpoints().first)
+        XCTAssertEqual(checkpoint.cursorKind, DailyActivityAggregateSyncPolicy.cursorKind)
+        XCTAssertNotEqual(checkpoint.cursorValue, fixture.previousDailyCursor)
+        fixture.readSuspension = nil
+        suspension.release()
+        await model.waitForAutomaticSyncPreferenceWorkForTesting()
+        await fixture.join(runtime)
+        _ = await model.processAutomaticSyncType(type, pendingGenerations: generation)
+
+        XCTAssertEqual(rawReads, 1)
+        XCTAssertEqual(statisticsStarts.count, 1)
+        XCTAssertEqual(try fixture.outbox.pendingItems().map(\.id), [foreground.id])
+        XCTAssertFalse(try fixture.outbox.hasPendingGenerationRetirements(generation))
+        XCTAssertEqual(try fixture.pending(), generation)
+        XCTAssertEqual(try dailyCursor(), fixture.previousDailyCursor)
+        _ = try await fixture.delivery().deliverPending()
+        try await fixture.acknowledge(foreground)
+        XCTAssertEqual(try dailyCursor(), checkpoint.cursorValue)
+        XCTAssertEqual(try fixture.pending(), generation)
+
+        _ = await model.processAutomaticSyncType(type, pendingGenerations: generation)
+        let finalizedEnd = try XCTUnwrap(HealthBridgeUTCFormatter.date(from: checkpoint.cursorValue))
+        let resumedStart = Calendar.current.startOfDay(for: finalizedEnd.addingTimeInterval(-3 * 86_400))
+        XCTAssertEqual(rawReads, 2)
+        XCTAssertEqual(statisticsStarts.count, 2)
+        XCTAssertEqual(statisticsStarts.last, resumedStart)
+        XCTAssertNotEqual(statisticsStarts.first, resumedStart)
+        let projection = try XCTUnwrap(fixture.outbox.pendingItems().first)
+        XCTAssertTrue(try fixture.outbox.hasPendingGenerationRetirements(generation))
+        XCTAssertEqual(try fixture.pending(), generation)
+        _ = try await fixture.delivery().deliverPending()
+        try await fixture.acknowledge(projection)
+        XCTAssertTrue(try fixture.pending().isEmpty)
+        #endif
+    }
+
+    func testMailboxForegroundDrainCannotPublishAutomaticDailyProjectionBeforeRawACK() async throws {
+        #if !HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+        throw XCTSkip("Build the App host and test target with HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST.")
+        #else
+        let fixture = try MailboxLaunchFixture(representation: .raw, enabled: false)
+        let type = "basal_energy"
+        let laterAnchor = try HealthKitAnchorCursorCodec.encode(HKQueryAnchor(fromValue: 43))
+        let finalAnchor = try HealthKitAnchorCursorCodec.encode(HKQueryAnchor(fromValue: 44))
+        var readAnchors: [String?] = []
+        var statisticsReads = 0
+        var unrelatedHead: FileOutboxItem?
+        let runtime = try fixture.makeRuntime(
+            cleanup: nil, automaticSyncEligibleTypeCodesForTesting: [type],
+            readAnchoredQuantityChanges: { code, anchor, _, now in
+                XCTAssertEqual(code, type)
+                readAnchors.append(anchor)
+                if let head = unrelatedHead {
+                    try await fixture.acknowledge(head)
+                    unrelatedHead = nil
+                }
+                let start = now.addingTimeInterval(-60)
+                if statisticsReads == 1 {
+                    return HealthKitAnchoredQuantityChanges(
+                        typeCode: code, samples: [], deletedSamples: [], anchorCursorValue: fixture.nextAnchor,
+                        windowStart: start, windowEnd: now
+                    )
+                }
+                let samples = [HealthKitQuantitySampleSummary(
+                    uuid: UUID(), typeCode: code, start: start, end: now, value: 1
+                )]
+                return HealthKitAnchoredQuantityChanges(
+                    typeCode: code, samples: samples, deletedSamples: [],
+                    anchorCursorValue: anchor == nil ? fixture.nextAnchor : (anchor == laterAnchor ? finalAnchor : laterAnchor),
+                    windowStart: start, windowEnd: now
+                )
+            },
+            readDailyActivityAggregatesOverride: { codes, _, end, calendar in
+                XCTAssertEqual(codes, [type])
+                statisticsReads += 1
+                if statisticsReads <= 2 { throw CocoaError(.fileReadUnknown) }
+                return try fixture.completedDailyTotal(for: type, end: end, calendar: calendar)
+            }
+        )
+        addTeardownBlock { @MainActor in
+            runtime.automaticSyncRuntime.stopAdmission()
+            await runtime.automaticSyncRuntime.cancelAndWait()
+            await runtime.viewModel.waitForBootstrapAndForegroundWork()
+            fixture.removeOwnedStores()
+        }
+        let model = runtime.viewModel
+        let rawKind = GenericQuantitySyncBatchFactory.automaticAnchoredCursorKind(for: type)
+        func reopenedTurn() throws -> MailboxDailyProjectionTurn? {
+            try FileOutbox(directory: fixture.outbox.directoryURL).mailboxDailyProjectionTurn(
+                typeCode: type, receiverIdentity: fixture.identity.opaqueBinding,
+                connectionGeneration: fixture.settings.receiverSettingsGenerationToken
+            )
+        }
+        func rawCursor() throws -> String? {
+            try fixture.cursors.cursorValue(receiverBindingID: fixture.identity.opaqueBinding,
+                                           sourceKey: HealthBridgeAppleHealthSource.phone.sourceKey, cursorKind: rawKind)
+        }
+        await model.bootstrap()
+        await fixture.join(runtime)
+        unrelatedHead = try fixture.enqueueWaitingQuantity(typeCode: "heart_rate", pendingGenerationRetirements: [:])
+        _ = try await fixture.delivery().publishPendingFIFOHead()
+        let deliveries = try XCTUnwrap(fixture.locator.lanes[.deliveries])
+        func publishedNames() throws -> Set<String> {
+            Set(try FileManager.default.contentsOfDirectory(atPath: deliveries.path)
+                .filter { $0.hasSuffix("." + MailboxArtifactKindV1.delivery.rawValue) })
+        }
+        let priorNames = try publishedNames()
+        try fixture.background.markPendingObserverTypeCodes([type])
+        let generation = try fixture.pending()
+        model.requestBackgroundSyncEnabled(true)
+        await model.waitForAutomaticSyncPreferenceWorkForTesting()
+        await fixture.join(runtime)
+
+        _ = try await fixture.delivery().deliverPending()
+        let items = try fixture.outbox.pendingItems()
+        let raw = try XCTUnwrap(items.first)
+        let rawBatch = try JSONDecoder().decode(HealthBridgeBatchV1.self, from: Data(contentsOf: raw.fileURL))
+        XCTAssertEqual(rawBatch.samples.map { $0.metadata["sample_kind"] }, ["raw_quantity"])
+        let rawEnvelope = try fixture.components().transport.finalizedEnvelopeID(itemID: raw.id)
+        let rawName = try MailboxLayoutV1.finalFileName(identifier: rawEnvelope.hexV1, kind: .delivery)
+        XCTAssertEqual(try publishedNames().subtracting(priorNames), [rawName])
+        XCTAssertEqual(items.map(\.id), [raw.id])
+        _ = await model.processAutomaticSyncType(type, pendingGenerations: generation)
+        XCTAssertEqual(readAnchors, [nil])
+        XCTAssertEqual(statisticsReads, 0)
+        XCTAssertEqual(try fixture.outbox.pendingItems().map(\.id), [raw.id])
+        XCTAssertFalse(try fixture.outbox.hasPendingGenerationRetirements(generation))
+        XCTAssertEqual(try fixture.pending(), generation)
+        XCTAssertNil(try rawCursor())
+        XCTAssertNil(try reopenedTurn())
+
+        try await fixture.acknowledge(raw)
+        XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty)
+        XCTAssertEqual(try rawCursor(), fixture.nextAnchor)
+        let turn = try XCTUnwrap(reopenedTurn())
+        XCTAssertEqual(turn.rawItemID, raw.id)
+        XCTAssertEqual(turn.observerGeneration, generation[type])
+        XCTAssertEqual(try fixture.pending(), generation)
+        _ = await model.processAutomaticSyncType(type, pendingGenerations: generation)
+        XCTAssertEqual(readAnchors, [nil, fixture.nextAnchor])
+        XCTAssertEqual(statisticsReads, 1)
+        XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty)
+        XCTAssertEqual(try reopenedTurn(), turn)
+        XCTAssertEqual(try fixture.pending(), generation)
+        _ = await model.processAutomaticSyncType(type, pendingGenerations: generation)
+        let fallbackReads: [String?] = [nil, fixture.nextAnchor, fixture.nextAnchor]
+        XCTAssertEqual(readAnchors, fallbackReads)
+        XCTAssertEqual(statisticsReads, 2)
+        _ = try await fixture.delivery().deliverPending()
+        let fallbackItems = try fixture.outbox.pendingItems()
+        XCTAssertEqual(fallbackItems.count, 1)
+        let fallbackRaw = try XCTUnwrap(fallbackItems.first)
+        let fallbackBatch = try JSONDecoder().decode(HealthBridgeBatchV1.self, from: Data(contentsOf: fallbackRaw.fileURL))
+        XCTAssertEqual(fallbackBatch.samples.map { $0.metadata["sample_kind"] }, ["raw_quantity"])
+        XCTAssertEqual(fallbackBatch.sync.cursors.first { $0.cursorKind == rawKind }?.cursorValue, laterAnchor)
+        _ = await model.processAutomaticSyncType(type, pendingGenerations: generation)
+        XCTAssertEqual(readAnchors, fallbackReads)
+        XCTAssertEqual(statisticsReads, 2)
+        XCTAssertEqual(try fixture.outbox.pendingItems().map(\.id), [fallbackRaw.id])
+        XCTAssertEqual(try rawCursor(), fixture.nextAnchor)
+        XCTAssertEqual(try reopenedTurn(), turn)
+        XCTAssertFalse(try fixture.outbox.hasPendingGenerationRetirements(generation))
+        try await fixture.acknowledge(fallbackRaw)
+        let replacement = try XCTUnwrap(reopenedTurn())
+        XCTAssertEqual(replacement.rawItemID, fallbackRaw.id)
+        XCTAssertEqual(try rawCursor(), laterAnchor)
+        XCTAssertEqual(try fixture.pending(), generation)
+
+        _ = await model.processAutomaticSyncType(type, pendingGenerations: generation)
+        XCTAssertEqual(readAnchors, fallbackReads)
+        XCTAssertEqual(statisticsReads, 3)
+        _ = try await fixture.delivery().deliverPending()
+        let projectedItems = try fixture.outbox.pendingItems()
+        XCTAssertEqual(projectedItems.count, 1)
+        let projection = try XCTUnwrap(projectedItems.first)
+        let daily = try JSONDecoder().decode(HealthBridgeBatchV1.self, from: Data(contentsOf: projection.fileURL))
+        XCTAssertEqual(daily.samples.map { $0.metadata["sample_kind"] }, ["daily_aggregate"])
+        XCTAssertEqual(projection.deliveryState?.phase, .providerObserved)
+        XCTAssertTrue(try fixture.outbox.hasPendingGenerationRetirements(generation))
+        XCTAssertEqual(try fixture.pending(), generation)
+        _ = await model.processAutomaticSyncType(type, pendingGenerations: generation)
+        XCTAssertEqual(readAnchors, fallbackReads)
+        XCTAssertEqual(statisticsReads, 3)
+        XCTAssertEqual(try fixture.outbox.pendingItems().map(\.id), [projection.id])
+        XCTAssertEqual(try reopenedTurn(), replacement)
+        try await fixture.acknowledge(projection)
+        XCTAssertNil(try reopenedTurn())
+        XCTAssertTrue(try fixture.pending().isEmpty)
+        try fixture.background.markPendingObserverTypeCodes([type])
+        _ = await model.processAutomaticSyncType(type, pendingGenerations: try fixture.pending())
+        XCTAssertEqual(readAnchors, fallbackReads + [laterAnchor])
+        XCTAssertEqual(statisticsReads, 3)
+        let laterItems = try fixture.outbox.pendingItems()
+        XCTAssertEqual(laterItems.count, 1)
+        let laterRaw = try XCTUnwrap(laterItems.first)
+        let laterBatch = try JSONDecoder().decode(HealthBridgeBatchV1.self, from: Data(contentsOf: laterRaw.fileURL))
+        XCTAssertEqual(laterBatch.samples.map { $0.metadata["sample_kind"] }, ["raw_quantity"])
+        XCTAssertEqual(laterBatch.sync.cursors.first { $0.cursorKind == rawKind }?.cursorValue, finalAnchor)
+        #endif
+    }
+
+    func testMailboxCursorOnlyWorkoutHoldsAutomaticReadUntilExactACK() async throws {
+        #if !HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+        throw XCTSkip("Build the App host and test target with HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST.")
+        #else
+        let fixture = try MailboxLaunchFixture(representation: .raw, enabled: false)
+        let type = HealthBridgeHealthType.workouts.typeCode
+        let binding = fixture.identity.opaqueBinding
+        let source = HealthBridgeAppleHealthSource.phone.sourceKey
+        let kind = WorkoutSyncBatchFactory.anchoredCursorKind
+        try fixture.cursors.saveCursorValue(fixture.previousAnchor, receiverBindingID: binding,
+                                            sourceKey: source, cursorKind: kind)
+        fixture.proofs.markUploadedRecords(lane: .workouts, receiverBindingID: binding)
+        var readAnchors: [String?] = []
+        let runtime = try fixture.makeRuntime(
+            cleanup: nil, authorizationOverride: { XCTAssertEqual($0, [type]) },
+            automaticSyncEligibleTypeCodesForTesting: [type],
+            readAnchoredWorkoutChanges: { anchor, _, now in
+                readAnchors.append(anchor)
+                return HealthKitAnchoredWorkoutChanges(
+                    workouts: [], deletedWorkouts: [], anchorCursorValue: fixture.nextAnchor,
+                    windowStart: now.addingTimeInterval(-60), windowEnd: now
+                )
+            },
+            readWorkoutHistory: { _, _ in [] }
+        )
+        addTeardownBlock { @MainActor in
+            runtime.automaticSyncRuntime.stopAdmission()
+            await runtime.automaticSyncRuntime.cancelAndWait()
+            await runtime.viewModel.waitForBootstrapAndForegroundWork()
+            fixture.removeOwnedStores()
+        }
+        await runtime.viewModel.bootstrap()
+        await fixture.join(runtime)
+        _ = await runtime.viewModel.syncAnchoredWorkoutChanges()
+        let foreground = try XCTUnwrap(fixture.outbox.pendingItems().first)
+        let batch = try JSONDecoder().decode(HealthBridgeBatchV1.self, from: Data(contentsOf: foreground.fileURL))
+        XCTAssertTrue(batch.workouts.isEmpty && batch.deletedRecords.isEmpty)
+        XCTAssertEqual(batch.sync.cursors.map(\.cursorKind), [kind])
+        _ = try await fixture.delivery().publishPendingFIFOHead()
+        try fixture.background.markPendingObserverTypeCodes([type])
+        let generation = try fixture.pending()
+        XCTAssertFalse(try fixture.outbox.hasPendingGenerationRetirements(generation))
+
+        runtime.viewModel.requestBackgroundSyncEnabled(true)
+        await runtime.viewModel.waitForAutomaticSyncPreferenceWorkForTesting()
+        await fixture.join(runtime)
+        let held = await runtime.viewModel.processAutomaticSyncType(type, pendingGenerations: generation)
+        XCTAssertEqual(held, .payloadEnqueuedCovering(generation))
+        XCTAssertEqual(readAnchors, [fixture.previousAnchor])
+        XCTAssertEqual(try fixture.outbox.pendingItems().map(\.id), [foreground.id])
+        XCTAssertEqual(try fixture.cursors.cursorValue(receiverBindingID: binding, sourceKey: source,
+                                                      cursorKind: kind), fixture.previousAnchor)
+        XCTAssertEqual(try fixture.pending(), generation)
+
+        try await fixture.acknowledge(foreground)
+        XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty)
+        XCTAssertEqual(try fixture.pending(), generation)
+        _ = await runtime.viewModel.processAutomaticSyncType(type, pendingGenerations: generation)
+        XCTAssertEqual(readAnchors, [fixture.previousAnchor, fixture.nextAnchor])
+        XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty)
+        #endif
+    }
+
+    func testMailboxCursorOnlyQuantityHoldsLaneUntilExactACK() async throws {
+        #if !HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+        throw XCTSkip("Build the App host and test target with HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST.")
+        #else
+        let fixture = try MailboxLaunchFixture(representation: .raw, enabled: false)
+        var quantityReads = 0
+        var expectResumedFromFinalizedCursor = false
+        let runtime = try fixture.makeRuntime(
+            cleanup: nil,
+            automaticSyncEligibleTypeCodesForTesting: ["basal_energy"],
+            readAnchoredQuantityChanges: { typeCode, anchor, start, now in
+                quantityReads += 1
+                XCTAssertEqual(typeCode, "basal_energy")
+                if expectResumedFromFinalizedCursor {
+                    XCTAssertEqual(anchor, fixture.nextAnchor)
+                    XCTAssertNil(start)
+                } else {
+                    XCTAssertNil(anchor)
+                    XCTAssertNotNil(start)
+                }
+                return HealthKitAnchoredQuantityChanges(
+                    typeCode: typeCode,
+                    samples: [HealthKitQuantitySampleSummary(
+                        uuid: try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000176")),
+                        typeCode: typeCode,
+                        start: now.addingTimeInterval(-60),
+                        end: now,
+                        value: 1
+                    )],
+                    deletedSamples: [],
+                    anchorCursorValue: fixture.nextAnchor,
+                    windowStart: now.addingTimeInterval(-60),
+                    windowEnd: now
+                )
+            },
+            readDailyActivityAggregatesOverride: { typeCodes, _, _, _ in
+                XCTAssertEqual(typeCodes, ["basal_energy"])
+                return []
+            }
+        )
+        addTeardownBlock { @MainActor in
+            runtime.automaticSyncRuntime.stopAdmission()
+            await runtime.automaticSyncRuntime.cancelAndWait()
+            await runtime.viewModel.waitForBootstrapAndForegroundWork()
+            fixture.removeOwnedStores()
+        }
+        await runtime.viewModel.bootstrap()
+        await fixture.join(runtime)
+        XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty)
+        quantityReads = 0
+
+        let unrelatedHead = try fixture.enqueueWaitingQuantity(
+            typeCode: "heart_rate",
+            pendingGenerationRetirements: [:]
+        )
+        let heldItem = try fixture.enqueueWaitingQuantity(
+            typeCode: "basal_energy",
+            cursorKind: GenericQuantitySyncBatchFactory.anchoredCursorKind(for: "basal_energy"),
+            pendingGenerationRetirements: [:]
+        )
+        _ = try await fixture.delivery().publishPendingFIFOHead()
+        try fixture.background.markPendingObserverTypeCodes(["basal_energy"])
+        let newerGeneration = try fixture.pending()
+        let before = try fixture.outbox.pendingItems()
+        XCTAssertEqual(before.map(\.id), [unrelatedHead.id, heldItem.id])
+        XCTAssertEqual(before.first?.deliveryState?.phase, .providerObserved)
+        let payload = try Data(contentsOf: heldItem.fileURL)
+        let cursorBytes = try Data(contentsOf: fixture.cursors.fileURL)
+
+        runtime.viewModel.requestBackgroundSyncEnabled(true)
+        await runtime.viewModel.waitForAutomaticSyncPreferenceWorkForTesting()
+        await fixture.join(runtime)
+
+        XCTAssertTrue(runtime.viewModel.backgroundSyncEnabled)
+        guard quantityReads == 0 else {
+            XCTFail("A retained cursor checkpoint must hold its quantity lane until exact ACK.")
+            return
+        }
+        XCTAssertEqual(try fixture.outbox.pendingItems(), before)
+        XCTAssertEqual(try Data(contentsOf: heldItem.fileURL), payload)
+        XCTAssertEqual(try Data(contentsOf: fixture.cursors.fileURL), cursorBytes)
+        XCTAssertEqual(try fixture.pending(), newerGeneration)
+
+        try await fixture.acknowledge(unrelatedHead)
+        _ = try await fixture.delivery().publishPendingFIFOHead()
+        XCTAssertEqual(
+            try fixture.outbox.pendingItems().first?.deliveryState?.phase,
+            .providerObserved
+        )
+        try await fixture.acknowledge(heldItem)
+        XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty)
+        XCTAssertEqual(try fixture.cursors.cursorValue(
+            receiverBindingID: fixture.identity.opaqueBinding,
+            sourceKey: HealthBridgeAppleHealthSource.phone.sourceKey,
+            cursorKind: GenericQuantitySyncBatchFactory.anchoredCursorKind(for: "basal_energy")
+        ), fixture.nextAnchor)
+        XCTAssertEqual(try fixture.pending(), newerGeneration)
+
+        expectResumedFromFinalizedCursor = true
+        let resumed = await runtime.viewModel.processAutomaticSyncType(
+            "basal_energy",
+            pendingGenerations: newerGeneration
+        )
+
+        XCTAssertEqual(quantityReads, 1)
+        XCTAssertEqual(
+            resumed,
+            .payloadEnqueuedCovering(newerGeneration, clearing: [:])
+        )
+        XCTAssertFalse(try fixture.outbox.pendingItems().isEmpty)
+        XCTAssertEqual(try fixture.pending(), newerGeneration)
+        #endif
+    }
+
+    func testMailboxHeldDailyTypeLeavesIndependentDailyTypeProcessable() async throws {
+        #if !HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+        throw XCTSkip("Build the App host and test target with HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST.")
+        #else
+        let heldTypeCode = "basal_energy"
+        let independentTypeCode = "distance_walking_running"
+        let fixture = try MailboxLaunchFixture(representation: .raw, enabled: false)
+        var quantityReads: [String] = []
+        let runtime = try fixture.makeRuntime(
+            cleanup: nil,
+            automaticSyncEligibleTypeCodesForTesting: [heldTypeCode, independentTypeCode],
+            readAnchoredQuantityChanges: { typeCode, anchor, start, now in
+                quantityReads.append(typeCode)
+                XCTAssertEqual(typeCode, independentTypeCode)
+                XCTAssertNil(anchor)
+                XCTAssertNotNil(start)
+                return HealthKitAnchoredQuantityChanges(
+                    typeCode: typeCode,
+                    samples: [HealthKitQuantitySampleSummary(
+                        uuid: try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000174")),
+                        typeCode: typeCode,
+                        start: now.addingTimeInterval(-60),
+                        end: now,
+                        value: 1
+                    )],
+                    deletedSamples: [],
+                    anchorCursorValue: fixture.nextAnchor,
+                    windowStart: now.addingTimeInterval(-60),
+                    windowEnd: now
+                )
+            },
+            readDailyActivityAggregatesOverride: { typeCodes, _, _, _ in
+                XCTAssertEqual(typeCodes, [independentTypeCode])
+                return []
+            }
+        )
+        addTeardownBlock { @MainActor in
+            runtime.automaticSyncRuntime.stopAdmission()
+            await runtime.automaticSyncRuntime.cancelAndWait()
+            await runtime.viewModel.waitForBootstrapAndForegroundWork()
+            fixture.removeOwnedStores()
+        }
+        await runtime.viewModel.bootstrap()
+        await fixture.join(runtime)
+        XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty)
+        quantityReads.removeAll()
+
+        try fixture.background.markPendingObserverTypeCodes([heldTypeCode])
+        let heldGeneration = try fixture.pending()
+        let head = try fixture.enqueueWaitingQuantity(
+            typeCode: heldTypeCode,
+            pendingGenerationRetirements: heldGeneration
+        )
+        _ = try await fixture.delivery().publishPendingFIFOHead()
+        try fixture.background.markPendingObserverTypeCodes([heldTypeCode, independentTypeCode])
+        let newerGenerations = try fixture.pending()
+        let headPayload = try Data(contentsOf: head.fileURL)
+        let eligibleTypeCodes = [heldTypeCode, independentTypeCode]
+        try fixture.background.advanceAutomaticSyncContinuation(
+            after: heldTypeCode,
+            in: eligibleTypeCodes
+        )
+        XCTAssertEqual(
+            fixture.background.automaticSyncTypeCodesInContinuationOrder(eligibleTypeCodes).first,
+            independentTypeCode
+        )
+
+        runtime.viewModel.requestBackgroundSyncEnabled(true)
+        await runtime.viewModel.waitForAutomaticSyncPreferenceWorkForTesting()
+        await fixture.join(runtime)
+
+        XCTAssertTrue(runtime.viewModel.backgroundSyncEnabled)
+        XCTAssertEqual(quantityReads, [independentTypeCode])
+        let after = try fixture.outbox.pendingItems()
+        XCTAssertGreaterThan(after.count, 1)
+        XCTAssertEqual(after.first?.id, head.id)
+        XCTAssertEqual(try Data(contentsOf: head.fileURL), headPayload)
+        XCTAssertEqual(try fixture.pending(), newerGenerations)
+        #endif
+    }
+
+    func testMailboxRuntimeIneligibleHeldDailyGenerationSurvivesEligibleSiblingPayload() async throws {
+        #if !HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+        throw XCTSkip("Build the App host and test target with HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST.")
+        #else
+        let heldTypeCode = "basal_energy"
+        let independentTypeCode = "distance_walking_running"
+        let fixture = try MailboxLaunchFixture(representation: .raw, enabled: false)
+        var quantityReads: [String] = []
+        let runtime = try fixture.makeRuntime(
+            cleanup: nil,
+            automaticSyncEligibleTypeCodesForTesting: [independentTypeCode],
+            readAnchoredQuantityChanges: { typeCode, anchor, start, now in
+                quantityReads.append(typeCode)
+                XCTAssertEqual(typeCode, independentTypeCode)
+                XCTAssertEqual(anchor, fixture.previousAnchor)
+                XCTAssertNil(start)
+                return HealthKitAnchoredQuantityChanges(
+                    typeCode: typeCode,
+                    samples: [],
+                    deletedSamples: [],
+                    anchorCursorValue: fixture.previousAnchor,
+                    windowStart: now,
+                    windowEnd: now
+                )
+            },
+            readDailyActivityAggregatesOverride: { typeCodes, _, _, _ in
+                XCTAssertEqual(typeCodes, [independentTypeCode])
+                return []
+            }
+        )
+        addTeardownBlock { @MainActor in
+            runtime.automaticSyncRuntime.stopAdmission()
+            await runtime.automaticSyncRuntime.cancelAndWait()
+            await runtime.viewModel.waitForBootstrapAndForegroundWork()
+            fixture.removeOwnedStores()
+        }
+        await runtime.viewModel.bootstrap()
+        await fixture.join(runtime)
+        XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty)
+        try fixture.cursors.saveCursorValue(
+            fixture.previousAnchor,
+            receiverBindingID: fixture.identity.opaqueBinding,
+            sourceKey: HealthBridgeAppleHealthSource.phone.sourceKey,
+            cursorKind: GenericQuantitySyncBatchFactory.automaticAnchoredCursorKind(
+                for: independentTypeCode
+            )
+        )
+        quantityReads.removeAll()
+
+        try fixture.background.markPendingObserverTypeCodes([heldTypeCode])
+        let heldGeneration = try fixture.pending()
+        let head = try fixture.enqueueWaitingQuantity(
+            typeCode: heldTypeCode,
+            pendingGenerationRetirements: heldGeneration
+        )
+        _ = try await fixture.delivery().publishPendingFIFOHead()
+        try fixture.background.markPendingObserverTypeCodes([heldTypeCode, independentTypeCode])
+        let newerGenerations = try fixture.pending()
+        let headPayload = try Data(contentsOf: head.fileURL)
+        let eligibleTypeCodes = [heldTypeCode, independentTypeCode]
+        try fixture.background.advanceAutomaticSyncContinuation(
+            after: heldTypeCode,
+            in: eligibleTypeCodes
+        )
+        XCTAssertEqual(
+            fixture.background.automaticSyncTypeCodesInContinuationOrder(eligibleTypeCodes).first,
+            independentTypeCode
+        )
+
+        runtime.viewModel.requestBackgroundSyncEnabled(true)
+        await runtime.viewModel.waitForAutomaticSyncPreferenceWorkForTesting()
+        await fixture.join(runtime)
+
+        XCTAssertTrue(runtime.viewModel.backgroundSyncEnabled)
+        XCTAssertEqual(quantityReads, [independentTypeCode])
+        let after = try fixture.outbox.pendingItems()
+        XCTAssertGreaterThan(after.count, 1)
+        XCTAssertEqual(after.first?.id, head.id)
+        XCTAssertEqual(try Data(contentsOf: head.fileURL), headPayload)
+        XCTAssertEqual(try fixture.pending(), newerGenerations)
+        #endif
+    }
+
+    func testMailboxWaitingStepsHeadDefersStepsWithoutStoppingIndependentQuantityLane() async throws {
+        #if !HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+        throw XCTSkip("Build the App host and test target with HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST.")
+        #else
+        let fixture = try MailboxLaunchFixture(representation: .raw, enabled: false)
+        var quantityReads = 0
+        let runtime = try fixture.makeRuntime(
+            cleanup: nil,
+            automaticSyncEligibleTypeCodesForTesting: ["heart_rate", "steps"],
+            readAnchoredQuantityChanges: { typeCode, anchor, start, now in
+                quantityReads += 1
+                XCTAssertEqual(typeCode, "heart_rate")
+                XCTAssertNil(anchor)
+                XCTAssertNotNil(start)
+                return HealthKitAnchoredQuantityChanges(
+                    typeCode: typeCode,
+                    samples: [HealthKitQuantitySampleSummary(
+                        uuid: try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000175")),
+                        typeCode: typeCode,
+                        start: now.addingTimeInterval(-60),
+                        end: now,
+                        value: 72
+                    )],
+                    deletedSamples: [],
+                    anchorCursorValue: fixture.nextAnchor,
+                    windowStart: now.addingTimeInterval(-60),
+                    windowEnd: now
+                )
+            }
+        )
+        addTeardownBlock { @MainActor in
+            runtime.automaticSyncRuntime.stopAdmission()
+            await runtime.automaticSyncRuntime.cancelAndWait()
+            await runtime.viewModel.waitForBootstrapAndForegroundWork()
+            fixture.removeOwnedStores()
+        }
+        await runtime.viewModel.bootstrap()
+        await fixture.join(runtime)
+        XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty)
+        quantityReads = 0
+
+        let eligibleTypeCodes = ["heart_rate", "steps"]
+        try fixture.background.markPendingObserverTypeCodes(eligibleTypeCodes)
+        let pending = try fixture.pending()
+        let head = try fixture.enqueueWaitingSteps()
+        _ = try await fixture.delivery().publishPendingFIFOHead()
+        let headPayload = try Data(contentsOf: head.fileURL)
+        try fixture.background.advanceAutomaticSyncContinuation(
+            after: "heart_rate",
+            in: eligibleTypeCodes
+        )
+        XCTAssertEqual(
+            fixture.background.automaticSyncTypeCodesInContinuationOrder(eligibleTypeCodes).first,
+            "steps"
+        )
+
+        runtime.viewModel.requestBackgroundSyncEnabled(true)
+        await runtime.viewModel.waitForAutomaticSyncPreferenceWorkForTesting()
+        await fixture.join(runtime)
+
+        XCTAssertTrue(runtime.viewModel.backgroundSyncEnabled)
+        XCTAssertTrue(fixture.reads.isEmpty, "The retained FIFO must still defer Steps collection.")
+        XCTAssertEqual(quantityReads, 1, "Deferring Steps must not abort the independent lane snapshot.")
+        let after = try fixture.outbox.pendingItems()
+        XCTAssertGreaterThan(after.count, 1)
+        XCTAssertEqual(after.first?.id, head.id)
+        XCTAssertEqual(try Data(contentsOf: head.fileURL), headPayload)
+        XCTAssertEqual(try fixture.pending(), pending)
+        #endif
+    }
+
     func testAutomaticSyncOFFBlocksForegroundCatchUp() async throws {
         let (fixture, runtime) = try makeFixture(representation: .raw, enabled: false)
         fixture.offerData = true
@@ -9728,7 +10687,18 @@ private final class MailboxLaunchFixture {
         pairingStateStore: ReceiverPairingStateStore? = nil,
         firstReaderOverride: (@MainActor (String?, Date?, Date) async throws -> HealthKitAnchoredStepChanges)? = nil,
         deliveryOverride: (@MainActor () throws -> ProductionMailboxDelivery)? = nil,
-        authorizationOverride: (@MainActor ([String]) async throws -> Void)? = nil
+        authorizationOverride: (@MainActor ([String]) async throws -> Void)? = nil,
+        automaticSyncEligibleTypeCodesForTesting: [String] = ["steps"],
+        readAnchoredWorkoutChanges: (@MainActor (
+            String?, Date?, Date
+        ) async throws -> HealthKitAnchoredWorkoutChanges)? = nil,
+        readWorkoutHistory: (@MainActor (Date, Date) async throws -> [HealthKitWorkoutSummary])? = nil,
+        readAnchoredQuantityChanges: (@MainActor (
+            String, String?, Date?, Date
+        ) async throws -> HealthKitAnchoredQuantityChanges)? = nil,
+        readDailyActivityAggregatesOverride: (@MainActor (
+            [String], Date, Date, Calendar
+        ) async throws -> [HealthKitDailyActivityAggregate])? = nil
     ) throws -> HealthBridgeCompanionApplicationRuntime {
         let viewModel = HealthBridgeCompanionViewModel(
             receiverClient: ReceiverClient(session: session),
@@ -9767,8 +10737,10 @@ private final class MailboxLaunchFixture {
                 }
                 return changes
             },
-            automaticSyncEligibleTypeCodesForTesting: ["steps"],
-            readDailyActivityAggregates: { [self] types, start, end, calendar in
+            readAnchoredWorkoutChanges: readAnchoredWorkoutChanges,
+            readWorkoutHistory: readWorkoutHistory,
+            automaticSyncEligibleTypeCodesForTesting: automaticSyncEligibleTypeCodesForTesting,
+            readDailyActivityAggregates: readDailyActivityAggregatesOverride ?? { [self] types, start, end, calendar in
                 reads.append("daily")
                 XCTAssertEqual(types, ["steps"])
                 if failDailyStepsRead { throw StepsReadFailure.daily }
@@ -9802,6 +10774,7 @@ private final class MailboxLaunchFixture {
             },
             platformBackgroundPayloadDrain: { [self] in platformDrains += 1; return true },
             productionMailboxDelivery: deliveryOverride ?? { [self] in try delivery() },
+            readAnchoredQuantityChanges: readAnchoredQuantityChanges,
             requestProjectionReadAuthorization: authorizationOverride
         )
         let coordinator = HealthKitBackgroundDeliveryCoordinator(
@@ -9946,6 +10919,49 @@ private final class MailboxLaunchFixture {
                 cursorKind: StepCountSyncBatchFactory.anchoredCursorKind, cursorValue: nextAnchor,
                 coreLaneUploadProof: .steps
             )
+        ).first)
+    }
+
+    func completedDailyTotal(for typeCode: String, end: Date, calendar: Calendar) throws -> [HealthKitDailyActivityAggregate] {
+        let today = calendar.startOfDay(for: end)
+        let yesterday = try XCTUnwrap(calendar.date(byAdding: .day, value: -1, to: today))
+        return [HealthKitDailyActivityAggregate(
+            typeCode: typeCode, dayStart: yesterday, dayEnd: today, value: 1,
+            timeZoneIdentifier: calendar.timeZone.identifier
+        )]
+    }
+
+    func enqueueWaitingQuantity(
+        typeCode: String,
+        cursorKind: String? = nil,
+        pendingGenerationRetirements: [String: Int]
+    ) throws -> FileOutboxItem {
+        let now = Date()
+        let batch = try XCTUnwrap(GenericQuantitySyncBatchFactory.makeQuantityBatch(
+            samples: [HealthKitQuantitySampleSummary(
+                uuid: try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000172")),
+                typeCode: typeCode,
+                start: now.addingTimeInterval(-120),
+                end: now.addingTimeInterval(-60),
+                value: 70
+            )],
+            selectedTypeCodes: [typeCode],
+            windowStart: now.addingTimeInterval(-120),
+            windowEnd: now,
+            generatedAt: now
+        ))
+        let payload = try HealthBridgeBatchEncoder().encode(batch)
+        return try XCTUnwrap(outbox.enqueueSequence(
+            [payload],
+            receiverIdentity: identity.opaqueBinding,
+            cursorCheckpoint: FileOutboxCursorCheckpoint(
+                receiverIdentity: identity.opaqueBinding,
+                sourceKey: HealthBridgeAppleHealthSource.phone.sourceKey,
+                cursorKind: cursorKind
+                    ?? GenericQuantitySyncBatchFactory.automaticAnchoredCursorKind(for: typeCode),
+                cursorValue: nextAnchor
+            ),
+            pendingGenerationRetirements: pendingGenerationRetirements
         ).first)
     }
 

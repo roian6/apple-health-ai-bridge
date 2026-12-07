@@ -114,7 +114,15 @@ def test_view_model_registers_and_syncs_unified_automatic_coverage() -> None:
     assert "reason: AutomaticSyncReason" in runtime
     assert "diagnosticRunID: UUID = UUID()" in runtime
     assert "typeCodes: [typeCode]" in source
-    assert "historyDepth: .lastDays(1)" in source
+    assert (
+        "typeCodes: groupedDaily ? retirementGenerations.keys.sorted() : [typeCode]"
+        in source
+    )
+    configured_history_depth = "healthHistoryDepthStore.historyDepth"
+    expected_history_depth = (
+        f"historyDepth: groupedDaily ? {configured_history_depth} : .lastDays(1)"
+    )
+    assert expected_history_depth in source
 
 
 def test_connection_check_does_not_report_queued_test_payload_as_passed() -> None:

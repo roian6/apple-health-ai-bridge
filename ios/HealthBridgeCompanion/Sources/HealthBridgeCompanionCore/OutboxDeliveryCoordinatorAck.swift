@@ -11,10 +11,10 @@ extension OutboxDeliveryCoordinator {
             return .duplicateIdentical
         }
         guard current.phase == .providerObserved,
-              let item = try outbox.pendingItem(id: itemID),
+              let item = try pendingItem(itemID: itemID),
               let binding = item.mailboxBinding,
               binding.payloadSHA256 == event.receipt.payloadSHA256,
-              try transport.finalizedEnvelopeID(itemID: itemID) == event.handle.envelopeID else {
+              try transport.finalizedEnvelopeID(item: item) == event.handle.envelopeID else {
             return .rejected
         }
         switch event.classification {
@@ -110,6 +110,7 @@ extension OutboxDeliveryCoordinator {
             itemID: itemID,
             expected: current,
             committed: committed,
+            fifoHeadSnapshot: fifoHeadSnapshot,
             fault: { boundary in
                 switch boundary {
                 case .statePersisted:

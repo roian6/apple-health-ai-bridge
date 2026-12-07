@@ -11,7 +11,8 @@ let package = Package(
         .target(name: "HealthBridgeCompanionCore"),
         .testTarget(
             name: "HealthBridgeCompanionCoreTests",
-            dependencies: ["HealthBridgeCompanionCore"]
+            dependencies: ["HealthBridgeCompanionCore"],
+            resources: [.copy("Fixtures/Issue196Predecessor.json")]
         ),
     ]
 )

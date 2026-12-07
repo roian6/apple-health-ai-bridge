@@ -1137,8 +1137,9 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
         XCTAssertTrue(fullScanOpened)
         let failure = try XCTUnwrap(viewModel.activityMailboxFailureMessage)
         XCTAssertTrue(failure.contains("phase=scan_ack"))
-        XCTAssertEqual(try fixture.base.outbox.pendingItems().map(\.id), [item.id])
-        XCTAssertNil(viewModel.lastAcceptedTransferObservation)
+        XCTAssertTrue(try fixture.base.outbox.pendingItems().isEmpty)
+        let acceptance = try XCTUnwrap(viewModel.lastAcceptedTransferObservation)
+        XCTAssertEqual(acceptance.evidenceKind, .mailboxCommit)
 
         fullScanOpened = false
         let runtime = AutomaticSyncRuntime(
@@ -1148,8 +1149,7 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
         XCTAssertFalse(fullScanOpened, "The successful exact-head ACK is not a full scan retry")
         XCTAssertEqual(viewModel.activityMailboxFailureMessage, failure)
         XCTAssertTrue(try fixture.base.outbox.pendingItems().isEmpty)
-        let acceptance = try XCTUnwrap(viewModel.lastAcceptedTransferObservation)
-        XCTAssertEqual(acceptance.evidenceKind, .mailboxCommit)
+        XCTAssertEqual(viewModel.lastAcceptedTransferObservation, acceptance)
 
         rejectFullScan = false
         await viewModel.performManualSyncOpportunity(processPendingTypes: { false })
