@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import os
+import re
 import subprocess
 from pathlib import Path
 from typing import Final, Literal
@@ -19,9 +21,9 @@ METADATA: Final = (
 SCOPED: Final = (
     ("README.md", "maintenance"),
     (".github/SUPPORT.md", "maintenance"),
-    (".coderabbit.yaml", "maintenance"),
-    (".github/labeler.yml", "maintenance"),
-    (".github/workflows/labels.yml", "maintenance"),
+    (".coderabbit.yaml", "full"),
+    (".github/labeler.yml", "full"),
+    (".github/workflows/labels.yml", "full"),
     ("assets/brand/health-bridge-lockup.svg", "maintenance"),
     ("assets/brand/build.py", "full"),
     ("docs/examples/demo.py", "full"),
@@ -31,7 +33,12 @@ SCOPED: Final = (
     ("tests/queries/test_date_boundaries.py", "python"),
     ("ios/HealthBridgeCompanion/App/ContentView.swift", "native"),
     ("scripts/generate_brand_assets.py", "native"),
-    (".github/linters/swiftlint.yml", "native"),
+    (".github/linters/swiftlint.yml", "full"),
+    ("scripts/public-release-audit.py", "catalog"),
+    ("tests/guardrails/test_client_catalog.py", "catalog"),
+    ("assets/clients/provenance.json", "catalog"),
+    ("macos/HealthBridgeMailboxAckPublisher/main.swift", "helper"),
+    ("ios/HealthBridgeCompanion/MailboxQA/MailboxQAApp.swift", "qa"),
     ("src/health_bridge/mcp/types.py", "full"),
     ("ios/HealthBridgeCompanion/Sources/DeliveryProtocolV1.swift", "full"),
     ("ios/HealthBridgeCompanion/Package.swift", "full"),
@@ -239,7 +246,7 @@ def test_local_selection_includes_committed_staged_and_unstaged_changes(
     assert (result.returncode, result.stdout) == (0, f"{expected}\n"), result.stderr
 
 
-def test_mixed_python_and_native_changes_require_full_validation(
+def test_mixed_python_and_native_changes_select_both_consumers(
     history: tuple[Path, str],
 ) -> None:
     # Given: both components change, with ordinary metadata in the same PR.
@@ -253,8 +260,8 @@ def test_mixed_python_and_native_changes_require_full_validation(
     head = _commit(repo)
     # When: the whole committed diff is classified.
     result = _scope(repo, "classify", "pull_request", base, head)
-    # Then: the shared integration path is retained.
-    assert (result.returncode, result.stdout) == (0, "full\n"), result.stderr
+    # Then: the Python consumers and shipping app both run.
+    assert (result.returncode, result.stdout) == (0, "combined\n"), result.stderr
 
 
 def test_untracked_local_inputs_fail_closed_to_full(history: tuple[Path, str]) -> None:
@@ -265,3 +272,198 @@ def test_untracked_local_inputs_fail_closed_to_full(history: tuple[Path, str]) -
     result = _scope(repo, "local", base)
     # Then: it cannot issue a scoped pass while ignoring that file.
     assert (result.returncode, result.stdout) == (0, "full\n"), result.stderr
+
+
+@pytest.mark.parametrize(
+    ("action", "draft", "branch", "expected"),
+    [
+        ("opened", True, "main", "draft"),
+        ("converted_to_draft", True, "main", "draft"),
+        ("ready_for_review", False, "main", "native"),
+        ("synchronize", False, "main", "native"),
+        ("reopened", False, "main", "full"),
+        ("edited", False, "release", "full"),
+        ("ready_for_review", True, "main", None),
+        ("converted_to_draft", False, "main", None),
+        ("opened", "false", "main", None),
+    ],
+)
+def test_route_checks_the_checked_out_merge_candidate(
+    history: tuple[Path, str],
+    action: str,
+    draft: bool | str,
+    branch: str,
+    expected: str | None,
+) -> None:
+    repo, base = history
+    _ = _git(repo, "switch", "-qc", "topic")
+    _ = (repo / "ios/HealthBridgeCompanion/App/ContentView.swift").write_text("changed")
+    head = _commit(repo)
+    _ = _git(repo, "switch", "-q", "main")
+    if action == "reopened":
+        _ = (repo / "pyproject.toml").write_text("synthetic dependency policy update")
+        base = _commit(repo)
+    _ = _git(repo, "merge", "--no-ff", "-m", "synthetic candidate", head)
+    merge = _git(repo, "rev-parse", "HEAD")
+    event = repo.parent / "event.json"
+    output = repo.parent / "outputs"
+    _ = event.write_text(
+        json.dumps(
+            {
+                "number": 3,
+                "action": action,
+                "pull_request": {
+                    "base": {"sha": base, "ref": branch},
+                    "head": {"sha": head},
+                    "draft": draft,
+                },
+            }
+        )
+    )
+    env = {
+        **os.environ,
+        "GITHUB_EVENT_PATH": str(event),
+        "GITHUB_OUTPUT": str(output),
+        "GITHUB_EVENT_NAME": "pull_request",
+        "GITHUB_REF": "refs/pull/3/merge",
+        "GITHUB_SHA": merge,
+        "GITHUB_REPOSITORY": "fixture/repo",
+    }
+    result = subprocess.run(
+        ["bash", str(SCRIPT), "route"],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if expected is None:
+        assert result.returncode != 0
+    else:
+        assert result.returncode == 0, result.stderr
+        assert f"mode={expected}" in output.read_text().splitlines()
+        assert ("draft_scope=native" in output.read_text().splitlines()) is (
+            expected == "draft"
+        )
+    _ = _git(repo, "checkout", "-q", head)
+    wrong_checkout = subprocess.run(
+        ["bash", str(SCRIPT), "route"],
+        cwd=repo,
+        env={**env, "GITHUB_SHA": head},
+        check=False,
+    )
+    assert wrong_checkout.returncode != 0
+
+
+def test_all_checkout_qa_target_sources_select_qa_compilation(tmp_path: Path) -> None:
+    package = ROOT / "ios/HealthBridgeCompanion"
+    project = (package / "HealthBridgeCompanion.xcodeproj/project.pbxproj").read_text()
+    filenames: set[str] = set()
+    for target in (
+        "HealthBridgeCompanionMailboxQA",
+        "HealthBridgeCompanionPublicDocumentsQA",
+    ):
+        block = project.split(f"/* {target} */ = {{", 1)[1].split("};", 1)[0]
+        phase = re.search(r"([A-F0-9]+) /\* Sources \*/", block)
+        assert phase
+        sources = project.split(f"{phase[1]} /* Sources */ = ", 1)[1].split("};", 1)[0]
+        names = re.findall(r"/\* (\w+\.swift) in Sources \*/", sources)
+        assert names
+        filenames.update(names)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _ = _git(repo, "init", "--template=", "-b", "main")
+    paths = [
+        p.relative_to(ROOT) for p in package.rglob("*.swift") if p.name in filenames
+    ]
+    assert {p.name for p in paths} == filenames
+    for path in paths:
+        (repo / path).parent.mkdir(parents=True, exist_ok=True)
+        _ = (repo / path).write_text("synthetic base")
+    base = _commit(repo)
+    for path in paths:
+        _ = (repo / path).write_text("synthetic update")
+        result = _scope(repo, "local", base)
+        assert (result.returncode, result.stdout.strip() in {"full", "qa"}) == (
+            0,
+            True,
+        ), path
+        _ = _git(repo, "restore", str(path))
+
+
+@pytest.mark.parametrize(
+    ("change", "parent_matches", "has_proof", "expected"),
+    [
+        ("README.md", True, True, "reused"),
+        ("README.md", True, False, "full"),
+        ("README.md", False, True, "full"),
+        ("pyproject.toml", True, True, "full"),
+        ("ios/HealthBridgeCompanion/Package.swift", True, True, "full"),
+        (".github/workflows/python.yml", True, True, "full"),
+        (".coderabbit.yaml", True, True, "full"),
+        ("scripts/ci/jobs.py", True, True, "full"),
+    ],
+)
+def test_main_push_requires_unchanged_policy_exact_parent_and_proof(
+    history: tuple[Path, str],
+    change: str,
+    parent_matches: bool,
+    has_proof: bool,
+    expected: str,
+) -> None:
+    repo, base = history
+    path = repo / change
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _ = path.write_text("synthetic squash")
+    after = _commit(repo)
+    tree = _git(repo, "rev-parse", "HEAD^{tree}")
+    directory = repo.parent
+    reader = directory / "python3"
+    _ = reader.write_text(
+        """#!/bin/sh
+printf "%s\\n" "$@" > "$PROOF_ARGS"
+test "$AVAILABLE" = yes || exit 1
+echo fixture-receipt
+"""
+    )
+    reader.chmod(0o755)
+    event = directory / "event.json"
+    _ = event.write_text(
+        json.dumps({"before": base if parent_matches else after, "after": after})
+    )
+    output = directory / "output"
+    args = directory / "args"
+    env = {
+        **os.environ,
+        "GITHUB_EVENT_NAME": "push",
+        "GITHUB_REF": "refs/heads/main",
+        "GITHUB_SHA": after,
+        "GITHUB_EVENT_PATH": str(event),
+        "GITHUB_OUTPUT": str(output),
+        "GITHUB_STEP_SUMMARY": str(directory / "summary"),
+        "PROOF_ARGS": str(args),
+        "AVAILABLE": "yes" if has_proof else "no",
+        "PATH": f"{directory}:{os.environ['PATH']}",
+    }
+    result = subprocess.run(
+        ["bash", str(SCRIPT), "route"],
+        cwd=repo,
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert f"mode={expected}" in output.read_text().splitlines()
+    if parent_matches and change == "README.md":
+        assert args.read_text().splitlines() == [
+            "-m",
+            "scripts.ci.proof",
+            "main",
+            after,
+            tree,
+            base,
+            "maintenance",
+        ]
+    else:
+        assert not args.exists()

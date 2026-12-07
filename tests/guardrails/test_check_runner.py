@@ -88,16 +88,33 @@ def _calls(path: Path) -> list[list[str]]:
     return [line.rstrip("\0").split("\0") for line in path.read_text().splitlines()]
 
 
-@pytest.mark.parametrize("profile", ["maintenance", "python", "native", "full"])
+@pytest.mark.parametrize(
+    ("profile", "coverage_setting", "records_coverage"),
+    [
+        ("maintenance", "1", False),
+        ("python", "1", False),
+        ("native", "1", False),
+        pytest.param("full", None, True, id="full-default"),
+        pytest.param("full", "1", True, id="full-instrumented"),
+        pytest.param("full", "0", False, id="full-ready"),
+    ],
+)
 def test_actual_runner_selects_component_tests_and_preserves_coverage(
-    tools: tuple[Mapping[str, str], Path], profile: str
+    tools: tuple[Mapping[str, str], Path],
+    profile: str,
+    coverage_setting: str | None,
+    records_coverage: bool,
 ) -> None:
     # Given: real runner control flow with only its external test executable recorded.
     environment, calls = tools
+    env = dict(environment)
+    _ = env.pop("CI_COVERAGE", None)
+    if coverage_setting is not None:
+        env["CI_COVERAGE"] = coverage_setting
     # When: it selects a concrete profile.
     result = subprocess.run(
         ["/bin/bash", str(RUNNER), "tests", profile],
-        env=environment,
+        env=env,
         check=False,
         capture_output=True,
         text=True,
@@ -105,10 +122,20 @@ def test_actual_runner_selects_component_tests_and_preserves_coverage(
     )
     # Then: commands cover the selected consumers without falsely reporting full tests.
     assert result.returncode == 0, result.stdout + result.stderr
-    command = _calls(calls)[0]
+    audit, command = _calls(calls)
+    assert audit[2:] == ["run", "python", "scripts/public-release-audit.py", "--strict"]
     assert command[:4] == ["uv", str(ROOT), "run", "pytest"]
     args = command[4:]
-    assert ("--cov" in args) is (profile in {"full", "python"})
+    if records_coverage:
+        assert {
+            "--cov",
+            "--cov-config=pyproject.toml",
+            "--cov-report=term",
+            f"--cov-report=xml:{env['CHECKS_OUTPUT_DIR']}/coverage.xml",
+            f"--cov-report=json:{env['CHECKS_OUTPUT_DIR']}/coverage.json",
+        } <= set(args)
+    else:
+        assert not any(arg.startswith("--cov") for arg in args)
     assert f"--junitxml={environment['CHECKS_OUTPUT_DIR']}/pytest-{profile}.xml" in args
     if profile == "full":
         assert "tests" in args
@@ -159,7 +186,7 @@ def test_native_runner_preserves_both_targets_and_unsigned_sdks(
     environment, calls = tools
     # When: the actual native runner schedules its commands.
     result = subprocess.run(
-        ["/bin/bash", str(RUNNER), "native", "native"],
+        ["/bin/bash", str(RUNNER), "native", "full"],
         env=environment,
         check=False,
         capture_output=True,
@@ -196,6 +223,24 @@ def test_native_runner_preserves_both_targets_and_unsigned_sdks(
     assert all(call[1] == str(ROOT / "ios/HealthBridgeCompanion") for call in builds)
 
 
+def test_ordinary_ios_builds_only_the_shipping_device_app(
+    tools: tuple[Mapping[str, str], Path],
+) -> None:
+    environment, calls = tools
+    _ = subprocess.run(
+        ["/bin/bash", str(RUNNER), "native-builds", "native"],
+        env=environment,
+        check=True,
+        timeout=10,
+    )
+    commands = _calls(calls)
+    builds = [call for call in commands if call[0] == "xcodebuild"]
+    assert len(builds) == 1
+    assert builds[0][builds[0].index("-target") + 1] == "HealthBridgeCompanion"
+    assert builds[0][builds[0].index("-sdk") + 1] == "iphoneos"
+    assert any(call[0] == "swift" and call[2] == "test" for call in commands)
+
+
 def test_native_build_failure_cannot_become_success(
     tools: tuple[Mapping[str, str], Path],
 ) -> None:
@@ -223,7 +268,7 @@ def test_native_build_failure_cannot_become_success(
 
 
 @pytest.mark.parametrize(
-    "route", [("native", "native"), ("native-builds", "full"), ("full",)]
+    "route", [("native", "helper"), ("native-builds", "full"), ("full",)]
 )
 def test_helper_gate_executes_fresh_binary_and_retains_identity(
     tools: tuple[Mapping[str, str], Path], route: tuple[str, ...]

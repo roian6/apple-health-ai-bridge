@@ -10,7 +10,15 @@ The `github-release` environment must retain required reviewers and allow only `
 
 ## Freeze and build a candidate
 
+Batch stabilization fixes on a pull request against main. Open a promotion PR
+to release when there is a component candidate to qualify.
+
 Merge the release PR, then wait for the required push checks on its exact merge SHA. Use an independent, clean checkout at that SHA. Follow-up source commits need their own review/check receipts; an already prepared component version need not change simply because its Git parent changed.
+
+During Receiver candidate qualification the native job can reuse the exact
+release push's successful Swift package tests and both unsigned shipping SDK
+builds. It records the source tree and run attempt in the workflow summary.
+Missing or expired evidence runs all three commands on macOS.
 
 Create a genuine annotated SSH-signed tag locally using the registered maintainer identity. Do not push it yet:
 

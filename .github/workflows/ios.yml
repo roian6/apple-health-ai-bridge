@@ -8,22 +8,30 @@ on:
     tags:
       - "ios-v*"
   pull_request:
+    types: [opened, reopened, synchronize, edited, ready_for_review, converted_to_draft]
+  schedule:
+    - cron: "17 4 * * 1"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ios-${{ github.workflow }}-${{ github.ref == 'refs/heads/release' && github.sha || github.ref }}
+  group: ios-${{ github.workflow }}-${{ github.event_name == 'schedule' && github.run_id || github.ref == 'refs/heads/release' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/release' }}
 
 jobs:
   scope:
     name: Select native checks
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       mode: ${{ steps.scope.outputs.mode }}
+      policy: ${{ steps.scope.outputs.policy }}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -33,17 +41,13 @@ jobs:
       - name: Classify changed files
         id: scope
         env:
-          EVENT_NAME: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          mode="$(bash scripts/ci-scope.sh classify "$EVENT_NAME" "$BASE_SHA" "$HEAD_SHA")"
-          printf 'mode=%s\n' "$mode" >> "$GITHUB_OUTPUT"
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/ci-scope.sh route
 
   native-checks:
     name: Run Swift tests and unsigned app builds
     needs: scope
-    if: needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'native'
+    if: contains(fromJSON('["full","native","combined","qa","helper"]'), needs.scope.outputs.mode)
     runs-on: macos-26
     timeout-minutes: 30
     steps:
@@ -52,6 +56,9 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Source-v1 ${{ github.sha }} ${{ github.run_attempt }}
+        run: test "$(git rev-parse HEAD)" = "$(git rev-parse "${GITHUB_SHA}^{commit}")"
 
       - name: Show Xcode version
         run: xcodebuild -version
@@ -64,8 +71,26 @@ jobs:
       - name: Run selected native checks
         env:
           MODE: ${{ needs.scope.outputs.mode }}
+          CI_SEPARATE_SHIPPING: ${{ github.event_name == 'push' && github.ref == 'refs/heads/release' && '1' || '0' }}
           CHECKS_OUTPUT_DIR: ${{ runner.temp }}/health-bridge-checks
         run: bash scripts/run-checks.sh native-builds "$MODE"
+
+      - name: Run Swift package tests
+        if: github.event_name == 'push' && github.ref == 'refs/heads/release'
+        working-directory: ios/HealthBridgeCompanion
+        env:
+          HEALTH_BRIDGE_FIFO_STRESS: "1"
+        run: swift test
+
+      - name: Build unsigned iPhone simulator app
+        if: github.event_name == 'push' && github.ref == 'refs/heads/release'
+        working-directory: ios/HealthBridgeCompanion
+        run: xcodebuild -project HealthBridgeCompanion.xcodeproj -target HealthBridgeCompanion -sdk iphonesimulator -configuration Debug CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+
+      - name: Build unsigned generic iPhone app
+        if: github.event_name == 'push' && github.ref == 'refs/heads/release'
+        working-directory: ios/HealthBridgeCompanion
+        run: xcodebuild -project HealthBridgeCompanion.xcodeproj -target HealthBridgeCompanion -sdk iphoneos -configuration Debug CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
 
   build-and-test:
     name: Swift tests and unsigned app builds
@@ -78,6 +103,13 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Reject cancelled qualification
+        if: cancelled()
+        run: exit 1
+
+      - name: CI-v1 ${{ github.ref }} ${{ github.sha }} ${{ needs.scope.outputs.mode }} ${{ github.run_attempt }} ${{ needs.scope.outputs.policy }}
+        run: test "$(git rev-parse HEAD)" = "$(git rev-parse "${GITHUB_SHA}^{commit}")"
+
       - name: Verify required result
         env:
           SCOPE_RESULT: ${{ needs.scope.result }}

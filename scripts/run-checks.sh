@@ -8,7 +8,7 @@ usage() {
   printf '%s\n' \
     'Usage: run-checks.sh local [BASE_REF]' \
     '       run-checks.sh full' \
-    '       run-checks.sh python|native|native-builds|tests maintenance|python|native|full' >&2
+    '       run-checks.sh python|native|native-builds|tests maintenance|catalog|python|native|combined|helper|qa|draft|reused|full' >&2
   exit 2
 }
 
@@ -27,7 +27,7 @@ case "${1:-}" in
     ;;
   *) usage ;;
 esac
-case "$mode" in maintenance|python|native|full) ;; *) usage ;; esac
+case "$mode" in maintenance|catalog|python|native|combined|helper|qa|draft|reused|full) ;; *) usage ;; esac
 
 output="${CHECKS_OUTPUT_DIR:-$root/.tmp/checks}"
 mkdir -p "$output"
@@ -38,28 +38,54 @@ printf 'Selected check profile: %s\n' "$mode"
 run_tests() {
   test_args=(tests)
   case "$mode" in
-    python|maintenance|native)
+    draft)
+      test_args=(tests/guardrails/test_ios_*.py tests/guardrails/test_public_release_audit.py
+        tests/guardrails/test_client_catalog.py tests/cli/test_cli_commands.py)
+      case "${DRAFT_SCOPE:-full}" in
+        python|combined|full)
+          test_args+=(tests/queries/test_date_boundaries.py tests/mcp/test_reference_examples.py) ;;
+        maintenance|catalog) test_args+=(tests/guardrails/test_brand_assets.py tests/guardrails/test_public_language.py) ;;
+        helper|qa|native) test_args+=(tests/scripts/test_production_identity_seal.py) ;;
+        *) usage ;;
+      esac
+      ;;
+    catalog)
+      test_args=(tests/guardrails/test_{brand_assets,client_catalog,ios_app_privacy,ios_unified_sync_coverage}.py
+        tests/guardrails/test_{public_language,public_release_audit,public_release_artifacts}.py
+        tests/mcp/test_reference_examples.py)
+      ;;
+    python|combined|maintenance|native|helper|qa)
       test_args=()
       git ls-files -z -- tests > "$output/test-files"
       while IFS= read -r -d '' path; do
         case "$path" in
           tests/guardrails/test_release_*.py) continue ;;
+          tests/guardrails/test_helper_*|tests/guardrails/test_receiver_*_release.py)
+            [[ "$mode" == helper ]] || continue ;;
+          tests/scripts/test_mailbox_m3_parent_receipts.py|tests/scripts/test_mailbox_qa_orchestration.py)
+            [[ "$mode" == qa || "$mode" == helper ]] || continue ;;
         esac
-        if [[ "$mode" != python && "$path" != tests/guardrails/* ]]; then
-          continue
+        if [[ "$path" != tests/guardrails/* ]]; then
+          case "$mode:$path" in
+            python:tests/scripts/test_delivery_compatibility_runtime.py|combined:tests/scripts/test_delivery_compatibility_runtime.py) ;;
+            python:tests/scripts/*|combined:tests/scripts/*|python:tests/launchd/*|combined:tests/launchd/*) continue ;;
+            python:*|combined:*|helper:tests/mailbox/*|qa:tests/scripts/*|helper:tests/scripts/test_mailbox_qa_orchestration.py|helper:tests/scripts/test_mailbox_m3_parent_receipts.py) ;;
+            *) continue ;;
+          esac
         fi
         case "${path##*/}" in test_*.py|*_test.py) test_args+=("$path") ;; esac
       done < "$output/test-files"
       [[ "${#test_args[@]}" -gt 0 ]] || { printf 'No selected tests found\n' >&2; exit 1; }
-      if [[ "$mode" != python ]]; then
+      if [[ "$mode" != python && "$mode" != combined ]]; then
         test_args+=(tests/mcp/test_reference_examples.py)
       fi
-      if [[ "$mode" == native ]]; then
+      if [[ "$mode" == combined ]]; then test_args+=(tests/scripts/test_production_identity_seal.py); fi
+      if [[ "$mode" == native || "$mode" == helper ]]; then
         test_args+=(tests/contract tests/scripts/test_production_identity_seal.py)
       fi
       ;;
   esac
-  if [[ "$mode" != full ]]; then
+  if [[ "$mode" != full && "$mode" != draft ]]; then
     for name in \
       test_brand_readme_local_links_resolve_inside_repository \
       test_install_commands_are_pinned_to_their_receiver_release \
@@ -68,7 +94,7 @@ run_tests() {
       test_args+=("tests/guardrails/test_release_management.py::$name")
     done
   fi
-  if [[ "$mode" == full || "$mode" == python ]]; then
+  if [[ "$mode" == full && "${CI_COVERAGE:-1}" == 1 ]]; then
     uv run pytest -q "${test_args[@]}" \
       --cov --cov-config=pyproject.toml --cov-report=term \
       "--cov-report=xml:$output/coverage.xml" \
@@ -82,12 +108,15 @@ run_tests() {
 
 run_python() {
   uv run python scripts/public-release-audit.py --strict
+  [[ "$mode" != reused ]] || return 0
   uv run ruff format --check .
   uv run ruff check .
+  if [[ "$mode" == draft ]]; then run_tests; return; fi
   uv run basedpyright
   uv run bandit -r src -q
   uv run pip-audit --local --skip-editable
   uv run check-jsonschema --builtin-schema vendor.github-workflows .github/workflows/*.yml
+  uv run check-jsonschema --builtin-schema custom.github-workflows-require-timeout .github/workflows/*.yml
   run_tests
   rm -rf -- "$output/dist"
   uv build --build-constraints .github/release/build-constraints.txt \
@@ -173,7 +202,10 @@ run_helper() {
 }
 
 run_native() {
-  case "$mode" in maintenance|python) return 0 ;; esac
+  case "$mode" in maintenance|catalog|python|draft|reused) return 0 ;; esac
+  if [[ "${CI_SEPARATE_SHIPPING:-0}" == 1 ]]; then
+    [[ "${1:-all}:$mode:${GITHUB_EVENT_NAME:-}:${GITHUB_REF:-}" == builds:full:push:refs/heads/release ]] || usage
+  fi
   if [[ "$(uname -s)" != Darwin ]]; then
     printf 'Selected native checks require macOS with Xcode\n' >&2
     exit 1
@@ -181,7 +213,12 @@ run_native() {
   if [[ "${1:-all}" == all ]]; then
     bash scripts/swift-analysis.sh
   fi
-  run_helper
+  if [[ "$mode" == full || "$mode" == helper ]]; then
+    run_helper
+    shasum -a 256 "${helper_sources[@]}" > "$helper/sources-after.sha256"
+    cmp "$helper/sources-before.sha256" "$helper/sources-after.sha256"
+  fi
+  [[ "$mode" != helper ]] || return 0
   (
     cd ios/HealthBridgeCompanion
     build_paths=(
@@ -189,13 +226,19 @@ run_native() {
       "OBJROOT=$output/xcode-objects"
       "CLANG_MODULE_CACHE_PATH=$output/module-cache"
     )
-    swift test --scratch-path "$output/swift" --cache-path "$output/swift-cache"
-    xcodebuild -project HealthBridgeCompanion.xcodeproj \
-      -target HealthBridgeCompanion -sdk iphonesimulator -configuration Debug \
-      CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO "${build_paths[@]}" build
-    xcodebuild -project HealthBridgeCompanion.xcodeproj \
-      -target HealthBridgeCompanion -sdk iphoneos -configuration Debug \
-      CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO "${build_paths[@]}" build
+    if [[ "$mode" == full ]]; then export HEALTH_BRIDGE_FIFO_STRESS=1; fi
+    if [[ "${CI_SEPARATE_SHIPPING:-0}" != 1 ]]; then
+      swift test --scratch-path "$output/swift" --cache-path "$output/swift-cache"
+      if [[ "$mode" == full ]]; then
+        xcodebuild -project HealthBridgeCompanion.xcodeproj \
+          -target HealthBridgeCompanion -sdk iphonesimulator -configuration Debug \
+          CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO "${build_paths[@]}" build
+      fi
+      xcodebuild -project HealthBridgeCompanion.xcodeproj \
+        -target HealthBridgeCompanion -sdk iphoneos -configuration Debug \
+        CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO "${build_paths[@]}" build
+    fi
+    [[ "$mode" == full || "$mode" == qa ]] || exit 0
     xcodebuild -project HealthBridgeCompanion.xcodeproj \
       -target HealthBridgeCompanionPublicDocumentsQA -sdk iphonesimulator -configuration Debug \
       CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO "${build_paths[@]}" build
@@ -203,8 +246,6 @@ run_native() {
       -target HealthBridgeCompanionPublicDocumentsQA -sdk iphoneos -configuration Debug \
       CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO "${build_paths[@]}" build
   )
-  shasum -a 256 "${helper_sources[@]}" > "$helper/sources-after.sha256"
-  cmp "$helper/sources-before.sha256" "$helper/sources-after.sha256"
 }
 
 case "$1" in
@@ -228,5 +269,7 @@ case "$1" in
   python) run_python ;;
   native) run_native ;;
   native-builds) run_native builds ;;
-  tests) run_tests ;;
+  tests)
+    uv run python scripts/public-release-audit.py --strict
+    run_tests ;;
 esac

@@ -8,6 +8,9 @@ on:
     tags:
       - "ios-v*"
   pull_request:
+    types: [opened, reopened, synchronize, edited, ready_for_review, converted_to_draft]
+  schedule:
+    - cron: "17 4 * * 1"
   workflow_dispatch:
 
 permissions:
@@ -16,7 +19,7 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: python-${{ github.workflow }}-${{ github.ref == 'refs/heads/release' && github.sha || github.ref }}
+  group: python-${{ github.workflow }}-${{ github.event_name == 'schedule' && github.run_id || github.ref == 'refs/heads/release' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/release' }}
 
 jobs:
@@ -26,6 +29,8 @@ jobs:
     timeout-minutes: 5
     outputs:
       mode: ${{ steps.scope.outputs.mode }}
+      policy: ${{ steps.scope.outputs.policy }}
+      draft_scope: ${{ steps.scope.outputs.draft_scope }}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -35,15 +40,11 @@ jobs:
       - name: Classify changed files
         id: scope
         env:
-          EVENT_NAME: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          mode="$(bash scripts/ci-scope.sh classify "$EVENT_NAME" "$BASE_SHA" "$HEAD_SHA")"
-          printf 'mode=%s\n' "$mode" >> "$GITHUB_OUTPUT"
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/ci-scope.sh route
 
   python-checks:
-    name: Run Python quality and package checks
+    name: ${{ needs.scope.outputs.mode == 'draft' && 'Fast draft lint, privacy and regression checks' || 'Run Python quality and package checks' }}
     needs: scope
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -53,6 +54,9 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Source-v1 ${{ github.sha }} ${{ github.run_attempt }}
+        run: test "$(git rev-parse HEAD)" = "$(git rev-parse "${GITHUB_SHA}^{commit}")"
 
       - name: Scan Git history for credentials
         env:
@@ -76,8 +80,7 @@ jobs:
         uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
         with:
           version: "0.11.14"
-          enable-cache: true
-          cache-dependency-glob: uv.lock
+          enable-cache: false
 
       - name: Install locked dependencies
         run: uv sync --all-extras --dev --locked
@@ -143,6 +146,8 @@ jobs:
 
       - name: Run selected Python checks
         env:
+          DRAFT_SCOPE: ${{ needs.scope.outputs.draft_scope }}
+          CI_COVERAGE: ${{ github.event_name == 'pull_request' && github.base_ref != 'release' && '0' || '1' }}
           MODE: ${{ needs.scope.outputs.mode }}
           CHECKS_OUTPUT_DIR: ${{ runner.temp }}/health-bridge-checks
         run: bash scripts/run-checks.sh python "$MODE"
@@ -150,7 +155,7 @@ jobs:
   checks:
     name: Python quality and package checks
     if: always()
-    needs: [scope, python-checks]
+    needs: [scope, python-checks, fuzz]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -158,6 +163,20 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Verify fuzz result
+        env:
+          MODE: ${{ needs.scope.outputs.mode }}
+          SCOPE_RESULT: ${{ needs.scope.result }}
+          WORKER_RESULT: ${{ needs.fuzz.result }}
+        run: bash scripts/ci-scope.sh check fuzz "$SCOPE_RESULT" "$MODE" "$WORKER_RESULT"
+
+      - name: Reject cancelled qualification
+        if: cancelled()
+        run: exit 1
+
+      - name: CI-v1 ${{ github.ref }} ${{ github.sha }} ${{ needs.scope.outputs.mode }} ${{ github.run_attempt }} ${{ needs.scope.outputs.policy }}
+        run: test "$(git rev-parse HEAD)" = "$(git rev-parse "${GITHUB_SHA}^{commit}")"
+
       - name: Verify required result
         env:
           SCOPE_RESULT: ${{ needs.scope.result }}
@@ -167,6 +186,8 @@ jobs:
 
   fuzz:
     name: Coverage-guided input fuzzing
+    needs: scope
+    if: contains(fromJSON('["full","python","combined"]'), needs.scope.outputs.mode)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
@@ -186,8 +207,10 @@ jobs:
         uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
         with:
           version: "0.11.14"
-          enable-cache: true
-          cache-dependency-glob: uv.lock
+          enable-cache: false
+
+      - name: Source-v1 ${{ github.sha }} ${{ github.run_attempt }}
+        run: test "$(git rev-parse HEAD)" = "$(git rev-parse "${GITHUB_SHA}^{commit}")"
 
       - name: Install locked fuzz dependencies
         run: uv sync --locked --dev --group fuzz --python 3.12
