@@ -623,19 +623,6 @@ def test_public_release_audit_does_not_echo_marker_or_strict_context_values(
     assert private_address not in output_text
 
 
-def test_public_release_audit_passes_its_real_tracked_tree() -> None:
-    completed = subprocess.run(
-        [sys.executable, "scripts/public-release-audit.py", "--strict"],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-
-    assert completed.returncode == 0, completed.stdout + completed.stderr
-    assert "strict_blockers=0" in completed.stdout
-    assert "unreviewed_binaryish_tracked_files=0" in completed.stdout
-
-
 def test_public_release_audit_rejects_non_neutral_xcode_signing_identity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -239,10 +239,30 @@ jobs:
         working-directory: .
         run: test "$(git rev-parse HEAD)" = "$PINNED_TARGET_COMMIT_SHA"
 
+      - name: Check exact release push native evidence
+        id: native
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tree="$(git rev-parse HEAD^{tree})"
+          if proof="$(python3 -m scripts.ci.proof release "$PINNED_TARGET_COMMIT_SHA" "$tree")"; then
+            printf 'Reused native checks for %s (tree %s) from %s\n' "$PINNED_TARGET_COMMIT_SHA" "$tree" "$proof" >> "$GITHUB_STEP_SUMMARY"
+            echo "qualified=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Running exact-tag native qualification" >> "$GITHUB_STEP_SUMMARY"
+            echo "qualified=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Run Swift package tests
+        if: steps.native.outputs.qualified != 'true'
+        env:
+          HEALTH_BRIDGE_FIFO_STRESS: "1"
         run: swift test
 
       - name: Build unsigned iPhone simulator app
+        if: steps.native.outputs.qualified != 'true'
         run: |
           xcodebuild -project HealthBridgeCompanion.xcodeproj \
             -target HealthBridgeCompanion \
@@ -252,6 +272,7 @@ jobs:
             build
 
       - name: Build unsigned generic iPhone app
+        if: steps.native.outputs.qualified != 'true'
         run: |
           xcodebuild -project HealthBridgeCompanion.xcodeproj \
             -target HealthBridgeCompanion \
