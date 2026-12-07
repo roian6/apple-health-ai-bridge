@@ -224,6 +224,20 @@ final class BackgroundSyncTests: XCTestCase {
         XCTAssertFalse(reloaded.shouldRunForegroundCatchUp())
     }
 
+    func testPrimaryObserverGenerationsRespectDurableRetiredFloors() throws {
+        let suite = "PrimaryObserverFloors.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(["basal_energy": 7, "weight": 7, "energy": 7],
+                     forKey: "healthBridge.backgroundSync.retiredObserverGenerations")
+        defaults.set(["basal_energy": 7, "body_mass": 6, "active_energy": 8],
+                     forKey: "healthBridge.backgroundSync.pendingObserverTypeCodeGenerations")
+        let store = BackgroundSyncSettingsStore(userDefaults: defaults)
+        XCTAssertEqual(try store.loadPendingObserverTypeCodeGenerations(), ["energy": 8])
+        try store.markPendingObserverTypeCodes(["basal_energy"])
+        XCTAssertEqual(try store.loadPendingObserverTypeCodeGenerations(), ["basal_energy": 8, "energy": 8])
+    }
+
     func testObserverDirtinessFileSurvivesReloadAndClearsGenerationSafely() throws {
         let suiteName = "HealthBridgeObserverDirtinessFileTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!

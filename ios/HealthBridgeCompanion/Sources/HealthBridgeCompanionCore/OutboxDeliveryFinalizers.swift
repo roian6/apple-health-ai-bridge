@@ -507,11 +507,20 @@ public final class OutboxDeliveryCursorFinalizer: OutboxDeliveryCommitFinalizing
     }
 
     private func finalizeCursor(_ checkpoint: FileOutboxCursorCheckpoint) throws {
-        if try cursorStore.cursorValue(
+        let current = try cursorStore.cursorValue(
             receiverBindingID: checkpoint.receiverIdentity,
             sourceKey: checkpoint.sourceKey,
             cursorKind: checkpoint.cursorKind
-        ) != checkpoint.cursorValue {
+        )
+        let shouldWrite: Bool
+        if checkpoint.cursorKind == DailyActivityAggregateSyncPolicy.cursorKind,
+           let current, let storedEnd = HealthBridgeUTCFormatter.date(from: current),
+           let acceptedEnd = HealthBridgeUTCFormatter.date(from: checkpoint.cursorValue) {
+            shouldWrite = acceptedEnd > storedEnd
+        } else {
+            shouldWrite = current != checkpoint.cursorValue
+        }
+        if shouldWrite {
             try cursorStore.saveCursorValue(
                 checkpoint.cursorValue,
                 receiverBindingID: checkpoint.receiverIdentity,

@@ -7,6 +7,114 @@ import XCTest
 #if os(macOS)
 @MainActor
 final class ProductionMailboxDeliveryReplayTests: XCTestCase {
+    func testStandalonePayloadPublicationFailureKeepsMailboxFIFORecoverable() async throws {
+        let files = PayloadPublicationFault()
+        let fixture = try ForegroundReplayFixture(fileManager: files)
+        defer { fixture.removeTemporaryStores() }
+        try await fixture.publishPending()
+        _ = try fixture.publishAck(for: fixture.first)
+        _ = try fixture.publishAck(for: fixture.second)
+        _ = try await fixture.delivery().deliverPending()
+        files.collisionTiming = .duringMove
+        XCTAssertThrowsError(try fixture.outbox.enqueue(fixture.payload, receiverIdentity: fixture.binding))
+        let interruptedID = try XCTUnwrap(files.interruptedID)
+        XCTAssertNil(try fixture.outbox.pendingFIFOHeadSnapshot(receiverIdentity: fixture.binding))
+
+        try fixture.reopenOutbox()
+        let restored = try XCTUnwrap(fixture.outbox.pendingFIFOHeadSnapshot(receiverIdentity: fixture.binding))
+        XCTAssertEqual(restored.item.id, interruptedID)
+        XCTAssertEqual(restored.sequence, try XCTUnwrap(UInt64(interruptedID.prefix(20))))
+        XCTAssertEqual(restored.item.receiverIdentity, fixture.binding)
+        XCTAssertEqual(try Data(contentsOf: restored.item.fileURL), fixture.payload)
+        let conflicts = try preservedCollisionURLs(fixture, itemID: interruptedID)
+        XCTAssertEqual(conflicts.count, 1)
+        XCTAssertEqual(try XCTUnwrap(conflicts.first).resourceValues(forKeys: [.isDirectoryKey]).isDirectory, true)
+        let later = try fixture.outbox.enqueue(fixture.payload, receiverIdentity: fixture.binding)
+        XCTAssertLessThan(restored.sequence, try XCTUnwrap(UInt64(later.id.prefix(20))))
+        try fixture.reopenOutbox()
+        XCTAssertEqual(try fixture.outbox.pendingItems().map(\.id), [interruptedID, later.id])
+
+        try FileManager.default.removeItem(at: restored.item.fileURL)
+        XCTAssertThrowsError(try fixture.outbox.pendingFIFOHeadSnapshot(receiverIdentity: fixture.binding)) {
+            XCTAssertEqual($0 as? FileOutboxMailboxError, .finalizationConflict)
+        }
+        XCTAssertThrowsError(try fixture.reopenOutbox()) {
+            XCTAssertEqual($0 as? FileOutboxMailboxError, .finalizationConflict)
+        }
+    }
+
+    func testStandalonePreexistingDestinationCollisionPreservesStagedPayload() async throws {
+        let files = PayloadPublicationFault()
+        let fixture = try ForegroundReplayFixture(fileManager: files)
+        defer { fixture.removeTemporaryStores() }
+        try await fixture.publishPending()
+        _ = try fixture.publishAck(for: fixture.first)
+        _ = try fixture.publishAck(for: fixture.second)
+        _ = try await fixture.delivery().deliverPending()
+
+        files.collisionTiming = .beforeFinalCheck
+        let item = try fixture.outbox.enqueue(fixture.payload, receiverIdentity: fixture.binding)
+        XCTAssertEqual(item.id, files.interruptedID)
+        XCTAssertEqual(try Data(contentsOf: item.fileURL), fixture.payload)
+        XCTAssertEqual(try fixture.outbox.pendingFIFOHeadSnapshot(receiverIdentity: fixture.binding)?.item.id, item.id)
+        try fixture.reopenOutbox()
+        XCTAssertEqual(try Data(contentsOf: item.fileURL), fixture.payload)
+        XCTAssertEqual(try fixture.outbox.pendingItems().map(\.id), [item.id])
+        XCTAssertEqual(try preservedCollisionURLs(fixture, itemID: item.id).count, 1)
+    }
+
+    private func preservedCollisionURLs(
+        _ fixture: ForegroundReplayFixture,
+        itemID: String
+    ) throws -> [URL] {
+        try FileManager.default.contentsOfDirectory(
+            at: fixture.root.appendingPathComponent("outbox"),
+            includingPropertiesForKeys: [.isDirectoryKey]
+        ).filter { $0.lastPathComponent.hasPrefix(".recovery-conflict-\(itemID)-") }
+    }
+
+    func testOlderDailyProjectionACKConsumesTurnWithoutRewindingCursor() async throws {
+        let fixture = try ForegroundReplayFixture()
+        defer { fixture.removeTemporaryStores() }
+        let turn = try await fixture.acceptDailyRaw()
+        let projection = try publishDailyProjectionACK(fixture, turn: turn)
+        let checkpoint = try XCTUnwrap(fixture.outbox.pendingCursorCheckpoint())
+        let end = try XCTUnwrap(HealthBridgeUTCFormatter.date(from: checkpoint.cursorValue))
+        let newer = HealthBridgeUTCFormatter.string(from: end.addingTimeInterval(86_400))
+        try fixture.cursors.saveCursorValue(newer, receiverBindingID: fixture.binding,
+                                            sourceKey: checkpoint.sourceKey, cursorKind: checkpoint.cursorKind)
+
+        _ = try await fixture.delivery().deliverPending()
+        XCTAssertEqual(try fixture.cursors.cursorValue(receiverBindingID: fixture.binding,
+                                                      sourceKey: checkpoint.sourceKey, cursorKind: checkpoint.cursorKind), newer)
+        XCTAssertTrue(try fixture.pendingGenerations.loadPendingObserverTypeCodeGenerations().isEmpty)
+        XCTAssertNil(try fixture.outbox.mailboxDailyProjectionTurn(typeCode: turn.typeCode, receiverIdentity: fixture.binding,
+                                                                  connectionGeneration: turn.connectionGeneration))
+        XCTAssertEqual(try fixture.outbox.deliveryState(for: projection.id)?.phase, .committedFinalized)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: projection.fileURL.path))
+        XCTAssertNil(try fixture.outbox.pendingFIFOHeadSnapshot(receiverIdentity: fixture.binding))
+    }
+
+    func testOnlyParseableDailyCheckpointsUseTimestampOrdering() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let outbox = try FileOutbox(directory: root)
+        let cursors = CountingSyncCursorStore()
+        let finalizer = OutboxDeliveryCursorFinalizer(outbox: outbox, cursorStore: cursors)
+        let daily = DailyActivityAggregateSyncPolicy.cursorKind
+        let earlier = "2025-01-01T00:00:00Z", later = "2025-01-02T00:00:00Z"
+        for (kind, stored, target) in [(daily, earlier, later), (daily, "legacy", earlier),
+                                       (daily, later, "legacy"), ("opaque-anchor", later, earlier)] {
+            let checkpoint = FileOutboxCursorCheckpoint(receiverIdentity: "receiver", sourceKey: "source",
+                                                        cursorKind: kind, cursorValue: target)
+            try cursors.saveCursorValue(stored, receiverBindingID: "receiver", sourceKey: "source", cursorKind: kind)
+            let item = try XCTUnwrap(outbox.enqueueSequence([Data("synthetic".utf8)], receiverIdentity: "receiver",
+                                                           cursorCheckpoint: checkpoint).first)
+            XCTAssertTrue(try finalizer.recordDirectReceiverAcceptance(itemID: item.id, receiverBindingID: "receiver"))
+            XCTAssertEqual(try cursors.cursorValue(receiverBindingID: "receiver", sourceKey: "source", cursorKind: kind), target)
+        }
+    }
+
     func testRawProjectionWorkRequiresTheCanonicalAppleHealthCheckpoint() throws {
         let fixture = try ForegroundReplayFixture()
         defer { fixture.removeTemporaryStores() }
@@ -211,6 +319,39 @@ final class ProductionMailboxDeliveryReplayTests: XCTestCase {
                                                                       value: 1, timeZoneIdentifier: "UTC")],
             typeCodes: [type], windowStart: start, windowEnd: end, generatedAt: end
         ))
+    }
+
+    func testProjectionEnqueueRejectsEmptyBatchWithoutLaneObservation() async throws {
+        let fixture = try ForegroundReplayFixture()
+        defer { fixture.removeTemporaryStores() }
+        let turn = try await fixture.acceptDailyRaw()
+        let batch = try dailyBatch(for: turn.typeCode, empty: true)
+        XCTAssertThrowsError(try fixture.outbox.enqueueSequence(
+            [HealthBridgeBatchEncoder().encode(batch)],
+            receiverIdentity: fixture.binding,
+            mailboxDailyProjectionWork: .projection(turn)
+        ))
+        XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty)
+    }
+
+    func testProjectionEnqueueRejectsStatisticsObservationWithRawIntervals() async throws {
+        let fixture = try ForegroundReplayFixture()
+        defer { fixture.removeTemporaryStores() }
+        let turn = try await fixture.acceptDailyRaw()
+        let batch = try dailyBatch(for: turn.typeCode, empty: true)
+        let start = Date(timeIntervalSince1970: 172_800)
+        let observation = try DailyProjectionObservation(
+            order: fixture.outbox.reserveDailyProjectionObservation(),
+            typeCode: turn.typeCode,
+            rawIntervals: [.init(clientRecordID: "mixed-raw", start: start, end: start.addingTimeInterval(60))],
+            statisticsWindow: batch.exportWindow
+        ).appending(to: batch)
+        XCTAssertThrowsError(try fixture.outbox.enqueueSequence(
+            [HealthBridgeBatchEncoder().encode(observation)],
+            receiverIdentity: fixture.binding,
+            mailboxDailyProjectionWork: .projection(turn)
+        ))
+        XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty)
     }
 
     func testProjectionEnqueueRequiresDailyPayloadForTurnAndExactClaimedCursor() async throws {
@@ -2877,6 +3018,39 @@ final class ProductionMailboxPerformanceTests: XCTestCase {
         XCTAssertEqual(observations, 1)
         XCTAssertEqual(try fixture.outbox.deliveryState(for: fixture.first.id), competing)
         XCTAssertEqual(fixture.cursors.writes, [])
+    }
+}
+
+private final class PayloadPublicationFault: FileManager, @unchecked Sendable {
+    enum CollisionTiming { case beforeFinalCheck, duringMove }
+
+    var collisionTiming: CollisionTiming?
+    private(set) var interruptedID: String?
+
+    override func fileExists(atPath path: String) -> Bool {
+        let destination = URL(fileURLWithPath: path)
+        if collisionTiming == .beforeFinalCheck, destination.pathExtension == "json",
+           !super.fileExists(atPath: path) {
+            let staged = destination.deletingPathExtension().appendingPathExtension("staged")
+            if super.fileExists(atPath: staged.path) {
+                collisionTiming = nil
+                try? createDirectory(at: destination, withIntermediateDirectories: false)
+                interruptedID = destination.deletingPathExtension().lastPathComponent
+                return true
+            }
+        }
+        return super.fileExists(atPath: path)
+    }
+
+    override func moveItem(at srcURL: URL, to dstURL: URL) throws {
+        if collisionTiming == .duringMove && srcURL.pathExtension == "staged" && dstURL.pathExtension == "json" {
+            collisionTiming = nil
+            try createDirectory(at: dstURL, withIntermediateDirectories: false)
+            interruptedID = dstURL.deletingPathExtension().lastPathComponent
+            try super.moveItem(at: srcURL, to: dstURL)
+            return
+        }
+        try super.moveItem(at: srcURL, to: dstURL)
     }
 }
 
