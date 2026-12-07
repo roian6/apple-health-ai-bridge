@@ -41,7 +41,7 @@ These versions use Batch Protocol `health_bridge.batch.v1` (1.0.0). Already usin
 
 ## Choose your AI
 
-Find your assistant's setup guide below.
+Choose a local setup guide or check the connection options for a cloud agent.
 
 ### AI chat apps
 
@@ -78,7 +78,7 @@ Find your assistant's setup guide below.
 </tr>
 <tr>
 <td width="50%" align="center"><a href="docs/clients.md#github-copilot-cli"><img src="assets/clients/github-copilot.svg" alt="" width="24" height="24"><br>GitHub Copilot CLI</a></td>
-<td width="50%" align="center"><a href="docs/clients.md#cursor"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/clients/cursor-cube-2d-dark.svg"><img src="assets/clients/cursor-cube-2d-light.svg" alt="" width="21" height="24"></picture><br>Cursor</a></td>
+<td width="50%" align="center"><a href="docs/clients.md#grok-build"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/clients/grok-build-dark.svg"><img src="assets/clients/grok-build.svg" alt="" width="21" height="24"></picture><br>Grok Build</a></td>
 </tr>
 <tr>
 <td width="50%" align="center"><a href="docs/clients.md#vs-code-local-format"><img src="assets/clients/vscode.svg" alt="" width="24" height="24"><br>Visual Studio Code</a></td>
@@ -96,6 +96,21 @@ Find your assistant's setup guide below.
 
 [Other local MCP clients](docs/setup.md#connect-an-mcp-client-intentionally) can
 use the same read-only server when their configuration supports local stdio.
+
+### Cloud personal agents
+
+These agents run in the cloud. Select one to see how its connection model applies to a local receiver.
+
+<table width="100%">
+<tr>
+<td width="50%" align="center"><a href="docs/clients.md#grok-bot"><img src="assets/clients/grok-bot.png" alt="" width="24" height="24"><br>Grok Bot</a></td>
+<td width="50%" align="center"><a href="docs/clients.md#openai-dots"><img src="assets/clients/openai-dot.svg" alt="" width="24" height="24"><br>OpenAI dots</a></td>
+</tr>
+<tr>
+<td width="50%" align="center"><a href="docs/clients.md#muse"><img src="assets/clients/muse.svg" alt="" width="24" height="24"><br>Muse</a></td>
+<td width="50%" align="center"><a href="docs/clients.md#tasks-in-gemini"><img src="assets/clients/gemini.svg" alt="" width="24" height="24"><br>Tasks in Gemini</a></td>
+</tr>
+</table>
 
 ## Supported data
 

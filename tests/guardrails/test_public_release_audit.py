@@ -1,3 +1,4 @@
+import json
 import shutil
 import subprocess
 import sys
@@ -7,11 +8,12 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 AUDIT_PATH = ROOT / "scripts/public-release-audit.py"
+GROK_BOT_ICON = ROOT / "assets/clients/grok-bot.png"
 
 
 def run_strict_audit(
     tmp_path: Path,
-    candidate_text: str,
+    candidate_content: str | bytes,
     *,
     candidate_path: str = "candidate.txt",
 ) -> subprocess.CompletedProcess[str]:
@@ -22,10 +24,10 @@ def run_strict_audit(
     _ = shutil.copy2(AUDIT_PATH, script)
     candidate = tmp_path / candidate_path
     candidate.parent.mkdir(parents=True, exist_ok=True)
-    _ = candidate.write_text(
-        candidate_text,
-        encoding="utf-8",
-    )
+    if isinstance(candidate_content, bytes):
+        _ = candidate.write_bytes(candidate_content)
+    else:
+        _ = candidate.write_text(candidate_content, encoding="utf-8")
     _ = subprocess.run([git, "init", "-q"], cwd=tmp_path, check=True)
     _ = subprocess.run(
         [git, "add", "scripts/public-release-audit.py", candidate_path],
@@ -39,6 +41,35 @@ def run_strict_audit(
         text=True,
         capture_output=True,
     )
+
+
+def test_strict_audit_allows_grok_bot_icon(tmp_path: Path) -> None:
+    result = run_strict_audit(
+        tmp_path,
+        GROK_BOT_ICON.read_bytes(),
+        candidate_path="assets/clients/grok-bot.png",
+    )
+
+    assert result.returncode == 0
+    assert "unreviewed_binaryish_tracked_files=0" in result.stdout.splitlines()
+
+
+@pytest.mark.parametrize(
+    "candidate_path",
+    ["assets/clients/other.png", "assets/brand/grok-bot.png"],
+)
+def test_strict_audit_rejects_grok_bot_icon_at_other_paths(
+    tmp_path: Path,
+    candidate_path: str,
+) -> None:
+    result = run_strict_audit(
+        tmp_path, GROK_BOT_ICON.read_bytes(), candidate_path=candidate_path
+    )
+
+    assert result.returncode == 2
+    lines = result.stdout.splitlines()
+    assert "unreviewed_binaryish_tracked_files=1" in lines
+    assert f"BINARYISH {json.dumps(str(Path(candidate_path)))}" in lines
 
 
 def test_strict_audit_blocks_and_redacts_literal_device_credential(
