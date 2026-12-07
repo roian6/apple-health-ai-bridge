@@ -83,11 +83,31 @@ def test_review_configuration_keeps_independent_approval_and_shared_label_names(
         required_object(item)["label"]
         for item in required_list(issues["labeling_instructions"])
     ]
-    # Then: authors cannot self-approve and both surfaces share the label taxonomy.
-    assert reviews["request_changes_workflow"] is True
-    assert reviews["allow_author_approval"] is False
-    assert required_object(reviews["auto_review"])["enabled"] is True
+    # Then: automatic approval is enabled without author overrides or skipped reviews.
+    approvals = required_object(reviews["auto_approvals"])
+    assert approvals["enabled"] is True
+    assert approvals["allow_author_approval"] is False
+    assert approvals["approve_on_skipped_review"] is False
+    # Both surfaces share the label taxonomy.
     assert reviews["auto_apply_labels"] is True
     assert issues["auto_apply_labels"] is True
     assert pr_labels
     assert pr_labels == issue_labels
+
+
+def test_code_rabbit_keeps_lower_severity_feedback_advisory() -> None:
+    config = _document(".coderabbit.yaml", YAML(typ="safe"))
+    reviews = required_object(config["reviews"])
+    assert reviews.get("profile") == "quiet"
+    approvals = required_object(reviews["auto_approvals"])
+    assert approvals["min_blocking_severity"] == "major"
+
+
+def test_code_rabbit_limits_automatic_reviews_to_merge_targets() -> None:
+    config = _document(".coderabbit.yaml", YAML(typ="safe"))
+    auto_review = required_object(required_object(config["reviews"])["auto_review"])
+    assert auto_review["enabled"] is True
+    assert auto_review["auto_incremental_review"] is True
+    assert auto_review["drafts"] is False
+    # CodeRabbit covers the default branch implicitly. Allow only release in addition.
+    assert auto_review["base_branches"] == ["^release$"]
