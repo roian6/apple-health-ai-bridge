@@ -54,6 +54,7 @@ INTENTIONAL_BRAND_MEDIA = {
     Path("assets/brand/favicon-48.png"),
     Path("assets/brand/favicon-32.png"),
     Path("assets/brand/favicon-16.png"),
+    Path("assets/clients/grok-bot.png"),
 }
 
 MARKERS = (
@@ -323,8 +324,8 @@ def is_intentional_visual_asset(path: Path) -> bool:
 
     Public releases should still block arbitrary screenshots, downloaded reference
     images, real HealthKit screenshots, and generated media dumps. The only
-    binary visual files expected in Git are the canonical synthetic brand PNGs
-    and Xcode AppIcon rasters generated from the same canonical SVG source.
+    permitted rasters are the listed brand and client icons and the Xcode
+    AppIcon rasters generated from the canonical SVG source.
     """
     path_text = path.as_posix()
     return path in INTENTIONAL_BRAND_MEDIA or (
