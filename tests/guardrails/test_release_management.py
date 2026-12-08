@@ -16,7 +16,7 @@ from tests.guardrails.test_release_recovery import recovery_transport
 
 ROOT = Path(__file__).parents[2]
 # Published installation baseline; source labels alone do not select this pin.
-PUBLISHED_RECEIVER_VERSION: Final = "1.2.0"
+PUBLISHED_RECEIVER_VERSION: Final = "1.2.1"
 RELEASE_WORKFLOW = ROOT / ".github/workflows/release.yml"
 RELEASE_NOTES = ROOT / ".github/release/notes-receiver-v1.1.1.md"
 HISTORICAL_V101_RELEASE_NOTES = ROOT / ".github/release/notes-v1.0.1.md"
@@ -289,7 +289,7 @@ def test_release_validate_accepts_exact_component_scoped_project_version() -> No
     output = ValidateOutput.model_validate_json(completed.stdout)
     assert output.model_dump() == {
         "ios_build": _current_ios_build(),
-        "ios_marketing_version": "1.2.0",
+        "ios_marketing_version": "1.2.1",
         "project_version": __version__,
         "release_scope": "coordinated",
         "tag": f"receiver-v{__version__}",
@@ -308,6 +308,7 @@ def test_release_validate_accepts_exact_component_scoped_project_version() -> No
         ("receiver-v1.1.3", "1.1.3", "receiver-v1.1.3", False),
         ("receiver-v1.1.4", "1.1.4", "Receiver/CLI 1.1.4", False),
         ("receiver-v1.2.0", "1.2.0", "Receiver/CLI 1.2.0", False),
+        ("receiver-v1.2.1", "1.2.1", "Receiver/CLI 1.2.1", False),
         ("receiver-v2.0.0", "2.0.0", "Receiver/CLI 2.0.0", False),
     ],
 )
@@ -377,7 +378,7 @@ def test_component_version_index_matches_current_release_surfaces() -> None:
             "schema_id": "health_bridge.batch.v1",
             "version": "1.0.0",
         },
-        "ios_companion": {"build": "51", "marketing_version": "1.2.0"},
+        "ios_companion": {"build": "56", "marketing_version": "1.2.1"},
         "receiver_cli": {
             "release_tag": f"receiver-v{__version__}",
             "version": __version__,

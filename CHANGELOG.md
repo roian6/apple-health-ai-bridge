@@ -2,13 +2,34 @@
 
 ## Unreleased
 
-The following iOS fixes are on `main` only and are not included in the released iOS Companion 1.2.0 (build 51):
+No user-facing release entries have been recorded since the `1.2.1` coordinated
+installation default. Source version labels may still match the published
+components; they do not make later commits part of the shipped artifacts.
 
-- Keep queue refresh outside upload acceptance (#147).
-- Allow explicit recovery of lost Mailbox keys (#150).
-- Reuse authenticated Mailbox cancellation on retry (#152).
+## Receiver/CLI 1.2.1 and iOS Companion 1.2.1 (56)
 
-Source version labels may still match the released components; they do not make later commits part of the shipped app.
+Receiver/CLI `1.2.1` and its matching signed macOS helper were published as
+[`receiver-v1.2.1`](https://github.com/roian6/apple-health-ai-bridge/releases/tag/receiver-v1.2.1)
+on December 6, 2026. iOS Companion `1.2.1` (build `56`) completed App Review and
+became the App Store version on December 7, 2026. Batch Protocol remains
+`health_bridge.batch.v1` (`1.0.0`).
+
+- Replace helper-private Mailbox file access with bounded native publication IPC
+  and require the matching signed helper before startup binds the listener.
+- Preserve pairing and retained-delivery state across retryable publication and
+  finalization failures.
+- Keep independent automatic Direct work collectible while earlier transfers
+  are pending.
+- Keep queue refresh outside upload acceptance, recover lost Mailbox keys
+  explicitly, and reuse authenticated Mailbox cancellation on retry.
+- Reject invalid daily projection payloads and preserve standalone publication
+  across concurrent finalization in iOS build `56`.
+
+Keep the existing database, credentials, pairing, and route during upgrade.
+Encrypted iCloud Mailbox users must replace the Receiver wheel and helper with
+the matching `1.2.1` pair. Builds `54` and `55` remain signed source checkpoints
+and were not released on the App Store; build `56` is the public distribution.
+Follow the maintained [setup and upgrade guide](docs/setup.md).
 
 ## Receiver/CLI 1.2.0
 
@@ -38,6 +59,7 @@ The retained receiver-v1.1.4 tag was never published and is unsupported.
 
 ## Historical releases
 
+- [Receiver/CLI 1.2.1](https://github.com/roian6/apple-health-ai-bridge/releases/tag/receiver-v1.2.1)
 - [Receiver/CLI 1.2.0](https://github.com/roian6/apple-health-ai-bridge/releases/tag/receiver-v1.2.0)
 - [Receiver/CLI 1.1.3](.github/release/notes-receiver-v1.1.3.md)
 - [Receiver/CLI 1.1.2](.github/release/notes-receiver-v1.1.2.md)

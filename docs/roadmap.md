@@ -1,6 +1,6 @@
 # Apple Health AI Bridge Roadmap
 
-The coordinated installation default is [Receiver/CLI `1.2.0`](https://github.com/roian6/apple-health-ai-bridge/releases/tag/receiver-v1.2.0), iOS Companion `1.2.0 (51)`, and Batch Protocol `health_bridge.batch.v1 (1.0.0)`. Follow the [setup guide](setup.md) for the App Store or TestFlight app route, version checks, and existing-user upgrades. Later iOS fixes on `main` remain [Unreleased](../CHANGELOG.md#unreleased), even while source version labels match build 51.
+The coordinated installation default is [Receiver/CLI `1.2.1`](https://github.com/roian6/apple-health-ai-bridge/releases/tag/receiver-v1.2.1), iOS Companion `1.2.1 (56)`, and Batch Protocol `health_bridge.batch.v1 (1.0.0)`. Follow the [setup guide](setup.md) for the App Store or TestFlight app route, version checks, and existing-user upgrades. Later commits on `main` remain [Unreleased](../CHANGELOG.md#unreleased), even when their source version labels still match the published components.
 
 ## Current state
 
