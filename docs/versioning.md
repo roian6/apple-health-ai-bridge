@@ -6,13 +6,13 @@ Apple Health AI Bridge contains independently released components. Always includ
 
 | Surface | Version | Identifier or distribution |
 | --- | --- | --- |
-| Receiver/CLI | `1.2.0` | Published as `receiver-v1.2.0` |
-| iOS Companion | `1.2.0` (build `51`) | [App Store](https://apps.apple.com/us/app/health-bridge-for-ai/id6786152806) or [TestFlight](https://testflight.apple.com/join/GF4dbSEV) |
+| Receiver/CLI | `1.2.1` | Published as `receiver-v1.2.1` |
+| iOS Companion | `1.2.1` (build `56`) | [App Store](https://apps.apple.com/us/app/health-bridge-for-ai/id6786152806); [TestFlight](https://testflight.apple.com/join/GF4dbSEV) is a separate beta whose installed build must be checked |
 | Batch Protocol | `1.0.0` | `health_bridge.batch.v1` |
 
-Use the maintained [setup guide](setup.md) for installation and existing-user upgrades, and check the installed app version and build before pairing. Encrypted iCloud Mailbox remains an explicit opt-in, Mac-only Beta with a separately verified `1.2.0` helper; Direct remains the default transport.
+Use the maintained [setup guide](setup.md) for installation and existing-user upgrades, and check the installed app version and build before pairing. Encrypted iCloud Mailbox remains an explicit opt-in, Mac-only Beta with the separately verified `1.2.1` helper from the same release; Direct remains the default transport.
 
-The authoritative machine-readable source mapping is [`component-versions.json`](../component-versions.json). It declares `release_scope` explicitly. Validation compares the index with the Python package, Xcode settings and canonical Batch fixture. Matching source version labels do not mean every commit on `main` shipped in build `51`: the later iOS corrections in #147, #150, and #152 remain [Unreleased](../CHANGELOG.md#unreleased). Published tags, signed source notes, and release assets retain their frozen identities.
+The authoritative machine-readable source mapping is [`component-versions.json`](../component-versions.json). It declares `release_scope` explicitly. Validation compares the index with the Python package, Xcode settings and canonical Batch fixture. Matching source version labels do not mean every later commit on `main` shipped in build `56`; only the signed iOS checkpoint and App Store Connect distribution record identify that build's exact source. Published tags, signed source notes, and release assets retain their frozen identities.
 
 ### One stable release branch
 

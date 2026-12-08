@@ -4,12 +4,12 @@
     "version": "1.0.0"
   },
   "ios_companion": {
-    "build": "51",
-    "marketing_version": "1.2.0"
+    "build": "56",
+    "marketing_version": "1.2.1"
   },
   "receiver_cli": {
-    "release_tag": "receiver-v1.2.0",
-    "version": "1.2.0"
+    "release_tag": "receiver-v1.2.1",
+    "version": "1.2.1"
   },
   "release_scope": "coordinated",
   "schema_id": "health_bridge.component_versions.v1"
