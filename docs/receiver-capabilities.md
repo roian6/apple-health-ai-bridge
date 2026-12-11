@@ -13,6 +13,10 @@ validation as `POST /v1/batches`, including revoked and device-bound credentials
 It does not create a pairing or grant new permissions. Authentication retains
 its existing token last-used bookkeeping.
 
+For a Receiver URL ending in `/v1/batches` below a path prefix, the iOS app sends
+this request, and its `/health` connection check, under that prefix instead of
+at the origin root.
+
 A successful response is HTTP 200, `Content-Type: application/json`, and
 `Cache-Control: no-store`, with this body:
 
