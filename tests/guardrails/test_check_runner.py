@@ -34,6 +34,10 @@ fi
 if [[ "$program" == xcodebuild && " $* " == *" test "* ]]; then
   for suite in CompanionConnectionPresentationAppTests CompanionPairingInputAppTests; do
     printf "Test Suite '%s' passed at 2026-01-01\\n" "$suite"
+    if [[ "${FAIL_ON:-}" == app-missing-count &&
+          "$suite" == CompanionConnectionPresentationAppTests ]]; then
+      continue
+    fi
     case "${FAIL_ON:-}" in
       app-zero) printf 'Executed 0 tests, with 0 failures\\n' ;;
       app-skip) printf 'Executed 1 test, with 1 test skipped and 0 failures\\n' ;;
@@ -275,7 +279,15 @@ def test_ordinary_ios_builds_only_the_shipping_device_app(
 
 
 @pytest.mark.parametrize(
-    "failure", ["no-phone", "app-zero", "app-skip", "app-missing", "app-failure"]
+    "failure",
+    [
+        "no-phone",
+        "app-zero",
+        "app-skip",
+        "app-missing",
+        "app-missing-count",
+        "app-failure",
+    ],
 )
 def test_focused_app_checks_fail_closed(
     tools: tuple[Mapping[str, str], Path], failure: str
@@ -284,10 +296,17 @@ def test_focused_app_checks_fail_closed(
     result = subprocess.run(
         ["/bin/bash", str(RUNNER), "native-builds", "combined"],
         env={**environment, "FAIL_ON": failure},
+        capture_output=True,
+        text=True,
         check=False,
         timeout=10,
     )
     assert result.returncode == (27 if failure == "app-failure" else 1)
+    if failure == "app-missing-count":
+        assert (
+            "Missing or incomplete CompanionConnectionPresentationAppTests"
+            in result.stderr
+        )
 
 
 def test_native_build_failure_cannot_become_success(

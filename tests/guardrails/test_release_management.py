@@ -1083,7 +1083,7 @@ def test_install_commands_are_pinned_to_their_receiver_release() -> None:
     assert re.findall(pin_pattern, readme) == []
     pins = re.findall(pin_pattern, setup)
     assert pins, "No versioned install pin found in docs/setup.md"
-    assert set(pins) == {f"receiver-v{__version__}"}, (
+    assert set(pins) == {f"receiver-v{PUBLISHED_RECEIVER_VERSION}"}, (
         f"Found stale install pins in docs/setup.md: {pins}"
     )
     unpinned = "git+https://github.com/roian6/apple-health-ai-bridge.git\n"
@@ -1109,7 +1109,8 @@ def test_versioned_setup_links_to_matching_mailbox_release_assets() -> None:
 
     assert re.search(r"\]\(setup\.md(?:#[^)]+)?\)", self_build)
     assert "(icloud-mailbox-service.md)" in setup
-    release_notes_path = ROOT / f".github/release/notes-receiver-v{__version__}.md"
+    published = PUBLISHED_RECEIVER_VERSION
+    release_notes_path = ROOT / f".github/release/notes-receiver-v{published}.md"
     assert release_notes_path.is_file()
     release_notes = release_notes_path.read_text(encoding="utf-8")
     expected_assets = set(re.findall(r"^- `([^`]+)`[.;]?", release_notes, re.MULTILINE))
@@ -1120,26 +1121,26 @@ def test_versioned_setup_links_to_matching_mailbox_release_assets() -> None:
         re.findall(r"^- `([^`]+)`[.;]?", download_section, re.MULTILINE)
     )
     assert expected_assets == {
-        f"apple_health_ai_bridge-{__version__}-py3-none-any.whl",
-        f"apple_health_ai_bridge-{__version__}.tar.gz",
+        f"apple_health_ai_bridge-{published}-py3-none-any.whl",
+        f"apple_health_ai_bridge-{published}.tar.gz",
         "release-metadata.json",
         "receiver-build-provenance.intoto.jsonl",
-        f"HealthBridgeMailboxAckPublisher-{__version__}.zip",
-        f"HealthBridgeMailboxAckPublisher-{__version__}.manifest.json",
+        f"HealthBridgeMailboxAckPublisher-{published}.zip",
+        f"HealthBridgeMailboxAckPublisher-{published}.manifest.json",
         "SHA256SUMS",
         "receiver-final-provenance.intoto.jsonl",
     }
     assert downloaded_assets == expected_assets
     assert set(
         re.findall(r"apple_health_ai_bridge-[\w.]+-py3-none-any\.whl", mailbox)
-    ) == {f"apple_health_ai_bridge-{__version__}-py3-none-any.whl"}
+    ) == {f"apple_health_ai_bridge-{published}-py3-none-any.whl"}
     assert set(
         re.findall(
             r"HealthBridgeMailboxAckPublisher-[\d.]+(?:zip|manifest\.json)", mailbox
         )
     ) == {
-        f"HealthBridgeMailboxAckPublisher-{__version__}.zip",
-        f"HealthBridgeMailboxAckPublisher-{__version__}.manifest.json",
+        f"HealthBridgeMailboxAckPublisher-{published}.zip",
+        f"HealthBridgeMailboxAckPublisher-{published}.manifest.json",
     }
 
 
@@ -1147,9 +1148,10 @@ def test_versioned_setup_links_to_matching_mailbox_release_assets() -> None:
 def test_versioned_guide_links_published_release_before_commands(guide: str) -> None:
     document = (ROOT / "docs" / guide).read_text(encoding="utf-8")
     repository = "https://github.com/roian6/apple-health-ai-bridge"
-    release_link = f"({repository}/releases/tag/receiver-v{__version__})"
+    published = PUBLISHED_RECEIVER_VERSION
+    release_link = f"({repository}/releases/tag/receiver-v{published})"
     assert document.index(release_link) < document.index("```bash\n")
     if guide == "icloud-mailbox-service.md":
         assert document.index(release_link) < document.index(
-            f"HealthBridgeMailboxAckPublisher-{__version__}.zip"
+            f"HealthBridgeMailboxAckPublisher-{published}.zip"
         )

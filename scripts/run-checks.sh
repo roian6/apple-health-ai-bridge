@@ -227,6 +227,7 @@ print(max(phones)[1])
     "${filters[@]}" test | tee "$output/direct-tests.log"
   for suite in "${suites[@]}"; do
     awk -v suite="$suite" '
+      summary && /Test Suite / { exit }
       index($0, "Test Suite \047" suite "\047 passed") { summary = 1; next }
       summary && /Executed/ {
         passed = /Executed [1-9][0-9]* tests?, with 0 failures/ && !/skipped/; exit
