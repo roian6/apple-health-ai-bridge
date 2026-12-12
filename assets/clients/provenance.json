@@ -270,6 +270,102 @@
       "sourceContentType": "image/png",
       "detectedFormat": "PNG",
       "accessDate": "2026-11-02"
+    },
+    {
+      "file": "grok-build.svg",
+      "product": "Grok Build",
+      "identityURL": "https://grok.com/product/build",
+      "evidenceURL": "https://grok.com/product/build/opengraph-image.png?opengraph-image.170c0zi69wr97.png",
+      "requestedDownloadURL": "https://ptht05hbb1ssoooe.public.blob.vercel-storage.com/assets/brand/cursor-brand-assets.zip",
+      "finalDownloadURL": "https://ptht05hbb1ssoooe.public.blob.vercel-storage.com/assets/brand/cursor-brand-assets.zip",
+      "archiveMember": "General Logos/Cube/SVG/CUBE_2D_LIGHT.svg",
+      "originalSHA256": "c483c02f78eb2619778fdd959e72a9adfac4844854472cd2653d4cbfd60e4d71",
+      "packagedSHA256": "58d7237ab77e9ed8d5f8b297577bf673b21c1fe6a1610d6f1bc8598e886d18c6",
+      "viewBox": "0 0 466.73 532.09",
+      "sourceRole": "Cursor cube mark shown with the Grok Build desktop app on the official product page.",
+      "packaging": "Original SVG with the repository's existing line-ending normalization.",
+      "sourceContentType": "application/zip",
+      "detectedFormat": "SVG",
+      "accessDate": "2026-12-06"
+    },
+    {
+      "file": "grok-build-dark.svg",
+      "product": "Grok Build",
+      "identityURL": "https://grok.com/product/build",
+      "evidenceURL": "https://grok.com/product/build/opengraph-image.png?opengraph-image.170c0zi69wr97.png",
+      "requestedDownloadURL": "https://ptht05hbb1ssoooe.public.blob.vercel-storage.com/assets/brand/cursor-brand-assets.zip",
+      "finalDownloadURL": "https://ptht05hbb1ssoooe.public.blob.vercel-storage.com/assets/brand/cursor-brand-assets.zip",
+      "archiveMember": "General Logos/Cube/SVG/CUBE_2D_DARK.svg",
+      "originalSHA256": "cd0e3e5d8991a4cdd4577f8896cd063105207665165c73e25a1ff918dd367eb7",
+      "packagedSHA256": "0c1940179c8fe0a877c331a1e19a2cb9437a8f9633594e1d81f9ffba106615ff",
+      "viewBox": "0 0 466.73 532.09",
+      "sourceRole": "Dark-theme Cursor cube mark used for the Grok Build desktop app.",
+      "packaging": "Original SVG with the repository's existing line-ending normalization.",
+      "sourceContentType": "application/zip",
+      "detectedFormat": "SVG",
+      "accessDate": "2026-12-06"
+    },
+    {
+      "file": "grok-bot.png",
+      "product": "Grok Bot",
+      "identityURL": "https://grok.com/product/bot",
+      "requestedDownloadURL": "https://api2.cursor.sh/updates/download/stable/linux-arm64/grok-bot-922bf0a2bf7ebaa3",
+      "finalDownloadURL": "https://downloads.cursor.com/grokbot/stable/6a60430c0dc190e5160df6a7fc69e7d674205e1f/linux/arm64/grok-bot_1.7.0_arm64.deb",
+      "archiveSHA256": "5728317649730dc2baa5176872b2742a5af61bdb3f4256fda1438c685be46095",
+      "archiveMember": "usr/share/icons/hicolor/512x512/apps/grok-bot.png",
+      "originalSHA256": "2d3096678ffafb2e07b8ff02919af21c0cad28a4369ae0812ddf6d6d1942d187",
+      "packagedSHA256": "2d3096678ffafb2e07b8ff02919af21c0cad28a4369ae0812ddf6d6d1942d187",
+      "viewBox": "0 0 512 512",
+      "sourceRole": "Official Grok Bot desktop app icon from the Linux package linked on the product download page.",
+      "packaging": "Unchanged original 512 x 512 PNG.",
+      "sourceContentType": "application/x-debian-package",
+      "detectedFormat": "PNG",
+      "accessDate": "2026-12-06"
+    },
+    {
+      "file": "openai-dot.svg",
+      "product": "OpenAI dots",
+      "identityURL": "https://learn.chatgpt.com/docs/dots",
+      "requestedDownloadURL": "https://learn.chatgpt.com/docs/dots",
+      "finalDownloadURL": "https://learn.chatgpt.com/docs/dots",
+      "originalSHA256": "a12ecd2c7c3f21b52b5e16ffcd4318a80c6ed8680e75b9adc8f17cff764d5f07",
+      "packagedSHA256": "a12ecd2c7c3f21b52b5e16ffcd4318a80c6ed8680e75b9adc8f17cff764d5f07",
+      "viewBox": "0 0 20 20",
+      "sourceRole": "Dot avatar from the first inline SVG image on the official dots documentation page.",
+      "packaging": "Original SVG decoded from the inline image and packaged byte-for-byte.",
+      "sourceContentType": "image/svg+xml",
+      "detectedFormat": "SVG",
+      "accessDate": "2026-12-06"
+    },
+    {
+      "file": "muse.svg",
+      "product": "Muse",
+      "identityURL": "https://muse.ai/",
+      "requestedDownloadURL": "https://muse.ai/images/landing/brand/muse-logo.svg",
+      "finalDownloadURL": "https://muse.ai/images/landing/brand/muse-logo.svg",
+      "originalSHA256": "73bdf6aed3c3a03b2181c69532672554fca8a1d303644c301abb1caf5300d703",
+      "packagedSHA256": "73bdf6aed3c3a03b2181c69532672554fca8a1d303644c301abb1caf5300d703",
+      "viewBox": "0 0 100 100",
+      "sourceRole": "Official Muse logo.",
+      "packaging": "Unchanged original SVG.",
+      "sourceContentType": "image/svg+xml",
+      "detectedFormat": "SVG",
+      "accessDate": "2026-12-06"
+    },
+    {
+      "file": "gemini.svg",
+      "product": "Tasks in Gemini",
+      "identityURL": "https://gemini.google.com/app",
+      "requestedDownloadURL": "https://www.gstatic.com/lamda/images/gemini_sparkle_aurora_33f86dc0c0257da337c63.svg",
+      "finalDownloadURL": "https://www.gstatic.com/lamda/images/gemini_sparkle_aurora_33f86dc0c0257da337c63.svg",
+      "originalSHA256": "f56df33f86dc0c0257da337c63bf7ad68c0a1b27b796ec707e147984351bccb3",
+      "packagedSHA256": "f56df33f86dc0c0257da337c63bf7ad68c0a1b27b796ec707e147984351bccb3",
+      "viewBox": "0 0 192 192",
+      "sourceRole": "Gemini sparkle from the official Gemini app.",
+      "packaging": "Unchanged original SVG.",
+      "sourceContentType": "image/svg+xml",
+      "detectedFormat": "SVG",
+      "accessDate": "2026-12-06"
     }
   ],
   "policyReads": [
@@ -304,5 +400,5 @@
       "httpStatus": 200
     }
   ],
-  "updatedDate": "2026-11-02"
+  "updatedDate": "2026-12-06"
 }

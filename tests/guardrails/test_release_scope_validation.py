@@ -1,5 +1,9 @@
 from pathlib import Path
+from typing import Literal
 
+import pytest
+
+from tests.guardrails.release_cli import run_release_tool
 from tests.guardrails.release_version_fixtures import (
     ReleaseTree,
     commit_release_tree,
@@ -7,6 +11,70 @@ from tests.guardrails.release_version_fixtures import (
     validate_transition,
     write_release_tree,
 )
+
+
+@pytest.mark.parametrize("scope", ["receiver", "coordinated"])
+def test_release_notes_accept_component_values_without_stock_prose(
+    tmp_path: Path, scope: Literal["receiver", "coordinated"]
+) -> None:
+    tag = "receiver-v1.2.2"
+    release = ReleaseTree("1.2.2", tag, scope, "1.2.1", "56", "1.0.0")
+    write_release_tree(tmp_path, release)
+    notes = tmp_path / f".github/release/notes-{tag}.md"
+    _ = notes.write_text(
+        "\n".join(
+            [
+                f"Install @{tag}. Tested with Python (3.12.0).",
+                "| App | `1.2.1 (56)` |",
+                "| Wire format | `health_bridge.batch.v1 (1.0.0)` |",
+            ]
+        )
+    )
+    result = run_release_tool("validate", "--repo", str(tmp_path), "--tag", tag)
+    assert result.returncode == 0, result.stderr
+
+
+def test_generated_summary_tracks_source_and_rejects_drift(tmp_path: Path) -> None:
+    tag = "receiver-v1.2.2"
+    write_release_tree(
+        tmp_path, ReleaseTree("1.2.2", tag, "receiver", "1.2.3", "63", "1.0.0")
+    )
+    notes = tmp_path / f".github/release/notes-{tag}.md"
+    notes.unlink()
+    summary = run_release_tool("version-summary", "--repo", str(tmp_path))
+    assert summary.returncode == 0, summary.stderr
+    assert "1.2.3 (63)" in summary.stdout
+    assert "health_bridge.batch.v1 (1.0.0)" in summary.stdout
+    assert "release_scope=receiver" in summary.stdout
+    assert tag in summary.stdout
+    _ = notes.write_text(summary.stdout)
+    result = run_release_tool("validate", "--repo", str(tmp_path), "--tag", tag)
+    assert result.returncode == 0, result.stderr
+    for old, new in (
+        ("63", "62"),
+        ("1.0.0", "1.0.1"),
+        ("release_scope=receiver", "release_scope=coordinated"),
+        (tag, "receiver-v1.2.3"),
+    ):
+        _ = notes.write_text(f"Install @{tag}\n" + summary.stdout.replace(old, new))
+        result = run_release_tool("validate", "--repo", str(tmp_path), "--tag", tag)
+        assert result.returncode == 1, result.stdout
+
+
+@pytest.mark.parametrize(
+    "extra", ["@receiver-v1.2.20", "`1.2.1 (55)`", "`health_bridge.batch.v1 (1.0.1)`"]
+)
+def test_conflicting_notes_cannot_hide_behind_correct_values(
+    tmp_path: Path, extra: str
+) -> None:
+    tag = "receiver-v1.2.2"
+    write_release_tree(
+        tmp_path, ReleaseTree("1.2.2", tag, "receiver", "1.2.1", "56", "1.0.0")
+    )
+    notes = tmp_path / f".github/release/notes-{tag}.md"
+    _ = notes.write_text(notes.read_text() + extra)
+    result = run_release_tool("validate", "--repo", str(tmp_path), "--tag", tag)
+    assert result.returncode == 1
 
 
 def test_component_index_requires_explicit_release_scope(tmp_path: Path) -> None:

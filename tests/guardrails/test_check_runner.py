@@ -25,6 +25,28 @@ if [[ "$program" == bash && "${1:-}" == scripts/ci-scope.sh ]]; then
   exit 0
 fi
 if [[ "$program" == uname ]]; then printf 'Darwin\\n'; fi
+if [[ "$program" == xcrun && "$*" == "simctl list devices available -j" ]]; then
+  if [[ "${FAIL_ON:-}" == no-phone ]]; then printf '{"devices":{}}'; exit 0; fi
+  printf '%s' '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-18-2":[
+    {"name":"iPad Pro","udid":"tablet","isAvailable":true},
+    {"name":"iPhone 16","udid":"phone","isAvailable":true}]}}'
+fi
+if [[ "$program" == xcodebuild && " $* " == *" test "* ]]; then
+  for suite in CompanionConnectionPresentationAppTests CompanionPairingInputAppTests; do
+    printf "Test Suite '%s' passed at 2026-01-01\\n" "$suite"
+    if [[ "${FAIL_ON:-}" == app-missing-count &&
+          "$suite" == CompanionConnectionPresentationAppTests ]]; then
+      continue
+    fi
+    case "${FAIL_ON:-}" in
+      app-zero) printf 'Executed 0 tests, with 0 failures\\n' ;;
+      app-skip) printf 'Executed 1 test, with 1 test skipped and 0 failures\\n' ;;
+      *) printf 'Executed 2 tests, with 0 failures (0 unexpected)\\n' ;;
+    esac
+    if [[ "${FAIL_ON:-}" == app-missing ]]; then break; fi
+  done
+  if [[ "${FAIL_ON:-}" == app-failure ]]; then exit 27; fi
+fi
 if [[ "$program" == uv && "${1:-}" == run && "${2:-}" == "${FAIL_ON:-}" ]]; then
   exit 23
 fi
@@ -88,16 +110,33 @@ def _calls(path: Path) -> list[list[str]]:
     return [line.rstrip("\0").split("\0") for line in path.read_text().splitlines()]
 
 
-@pytest.mark.parametrize("profile", ["maintenance", "python", "native", "full"])
+@pytest.mark.parametrize(
+    ("profile", "coverage_setting", "records_coverage"),
+    [
+        ("maintenance", "1", False),
+        ("python", "1", False),
+        ("native", "1", False),
+        pytest.param("full", None, True, id="full-default"),
+        pytest.param("full", "1", True, id="full-instrumented"),
+        pytest.param("full", "0", False, id="full-ready"),
+    ],
+)
 def test_actual_runner_selects_component_tests_and_preserves_coverage(
-    tools: tuple[Mapping[str, str], Path], profile: str
+    tools: tuple[Mapping[str, str], Path],
+    profile: str,
+    coverage_setting: str | None,
+    records_coverage: bool,
 ) -> None:
     # Given: real runner control flow with only its external test executable recorded.
     environment, calls = tools
+    env = dict(environment)
+    _ = env.pop("CI_COVERAGE", None)
+    if coverage_setting is not None:
+        env["CI_COVERAGE"] = coverage_setting
     # When: it selects a concrete profile.
     result = subprocess.run(
         ["/bin/bash", str(RUNNER), "tests", profile],
-        env=environment,
+        env=env,
         check=False,
         capture_output=True,
         text=True,
@@ -105,10 +144,20 @@ def test_actual_runner_selects_component_tests_and_preserves_coverage(
     )
     # Then: commands cover the selected consumers without falsely reporting full tests.
     assert result.returncode == 0, result.stdout + result.stderr
-    command = _calls(calls)[0]
+    audit, command = _calls(calls)
+    assert audit[2:] == ["run", "python", "scripts/public-release-audit.py", "--strict"]
     assert command[:4] == ["uv", str(ROOT), "run", "pytest"]
     args = command[4:]
-    assert ("--cov" in args) is (profile in {"full", "python"})
+    if records_coverage:
+        assert {
+            "--cov",
+            "--cov-config=pyproject.toml",
+            "--cov-report=term",
+            f"--cov-report=xml:{env['CHECKS_OUTPUT_DIR']}/coverage.xml",
+            f"--cov-report=json:{env['CHECKS_OUTPUT_DIR']}/coverage.json",
+        } <= set(args)
+    else:
+        assert not any(arg.startswith("--cov") for arg in args)
     assert f"--junitxml={environment['CHECKS_OUTPUT_DIR']}/pytest-{profile}.xml" in args
     if profile == "full":
         assert "tests" in args
@@ -159,7 +208,7 @@ def test_native_runner_preserves_both_targets_and_unsigned_sdks(
     environment, calls = tools
     # When: the actual native runner schedules its commands.
     result = subprocess.run(
-        ["/bin/bash", str(RUNNER), "native", "native"],
+        ["/bin/bash", str(RUNNER), "native", "full"],
         env=environment,
         check=False,
         capture_output=True,
@@ -191,9 +240,73 @@ def test_native_runner_preserves_both_targets_and_unsigned_sdks(
         for sdk in ("iphonesimulator", "iphoneos")
     }
     assert len(builds) == 4
-    assert all("CODE_SIGNING_ALLOWED=NO" in call for call in builds)
-    assert all("CODE_SIGNING_REQUIRED=NO" in call for call in builds)
+    for call in recorded:
+        if call[0] == "xcodebuild" and call[2:] != ["-version"]:
+            assert "CODE_SIGNING_ALLOWED=NO" in call
+            assert "CODE_SIGNING_REQUIRED=NO" in call
     assert all(call[1] == str(ROOT / "ios/HealthBridgeCompanion") for call in builds)
+
+
+def test_ordinary_ios_builds_only_the_shipping_device_app(
+    tools: tuple[Mapping[str, str], Path],
+) -> None:
+    environment, calls = tools
+    _ = subprocess.run(
+        ["/bin/bash", str(RUNNER), "native-builds", "native"],
+        env=environment,
+        check=True,
+        timeout=10,
+    )
+    commands = _calls(calls)
+    builds = [call for call in commands if call[0] == "xcodebuild" and "build" in call]
+    assert len(builds) == 1
+    assert builds[0][builds[0].index("-target") + 1] == "HealthBridgeCompanion"
+    assert builds[0][builds[0].index("-sdk") + 1] == "iphoneos"
+    assert any(call[0] == "swift" and call[2] == "test" for call in commands)
+    [app] = [call for call in commands if call[0] == "xcodebuild" and "test" in call]
+    assert app[app.index("-scheme") + 1] == "HealthBridgeCompanion"
+    assert app[app.index("-destination") + 1] == "platform=iOS Simulator,id=phone"
+    assert (
+        "OTHER_SWIFT_FLAGS=$(inherited) -D HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST" in app
+    )
+    assert "CODE_SIGNING_ALLOWED=NO" in app
+    assert "CODE_SIGNING_REQUIRED=NO" in app
+    for suite in (
+        "CompanionConnectionPresentationAppTests",
+        "CompanionPairingInputAppTests",
+    ):
+        assert f"-only-testing:HealthBridgeCompanionAppTests/{suite}" in app
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "no-phone",
+        "app-zero",
+        "app-skip",
+        "app-missing",
+        "app-missing-count",
+        "app-failure",
+    ],
+)
+def test_focused_app_checks_fail_closed(
+    tools: tuple[Mapping[str, str], Path], failure: str
+) -> None:
+    environment, _ = tools
+    result = subprocess.run(
+        ["/bin/bash", str(RUNNER), "native-builds", "combined"],
+        env={**environment, "FAIL_ON": failure},
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+    assert result.returncode == (27 if failure == "app-failure" else 1)
+    if failure == "app-missing-count":
+        assert (
+            "Missing or incomplete CompanionConnectionPresentationAppTests"
+            in result.stderr
+        )
 
 
 def test_native_build_failure_cannot_become_success(
@@ -223,7 +336,7 @@ def test_native_build_failure_cannot_become_success(
 
 
 @pytest.mark.parametrize(
-    "route", [("native", "native"), ("native-builds", "full"), ("full",)]
+    "route", [("native", "helper"), ("native-builds", "full"), ("full",)]
 )
 def test_helper_gate_executes_fresh_binary_and_retains_identity(
     tools: tuple[Mapping[str, str], Path], route: tuple[str, ...]

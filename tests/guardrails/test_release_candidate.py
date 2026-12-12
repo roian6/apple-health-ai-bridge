@@ -14,7 +14,9 @@ from tests.guardrails.release_policy_fixtures import (
     REPOSITORY,
     TAG,
     ReleaseGraph,
+    obj,
     release_graph,
+    replace_target,
 )
 from tests.guardrails.release_version_fixtures import ROOT, git_output
 
@@ -31,8 +33,11 @@ class SignedCandidate:
 
 @pytest.fixture
 def signed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SignedCandidate:
-    graph = release_graph(tmp_path, monkeypatch)
-    key = tmp_path / "synthetic-signing-key"
+    return sign_candidate(release_graph(tmp_path, monkeypatch))
+
+
+def sign_candidate(graph: ReleaseGraph) -> SignedCandidate:
+    key = graph.transport.parent / "synthetic-signing-key"
     generated = subprocess.run(
         [
             "ssh-keygen",
@@ -216,6 +221,9 @@ def test_missing_local_ref_is_imported_without_changing_other_refs(
         "nonpassing",
         "expired",
         "artifact-id",
+        "artifact-run",
+        "artifact-attempt",
+        "artifact-source",
         "duplicate",
         "artifact-digest",
     ],
@@ -223,8 +231,12 @@ def test_missing_local_ref_is_imported_without_changing_other_refs(
 def test_download_rejects_stale_or_wrong_execution_evidence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mutation: str
 ) -> None:
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     graph = release_graph(tmp_path, monkeypatch)
     payload = graph.read()
+    releases = payload[f"/repos/{REPOSITORY}/releases?per_page=100&page=1"]
+    assert isinstance(releases, list)
+    releases.append(download_release(graph, published=False))
     run: dict[str, JsonValue] = {
         "id": 1234,
         "run_attempt": 2,
@@ -260,6 +272,12 @@ def test_download_rejects_stale_or_wrong_execution_evidence(
         artifact["id"] = 457
     elif mutation == "duplicate":
         artifacts.append(artifact)
+    wrong_parent: dict[str, dict[str, JsonValue]] = {
+        "artifact-run": {"id": 777},
+        "artifact-attempt": {"run_attempt": 3},
+        "artifact-source": {"head_sha": graph.base},
+    }
+    obj(artifact["workflow_run"]).update(wrong_parent.get(mutation, {}))
     prefix = f"/repos/{REPOSITORY}"
     payload[prefix + "/actions/runs/1234/attempts/2"] = run
     payload[prefix + "/actions/runs/1234/artifacts?per_page=100&page=1"] = {
@@ -269,14 +287,41 @@ def test_download_rejects_stale_or_wrong_execution_evidence(
         "synthetic_binary": base64.b64encode(b"wrong synthetic archive").decode()
     }
     graph.write(payload)
-    result = subprocess.run(
+    result = download(
+        graph.repo,
+        tmp_path / "download",
+        tmp_path / "record.json",
+        "--tag",
+        TAG,
+        "--release-id",
+        "17",
+    )
+    assert result.returncode == 1
+    assert "synthetic transport missing route" not in result.stderr
+    calls = graph.transport.with_suffix(".calls").read_text().splitlines()
+    assert (prefix + "/actions/artifacts/456/zip" in calls) is (
+        mutation == "artifact-digest"
+    )
+    assert not (tmp_path / "record.json").exists()
+    assert not (tmp_path / "download").exists()
+
+
+def download(
+    repo: Path,
+    dist: Path,
+    output: Path,
+    *source: str,
+    environment: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
         [
             sys.executable,
             str(ROOT / "scripts/release_candidate.py"),
             "--phase",
             "download",
             "--repo",
-            str(graph.repo),
+            str(repo),
+            *source,
             "--run-id",
             "1234",
             "--attempt",
@@ -284,15 +329,116 @@ def test_download_rejects_stale_or_wrong_execution_evidence(
             "--artifact-id",
             "456",
             "--dist-dir",
-            str(tmp_path / "download"),
+            str(dist),
             "--output",
-            str(tmp_path / "record.json"),
+            str(output),
         ],
+        env=environment,
         capture_output=True,
         text=True,
         check=False,
     )
+
+
+def download_release(graph: ReleaseGraph, *, published: bool) -> dict[str, JsonValue]:
+    return {
+        "id": 17,
+        "tag_name": TAG,
+        "name": "Receiver/CLI 1.1.4",
+        "target_commitish": graph.target,
+        "body": (graph.repo / f".github/release/notes-{TAG}.md").read_text(),
+        "draft": not published,
+        "prerelease": False,
+        "published_at": "2026-01-01T00:00:00Z" if published else None,
+        "assets": [],
+    }
+
+
+@pytest.mark.parametrize(
+    "pins",
+    [
+        ("--tag", TAG),
+        ("--release-id", "17"),
+        ("--local", "--tag", TAG),
+        ("--local", "--tag", TAG, "--release-id", "17", "--tag-object", "1" * 40),
+    ],
+)
+def test_direct_download_requires_unambiguous_pins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pins: tuple[str, ...]
+) -> None:
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    graph = release_graph(tmp_path, monkeypatch)
+    result = download(graph.repo, tmp_path / "dist", tmp_path / "record.json", *pins)
     assert result.returncode == 1
-    assert "synthetic transport missing route" not in result.stderr
+    assert not graph.transport.with_suffix(".calls").exists()
+    assert not (tmp_path / "dist").exists()
     assert not (tmp_path / "record.json").exists()
-    assert not (tmp_path / "download").exists()
+
+
+@pytest.mark.parametrize("published", [False, True], ids=["draft", "published"])
+@pytest.mark.parametrize(
+    "wrong",
+    ["notes", "title", "body", "prerelease", "state", "release-id", "tag", "run-head"],
+)
+def test_direct_download_holds_before_artifact_listing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, published: bool, wrong: str
+) -> None:
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
+    graph = release_graph(tmp_path, monkeypatch)
+    if wrong == "notes":
+        notes = graph.repo / f".github/release/notes-{TAG}.md"
+        _ = notes.write_text(notes.read_text().replace(f"@{TAG}", "@other"))
+        graph = replace_target(graph, (graph.base,))
+    release = download_release(graph, published=published)
+    changes: dict[str, dict[str, JsonValue]] = {
+        "title": {"name": "Other release"},
+        "body": {"body": str(release["body"]) + "\n"},
+        "prerelease": {"prerelease": True},
+        "state": {"draft": published},
+        "release-id": {"id": 18},
+    }
+    release.update(changes.get(wrong, {}))
+    prefix = f"/repos/{REPOSITORY}"
+    payload = graph.read()
+    payload[prefix + "/releases?per_page=100&page=1"] = [release]
+    head = graph.base if wrong == "run-head" else graph.target
+    run_route = prefix + "/actions/runs/1234/attempts/2"
+    payload[run_route] = {
+        "id": 1234,
+        "run_attempt": 2,
+        "head_branch": "release",
+        "event": "workflow_dispatch",
+        "head_sha": head,
+        "path": ".github/workflows/release.yml",
+        "status": "completed",
+        "conclusion": "success",
+        "repository": {"full_name": REPOSITORY},
+    }
+    payload[prefix + "/actions/runs/1234/artifacts?per_page=100&page=1"] = {
+        "artifacts": [
+            {
+                "id": 456,
+                "name": "candidate-1234-2",
+                "expired": False,
+                "workflow_run": {"head_sha": head},
+                "digest": "sha256:" + "0" * 64,
+            }
+        ]
+    }
+    payload[prefix + "/actions/artifacts/456/zip"] = {"synthetic_binary": ""}
+    graph.write(payload)
+    result = download(
+        graph.repo,
+        tmp_path / "dist",
+        tmp_path / "record.json",
+        "--tag",
+        "receiver-v9.9.9" if wrong == "tag" else TAG,
+        "--release-id",
+        "17",
+    )
+    calls = graph.transport.with_suffix(".calls").read_text().splitlines()
+    assert result.returncode == 1, result.stderr
+    assert not any("artifacts" in route for route in calls), calls
+    assert (run_route in calls) is (wrong == "run-head")
+    assert not (tmp_path / "dist").exists()
+    assert not (tmp_path / "record.json").exists()

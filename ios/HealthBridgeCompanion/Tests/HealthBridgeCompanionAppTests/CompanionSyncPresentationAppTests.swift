@@ -259,7 +259,8 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
 
         let result = await viewModel.processAutomaticSyncType("weight", pendingGenerations: generations)
 
-        XCTAssertEqual(result, .noPayloadCovering(generations))
+        XCTAssertEqual(Set(generations.keys), ["weight"])
+        XCTAssertEqual(result, .noPayloadCovering(generations, clearing: generations))
         XCTAssertEqual(fixture.reads.count, reads + 1)
         XCTAssertEqual(fixture.reads.last, "weight")
         XCTAssertEqual(fixture.receiver.batches.count, batches.count)

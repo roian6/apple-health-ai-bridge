@@ -1,71 +1,72 @@
-# Apple Health AI Bridge Receiver/CLI `1.2.1`
+# Apple Health AI Bridge Receiver/CLI 1.2.1
 
-**Coordinated release draft**
+**Coordinated release.**
 
-This candidate combines the Receiver and matching macOS helper with Companion
-sync and recovery fixes. The public install baseline remains Receiver/CLI
-`1.2.0` with Companion `1.2.0 (51)`. The draft proposes Companion `1.2.1 (56)`
-for these newer iOS sources. Confirm version and build eligibility in App Store
-Connect before distribution; the draft does not reserve a build number.
+Receiver/CLI `1.2.1` and the matching signed macOS helper are published as
+[`receiver-v1.2.1`](https://github.com/roian6/apple-health-ai-bridge/releases/tag/receiver-v1.2.1).
+The compatible iOS Companion `1.2.1 (56)` is available on the
+[App Store](https://apps.apple.com/us/app/health-bridge-for-ai/id6786152806).
+Batch Protocol remains `health_bridge.batch.v1` (`1.0.0`).
+
+The immutable Receiver release metadata records iOS build `52`, the source
+setting frozen when the Receiver candidate was built. The public iOS build `56`
+has its own signed source checkpoint and distribution qualification. That
+historical metadata is preserved rather than rewritten.
 
 ## Highlights
 
 - Replace Receiver access to helper-private Mailbox files with bounded,
   request-bound native publication IPC.
-- Require matching Receiver and helper support before using ACK, pairing, or
-  Receiver-capability publication; an old helper is rejected before receiver
-  startup binds the network listener.
+- Require matching Receiver and helper support before ACK, pairing, or Receiver
+  capability publication; an older helper is rejected before the listener binds.
 - Preserve committed pairing receipts across native publication failures and
-  make retryable service failures visible.
-- Request materialization when the owned Receiver LaunchAgent reads Mailbox
-  documents. Retry unstable deliveries on the normal retry interval without
-  turning them into completed quarantine work.
-- Collect independent automatic Direct work even while earlier transfers are
-  pending, and avoid rewriting already-applied retained outbox journals.
-- Keep DB commit, receipt storage, ACK signing, and device cursor advancement
-  with their existing owners. The helper remains the native file publisher.
+  expose retryable service failures.
+- Collect independent automatic Direct work while earlier transfers are pending,
+  and preserve already-applied retained outbox journals.
+- Keep database commit, receipt storage, ACK signing, and device cursor
+  advancement with their existing owners. The helper remains the native file
+  publisher.
+- Reject invalid projection payloads and preserve standalone publication across
+  concurrent finalization in iOS Companion build `56`.
 
 ## Compatibility
 
-Compatible iOS Companion: `1.2.1 (56)` (proposed)
+Compatible iOS Companion: `1.2.1 (56)`
 
 Compatible Batch Protocol: `health_bridge.batch.v1 (1.0.0)`
 
 ## Install or upgrade
 
-After the matching release assets are qualified and published, the exact source
-install reference is:
+Keep the existing receiver database, device credentials, pairing, and route.
+Stop the Receiver and create a verified owner-only database backup before
+replacing an installed Receiver or helper. Encrypted iCloud Mailbox users must
+install the wheel and signed helper from this same release as one matched pair.
+Direct remains the default transport and does not require the helper.
+
+For Direct, follow the maintained [setup and upgrade guide](../../docs/setup.md)
+and install the verified release directly from its immutable tag:
 
 ```bash
-uv tool install "git+https://github.com/roian6/apple-health-ai-bridge.git@receiver-v1.2.1"
+uv tool install --force "git+https://github.com/roian6/apple-health-ai-bridge.git@receiver-v1.2.1"
 ```
 
-The Receiver wheel and its macOS helper asset must be qualified and installed as
-one matching pair. Receiver `1.2.0` uses the legacy file handoff; a helper-only or
-wheel-only replacement does not qualify the repaired boundary.
-
-Use the documented preservation-first service/helper replacement sequence.
-Retain the existing receiver database, keys, mailbox identity, and pairing.
-Helper quarantine and replacement are not atomic with service replacement; an
-installation failure must leave the service stopped rather than claim rollback.
+Encrypted iCloud Mailbox users must instead follow the
+[verified wheel and helper replacement procedure](../../docs/icloud-mailbox-service.md#replace-the-installed-helper)
+for the matching `1.2.1` pair.
 
 ## Limits and privacy
 
-- Batch protocol remains unchanged. The changed Companion source still requires
-  a distinct approved build and separate Apple distribution qualification.
-- No new HealthKit writes, telemetry, or third-party AI calls.
-- No claim that this resolves every startup, active-CPU, or ACK symptom in the
-  broader iCloud incident.
+- HealthKit access remains read-only.
+- No telemetry, advertising, hidden cloud upload, or third-party AI calls were
+  added.
+- The project developer does not receive the user's receiver database, iCloud
+  container, or transmitted health records.
+- App Store availability does not change the requirement to verify the exact
+  Receiver/helper release packet before installation.
 
 ## Release assets and provenance
 
-Use the matching wheel/source distribution and macOS helper archive/manifest,
-with their checksums and source-bound candidate provenance. Native distribution
-requires the exact-source signed/notarized helper and qualification described in
-`docs/icloud-mailbox-service.md`. A source version change alone is not proof of
-notarization, provider propagation, or physical-device ACK acceptance.
-
-Publication must provide the exact matching asset set:
+The published release contains exactly these eight assets:
 
 - `apple_health_ai_bridge-1.2.1-py3-none-any.whl`
 - `apple_health_ai_bridge-1.2.1.tar.gz`
@@ -75,3 +76,8 @@ Publication must provide the exact matching asset set:
 - `HealthBridgeMailboxAckPublisher-1.2.1.manifest.json`
 - `SHA256SUMS`
 - `receiver-final-provenance.intoto.jsonl`
+
+Verify the signed tag, checksums, attestations, helper signature, notarization,
+stapled ticket, and Gatekeeper result before installation. See
+[release operations](../../docs/release-operations.md) and the
+[Mailbox helper guide](../../docs/icloud-mailbox-service.md).
