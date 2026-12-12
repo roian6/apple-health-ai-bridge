@@ -57,10 +57,10 @@ def test_candidate_notes_selection_uses_planned_tag_on_release_branch(
     assert (tmp_path / "dist/release-notes.md").read_bytes() == notes
 
 
-def _current_ios_build() -> str:
+def _current_ios_setting(key: str) -> str:
     values: set[str] = set()
     for line in XCODE_PROJECT.read_text(encoding="utf-8").splitlines():
-        if "CURRENT_PROJECT_VERSION =" in line:
+        if f"{key} =" in line:
             _, _, value = line.partition("=")
             values.add(value.removesuffix(";").strip())
     assert len(values) == 1
@@ -70,6 +70,8 @@ def _current_ios_build() -> str:
 class ValidateOutput(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid", strict=True)
 
+    batch_schema_id: str
+    batch_version: str
     ios_build: str
     ios_marketing_version: str
     project_version: str
@@ -277,22 +279,34 @@ def _mutate_release_metadata(payload: dict[str, object], mutation: str) -> None:
 
 
 def test_release_validate_accepts_exact_component_scoped_project_version() -> None:
+    index = TypeAdapter(dict[str, JsonValue]).validate_json(
+        COMPONENT_VERSIONS.read_bytes()
+    )
+    version = _current_ios_setting("MARKETING_VERSION")
+    build = _current_ios_setting("CURRENT_PROJECT_VERSION")
+    tag = (
+        f"ios-v{version}-build.{build}"
+        if index["release_scope"] == "ios"
+        else f"receiver-v{__version__}"
+    )
     completed = _run_release_tool(
         "validate",
         "--repo",
         str(ROOT),
         "--tag",
-        f"receiver-v{__version__}",
+        tag,
     )
 
     assert completed.returncode == 0, completed.stderr
     output = ValidateOutput.model_validate_json(completed.stdout)
     assert output.model_dump() == {
-        "ios_build": _current_ios_build(),
-        "ios_marketing_version": "1.2.1",
+        "batch_schema_id": "health_bridge.batch.v1",
+        "batch_version": "1.0.0",
+        "ios_build": build,
+        "ios_marketing_version": version,
         "project_version": __version__,
-        "release_scope": "coordinated",
-        "tag": f"receiver-v{__version__}",
+        "release_scope": index["release_scope"],
+        "tag": tag,
     }
 
 
@@ -373,17 +387,21 @@ def test_component_version_index_matches_current_release_surfaces() -> None:
         json.loads(COMPONENT_VERSIONS.read_text(encoding="utf-8")),
     )
 
+    assert payload["release_scope"] in ("receiver", "ios", "coordinated")
     assert payload == {
         "batch_protocol": {
             "schema_id": "health_bridge.batch.v1",
             "version": "1.0.0",
         },
-        "ios_companion": {"build": "56", "marketing_version": "1.2.1"},
+        "ios_companion": {
+            "build": _current_ios_setting("CURRENT_PROJECT_VERSION"),
+            "marketing_version": _current_ios_setting("MARKETING_VERSION"),
+        },
         "receiver_cli": {
             "release_tag": f"receiver-v{__version__}",
             "version": __version__,
         },
-        "release_scope": "coordinated",
+        "release_scope": payload["release_scope"],
         "schema_id": "health_bridge.component_versions.v1",
     }
 

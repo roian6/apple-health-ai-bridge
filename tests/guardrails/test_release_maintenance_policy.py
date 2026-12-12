@@ -516,6 +516,8 @@ def test_duplicate_policy_keys_fail_closed(graph: ReleaseGraph) -> None:
 def test_receiver_only_transition_preserves_component_baseline(
     graph: ReleaseGraph, mutation: str
 ) -> None:
+    original = run_source(graph)
+    assert original.returncode == 0, original.stderr
     index = graph.repo / "component-versions.json"
     payload = TypeAdapter(dict[str, JsonValue]).validate_json(index.read_bytes())
     if mutation == "ios-source":
@@ -529,9 +531,16 @@ def test_receiver_only_transition_preserves_component_baseline(
     _ = index.write_text(json.dumps(payload))
     graph = replace_target(graph, (graph.target,))
     result = run_source(graph)
-    assert result.returncode == 0, result.stderr
+    assert result.returncode == 1, result.stdout
+    frozen = TypeAdapter(dict[str, JsonValue]).validate_json(original.stdout)
+    frozen.update(
+        source_commit=graph.target,
+        source_tree=git_output(graph.repo, "rev-parse", "HEAD^{tree}"),
+        tag_object=graph.tag_object,
+        reviewed_head=graph.target,
+    )
     receipt = graph.transport.parent / "receipt.json"
-    _ = receipt.write_text(result.stdout)
+    _ = receipt.write_text(json.dumps(frozen))
     validation = subprocess.run(
         [
             sys.executable,
