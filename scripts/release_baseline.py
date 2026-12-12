@@ -514,10 +514,11 @@ def receiver_compatibility(
     published: bool,
 ) -> Baseline | None:
     previous = components_at(repo, receiver.commit)
+    checkpoints = checkpoint_refs(repo, policy)
     for checkpoint, app in verified_checkpoints(
         repo,
         policy,
-        checkpoint_refs(repo, policy),
+        checkpoints,
         after=previous.ios_tag,
         published_app=candidate.ios_tag if published else None,
     ):
@@ -538,8 +539,18 @@ def receiver_compatibility(
             break
     else:
         checkpoint, app = None, previous
-    if (
-        candidate.ios_tag != app.ios_tag
+    reuse = candidate.ios_tag == app.ios_tag
+    if candidate.release_scope == "coordinated" and not reuse:
+        if not published:
+            require_new_build(candidate.ios_build, checkpoints, policy)
+        if candidate.ios_build <= app.ios_build or ios_identity(
+            candidate.ios_tag
+        ) <= ios_identity(app.ios_tag):
+            message = "a new coordinated app must advance the verified iOS baseline"
+            raise ReleaseError(message)
+        return None
+    if candidate.release_scope == "receiver" and (
+        not reuse
         or candidate.batch_schema_id != previous.batch_schema_id
         or candidate.batch_version != previous.batch_version
     ):

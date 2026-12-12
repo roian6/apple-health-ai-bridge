@@ -22,14 +22,11 @@ from release_authority import (
 from release_baseline import (
     IOS_TAG,
     baseline_ancestry,
-    checkpoint_refs,
     components_at,
     ios_baseline,
     published_receiver,
     receiver_baseline,
     receiver_compatibility,
-    require_new_build,
-    verify_ios_tree,
 )
 from release_candidate_model import CandidateIdentity
 from release_local_tag import import_local_tag
@@ -75,16 +72,9 @@ def component_baselines(
             repo, request.tag, policy, published=request.published
         )
         baseline_ancestry(repo, request.commit, baseline)
-        if candidate.release_scope == "receiver":
-            compatibility = receiver_compatibility(
-                repo, baseline, policy, candidate, published=request.published
-            )
-        elif candidate.ios_tag == components_at(repo, baseline.commit).ios_tag:
-            verify_ios_tree(repo, baseline.commit)
-        elif not request.published:
-            require_new_build(
-                candidate.ios_build, checkpoint_refs(repo, policy), policy
-            )
+        compatibility = receiver_compatibility(
+            repo, baseline, policy, candidate, published=request.published
+        )
     return baseline, compatibility
 
 

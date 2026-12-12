@@ -15,12 +15,14 @@ to release when there is a component candidate to qualify.
 
 Before merging any release, run `uv run python scripts/release_tools.py version-summary --repo .` and check the component versions. For `receiver` and `coordinated` releases, include that table in the new versioned Receiver notes, explain channel availability separately, and review the rendered notes. For an `ios` release, leave the published Receiver notes unchanged. Validate the exact tag in every case. A local version check alone cannot establish a published baseline.
 
-For a receiver-only release, check these entries in the candidate source receipt.
+For a Receiver-only release or a coordinated protocol update that reuses an app, check these entries in the candidate source receipt.
 
 - `baseline` pins the latest published stable Receiver by release ID, tag, signed tag object and commit. `baseline_commit` stays on that Receiver. It supplies the version and Batch Protocol baseline.
 - `compatibility_baseline` pins the later signed iOS tag, tag object and commit with a null release ID. When no newer eligible checkpoint exists, the field is null and the previous Receiver supplies the app reference as well.
 
 Qualification checks the exact iOS tag push and successful Python and Swift jobs. In the split Python workflow, the worker must pass `Verify iOS checkpoint tag` and the required aggregate must pass `Verify required result` on the same run, attempt and commit. Older combined jobs carry the tag proof directly. The checkpoint must name the published Receiver and preserve its protocol. Compare the entire `ios/` tree, including tests, with the pinned source. For drift, restore the verified tree or qualify the changed app separately. Use a coordinated release when shipping a new app or protocol together with the Receiver.
+
+A coordinated protocol update can retain the same verified app. Select it against the published Receiver and its existing protocol before evaluating the protocol change. An older app recorded in that Receiver is not a fallback when a newer compatible checkpoint exists.
 
 Failed iOS checkpoints cannot establish compatibility. Their build numbers remain reserved. For a new app in an iOS-only or coordinated release, exceed the highest reserved build across marketing versions and separately check App Store Connect before archiving.
 

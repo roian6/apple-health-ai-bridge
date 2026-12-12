@@ -61,10 +61,11 @@ capability evidence. Unknown routes return HTTP 404.
 
 ## Local integration example
 
-Run this example from a source checkout with the development environment prepared.
+Run this example from the checkout root after `uv sync`. The command uses the
+checkout’s `health-bridge` CLI even if you haven’t activated the environment.
 
 ```bash
-.venv/bin/python -m pytest -q tests/receiver/test_direct_http_acceptance.py::test_direct_setup_to_readback
+PATH="$PWD/.venv/bin:$PATH" python -m pytest -q tests/receiver/test_direct_http_acceptance.py::test_direct_setup_to_readback
 ```
 
 The four cases exercise link and code pairing at the root and under an encoded
