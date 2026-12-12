@@ -246,8 +246,12 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Server address")
                 .font(.subheadline.weight(.medium))
-            TextField("https://receiver.example", text: $viewModel.manualPairingServer)
+            Text("Paste the full server URL from setup, including any path ending in /v1/batches.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            TextField("https://receiver.example/v1/batches", text: $viewModel.manualPairingServer)
                 .accessibilityLabel("Server address")
+                .privacySensitive()
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .keyboardType(.URL)

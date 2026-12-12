@@ -4,6 +4,73 @@ import XCTest
 
 @MainActor
 final class CompanionConnectionPresentationAppTests: XCTestCase {
+    func testUnknownAndUnsupportedNutritionStillAllowOrdinarySync() async throws {
+        for capability in [NutritionReceiver.Capability.unsupported, .malformed] {
+            let fixture = try NutritionFixture()
+            defer { fixture.cleanup() }
+            fixture.receiver.capability = capability
+            let vm = try await fixture.makeViewModel()
+            await vm.syncSupportedQuantityMetrics()
+            let expected: NutritionSupport = capability == .unsupported ? .unsupported : .unknown
+            XCTAssertEqual(vm.nutritionNotice, expected.notice)
+            XCTAssertEqual(fixture.receiver.records.map(\.typeCode), ["weight"])
+            XCTAssertEqual(try fixture.cursor("weight"), fixture.anchor)
+            XCTAssertNil(try fixture.cursor("dietary_protein"))
+            XCTAssertFalse(fixture.reads.contains("dietary_protein"))
+        }
+    }
+
+    func testMountedHealthPreflightNeverReadsOrDeliversOnHTMLOrUnavailableRoute() async throws {
+        let fixture = try NutritionFixture()
+        defer { fixture.cleanup() }
+        try fixture.settings.save(
+            receiverURLString: "https://receiver.example.test:8443/a%2Fb/c%20d/v1/batches",
+            bearerToken: "synthetic-token"
+        )
+        let queued = try fixture.enqueueMixed()
+        let bytes = try Data(contentsOf: queued.fileURL)
+        var authorizations = 0
+        let vm = try await fixture.makeViewModel(requestReadAuthorization: { _ in authorizations += 1 })
+        let runtime = HealthBridgeCompanionApplicationRuntime(
+            viewModel: vm, automaticSyncPlatform: .init(beginBackgroundOwner: { _ in {} })
+        )
+        let connection = try fixture.settings.currentConnectionRecordV2()
+        for response in [(200, Data("<!doctype html><html>private-page</html>".utf8)), (503, Data())] {
+            fixture.receiver.healthResponse = response
+            let before = fixture.receiver.httpRequests
+            await vm.checkConnection()
+            let notice = try XCTUnwrap(vm.connectionCheckNotice)
+            XCTAssertTrue(notice.isError)
+            XCTAssertFalse(notice.message.contains("private-page"))
+            await runtime.viewModel.syncAllNow()
+            XCTAssertTrue(vm.statusIsError)
+            XCTAssertTrue(vm.statusMessage.contains("Sync stopped:"))
+            XCTAssertFalse(vm.statusMessage.contains("private-page"))
+            XCTAssertEqual(authorizations, 0)
+            XCTAssertEqual(
+                Array(fixture.receiver.routes.dropFirst(before)),
+                Array(repeating: "GET /a%2Fb/c%20d/health", count: 2)
+            )
+            XCTAssertTrue(fixture.reads.isEmpty)
+            XCTAssertTrue(fixture.receiver.batches.isEmpty)
+            XCTAssertEqual(try fixture.outbox.pendingItems(), [queued])
+            XCTAssertEqual(try Data(contentsOf: queued.fileURL), bytes)
+            XCTAssertNil(try fixture.cursor("dietary_protein"))
+            XCTAssertNil(vm.lastAcceptedTransferObservation)
+            XCTAssertEqual(try fixture.settings.currentConnectionRecordV2(), connection)
+            XCTAssertNil(try fixture.pairing.loadPending())
+        }
+        fixture.receiver.healthResponse = (200, Data("ok".utf8))
+        await vm.checkConnection()
+        XCTAssertEqual(vm.connectionCheckNotice?.isError, false)
+        XCTAssertEqual(try fixture.outbox.pendingItems(), [queued])
+        XCTAssertTrue(fixture.receiver.batches.isEmpty)
+        await vm.syncSupportedQuantityMetrics()
+        XCTAssertNil(try fixture.outbox.pendingItem(id: queued.id))
+        XCTAssertEqual(try fixture.cursor("dietary_protein"), fixture.anchor)
+        XCTAssertTrue(fixture.receiver.routes.contains("POST /a%2Fb/c%20d/v1/batches"))
+    }
+
     func testSavedDestinationOmitsPrivateURLPartsAndIgnoresDraftEdits() async throws {
         let fixture = try NutritionFixture()
         defer { fixture.cleanup() }
@@ -40,6 +107,13 @@ final class CompanionConnectionPresentationAppTests: XCTestCase {
 
         let success = try XCTUnwrap(viewModel.connectionCheckNotice)
         XCTAssertFalse(success.isError)
+        XCTAssertTrue(success.message.contains("reachable"))
+        XCTAssertFalse(success.message.contains("connected"))
+        XCTAssertEqual(fixture.receiver.routes.suffix(2), ["GET /health", "GET /health"])
+        XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty)
+        XCTAssertNil(try fixture.pairing.loadPending())
+        XCTAssertTrue(fixture.reads.isEmpty)
+        XCTAssertNil(viewModel.lastAcceptedTransferObservation)
         XCTAssertNotEqual(success.message, failure.message)
         XCTAssertFalse(viewModel.statusIsError)
         XCTAssertEqual(viewModel.statusMessage, originalStatus)
@@ -65,6 +139,9 @@ final class CompanionConnectionPresentationAppTests: XCTestCase {
         XCTAssertTrue(viewModel.statusIsError)
         XCTAssertTrue(viewModel.statusMessage.contains("Sync stopped:"))
         XCTAssertTrue(fixture.receiver.batches.isEmpty)
+        XCTAssertEqual(fixture.receiver.routes.suffix(2), ["GET /health", "GET /health"])
+        XCTAssertTrue(fixture.reads.isEmpty)
+        XCTAssertEqual(try fixture.outbox.pendingItems(), [queued])
 
         fixture.receiver.capability = .supported
         fixture.receiver.status = 503
@@ -87,6 +164,11 @@ final class CompanionConnectionPresentationAppTests: XCTestCase {
         XCTAssertEqual(viewModel.syncPresentation.phase, .needsAttention)
         XCTAssertEqual(fixture.receiver.batches.count, 1)
         XCTAssertNotNil(try fixture.outbox.pendingItem(id: queued.id))
+        XCTAssertNil(try fixture.cursor("dietary_protein"))
+        fixture.receiver.status = 202
+        await viewModel.syncSupportedQuantityMetrics()
+        XCTAssertNil(try fixture.outbox.pendingItem(id: queued.id))
+        XCTAssertEqual(try fixture.cursor("dietary_protein"), fixture.anchor)
     }
 
     func testMailboxFolderCheckReportsLocalReadinessWithoutClaimingDelivery() async throws {
@@ -94,6 +176,10 @@ final class CompanionConnectionPresentationAppTests: XCTestCase {
         defer { fixture.base.cleanup() }
         let viewModel = try await fixture.base.makeViewModel(mailbox: fixture)
 
+        fixture.beforeDeliveryComponents = { throw CocoaError(.fileReadNoSuchFile) }
+        await viewModel.checkConnection()
+        XCTAssertEqual(viewModel.connectionCheckNotice?.isError, true)
+        fixture.beforeDeliveryComponents = nil
         await viewModel.checkConnection()
 
         let notice = try XCTUnwrap(viewModel.connectionCheckNotice)
@@ -102,6 +188,8 @@ final class CompanionConnectionPresentationAppTests: XCTestCase {
         XCTAssertTrue(notice.message.contains("Receiver delivery has not been verified"))
         XCTAssertNil(viewModel.lastAcceptedTransferObservation)
         XCTAssertEqual(fixture.envelopeNumber, 0)
+        XCTAssertEqual(fixture.base.receiver.httpRequests, 0)
+        XCTAssertTrue(try fixture.base.outbox.pendingItems().isEmpty)
         XCTAssertTrue(fixture.base.receiver.batches.isEmpty)
     }
 

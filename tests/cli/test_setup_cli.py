@@ -143,6 +143,27 @@ def test_local_receiver_health_url_matches_bind_host(
     )
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://receiver.local:8765/team/v1/batches",
+        "https://receiver.internal/team/v1/batches/",
+        "https://receiver.internal/team/v1/batches?debug=1",
+        "https://receiver.internal/team/v1/batches#fragment",
+        "https://receiver.internal/team/v1/batches;param",
+        "https://receiver.internal/team/upload",
+    ],
+)
+def test_setup_rejects_invalid_mount_before_writing(tmp_path: Path, url: str) -> None:
+    db, page, args = _setup_args(tmp_path)
+    args[args.index("--receiver-url") + 1] = url
+    result = _run_cli(*args)
+    assert result.returncode == 1
+    assert "must end at /v1/batches" in result.stderr
+    assert not db.exists()
+    assert not page.exists()
+
+
 def test_setup_default_detects_but_never_configures_clients(tmp_path: Path) -> None:
     env, log_path = _client_env(tmp_path, "hermes")
     db_path, setup_page, args = _setup_args(tmp_path)

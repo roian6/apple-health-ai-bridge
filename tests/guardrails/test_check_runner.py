@@ -25,6 +25,24 @@ if [[ "$program" == bash && "${1:-}" == scripts/ci-scope.sh ]]; then
   exit 0
 fi
 if [[ "$program" == uname ]]; then printf 'Darwin\\n'; fi
+if [[ "$program" == xcrun && "$*" == "simctl list devices available -j" ]]; then
+  if [[ "${FAIL_ON:-}" == no-phone ]]; then printf '{"devices":{}}'; exit 0; fi
+  printf '%s' '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-18-2":[
+    {"name":"iPad Pro","udid":"tablet","isAvailable":true},
+    {"name":"iPhone 16","udid":"phone","isAvailable":true}]}}'
+fi
+if [[ "$program" == xcodebuild && " $* " == *" test "* ]]; then
+  for suite in CompanionConnectionPresentationAppTests CompanionPairingInputAppTests; do
+    printf "Test Suite '%s' passed at 2026-01-01\\n" "$suite"
+    case "${FAIL_ON:-}" in
+      app-zero) printf 'Executed 0 tests, with 0 failures\\n' ;;
+      app-skip) printf 'Executed 1 test, with 1 test skipped and 0 failures\\n' ;;
+      *) printf 'Executed 2 tests, with 0 failures (0 unexpected)\\n' ;;
+    esac
+    if [[ "${FAIL_ON:-}" == app-missing ]]; then break; fi
+  done
+  if [[ "${FAIL_ON:-}" == app-failure ]]; then exit 27; fi
+fi
 if [[ "$program" == uv && "${1:-}" == run && "${2:-}" == "${FAIL_ON:-}" ]]; then
   exit 23
 fi
@@ -218,8 +236,10 @@ def test_native_runner_preserves_both_targets_and_unsigned_sdks(
         for sdk in ("iphonesimulator", "iphoneos")
     }
     assert len(builds) == 4
-    assert all("CODE_SIGNING_ALLOWED=NO" in call for call in builds)
-    assert all("CODE_SIGNING_REQUIRED=NO" in call for call in builds)
+    for call in recorded:
+        if call[0] == "xcodebuild" and call[2:] != ["-version"]:
+            assert "CODE_SIGNING_ALLOWED=NO" in call
+            assert "CODE_SIGNING_REQUIRED=NO" in call
     assert all(call[1] == str(ROOT / "ios/HealthBridgeCompanion") for call in builds)
 
 
@@ -234,11 +254,40 @@ def test_ordinary_ios_builds_only_the_shipping_device_app(
         timeout=10,
     )
     commands = _calls(calls)
-    builds = [call for call in commands if call[0] == "xcodebuild"]
+    builds = [call for call in commands if call[0] == "xcodebuild" and "build" in call]
     assert len(builds) == 1
     assert builds[0][builds[0].index("-target") + 1] == "HealthBridgeCompanion"
     assert builds[0][builds[0].index("-sdk") + 1] == "iphoneos"
     assert any(call[0] == "swift" and call[2] == "test" for call in commands)
+    [app] = [call for call in commands if call[0] == "xcodebuild" and "test" in call]
+    assert app[app.index("-scheme") + 1] == "HealthBridgeCompanion"
+    assert app[app.index("-destination") + 1] == "platform=iOS Simulator,id=phone"
+    assert (
+        "OTHER_SWIFT_FLAGS=$(inherited) -D HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST" in app
+    )
+    assert "CODE_SIGNING_ALLOWED=NO" in app
+    assert "CODE_SIGNING_REQUIRED=NO" in app
+    for suite in (
+        "CompanionConnectionPresentationAppTests",
+        "CompanionPairingInputAppTests",
+    ):
+        assert f"-only-testing:HealthBridgeCompanionAppTests/{suite}" in app
+
+
+@pytest.mark.parametrize(
+    "failure", ["no-phone", "app-zero", "app-skip", "app-missing", "app-failure"]
+)
+def test_focused_app_checks_fail_closed(
+    tools: tuple[Mapping[str, str], Path], failure: str
+) -> None:
+    environment, _ = tools
+    result = subprocess.run(
+        ["/bin/bash", str(RUNNER), "native-builds", "combined"],
+        env={**environment, "FAIL_ON": failure},
+        check=False,
+        timeout=10,
+    )
+    assert result.returncode == (27 if failure == "app-failure" else 1)
 
 
 def test_native_build_failure_cannot_become_success(

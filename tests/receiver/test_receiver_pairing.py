@@ -4,6 +4,7 @@ from typing import Final, TypeAlias
 import pytest
 from pydantic import TypeAdapter
 
+from health_bridge.cli_dev import receiver_health_url
 from health_bridge.receiver.pairing import (
     ReceiverPairingBundleError,
     create_receiver_pairing_bundle,
@@ -143,6 +144,26 @@ def test_explicit_mailbox_invitation_emits_transport_and_protocol_v1(
     assert payload.mailbox_protocol_version == 1
     assert '"transport":"mailbox"' in wire
     assert '"mailbox_protocol_version":1' in wire
+
+
+@pytest.mark.parametrize(
+    ("path", "prefix"),
+    [
+        ("/team%2Fone/a%20b/v1/batches?drop=1#fragment", "/team%2Fone/a%20b"),
+        ("/custom/upload", ""),
+        ("/custom/v1/batches/", ""),
+    ],
+)
+def test_v2_issued_urls_preserve_external_mount(
+    tmp_path: Path, path: str, prefix: str
+) -> None:
+    origin = "https://receiver.example.test:8443"
+    bundle = create_receiver_pairing_invitation_bundle(
+        tmp_path / "receiver.sqlite", label="synthetic", receiver_url=origin + path
+    )
+    assert bundle.receiver_url == origin + path
+    assert bundle.redeem_url == origin + prefix + "/v1/pairing/redeem"
+    assert receiver_health_url(origin + path) == origin + prefix + "/health"
 
 
 def test_v2_pairing_deep_link_contains_secret_but_not_human_code(
