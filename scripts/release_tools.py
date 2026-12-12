@@ -640,21 +640,22 @@ def validate_component_transition(
     versions: ReleaseVersions,
 ) -> None:
     baseline = _transition_baseline(request)
+    candidate = components_at(request.repo, request.tag_target_commit)
+    if candidate != versions.components:
+        message = "component versions must match the tag target"
+        raise ReleaseError(message)
     receiver_advanced, ios_changed, batch_changed = _component_change_flags(
-        versions.components,
+        candidate,
         baseline,
     )
     _validate_scope_transition(
-        versions.components,
+        candidate,
         baseline,
         receiver_advanced,
         ios_changed,
         batch_changed,
     )
-    if (
-        request.source_receipt is None
-        and versions.components.release_scope == "receiver"
-    ):
+    if request.source_receipt is None and not ios_changed:
         verify_ios_tree(request.repo, request.baseline_commit)
 
 

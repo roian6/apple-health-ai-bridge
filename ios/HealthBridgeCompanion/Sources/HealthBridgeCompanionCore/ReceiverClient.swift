@@ -350,8 +350,7 @@ public final class ReceiverClient: @unchecked Sendable {
         guard (200..<300).contains(httpResponse.statusCode) else {
             throw ReceiverClientError.unsuccessfulStatusCode(statusCode: httpResponse.statusCode, responseBody: data)
         }
-        let start = String(decoding: data.prefix(512), as: UTF8.self)
-            .drop(while: { $0.isWhitespace || $0 == "\u{FEFF}" }).lowercased()
+        let start = Self.healthResponsePrefix(data)
         let mimeType = httpResponse.mimeType?.lowercased()
         // A proxy's leading HTML comment can push the document tag past the sniffing window.
         if !data.isEmpty && (mimeType == "text/html" || mimeType == "application/xhtml+xml"
@@ -359,6 +358,18 @@ public final class ReceiverClient: @unchecked Sendable {
             throw URLError(.cannotParseResponse)
         }
         return ReceiverUploadResult(statusCode: httpResponse.statusCode, responseBody: data)
+    }
+
+    private static func healthResponsePrefix(_ data: Data) -> String {
+        // Skip padding without decoding or lowercasing an unbounded response body.
+        var bytes = data.makeIterator()
+        var decoder = UTF8()
+        var padding = 0
+        while case let .scalarValue(scalar) = decoder.decode(&bytes),
+              scalar.properties.isWhitespace || scalar == "\u{FEFF}" {
+            padding += scalar.utf8.count
+        }
+        return String(decoding: data.dropFirst(padding).prefix(512), as: UTF8.self).lowercased()
     }
 
     public func nutritionSupport(forBatchURL batchURL: URL, bearerToken: String) async -> NutritionSupport {

@@ -553,7 +553,10 @@ def receiver_compatibility(
 
 def verify_ios_tree(repo: Path, reference: str) -> None:
     if git(repo, "rev-parse", f"{reference}:ios") != git(repo, "rev-parse", "HEAD:ios"):
-        message = "receiver scope must preserve verified iOS source tree"
+        message = (
+            "receiver scope and coordinated releases reusing an app build "
+            "must preserve the verified iOS source tree"
+        )
         raise ReleaseError(message)
 
 

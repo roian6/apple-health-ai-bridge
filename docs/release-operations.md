@@ -13,7 +13,7 @@ The `github-release` environment must retain required reviewers and allow only `
 Batch stabilization fixes on a pull request against main. Open a promotion PR
 to release when there is a component candidate to qualify.
 
-Before merging, run `uv run python scripts/release_tools.py version-summary --repo .` and include the checked version table in the versioned Receiver notes. Explain channel availability separately. Review the rendered notes and validate the exact tag. A local version check alone cannot establish a published baseline.
+Before merging any release, run `uv run python scripts/release_tools.py version-summary --repo .` and check the component versions. For `receiver` and `coordinated` releases, include that table in the new versioned Receiver notes, explain channel availability separately, and review the rendered notes. For an `ios` release, leave the published Receiver notes unchanged. Validate the exact tag in every case. A local version check alone cannot establish a published baseline.
 
 For a receiver-only release, check these entries in the candidate source receipt.
 

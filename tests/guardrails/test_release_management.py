@@ -60,11 +60,28 @@ def test_candidate_notes_selection_uses_planned_tag_on_release_branch(
 def _current_ios_setting(key: str) -> str:
     values: set[str] = set()
     for line in XCODE_PROJECT.read_text(encoding="utf-8").splitlines():
-        if f"{key} =" in line:
-            _, _, value = line.partition("=")
-            values.add(value.removesuffix(";").strip())
+        name, separator, value = line.partition("=")
+        if separator and name.strip() == key:
+            values.add(value.strip().removesuffix(";").strip())
     assert len(values) == 1
     return values.pop()
+
+
+def test_current_ios_setting_matches_only_exact_assignments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "project.pbxproj"
+    monkeypatch.setattr(sys.modules[__name__], "XCODE_PROJECT", project)
+    lines = (
+        "OLD_MARKETING_VERSION = 1.2.1;\n"
+        "\tMARKETING_VERSION = 1.2.2;\n"
+        "    MARKETING_VERSION\t= 1.2.2;  \n"
+    )
+    _ = project.write_text(lines, encoding="utf-8")
+    assert _current_ios_setting("MARKETING_VERSION") == "1.2.2"
+    _ = project.write_text(lines + "MARKETING_VERSION = 1.2.3;\n", encoding="utf-8")
+    with pytest.raises(AssertionError):
+        _ = _current_ios_setting("MARKETING_VERSION")
 
 
 class ValidateOutput(BaseModel):

@@ -392,6 +392,11 @@ final class ReceiverClientTests: XCTestCase {
             ("text/plain", "<!-- proxy fallback --><html><body>Unavailable</body></html>", false),
             ("text/plain", "\u{FEFF} <!-- proxy -->\n<!-- cached --> <!DOCTYPE html><HTML>", false),
             ("text/plain", "<!--" + String(repeating: " ", count: 600) + "--><html>", false),
+            ("text/plain", String(repeating: " ", count: 512) + "<!DOCTYPE html><html>Unavailable</html>", false),
+            (nil, String(repeating: "\u{FEFF}\t\n\u{2003}", count: 90) + "<HTmL>", false),
+            ("text/plain", String(repeating: " ", count: 511) + "<!-- fallback -->", false),
+            ("text/plain", String(repeating: "\u{FEFF} ", count: 300) + "ok", true),
+            (nil, String(repeating: " ", count: 513), true),
             ("text/plain", "ok <!-- not a fallback page -->", true),
         ]
         for (type, body, valid) in cases {

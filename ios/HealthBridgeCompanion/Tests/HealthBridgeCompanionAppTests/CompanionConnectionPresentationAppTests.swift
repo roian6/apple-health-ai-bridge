@@ -38,6 +38,7 @@ final class CompanionConnectionPresentationAppTests: XCTestCase {
         for response in [
             (200, Data("<!doctype html><html>private-page</html>".utf8)),
             (200, Data("<!-- proxy fallback --><html>private-page</html>".utf8)),
+            (200, Data((String(repeating: " ", count: 512) + "<!doctype html><html>private-page</html>").utf8)),
             (503, Data()),
         ] {
             fixture.receiver.healthResponse = response

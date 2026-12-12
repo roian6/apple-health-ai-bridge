@@ -279,6 +279,27 @@ def test_receiver_rechecks_changed_checkpoint_object(
     assert "stale" in validation.stderr
 
 
+@pytest.mark.parametrize("drift", [False, True])
+def test_coordinated_protocol_update_preserves_verified_app_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, drift: bool
+) -> None:
+    graph = release_graph(tmp_path, monkeypatch)
+    write_release_tree(
+        graph.repo, ReleaseTree("1.1.4", TAG, "coordinated", "1.1.1", "50", "1.0.1")
+    )
+    if drift:
+        _ = (graph.repo / "ios/App.swift").write_text("// changed app\n")
+    graph = replace_target(graph, (graph.target,))
+    result = run_source(graph)
+    if drift:
+        assert result.returncode == 1
+        assert "iOS source tree" in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+        validated = validate(graph, result.stdout)
+        assert validated.returncode == 0, validated.stderr
+
+
 @pytest.mark.parametrize("change", ["product", "tests", "downgrade", "new", "protocol"])
 def test_receiver_rejects_unverified_component_changes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
