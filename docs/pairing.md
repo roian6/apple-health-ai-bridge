@@ -85,6 +85,8 @@ Use these in order:
 
 The manual code uses an unambiguous `5-5-5` shape. Its public selector allows the receiver to count failures against the correct invitation; the remaining 10 characters provide 50 bits of secret entropy and are stored with a salted memory-hard hash.
 
+When the server address entered with the code ends in `/v1/batches` below a path prefix, the app redeems the code at `/v1/pairing/redeem` under that same prefix; any other address keeps redemption at the origin root. The bundled Receiver and its setup command still serve and issue root-level endpoints only.
+
 ## Create a setup page
 
 First prepare the real receiver route by following [the receiver route guide](setup.md#what-the-receiver-url-means). Existing Tailscale users can use Route A; Route B is the agent-assisted private-ingress path; Route C is the explicit local-only fallback.

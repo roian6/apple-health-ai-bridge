@@ -185,6 +185,96 @@ final class ReceiverClientTests: XCTestCase {
         XCTAssertEqual(healthURL.absoluteString, "https://health.tailnet.example:8766/health")
     }
 
+    func testHealthURLKeepsPathPrefixBeforeBatchEndpoint() throws {
+        let batchURL = try XCTUnwrap(
+            URL(string: "https://health.tailnet.example:8766/api/health-bridge/v1/batches?debug=true#section")
+        )
+
+        let healthURL = ReceiverClient.healthURL(forBatchURL: batchURL)
+
+        XCTAssertEqual(healthURL.absoluteString, "https://health.tailnet.example:8766/api/health-bridge/health")
+    }
+
+    func testHealthURLUsesOriginRootWhenBatchPathIsNotTheBatchEndpoint() throws {
+        for batchURLString in [
+            "https://health.tailnet.example:8766/custom/upload",
+            "https://health.tailnet.example:8766/api/v1/batches/",
+            "https://health.tailnet.example:8766/api/v1/batches-archive",
+            "https://health.tailnet.example:8766",
+        ] {
+            let healthURL = ReceiverClient.healthURL(forBatchURL: try XCTUnwrap(URL(string: batchURLString)))
+
+            XCTAssertEqual(healthURL.absoluteString, "https://health.tailnet.example:8766/health", batchURLString)
+        }
+    }
+
+    func testHealthCheckKeepsPathPrefixBeforeBatchEndpoint() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [MockURLProtocol.self]
+        let client = ReceiverClient(session: URLSession(configuration: configuration))
+
+        MockURLProtocol.requestHandler = { request in
+            XCTAssertEqual(request.httpMethod, "GET")
+            XCTAssertEqual(
+                request.url?.absoluteString,
+                "https://health.tailnet.example:8766/api/health-bridge/health"
+            )
+            XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+            return MockURLProtocolResponse(
+                response: HTTPURLResponse(
+                    url: try XCTUnwrap(request.url),
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: ["Content-Type": "application/json"]
+                )!,
+                body: Data(#"{"status":"ok"}"#.utf8)
+            )
+        }
+
+        let result = try await client.healthCheck(
+            forBatchURL: try XCTUnwrap(
+                URL(string: "https://health.tailnet.example:8766/api/health-bridge/v1/batches")
+            )
+        )
+
+        XCTAssertEqual(result.statusCode, 200)
+    }
+
+    func testCapabilityDiscoveryKeepsPathPrefixBeforeBatchEndpoint() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [MockURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let client = ReceiverClient(session: session)
+        MockURLProtocol.requestHandler = { request in
+            XCTAssertEqual(request.httpMethod, "GET")
+            XCTAssertEqual(
+                request.url?.absoluteString,
+                "https://synthetic.example/api/health-bridge/v1/capabilities"
+            )
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer synthetic-token")
+            return MockURLProtocolResponse(
+                response: try XCTUnwrap(HTTPURLResponse(
+                    url: try XCTUnwrap(request.url), statusCode: 200, httpVersion: nil,
+                    headerFields: ["Content-Type": "application/json", "Cache-Control": "no-store"]
+                )),
+                body: Data("""
+                {"schema_id":"health_bridge.receiver_capabilities.v1",
+                 "batch_schema_id":"health_bridge.batch.v1","nutrition_supported":true}
+                """.utf8)
+            )
+        }
+
+        let support = await client.nutritionSupport(
+            forBatchURL: try XCTUnwrap(
+                URL(string: "https://synthetic.example/api/health-bridge/v1/batches?drop=true#drop")
+            ),
+            bearerToken: "synthetic-token"
+        )
+
+        XCTAssertEqual(support, .supported)
+    }
+
     func testHealthCheckUsesGetWithoutBearerToken() async throws {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [MockURLProtocol.self]
@@ -368,6 +458,36 @@ final class ReceiverClientTests: XCTestCase {
         let credential = try await client.redeem(pendingPairing: pending)
 
         XCTAssertEqual(credential.bearerToken, syntheticDeviceCredential)
+    }
+
+    func testRedeemManualPairingKeepsPathPrefixBeforeBatchEndpoint() async throws {
+        let client = makeClient()
+        let manual = try ReceiverManualPairing(
+            serverURLString: "https://health-bridge.example.test/api/health-bridge/v1/batches",
+            invitationCode: "abcde fghjk mnpqr"
+        )
+
+        let pending = syntheticPendingPairing(manualPairing: manual)
+        MockURLProtocol.requestHandler = { request in
+            XCTAssertEqual(request.httpMethod, "POST")
+            XCTAssertEqual(
+                request.url?.absoluteString,
+                "https://health-bridge.example.test/api/health-bridge/v1/pairing/redeem"
+            )
+            XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+            return pairingCompletionResponse(
+                for: request,
+                receiverURL: "https://health-bridge.example.test/api/health-bridge/v1/batches"
+            )
+        }
+
+        let credential = try await client.redeem(pendingPairing: pending)
+
+        XCTAssertEqual(credential.bearerToken, syntheticDeviceCredential)
+        XCTAssertEqual(
+            credential.receiverURLString,
+            "https://health-bridge.example.test/api/health-bridge/v1/batches"
+        )
     }
 
     func testRedeemErrorDoesNotExposeResponseBody() async throws {

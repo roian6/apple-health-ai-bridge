@@ -316,7 +316,10 @@ public final class ReceiverClient: @unchecked Sendable {
         guard var components = URLComponents(url: batchURL, resolvingAgainstBaseURL: false) else {
             return batchURL
         }
-        components.path = "/health"
+        components.percentEncodedPath = receiverEndpointPath(
+            "/health",
+            besideBatchPath: components.percentEncodedPath
+        )
         components.query = nil
         components.fragment = nil
         return components.url ?? batchURL
@@ -348,7 +351,10 @@ public final class ReceiverClient: @unchecked Sendable {
               var components = URLComponents(url: batchURL, resolvingAgainstBaseURL: false) else {
             return nil
         }
-        components.path = "/v1/capabilities"
+        components.percentEncodedPath = receiverEndpointPath(
+            "/v1/capabilities",
+            besideBatchPath: components.percentEncodedPath
+        )
         components.query = nil
         components.fragment = nil
         guard let url = components.url else { return nil }
