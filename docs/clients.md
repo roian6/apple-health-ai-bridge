@@ -304,7 +304,9 @@ On the receiver computer, choose the Desktop Agents Window or the Terminal UI.
 
 - **Desktop Agents Window.** Merge the [Claude Code JSON entry](#claude-code)
   into project `.cursor/mcp.json` or global `~/.cursor/mcp.json`. Restart
-  Grok Build and check that `health-bridge` is enabled in Customize.
+  Grok Build and check that `health-bridge` is enabled in Customize. Start a
+  **local session** on the receiver computer. A [Hosted Cloud Agent](https://docs.grok.com/build/agents-window/mcp)
+  can't run this local command or read your local database.
 - **Terminal UI.** Terminal can read the desktop project configuration. For a
   terminal-only setup, use the [Grok Build walkthrough](https://healthbridge.chanhyo.dev/guides/apple-health-grok/#choose-interface)
   to register the local command with `grok mcp add`. Run

@@ -353,8 +353,9 @@ public final class ReceiverClient: @unchecked Sendable {
         let start = String(decoding: data.prefix(512), as: UTF8.self)
             .drop(while: { $0.isWhitespace || $0 == "\u{FEFF}" }).lowercased()
         let mimeType = httpResponse.mimeType?.lowercased()
+        // A proxy's leading HTML comment can push the document tag past the sniffing window.
         if !data.isEmpty && (mimeType == "text/html" || mimeType == "application/xhtml+xml"
-            || start.hasPrefix("<!doctype html") || start.hasPrefix("<html")) {
+            || start.hasPrefix("<!--") || start.hasPrefix("<!doctype html") || start.hasPrefix("<html")) {
             throw URLError(.cannotParseResponse)
         }
         return ReceiverUploadResult(statusCode: httpResponse.statusCode, responseBody: data)

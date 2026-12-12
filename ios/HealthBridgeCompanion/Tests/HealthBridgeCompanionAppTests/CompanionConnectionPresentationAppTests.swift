@@ -35,7 +35,11 @@ final class CompanionConnectionPresentationAppTests: XCTestCase {
             viewModel: vm, automaticSyncPlatform: .init(beginBackgroundOwner: { _ in {} })
         )
         let connection = try fixture.settings.currentConnectionRecordV2()
-        for response in [(200, Data("<!doctype html><html>private-page</html>".utf8)), (503, Data())] {
+        for response in [
+            (200, Data("<!doctype html><html>private-page</html>".utf8)),
+            (200, Data("<!-- proxy fallback --><html>private-page</html>".utf8)),
+            (503, Data()),
+        ] {
             fixture.receiver.healthResponse = response
             let before = fixture.receiver.httpRequests
             await vm.checkConnection()
