@@ -201,6 +201,41 @@ run_helper() {
     'signed-distribution qualification: NOT RUN' > "$helper/qualification.txt"
 }
 
+run_direct_app_tests() {
+  local simulator suite
+  local suites=(CompanionConnectionPresentationAppTests CompanionPairingInputAppTests)
+  local filters=()
+  for suite in "${suites[@]}"; do
+    filters+=("-only-testing:HealthBridgeCompanionAppTests/$suite")
+  done
+  simulator="$(xcrun simctl list devices available -j | python3 -c '
+import json, sys
+phones = [
+    (tuple(map(int, runtime.split("iOS-")[1].split("-"))), device["udid"])
+    for runtime, devices in json.load(sys.stdin)["devices"].items()
+    if ".iOS-" in runtime
+    for device in devices if device["isAvailable"] and device["name"].startswith("iPhone")
+]
+if not phones or max(phones)[0] < (18,):
+    sys.exit("Direct App tests require an available iPhone simulator with iOS 18 or later")
+print(max(phones)[1])
+')"
+  xcodebuild -project HealthBridgeCompanion.xcodeproj -scheme HealthBridgeCompanion \
+    -destination "platform=iOS Simulator,id=$simulator" -derivedDataPath "$output/direct-tests" \
+    -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+    OTHER_SWIFT_FLAGS='$(inherited) -D HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST' \
+    "${filters[@]}" test | tee "$output/direct-tests.log"
+  for suite in "${suites[@]}"; do
+    awk -v suite="$suite" '
+      index($0, "Test Suite \047" suite "\047 passed") { summary = 1; next }
+      summary && /Executed/ {
+        passed = /Executed [1-9][0-9]* tests?, with 0 failures/ && !/skipped/; exit
+      }
+      END { exit !passed }
+    ' "$output/direct-tests.log" || { printf 'Missing or incomplete %s\n' "$suite" >&2; exit 1; }
+  done
+}
+
 run_native() {
   case "$mode" in maintenance|catalog|python|draft|reused) return 0 ;; esac
   if [[ "${CI_SEPARATE_SHIPPING:-0}" == 1 ]]; then
@@ -227,6 +262,7 @@ run_native() {
       "CLANG_MODULE_CACHE_PATH=$output/module-cache"
     )
     if [[ "$mode" == full ]]; then export HEALTH_BRIDGE_FIFO_STRESS=1; fi
+    run_direct_app_tests
     if [[ "${CI_SEPARATE_SHIPPING:-0}" != 1 ]]; then
       swift test --scratch-path "$output/swift" --cache-path "$output/swift-cache"
       if [[ "$mode" == full ]]; then

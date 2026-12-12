@@ -172,6 +172,12 @@ final class ReceiverPairingTests: XCTestCase {
     }
 
     func testManualPairingKeepsPathPrefixBeforeBatchEndpoint() throws {
+        let encoded = "https://health-bridge.example.test:8443/a%2Fb/c%20d"
+        let original = encoded + "/v1/batches?keep=1#fragment"
+        let pairing = try ReceiverManualPairing(serverURLString: original, invitationCode: "abcde-fghjk-mnpqr")
+        XCTAssertEqual(pairing.receiverURL.absoluteString, original)
+        XCTAssertEqual(pairing.redeemURL.absoluteString, encoded + "/v1/pairing/redeem")
+
         let manual = try ReceiverManualPairing(
             serverURLString: " https://health-bridge.example.test:8443/api/health-bridge/v1/batches ",
             invitationCode: "abcde-fghjk-mnpqr"

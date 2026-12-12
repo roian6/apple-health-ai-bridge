@@ -13,9 +13,12 @@ validation as `POST /v1/batches`, including revoked and device-bound credentials
 It does not create a pairing or grant new permissions. Authentication retains
 its existing token last-used bookkeeping.
 
-For a Receiver URL ending in `/v1/batches` below a path prefix, the iOS app sends
-this request, and its `/health` connection check, under that prefix instead of
-at the origin root.
+For a URL ending in `/v1/batches`, the companion replaces that suffix with
+`/v1/capabilities` or `/health`, preserving the origin, port and encoded path
+prefix. Other upload paths use origin-root probes. Both probes drop the query
+and fragment. Neither tries a second path. The unauthenticated health check
+measures reachability only. Empty and plain successful replies work, but an
+HTML page served with HTTP 200 stops manual sync before upload.
 
 A successful response is HTTP 200, `Content-Type: application/json`, and
 `Cache-Control: no-store`, with this body:
@@ -34,9 +37,11 @@ Unknown additional fields may be ignored. `ReceiverCapabilitiesV1` in
 `health_bridge.contract.receiver_capabilities` implements this body contract.
 HTTP status, authenticated destination and connection identity must also be
 checked by the consumer; parsing a body alone is not authentication.
-The companion also requires the exact `Content-Type: application/json` and
-`Cache-Control: no-store` response headers before decoding. Missing or different
-header values leave support unknown.
+The companion accepts `application/json` alone or with one `charset=utf-8`
+parameter, allowing case differences, spaces and a quoted UTF-8 value.
+Malformed, repeated or extra parameters leave support unknown. Cache-Control
+must include a standalone `no-store` directive, case-insensitively. For example,
+`private, no-store` qualifies, but `private="no-store"` does not.
 
 ## Reverse-proxy routing
 
@@ -44,8 +49,8 @@ For an approved private HTTPS route, allow only the existing phone endpoints
 `GET /health`, `POST /v1/batches`, and `POST /v1/pairing/redeem`, plus
 authenticated `GET /v1/capabilities`. Forward the capability request's
 `Authorization: Bearer ...` header unchanged, and pass its response through
-with the exact `Content-Type: application/json` and `Cache-Control: no-store`
-headers. Keep the endpoint behind the same approved private route; do not add
+with its JSON content type and `no-store` directive intact.
+Keep the endpoint behind the same approved private route. Do not add
 public or unauthenticated access or expose other Receiver paths.
 
 Missing, malformed, invalid or revoked credentials receive HTTP 401 with
@@ -53,6 +58,21 @@ Missing, malformed, invalid or revoked credentials receive HTTP 401 with
 storage failure receives HTTP 500 with
 `{"error":"authentication_temporarily_unavailable"}`. Neither response is
 capability evidence. Unknown routes return HTTP 404.
+
+## Local integration example
+
+Run this example from a source checkout with the development environment prepared.
+
+```bash
+.venv/bin/python -m pytest -q tests/receiver/test_direct_http_acceptance.py::test_direct_setup_to_readback
+```
+
+The four cases exercise link and code pairing at the root and under an encoded
+prefix. Setup issues a private page with a matching QR code. A loopback proxy
+forwards the paths to a temporary Receiver and drops the first successful batch
+reply. The same synthetic batch is retried, and CLI and stdio MCP queries must
+return one copy of the steps record. The HTTPS address is used only for URL
+derivation. This example uses local HTTP and requires no DNS or TLS setup.
 
 ## Meaning of nutrition support
 
