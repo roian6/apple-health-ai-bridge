@@ -12,7 +12,8 @@ public struct ReceiverCapabilities: Equatable, Sendable {
             let batch_schema_id: String
             let nutrition_supported: Bool
         }
-        guard let declaration = try? JSONDecoder().decode(Declaration.self, from: data),
+        guard !data.contains(0), String(data: data, encoding: .utf8) != nil,
+              let declaration = try? JSONDecoder().decode(Declaration.self, from: data),
               declaration.schema_id == "health_bridge.receiver_capabilities.v1",
               declaration.batch_schema_id == "health_bridge.batch.v1" else { return nil }
         return Self(nutritionSupported: declaration.nutrition_supported)

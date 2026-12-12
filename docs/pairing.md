@@ -85,7 +85,9 @@ Use these in order:
 
 The manual code uses an unambiguous `5-5-5` shape. Its public selector allows the receiver to count failures against the correct invitation; the remaining 10 characters provide 50 bits of secret entropy and are stored with a salted memory-hard hash.
 
-When the server address entered with the code ends in `/v1/batches` below a path prefix, the app redeems the code at `/v1/pairing/redeem` under that same prefix; any other address keeps redemption at the origin root. The bundled Receiver and its setup command still serve and issue root-level endpoints only.
+For manual entry, paste the whole Server URL from setup, including the scheme, port and any path through `/v1/batches`. The app replaces that suffix with `/v1/pairing/redeem` and drops any query or fragment for redemption. A bare origin still works for root installations. Other upload paths keep origin-root redemption. The app never retries at a different path.
+
+QR and link pairing use the explicit redemption URL. Retry preserves the pending invitation and its original URLs. A successful connection check confirms reachability only. Verify delivery with the first accepted sync.
 
 ## Create a setup page
 

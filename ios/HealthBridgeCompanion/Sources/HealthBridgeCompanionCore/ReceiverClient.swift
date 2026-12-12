@@ -281,6 +281,18 @@ private final class ReceiverURLSessionRedirectDelegate: NSObject, URLSessionTask
     }
 }
 
+private final class RejectRedirects: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
+
 public final class ReceiverClient: @unchecked Sendable {
     private static let healthCheckTimeout: TimeInterval = 5
     private static let pairingRedeemTimeout: TimeInterval = 15
@@ -331,12 +343,19 @@ public final class ReceiverClient: @unchecked Sendable {
         request.timeoutInterval = Self.healthCheckTimeout
         request.httpMethod = "GET"
 
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await session.data(for: request, delegate: RejectRedirects())
         guard let httpResponse = response as? HTTPURLResponse else {
             throw ReceiverClientError.nonHTTPResponse
         }
         guard (200..<300).contains(httpResponse.statusCode) else {
             throw ReceiverClientError.unsuccessfulStatusCode(statusCode: httpResponse.statusCode, responseBody: data)
+        }
+        let start = String(decoding: data.prefix(512), as: UTF8.self)
+            .drop(while: { $0.isWhitespace || $0 == "\u{FEFF}" }).lowercased()
+        let mimeType = httpResponse.mimeType?.lowercased()
+        if !data.isEmpty && (mimeType == "text/html" || mimeType == "application/xhtml+xml"
+            || start.hasPrefix("<!doctype html") || start.hasPrefix("<html")) {
+            throw URLError(.cannotParseResponse)
         }
         return ReceiverUploadResult(statusCode: httpResponse.statusCode, responseBody: data)
     }
@@ -362,16 +381,46 @@ public final class ReceiverClient: @unchecked Sendable {
         request.timeoutInterval = Self.healthCheckTimeout
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         do {
-            let (data, response) = try await session.data(for: request)
+            let (data, response) = try await session.data(for: request, delegate: RejectRedirects())
             guard !Task.isCancelled, let http = response as? HTTPURLResponse,
                   http.statusCode == 200, http.url == url,
-                  http.value(forHTTPHeaderField: "Content-Type") == "application/json",
-                  http.value(forHTTPHeaderField: "Cache-Control") == "no-store" else { return nil }
+                  Self.isCapabilityJSON(http.value(forHTTPHeaderField: "Content-Type")),
+                  Self.hasNoStore(http.value(forHTTPHeaderField: "Cache-Control")) else { return nil }
             return ReceiverCapabilities.decodeHTTP(data)
         } catch {
             // A failed fresh probe must never inherit an earlier success.
             return nil
         }
+    }
+
+    private static func isCapabilityJSON(_ value: String?) -> Bool {
+        let pattern = #"\A[ \t]*application/json(?:[ \t]*;[ \t]*charset[ \t]*=[ \t]*(?:utf-8|"utf-8"))?[ \t]*\z"#
+        return value?.lowercased().range(of: pattern, options: .regularExpression) != nil
+    }
+
+    private static func hasNoStore(_ value: String?) -> Bool {
+        guard let value else { return false }
+        var quoted = false
+        var escaped = false
+        var directive = ""
+        var found = false
+        for character in value + "," {
+            if escaped {
+                escaped = false
+            } else if quoted && character == "\\" {
+                escaped = true
+            } else if character == "\"" {
+                quoted.toggle()
+            } else if !quoted && character == "," {
+                if directive.trimmingCharacters(in: .whitespaces).lowercased() == "no-store" {
+                    found = true
+                }
+                directive = ""
+                continue
+            }
+            directive.append(character)
+        }
+        return found && !quoted
     }
 
     public func redeem(
@@ -416,7 +465,7 @@ public final class ReceiverClient: @unchecked Sendable {
         request.httpBody = body
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await session.data(for: request, delegate: RejectRedirects())
         guard let httpResponse = response as? HTTPURLResponse else {
             throw ReceiverPairingRedeemError.nonHTTPResponse
         }

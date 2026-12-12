@@ -22,7 +22,7 @@ The receiver URL is the exact address the iPhone uses to upload to the receiver 
 - for continuous sync, be reachable from the physical iPhone on Wi-Fi and cellular data and use a stable private HTTPS route;
 - for an explicit local-only evaluation, be reachable from the iPhone on that LAN and be understood to stop working when the phone leaves it;
 - end exactly in `/v1/batches`;
-- route the same origin's `/health`, `/v1/pairing/redeem`, and authenticated `GET /v1/capabilities` paths to the receiver;
+- route `/health`, `/v1/pairing/redeem`, and authenticated `GET /v1/capabilities` under the same origin and path prefix as the batch endpoint;
 - remain available whenever automatic sync should succeed.
 
 A local-network-only route stops syncing when the iPhone leaves that network. It remains useful for development and explicit local-only use, but it is not the primary continuous-sync path.
@@ -95,7 +95,11 @@ Ask the setup agent to follow this provider-neutral ingress checklist:
 3. **Keep the receiver private.** Bind Health Bridge to `127.0.0.1:8765`; terminate phone-facing TLS at the approved proxy or tunnel. Do not expose port `8765`, use plain HTTP toward the phone, use a self-signed certificate, treat an unguessable hostname as security, enable Tailscale Funnel, or add a browser-login layer that the iOS app cannot satisfy.
 4. **Proxy only the phone protocol.** On one approved private HTTPS origin, allow only `GET /health`, `POST /v1/batches`, `POST /v1/pairing/redeem`, and authenticated `GET /v1/capabilities`. Preserve the `Authorization` header and request bodies. For capability responses, pass through the exact `Content-Type: application/json` and `Cache-Control: no-store` headers. Permit batches up to `5,000,000` bytes and pairing redemption bodies up to `4,096` bytes. Disable request-body and authorization-header logging. Supervise the receiver process and TLS certificate renewal. Do not expose additional routes or make this endpoint publicly reachable.
 5. **Stop at a public-only design.** If the only workable route is publicly reachable, do not silently publish it. Explain that it needs a deployment-specific hardening review outside this private-ingress guide.
-6. **Prepare the common handoff.** After the approved route exists, set `HEALTH_BRIDGE_RECEIVER_URL` to the exact origin plus `/v1/batches`. Do not claim phone reachability yet; continue with common setup, receiver start, and physical-iPhone verification below.
+6. **Prepare the common handoff.** Set `HEALTH_BRIDGE_RECEIVER_URL` to the approved private HTTPS base (including its port and any path prefix) plus `/v1/batches`. Continue with setup, receiver start and physical-iPhone verification below.
+
+**Private path prefixes.** The published Receiver/CLI `1.2.1` requires root paths. Use a prefix only when both the installed companion and Receiver/CLI support it. For a mount at `/team/bridge`, configure all four paths above under `/team/bridge` and strip that prefix exactly once before forwarding to `127.0.0.1:8765`. For example, `/team/bridge/v1/batches` reaches `/v1/batches` and `/team/bridge/health` reaches `/health`. Forward requests internally: the app does not follow redirects for health, capabilities or pairing redemption. Keep the local probe at `/health`. Preserve percent escapes and omit queries and fragments from the setup URL. Direct LAN HTTP uses root paths.
+
+**Migrating a split route.** If uploads use a prefix but probes or redemption use the root, add the prefixed routes first. Keep the existing private root routes until older clients have upgraded and outstanding invitations and retries have finished or expired. Verify the prefixed health check and an accepted sync before retiring unused routes. Keep the saved batch URL and queued data. See the [local integration example](receiver-capabilities.md#local-integration-example).
 
 The agent must not create a provider account, activate a paid plan, incur charges, accept provider terms, or start a trial unless each action and its price or future billing effect was shown in the plan and the user gave explicit approval for each. Existing login access or approval of the overall topology is not approval for those account or billing actions.
 
@@ -227,8 +231,8 @@ The printed `receiver_health_url` should return:
 
 Verify in this order:
 
-1. Check the printed health URL from the receiver host to prove local readiness.
-2. Derive the phone-facing health URL as `${HEALTH_BRIDGE_RECEIVER_URL%/v1/batches}/health`.
+1. Check the printed local health URL from the receiver host to prove local readiness.
+2. Confirm the phone-facing `receiver_health_url` matches `${HEALTH_BRIDGE_RECEIVER_URL%/v1/batches}/health`.
 3. Open that exact URL on the physical iPhone. Routes A and B require their private HTTPS connection; Route C requires the same trusted LAN and iOS Local Network permission.
 4. Require `{"status":"ok"}` before opening any pairing page.
 
