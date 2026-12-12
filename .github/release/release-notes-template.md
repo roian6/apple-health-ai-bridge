@@ -6,9 +6,13 @@ Lead with the user-visible benefit, then explain compatibility and upgrading. Ke
 
 Commit the finished body as `.github/release/notes-<tag>.md` before signing. Initial staging, publication and recovery require the exact source-bound title and body. After publication, hosted title/notes may be edited while the immutable tag and assets stay unchanged; use the explicit read-only `--published-artifacts-only` audit in `docs/release-operations.md` and review the copy separately.
 
-The GitHub title must use the validated component/version format, such as `Receiver/CLI <receiver_version>`; do not repeat it as a large heading in the body. Keep each complete `Compatible iOS Companion` and `Compatible Batch Protocol` declaration below intact: splitting a label and its backticked value across Markdown table cells will not pass the source-note validator.
+Use the component/version title from `release_tools.py tag-info`. Generate the compatibility table from the candidate checkout before signing.
 
-Replace the scope placeholder with `Coordinated release` when the component index says `coordinated`. For `receiver` scope, use `Receiver-only release` and `No TestFlight update is required` instead. Include only the applicable declarations; they are checked by the source-note validator.
+```bash
+uv run python scripts/release_tools.py version-summary --repo .
+```
+
+The command checks the component index against the package, Xcode and Batch fixture. Copy its output into the body below. Keep the values together when adapting the layout. Explain the effect of the release in your own words.
 
 ## Release body
 
@@ -22,9 +26,7 @@ Replace the scope placeholder with `Coordinated release` when the component inde
 
 ## Compatibility
 
-[Applicable scope declaration.]
-
-Compatible iOS Companion: `<ios_version> (<build>)`
+[Insert the generated scope and version table here.]
 
 [Give the final compatible version and build. State the matching iPhone build's actual distribution status separately, including whether it is available in the App Store, available to external TestFlight testers, or waiting for review. Remove draft wording and proposed compatibility values before signing.]
 
@@ -40,8 +42,6 @@ Compatible iOS Companion: `<ios_version> (<build>)`
 
 <details>
 <summary>Release assets and provenance</summary>
-
-Compatible Batch Protocol: `health_bridge.batch.v1 (<batch_version>)`
 
 The intermediate core packet contains four files and is not ready to publish:
 

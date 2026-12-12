@@ -86,7 +86,7 @@ def protected_release(repo: Path, policy: ReleasePolicy) -> tuple[str, int]:
     )
 
 
-def reviewed_merge(repo: Path, commit: str, approvals: int) -> tuple[int, str]:
+def verified_merge_commit(repo: Path, commit: str) -> None:
     metadata = repository_api(repo, f"/commits/{commit}")
     commit_data = object_value(metadata.get("commit"))
     verified(commit_data.get("verification"))
@@ -102,6 +102,10 @@ def reviewed_merge(repo: Path, commit: str, approvals: int) -> tuple[int, str]:
     ):
         msg = "source must be a GitHub verified maintainer PR merge"
         raise ReleaseError(msg)
+
+
+def reviewed_merge(repo: Path, commit: str, approvals: int) -> tuple[int, str]:
+    verified_merge_commit(repo, commit)
     matches = [
         pr
         for pr in pages(repo, f"/commits/{commit}/pulls")

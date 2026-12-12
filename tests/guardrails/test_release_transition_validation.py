@@ -10,6 +10,30 @@ from tests.guardrails.release_version_fixtures import (
 )
 
 
+def test_local_receiver_transition_rejects_source_drift(tmp_path: Path) -> None:
+    repo = init_release_repo(tmp_path)
+    write_release_tree(
+        repo,
+        ReleaseTree("1.1.3", "receiver-v1.1.3", "receiver", "1.1.1", "50", "1.0.0"),
+    )
+    base = commit_release_tree(repo, "published receiver")
+    write_release_tree(
+        repo,
+        ReleaseTree("1.1.4", "receiver-v1.1.4", "receiver", "1.1.1", "50", "1.0.0"),
+    )
+    _ = (repo / "ios/Changed.swift").write_text("// synthetic source drift\n")
+    target = commit_release_tree(repo, "changed source with old version")
+    result = validate_transition(
+        repo,
+        tag="receiver-v1.1.4",
+        tag_target=target,
+        default_main=target,
+        baseline=base,
+    )
+    assert result.returncode == 1
+    assert "iOS source" in result.stderr
+
+
 def test_receiver_transition_advances_receiver_only(tmp_path: Path) -> None:
     # Given: a trusted predecessor and a receiver-only candidate.
     repo = init_release_repo(tmp_path)

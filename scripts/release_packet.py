@@ -255,12 +255,7 @@ def verify_candidate_source(
 
 def verify_source_receipt(request: SourceRequest, record: CandidateRecord) -> None:
     source = resolve_release_source(request)
-    if (
-        source.baseline != record.source.baseline
-        or source.pull_request != record.source.pull_request
-        or source.reviewed_head != record.source.reviewed_head
-        or source.compatibility_baseline != record.source.compatibility_baseline
-    ):
+    if not source.matches_evidence(record.source):
         msg = "candidate baseline or reviewed source evidence is stale"
         raise ReleaseError(msg)
 

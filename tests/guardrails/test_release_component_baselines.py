@@ -730,8 +730,8 @@ def ios_checkpoint_graph(
         }
     ]
     payload[PREFIX + "/git/matching-refs/tags/ios-v?per_page=100&page=1"] = [
-        {"ref": f"refs/tags/{old_ios}"},
-        {"ref": f"refs/tags/{tag}"},
+        {"ref": f"refs/tags/{old_ios}", "object": {"type": "tag", "sha": old_oid}},
+        {"ref": f"refs/tags/{tag}", "object": {"type": "tag", "sha": oid}},
     ]
     for run_id, (workflow, context) in enumerate(
         {
@@ -752,6 +752,7 @@ def ios_checkpoint_graph(
                     "run_attempt": 1,
                     "head_sha": graph.base,
                     "head_branch": old_ios,
+                    "event": "push",
                     "path": f".github/workflows/{workflow}",
                     "status": "completed",
                     "conclusion": "success",
@@ -765,6 +766,16 @@ def ios_checkpoint_graph(
             "jobs": [
                 {
                     "name": context,
+                    "id": run_id * 100,
+                    "run_id": run_id,
+                    "run_attempt": 1,
+                    "steps": [
+                        {
+                            "name": "Verify iOS checkpoint tag",
+                            "status": "completed",
+                            "conclusion": "success",
+                        }
+                    ],
                     "head_sha": graph.base,
                     "status": "completed",
                     "conclusion": "success",
@@ -815,6 +826,11 @@ def test_ios_checkpoint_uses_independent_verified_baseline_after_branch_advance(
             {"key": " ".join(key.with_suffix(".pub").read_text().split()[:2])}
         ]
         del payload[PREFIX + f"/git/ref/tags/{graph.tag}"]
+        refs = payload[PREFIX + "/git/matching-refs/tags/ios-v?per_page=100&page=1"]
+        assert isinstance(refs, list)
+        refs.remove(
+            next(ref for ref in refs if obj(ref)["ref"] == f"refs/tags/{graph.tag}")
+        )
         graph.write(payload)
     _ = git_output(graph.repo, "checkout", "release")
     _ = (graph.repo / "later.txt").write_text("synthetic later development")

@@ -34,7 +34,11 @@ __all__ = ["signed"]
 
 
 @pytest.fixture
-def candidate_packet(
+def candidate_packet(tmp_path: Path, signed: SignedCandidate) -> SignedCandidate:
+    return build_packet(tmp_path, signed)
+
+
+def build_packet(
     tmp_path: Path,
     signed: SignedCandidate,
 ) -> SignedCandidate:

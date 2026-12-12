@@ -9,7 +9,9 @@ from pathlib import Path
 
 from pydantic import TypeAdapter, ValidationError
 from release_authority import (
+    Baseline,
     GitSha,
+    ReleasePolicy,
     SourceReceipt,
     canonical_json,
     command,
@@ -20,9 +22,13 @@ from release_authority import (
 from release_baseline import (
     IOS_TAG,
     baseline_ancestry,
+    checkpoint_refs,
+    components_at,
     ios_baseline,
-    ios_compatibility,
+    published_receiver,
     receiver_baseline,
+    receiver_compatibility,
+    require_new_build,
 )
 from release_candidate_model import CandidateIdentity
 from release_local_tag import import_local_tag
@@ -46,6 +52,40 @@ class Arguments(argparse.Namespace):
     commit: str = ""
     tag_object: str = ""
     local_tag: bool = False
+
+
+def component_baselines(
+    request: SourceRequest, policy: ReleasePolicy
+) -> tuple[Baseline, Baseline | None]:
+    repo = request.repo
+    candidate = components_at(repo, request.commit)
+    compatibility = None
+    if request.tag.startswith("ios-v"):
+        if candidate.release_scope != "ios" or candidate.ios_tag != request.tag:
+            message = "iOS tag does not match candidate components"
+            raise ReleaseError(message)
+        baseline = ios_baseline(repo, request.tag, policy, local=request.local)
+        compatibility = published_receiver(repo, compatible_tag=candidate.receiver_tag)
+    else:
+        if candidate.release_scope == "ios" or candidate.receiver_tag != request.tag:
+            message = "Receiver tag does not match candidate components"
+            raise ReleaseError(message)
+        baseline = receiver_baseline(
+            repo, request.tag, policy, published=request.published
+        )
+        baseline_ancestry(repo, request.commit, baseline)
+        if candidate.release_scope == "receiver":
+            compatibility = receiver_compatibility(
+                repo, baseline, policy, candidate, published=request.published
+            )
+        elif (
+            not request.published
+            and candidate.ios_tag != components_at(repo, baseline.commit).ios_tag
+        ):
+            require_new_build(
+                candidate.ios_build, checkpoint_refs(repo, policy), policy
+            )
+    return baseline, compatibility
 
 
 def resolve_release_source(request: SourceRequest) -> SourceReceipt:
@@ -98,15 +138,7 @@ def resolve_release_source(request: SourceRequest) -> SourceReceipt:
     _ = git(repo, "merge-base", "--is-ancestor", request.commit, tip)
     number, head = reviewed_merge(repo, request.commit, approvals)
     checks = exact_checks(repo, request.commit, policy)
-    baseline = (
-        ios_baseline(
-            repo, request.tag, frozenset(entry.tag for entry in policy.retired_tags)
-        )
-        if request.tag.startswith("ios-v")
-        else receiver_baseline(repo, request.tag, policy, published=request.published)
-    )
-    if not request.tag.startswith("ios-v"):
-        baseline_ancestry(repo, request.commit, baseline)
+    baseline, compatibility = component_baselines(request, policy)
     return SourceReceipt(
         default_main_commit=main,
         baseline_commit=baseline.commit,
@@ -115,9 +147,7 @@ def resolve_release_source(request: SourceRequest) -> SourceReceipt:
         source_tag=request.tag,
         tag_object=request.tag_object,
         remote_tag_verification="pending" if request.local else "verified",
-        compatibility_baseline=ios_compatibility(repo, request.commit)
-        if request.tag.startswith("ios-v")
-        else None,
+        compatibility_baseline=compatibility,
         baseline=baseline,
         pull_request=number,
         reviewed_head=head,

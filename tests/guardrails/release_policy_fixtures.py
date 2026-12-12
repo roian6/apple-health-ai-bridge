@@ -192,6 +192,7 @@ def release_graph(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ReleaseGra
             "protected": True,
             "commit": {"sha": target},
         },
+        prefix + "/git/matching-refs/tags/ios-v?per_page=100&page=1": [],
         prefix + "/rulesets/7": {"enforcement": "active", "bypass_actors": []},
         prefix + "/rules/branches/release?per_page=100&page=1": [
             {"type": "deletion", "ruleset_id": 7},
