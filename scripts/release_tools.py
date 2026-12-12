@@ -13,10 +13,11 @@ import tempfile
 import tomllib
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Final, Literal, assert_never, cast
+from typing import Any, Final, assert_never, cast
 
 from pydantic import ValidationError
 from release_authority import SourceReceipt
+from release_baseline import components_at, verify_ios_tree
 from release_provenance import (
     BUILD_PROVENANCE,
     FINAL_PROVENANCE,
@@ -29,10 +30,12 @@ from release_provenance import (
 )
 from release_source_policy import SourceRequest, resolve_release_source
 from release_versions import (
+    ComponentSnapshot,
     ReleaseError,
     canonical_receiver_tag,
     parse_receiver_release_tag,
     parse_semantic_version,
+    read_component_snapshot,
 )
 
 from health_bridge.mailbox.helper_lifecycle import (
@@ -52,20 +55,6 @@ HELPER_INFO: Final = HELPER_SOURCE / "Info.plist"
 HELPER_COMPONENT: Final = "HealthBridgeMailboxAckPublisher"
 HELPER_BUILD: Final = "1"
 GIT_EXECUTABLE: Final = shutil.which("git")
-
-
-ReleaseScope = Literal["receiver", "ios", "coordinated"]
-
-
-@dataclass(frozen=True, slots=True)
-class ComponentSnapshot:
-    release_scope: ReleaseScope
-    receiver_version: str
-    receiver_tag: str
-    ios_version: str
-    ios_build: int
-    batch_version: str
-    batch_schema_id: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,7 +181,7 @@ def read_versions(repo: Path) -> ReleaseVersions:
         requires_python=requires_python,
         ios_marketing_version=_single_xcode_value(project, "MARKETING_VERSION"),
         ios_build=_single_xcode_value(project, "CURRENT_PROJECT_VERSION"),
-        components=_read_component_snapshot(
+        components=read_component_snapshot(
             (repo / COMPONENT_VERSION_INDEX).read_text(encoding="utf-8"),
             surface="component version index",
         ),
@@ -234,59 +223,73 @@ def _validate_release_notes(
             message = "historical release notes are missing compatibility markers"
             raise ReleaseError(message)
         return
-    exact_ios = (
-        "Compatible iOS Companion: "
-        f"`{versions.ios_marketing_version} ({versions.ios_build})`"
+    components = versions.components
+    ios_values = set(re.findall(r"\b(\d+\.\d+\.\d+)\s+\((\d+)\)", notes))
+    batch_values = set(
+        re.findall(r"([\w-]+(?:\.[\w-]+)+)\s+\((\d+\.\d+\.\d+)\)", notes)
     )
-    exact_batch = (
-        "Compatible Batch Protocol: "
-        f"`{versions.components.batch_schema_id} "
-        f"({versions.components.batch_version})`"
-    )
-    if exact_ios not in notes:
+    if ios_values != {(components.ios_version, versions.ios_build)}:
         message = "release notes must state exact compatible iOS Companion"
         raise ReleaseError(message)
-    if exact_batch not in notes:
+    if batch_values != {(components.batch_schema_id, components.batch_version)}:
         message = "release notes must state exact compatible Batch Protocol"
         raise ReleaseError(message)
-    match versions.components.release_scope:
-        case "receiver":
-            required = ("Receiver-only release", "No TestFlight update is required")
-            forbidden = ("Coordinated release",)
-        case "ios":
-            message = "receiver release validation does not accept ios scope"
-            raise ReleaseError(message)
-        case "coordinated":
-            required = ("Coordinated release",)
-            forbidden = ("Receiver-only release", "No TestFlight update is required")
-        case unreachable:
-            assert_never(unreachable)
-    if any(marker not in notes for marker in required) or any(
-        marker in notes for marker in forbidden
-    ):
+    if components.release_scope == "ios":
+        message = "receiver release validation does not accept ios scope"
+        raise ReleaseError(message)
+    scopes = set(re.findall(r"\brelease_scope=([\w-]+)", notes))
+    if "Receiver-only release" in notes:
+        scopes.add("receiver")
+    if "Coordinated release" in notes:
+        scopes.add("coordinated")
+    if scopes - {components.release_scope}:
         message = "release notes do not match release_scope"
         raise ReleaseError(message)
 
 
-def validate_tag(repo: Path, tag: str) -> ReleaseVersions:
+def version_summary(repo: Path) -> str:
+    versions = read_versions(repo)
+    components = versions.components
+    _validate_component_version_index(
+        repo, versions, release_tag=components.receiver_tag
+    )
+    return (
+        f"`release_scope={components.release_scope}`\n\n"
+        "| Component | Version |\n"
+        "| --- | --- |\n"
+        f"| Receiver/CLI install pin | `@{components.receiver_tag}` |\n"
+        f"| iOS Companion | `{components.ios_version} ({components.ios_build})` |\n"
+        f"| Batch Protocol | `{components.batch_schema_id} "
+        f"({components.batch_version})` |\n"
+    )
+
+
+def read_release_notes(repo: Path, tag: str) -> str:
+    notes_path = repo / ".github/release" / f"notes-{tag}.md"
+    if not notes_path.is_file():
+        message = f"versioned release notes are missing: {notes_path}"
+        raise ReleaseError(message)
+    return notes_path.read_text(encoding="utf-8")
+
+
+def validate_tag_and_notes(repo: Path, tag: str) -> tuple[ReleaseVersions, str]:
     versions = read_versions(repo)
     expected = canonical_receiver_tag(versions.project_version)
     if tag != expected:
         message = f"receiver release tag must exactly match package version: {expected}"
         raise ReleaseError(message)
-    if not versions.ios_build.isdecimal() or int(versions.ios_build) < 1:
-        message = "iOS CURRENT_PROJECT_VERSION must be a positive integer"
-        raise ReleaseError(message)
     _validate_component_version_index(repo, versions, release_tag=tag)
-    notes_path = repo / ".github/release" / f"notes-{tag}.md"
-    if not notes_path.is_file():
-        message = f"versioned release notes are missing: {notes_path}"
-        raise ReleaseError(message)
-    notes = notes_path.read_text(encoding="utf-8")
-    if f"@{tag}" not in notes:
+    notes = read_release_notes(repo, tag)
+    pins: list[str] = re.findall(r"@((?:receiver-)?v[0-9][\w.+/-]*)", notes)
+    if {pin.removesuffix(".") for pin in pins} != {tag}:
         message = f"release notes must contain the exact install tag: @{tag}"
         raise ReleaseError(message)
     _validate_release_notes(versions, tag, notes)
+    return versions, notes
+
+
+def validate_tag(repo: Path, tag: str) -> ReleaseVersions:
+    versions, _ = validate_tag_and_notes(repo, tag)
     return versions
 
 
@@ -294,9 +297,7 @@ def validate_source_checkpoint(repo: Path, tag: str) -> ReleaseVersions:
     versions = read_versions(repo)
     match versions.components.release_scope:
         case "ios":
-            expected = (
-                f"ios-v{versions.ios_marketing_version}-build.{versions.ios_build}"
-            )
+            expected = versions.components.ios_tag
             if tag != expected:
                 message = f"iOS release tag must be {expected}"
                 raise ReleaseError(message)
@@ -410,95 +411,6 @@ def _expected_helper_metadata(repo: Path, version: str) -> dict[str, Any]:
     }
 
 
-def _required_component_string(
-    mapping: dict[str, Any],
-    key: str,
-    surface: str,
-) -> str:
-    value = mapping.get(key)
-    if not isinstance(value, str):
-        message = f"{surface} component values must be strings"
-        raise ReleaseError(message)
-    return value
-
-
-def _read_component_snapshot(raw: str, *, surface: str) -> ComponentSnapshot:
-    try:
-        payload = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        message = f"{surface} is invalid JSON"
-        raise ReleaseError(message) from exc
-    if not isinstance(payload, dict):
-        message = f"{surface} must be an object"
-        raise ReleaseError(message)
-    if "release_scope" not in payload:
-        message = "component version index release_scope must be explicit"
-        raise ReleaseError(message)
-    expected_keys = {
-        "batch_protocol",
-        "ios_companion",
-        "receiver_cli",
-        "release_scope",
-        "schema_id",
-    }
-    batch = payload.get("batch_protocol")
-    ios = payload.get("ios_companion")
-    receiver = payload.get("receiver_cli")
-    scope = payload.get("release_scope")
-    if (
-        set(payload) != expected_keys
-        or payload.get("schema_id") != "health_bridge.component_versions.v1"
-        or not isinstance(batch, dict)
-        or set(batch) != {"schema_id", "version"}
-        or not isinstance(ios, dict)
-        or set(ios) != {"build", "marketing_version"}
-        or not isinstance(receiver, dict)
-        or set(receiver) != {"release_tag", "version"}
-    ):
-        message = f"{surface} schema is not exact"
-        raise ReleaseError(message)
-    match scope:
-        case "receiver" | "ios" | "coordinated":
-            release_scope: ReleaseScope = scope
-        case _:
-            message = "component version index release_scope must be explicit"
-            raise ReleaseError(message)
-    batch_schema_id = _required_component_string(batch, "schema_id", surface)
-    batch_version = _required_component_string(batch, "version", surface)
-    ios_build = _required_component_string(ios, "build", surface)
-    ios_version = _required_component_string(ios, "marketing_version", surface)
-    receiver_tag = _required_component_string(receiver, "release_tag", surface)
-    receiver_version = _required_component_string(receiver, "version", surface)
-    _ = _stable_version_tuple(
-        receiver_version,
-        surface=f"{surface} Receiver/CLI version",
-    )
-    _ = _stable_version_tuple(
-        ios_version,
-        surface=f"{surface} iOS Companion version",
-    )
-    _ = _stable_version_tuple(
-        batch_version,
-        surface=f"{surface} Batch Protocol version",
-    )
-    if not ios_build.isdecimal() or int(ios_build) < 1:
-        message = f"{surface} iOS build must be a positive integer"
-        raise ReleaseError(message)
-    expected_tag = canonical_receiver_tag(receiver_version)
-    if receiver_tag != expected_tag:
-        message = f"{surface} Receiver/CLI tag must be {expected_tag}"
-        raise ReleaseError(message)
-    return ComponentSnapshot(
-        release_scope=release_scope,
-        receiver_version=receiver_version,
-        receiver_tag=receiver_tag,
-        ios_version=ios_version,
-        ios_build=int(ios_build),
-        batch_version=batch_version,
-        batch_schema_id=batch_schema_id,
-    )
-
-
 def _validate_component_version_index(
     repo: Path,
     versions: ReleaseVersions,
@@ -506,6 +418,9 @@ def _validate_component_version_index(
     release_tag: str,
 ) -> None:
     batch = _batch_contract(repo)
+    if not re.fullmatch(r"[1-9][0-9]*", versions.ios_build):
+        message = "iOS CURRENT_PROJECT_VERSION must be a positive integer"
+        raise ReleaseError(message)
     expected = ComponentSnapshot(
         release_scope=versions.components.release_scope,
         receiver_version=versions.project_version,
@@ -570,30 +485,20 @@ def _transition_baseline(request: TransitionRequest) -> ComponentSnapshot:
                 local=receipt.remote_tag_verification == "pending",
             )
         )
-        if (
-            fresh.baseline != receipt.baseline
-            or fresh.pull_request != receipt.pull_request
-            or fresh.reviewed_head != receipt.reviewed_head
-        ):
+        if not fresh.matches_evidence(receipt):
             message = "frozen transition source receipt is stale"
             raise ReleaseError(message)
-        baseline = _read_component_snapshot(
-            _git_output(
-                request.repo,
-                "show",
-                f"{receipt.baseline_commit}:{COMPONENT_VERSION_INDEX}",
-            ),
-            surface="verified component baseline",
-        )
+        baseline = components_at(request.repo, fresh.baseline.commit)
         if fresh.compatibility_baseline is not None:
-            compatible = _read_component_snapshot(
-                _git_output(
-                    request.repo,
-                    "show",
-                    f"{fresh.compatibility_baseline.commit}:{COMPONENT_VERSION_INDEX}",
-                ),
-                surface="published Receiver compatibility",
+            compatible = components_at(
+                request.repo, fresh.compatibility_baseline.commit
             )
+            if fresh.compatibility_baseline.release_id is None:
+                return replace(
+                    baseline,
+                    ios_version=compatible.ios_version,
+                    ios_build=compatible.ios_build,
+                )
             baseline = replace(
                 baseline,
                 receiver_version=compatible.receiver_version,
@@ -613,7 +518,7 @@ def _transition_baseline(request: TransitionRequest) -> ComponentSnapshot:
         raise ReleaseError(message)
     if request.baseline_commit != expected_baseline:
         raise ReleaseError(baseline_error)
-    return _read_component_snapshot(
+    return read_component_snapshot(
         _git_output(
             request.repo,
             "show",
@@ -735,14 +640,6 @@ def validate_component_transition(
     versions: ReleaseVersions,
 ) -> None:
     baseline = _transition_baseline(request)
-    if (
-        request.source_receipt is not None
-        and versions.components.release_scope == "receiver"
-        and _git_output(request.repo, "rev-parse", f"{request.baseline_commit}:ios")
-        != _git_output(request.repo, "rev-parse", "HEAD:ios")
-    ):
-        message = "receiver scope must preserve baseline iOS source tree"
-        raise ReleaseError(message)
     receiver_advanced, ios_changed, batch_changed = _component_change_flags(
         versions.components,
         baseline,
@@ -754,6 +651,11 @@ def validate_component_transition(
         ios_changed,
         batch_changed,
     )
+    if (
+        request.source_receipt is None
+        and versions.components.release_scope == "receiver"
+    ):
+        verify_ios_tree(request.repo, request.baseline_commit)
 
 
 def create_manifest(request: ManifestRequest) -> None:
@@ -1476,12 +1378,20 @@ def verify_checkout_execution(
     verify_execution(tag, commit, workflow)
 
 
+class ReleaseArguments(argparse.Namespace):
+    command: str = ""
+    repo: Path = Path()
+
+
 def _parser() -> argparse.ArgumentParser:  # noqa: PLR0915
     parser = argparse.ArgumentParser(description="Build exact-tag release metadata.")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     tag_info = subparsers.add_parser("tag-info")
     tag_info.add_argument("--tag", required=True)
+
+    summary = subparsers.add_parser("version-summary")
+    _ = summary.add_argument("--repo", type=Path, required=True)
 
     execution = subparsers.add_parser("verify-execution")
     execution.add_argument("--repo", type=Path, required=True)
@@ -1624,7 +1534,7 @@ def receipt_transition(repo: Path, tag: str, path: Path) -> TransitionRequest:
 
 
 def main() -> int:  # noqa: C901, PLR0912
-    args = _parser().parse_args()
+    args = _parser().parse_args(namespace=ReleaseArguments())
     try:
         if args.command == "tag-info":
             parsed_tag = parse_receiver_release_tag(args.tag)
@@ -1640,6 +1550,8 @@ def main() -> int:  # noqa: C901, PLR0912
                 )
                 + "\n"
             )
+        elif args.command == "version-summary":
+            _ = sys.stdout.write(version_summary(args.repo))
         elif args.command == "verify-execution":
             verify_checkout_execution(
                 args.repo, args.tag, args.commit, args.tree, args.workflow
@@ -1665,6 +1577,8 @@ def main() -> int:  # noqa: C901, PLR0912
             sys.stdout.write(
                 json.dumps(
                     {
+                        "batch_schema_id": versions.components.batch_schema_id,
+                        "batch_version": versions.components.batch_version,
                         "ios_build": versions.ios_build,
                         "ios_marketing_version": versions.ios_marketing_version,
                         "project_version": versions.project_version,

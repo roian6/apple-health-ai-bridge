@@ -199,25 +199,44 @@ bash scripts/run-checks.sh local origin/main
 
 Update the base ref before reviewing a branch. The command includes committed,
 staged and unstaged changes; untracked files, unknown inputs, deletions, renames
-or mixed Python/native work select the full profile rather than silently losing
-coverage. Python checks use an isolated test HOME, while native checks retain
+and changes to CI controls select the full profile. A change to both a mapped
+Python consumer and the shipping app selects both sets of checks. Python checks use an isolated test HOME, while native checks retain
 the macOS keychain context. Temporary directories are removed when the command
 exits. Reports and build outputs go to `.tmp/checks`;
 `CHECKS_OUTPUT_DIR` can select another task-owned output directory.
 
 | Profile | Selected validation |
 | --- | --- |
+| Catalog | Client catalog entries, provenance, public audit fixtures, documentation links and package smoke. |
 | Maintenance | Mapped docs, community, marketing assets and automation contracts, including public links, executable CLI/MCP examples and package smoke. |
-| Python | Runtime tests and relevant guards, with coverage; unrelated release-orchestration tests are omitted only for reviewed internal Python paths. |
-| Native | Swift analysis, package tests, both unsigned SDK builds for both app targets, and relevant Python native/contract/document guards. |
+| Python | Query, ingest, storage, CLI, MCP, receiver and other runtime consumers, guardrails, package smoke and hosted fuzzing. |
+| Native | Swift analysis, package tests, one unsigned shipping-app device SDK build, and native source and contract guards. |
+| Helper or QA | Native ACK host tests and helper build, or the affected QA app configurations and Python consumers. |
 | Full | The complete Python suite and native gates. Shared protocols, release inputs, dependencies, CI logic and uncertain impact keep this profile. |
 
-All profiles retain formatting, lint, type, source/dependency security, workflow
-schema and public-release checks. The exact path policy is in
+The normal Ready profiles retain formatting, lint, type, source/dependency
+security, workflow schema and public-release checks. The exact path policy is in
 [`scripts/ci-scope.sh`](../scripts/ci-scope.sh), and both local and CI execution
-use [`scripts/run-checks.sh`](../scripts/run-checks.sh). Main/release pushes,
-iOS checkpoint tags and manual CI runs remain full. CodeQL and native fuzzing
-remain separate CI checks; a local pass does not claim those hosted checks ran.
+use [`scripts/run-checks.sh`](../scripts/run-checks.sh). Draft PRs get a separate fast lint, privacy and regression result. The two
+required qualification verdicts fail on drafts. Marking a PR ready starts
+qualification of its checked-out merge candidate. Release PRs, release pushes,
+iOS checkpoint tags, manual runs and weekly runs use the full profile. Complete
+runs collect branch and subprocess coverage. Ordinary main PRs run their
+selected tests without coverage instrumentation.
+
+A main push retains the history scan, strict public audit and CodeQL. It can
+reuse completed Ready workers only when both workflows prove the pushed tree
+and base, the current review policy and the applicable workload. Missing or
+inconsistent evidence selects full checks. The full native profile exercises
+the 128-record FIFO replay. To run that case directly from the Swift package:
+
+```bash
+HEALTH_BRIDGE_FIFO_STRESS=1 swift test --filter testAcknowledgedFIFOHeadFinalizesBeforeLargeLaterBacklogIsPublished
+```
+
+SwiftPM runs the core package tests. The Xcode shipping builds compile
+unsigned apps. AppTests and physical-device qualification require their own
+test execution.
 
 Use the full local profile when impact is uncertain or for release-facing work:
 

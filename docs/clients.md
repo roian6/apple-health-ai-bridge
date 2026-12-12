@@ -13,7 +13,7 @@ Use the database path from setup, normally
 
 ## Choose your AI client
 
-The recipes below work with the existing local `mcp start` server. Keep the
+The local recipes below use the existing `mcp start` server. Keep the
 receiver and client on the computer that can read the database. A browser-only
 or remote/cloud agent does not gain access to that file from these settings.
 
@@ -47,13 +47,31 @@ values are not shell commands: `~` and `$HOME` are not expanded inside them.
 | Claude Code | Project `.mcp.json` | [Project-scoped JSON](#claude-code) |
 | Codex CLI | `~/.codex/config.toml`, or your selected `CODEX_HOME` | [TOML](#codex-cli) |
 | GitHub Copilot CLI | `~/.copilot/mcp-config.json` | [CLI JSON](#github-copilot-cli) |
-| Cursor | Settings > MCP, or project `.cursor/mcp.json` | [JSON](#cursor) |
+| Grok Build | Desktop Agents Window or Terminal UI on the receiver computer | [Desktop or terminal](#grok-build) |
 | Visual Studio Code | MCP: Open Workspace Folder MCP Configuration | [Local format](#vs-code-local-format) |
 | Warp | Settings > Agents > MCP servers > Add | [Local-agent JSON](#warp) |
 | Antigravity CLI | Workspace `.agents/mcp_config.json` | [CLI JSON](#antigravity-cli) |
 | OpenCode | Your selected `opencode.json` or `opencode.jsonc` | [Local command array](#opencode) |
 | Amp | `~/.config/amp/settings.json` | [Settings JSON](#amp) |
 | Factory Droid | `~/.factory/mcp.json` | [Local JSON](#factory-droid) |
+
+### Cloud personal agents
+
+#### Grok Bot
+
+Grok Bot runs its stdio command in the Bot cloud computer. That command cannot open the receiver database stored on your own computer. [Grok Bot MCP](https://docs.grok.com/grok-bot/mcp).
+
+#### OpenAI dots
+
+OpenAI dots can work on a connected personal computer. Bridge compatibility through that connection is unverified. [Computers and apps in dots](https://learn.chatgpt.com/docs/dots/computers-and-apps).
+
+#### Muse
+
+Muse uses connectors for custom integrations. Bridge does not provide a Muse connector. [Muse Connector Platform](https://platform.muse.ai/docs).
+
+#### Tasks in Gemini
+
+Eligible Gemini accounts can add custom apps by MCP server URL. Bridge exposes its tools through local stdio and supplies no server URL for Gemini. [Gemini custom apps](https://support.google.com/gemini/answer/17209137).
 
 ## Client setup recipes
 
@@ -277,13 +295,22 @@ Organization policies may restrict MCP servers. This configuration is for the
 CLI, not Copilot cloud agent or VS Code's Local format.
 [Official MCP guide](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-mcp-servers).
 
-### Cursor
+### Grok Build
 
-Use the same `mcpServers` JSON shown for Claude Code, including `"type": "stdio"`,
-in project `.cursor/mcp.json` or the intended global `~/.cursor/mcp.json`.
-Review MCP trust and the server status in Cursor before asking a question.
-Local desktop configuration is not a cloud-agent connection.
-[Official MCP guide](https://cursor.com/docs/mcp).
+<a id="cursor"></a>
+
+Cursor is now Grok Build, so existing Cursor setup links open this recipe.
+On the receiver computer, choose the Desktop Agents Window or the Terminal UI.
+
+- **Desktop Agents Window.** Merge the [Claude Code JSON entry](#claude-code)
+  into project `.cursor/mcp.json` or global `~/.cursor/mcp.json`. Restart
+  Grok Build and check that `health-bridge` is enabled in Customize.
+- **Terminal UI.** Terminal can read the desktop project configuration. For a
+  terminal-only setup, use the [Grok Build walkthrough](https://healthbridge.chanhyo.dev/guides/apple-health-grok/#choose-interface)
+  to register the local command with `grok mcp add`. Run
+  `grok mcp doctor health-bridge` and `grok mcp list-tools health-bridge`.
+
+Then [check the connection](#check-the-connection) against your synced database.
 
 ### VS Code Local format
 

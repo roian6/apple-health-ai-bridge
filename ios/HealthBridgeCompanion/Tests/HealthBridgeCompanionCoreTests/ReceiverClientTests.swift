@@ -1,4 +1,5 @@
 import Foundation
+import Network
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
@@ -78,7 +79,21 @@ final class ReceiverClientTests: XCTestCase {
             (["Content-Type": "text/html", "Cache-Control": "no-store"], .unknown),
             (["Content-Type": "application/json"], .unknown),
             (["Content-Type": "application/json", "Cache-Control": "max-age=60"], .unknown),
-            (["Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store"], .unknown),
+            (["Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store"], .supported),
+            (["Content-Type": "Application/JSON ; Charset = \"UTF-8\"",
+              "Cache-Control": "private, NO-STORE, max-age=0"], .supported),
+            (["Content-Type": "application/json; charset=utf-8; charset=utf-8", "Cache-Control": "no-store"], .unknown),
+            (["Content-Type": "application/json; charset=utf-8; CHARSET=ascii", "Cache-Control": "no-store"], .unknown),
+            (["Content-Type": "application/json; charset=ascii", "Cache-Control": "no-store"], .unknown),
+            (["Content-Type": "application/json; profile=x", "Cache-Control": "no-store"], .unknown),
+            (["Content-Type": "application/json; charset=\"utf-8", "Cache-Control": "no-store"], .unknown),
+            (["Content-Type": "application/json; charset=utf-8;", "Cache-Control": "no-store"], .unknown),
+            (["Content-Type": "application/json, application/json", "Cache-Control": "no-store"], .unknown),
+            (["Content-Type": "application/json", "Cache-Control": "x-no-store, no-store=1"], .unknown),
+            (["Content-Type": "application/json", "Cache-Control": "private=\"a,no-store,b\""], .unknown),
+            (["Content-Type": "application/json", "Cache-Control": "no-store, ext=\"unfinished"], .unknown),
+            (["Content-Type": "application/json", "Cache-Control": "ext=\"a\\\",no-store,b\""], .unknown),
+            (["Content-Type": "application/json", "Cache-Control": "ext=\"a,b\", no-store"], .supported),
         ]
         for (headers, expected) in cases {
             MockURLProtocol.requestHandler = { request in
@@ -102,6 +117,64 @@ final class ReceiverClientTests: XCTestCase {
                 bearerToken: "synthetic-token"
             )
             XCTAssertEqual(support, expected, "\(headers)")
+        }
+    }
+
+    func testOnlyBatchUploadFollowsSameOriginRedirects() async throws {
+        for status in [302, 307, 308] {
+            let ready = expectation(description: "Redirect receiver ready")
+            let parameters = NWParameters.tcp
+            parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+            let listener = try NWListener(using: parameters)
+            defer { listener.cancel() }
+            let queue = DispatchQueue(label: "direct-redirect-loopback")
+            let receiver = RedirectReceiver(status: status)
+            listener.stateUpdateHandler = { state in
+                if case .ready = state { ready.fulfill() }
+            }
+            listener.newConnectionHandler = { connection in
+                connection.start(queue: queue)
+                receiver.reply(to: connection)
+            }
+            listener.start(queue: queue)
+            await fulfillment(of: [ready], timeout: 5)
+            let port = try XCTUnwrap(listener.port)
+            let origin = "http://127.0.0.1:\(port.rawValue)"
+            let batch = try XCTUnwrap(URL(string: origin + "/mount/v1/batches"))
+            let handoff = try XCTUnwrap(URL(string: origin + "/handoff"))
+            let pending = ReceiverPendingPairing(
+                label: "Synthetic", receiverURLString: batch.absoluteString,
+                redeemURLString: handoff.absoluteString, invitationSecret: nil,
+                invitationCode: "ABCDE-FGHJK-MNPQR", installationID: syntheticInstallationID,
+                deviceCredential: syntheticDeviceCredential, platform: "ios"
+            )
+            let injected = URLSession(configuration: .ephemeral)
+            defer { injected.invalidateAndCancel() }
+            let client = status == 307 ? ReceiverClient() : ReceiverClient(session: injected)
+
+            do {
+                _ = try await client.healthCheck(forBatchURL: batch)
+                XCTFail("Redirected health must not establish reachability")
+            } catch ReceiverClientError.unsuccessfulStatusCode(let code, _) {
+                XCTAssertEqual(code, status)
+            }
+            XCTAssertEqual(receiver.takePaths(), ["/mount/health"])
+
+            let support = await client.nutritionSupport(forBatchURL: batch, bearerToken: "synthetic")
+            XCTAssertEqual(support, .unknown)
+            XCTAssertEqual(receiver.takePaths(), ["/mount/v1/capabilities"])
+
+            do {
+                _ = try await client.redeem(pendingPairing: pending)
+                XCTFail("Redemption must stop at the redirect")
+            } catch {
+                XCTAssertEqual(error as? ReceiverPairingRedeemError, .unsuccessfulStatusCode(status))
+            }
+            XCTAssertEqual(receiver.takePaths(), ["/handoff"])
+
+            let upload = try await client.upload(Data("{}".utf8), to: handoff, bearerToken: "synthetic")
+            XCTAssertEqual(upload.statusCode, 200)
+            XCTAssertEqual(receiver.takePaths(), ["/handoff", "/moved"])
         }
     }
 
@@ -183,6 +256,156 @@ final class ReceiverClientTests: XCTestCase {
         let healthURL = ReceiverClient.healthURL(forBatchURL: batchURL)
 
         XCTAssertEqual(healthURL.absoluteString, "https://health.tailnet.example:8766/health")
+    }
+
+    func testHealthURLKeepsPathPrefixBeforeBatchEndpoint() throws {
+        let batchURL = try XCTUnwrap(
+            URL(string: "https://health.tailnet.example:8766/api/health-bridge/v1/batches?debug=true#section")
+        )
+
+        let healthURL = ReceiverClient.healthURL(forBatchURL: batchURL)
+
+        XCTAssertEqual(healthURL.absoluteString, "https://health.tailnet.example:8766/api/health-bridge/health")
+    }
+
+    func testHealthURLUsesOriginRootWhenBatchPathIsNotTheBatchEndpoint() throws {
+        for batchURLString in [
+            "https://health.tailnet.example:8766/custom/upload",
+            "https://health.tailnet.example:8766/api/v1/batches/",
+            "https://health.tailnet.example:8766/api/v1/batches-archive",
+            "https://health.tailnet.example:8766",
+        ] {
+            let healthURL = ReceiverClient.healthURL(forBatchURL: try XCTUnwrap(URL(string: batchURLString)))
+
+            XCTAssertEqual(healthURL.absoluteString, "https://health.tailnet.example:8766/health", batchURLString)
+        }
+    }
+
+    func testHealthCheckKeepsPathPrefixBeforeBatchEndpoint() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [MockURLProtocol.self]
+        let client = ReceiverClient(session: URLSession(configuration: configuration))
+
+        MockURLProtocol.requestHandler = { request in
+            XCTAssertEqual(request.httpMethod, "GET")
+            XCTAssertEqual(
+                request.url?.absoluteString,
+                "https://health.tailnet.example:8766/api/health-bridge/health"
+            )
+            XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+            return MockURLProtocolResponse(
+                response: HTTPURLResponse(
+                    url: try XCTUnwrap(request.url),
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: ["Content-Type": "application/json"]
+                )!,
+                body: Data(#"{"status":"ok"}"#.utf8)
+            )
+        }
+
+        let result = try await client.healthCheck(
+            forBatchURL: try XCTUnwrap(
+                URL(string: "https://health.tailnet.example:8766/api/health-bridge/v1/batches")
+            )
+        )
+
+        XCTAssertEqual(result.statusCode, 200)
+    }
+
+    func testCapabilityDiscoveryKeepsPathPrefixBeforeBatchEndpoint() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [MockURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let client = ReceiverClient(session: session)
+        MockURLProtocol.requestHandler = { request in
+            XCTAssertEqual(request.httpMethod, "GET")
+            XCTAssertEqual(
+                request.url?.absoluteString,
+                "https://synthetic.example/api/health-bridge/v1/capabilities"
+            )
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer synthetic-token")
+            return MockURLProtocolResponse(
+                response: try XCTUnwrap(HTTPURLResponse(
+                    url: try XCTUnwrap(request.url), statusCode: 200, httpVersion: nil,
+                    headerFields: ["Content-Type": "application/json", "Cache-Control": "no-store"]
+                )),
+                body: Data("""
+                {"schema_id":"health_bridge.receiver_capabilities.v1",
+                 "batch_schema_id":"health_bridge.batch.v1","nutrition_supported":true}
+                """.utf8)
+            )
+        }
+
+        let support = await client.nutritionSupport(
+            forBatchURL: try XCTUnwrap(
+                URL(string: "https://synthetic.example/api/health-bridge/v1/batches?drop=true#drop")
+            ),
+            bearerToken: "synthetic-token"
+        )
+
+        XCTAssertEqual(support, .supported)
+    }
+
+    func testDiscoveryUsesEncodedMountOrRootAndRequiresExactResponseURL() async throws {
+        let client = makeClient()
+        let origin = "https://synthetic.example:8443"
+        for (path, prefix) in [("/a%2Fb/c%20d/v1/batches", "/a%2Fb/c%20d"), ("/other/upload", "")] {
+            let batch = try XCTUnwrap(URL(string: origin + path + "?drop=yes#drop"))
+            XCTAssertEqual(ReceiverClient.healthURL(forBatchURL: batch).absoluteString, origin + prefix + "/health")
+            let target = origin + prefix + "/v1/capabilities"
+            for responseURL in [target, target + "/other", "https://other.example/v1/capabilities"] {
+                MockURLProtocol.requestHandler = { request in
+                    XCTAssertEqual(request.url?.absoluteString, target)
+                    XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer synthetic")
+                    return MockURLProtocolResponse(
+                        response: try XCTUnwrap(HTTPURLResponse(
+                            url: try XCTUnwrap(URL(string: responseURL)), statusCode: 200, httpVersion: nil,
+                            headerFields: ["Content-Type": "application/json; charset=UTF-8", "Cache-Control": "no-store"]
+                        )),
+                        body: Data("""
+                        {"schema_id":"health_bridge.receiver_capabilities.v1",
+                         "batch_schema_id":"health_bridge.batch.v1","nutrition_supported":false}
+                        """.utf8)
+                    )
+                }
+                let result = await client.nutritionSupport(forBatchURL: batch, bearerToken: "synthetic")
+                XCTAssertEqual(result, responseURL == target ? .unsupported : .unknown)
+            }
+        }
+    }
+
+    func testHealthRejectsWebPagesButAllowsPlainOrEmptySuccess() async throws {
+        let client = makeClient()
+        let batch = try XCTUnwrap(URL(string: "https://synthetic.example/a%2Fb/c%20d/v1/batches"))
+        for (type, body, valid) in [
+            ("text/plain", "ok", true), ("application/json", "", true),
+            ("application/xhtml+xml", "", true),
+            ("Application/XHTML+XML; charset=utf-8", "<?xml version=\"1.0\"?><html/>", false),
+            ("application/xhtml+xml", "<div>private-page</div>", false),
+            ("Text/HTML; charset=utf-8", "<div id='app'></div>", false),
+            ("text/plain", " \n<!DOCTYPE html><html></html>", false),
+            ("application/json", "\u{FEFF}<HTML lang='en'>", false),
+        ] {
+            MockURLProtocol.requestHandler = { request in
+                XCTAssertEqual(request.url?.absoluteString, "https://synthetic.example/a%2Fb/c%20d/health")
+                XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+                return MockURLProtocolResponse(
+                    response: try XCTUnwrap(HTTPURLResponse(
+                        url: try XCTUnwrap(request.url), statusCode: 200, httpVersion: nil,
+                        headerFields: ["Content-Type": type]
+                    )), body: Data(body.utf8)
+                )
+            }
+            do {
+                _ = try await client.healthCheck(forBatchURL: batch)
+                XCTAssertTrue(valid)
+            } catch {
+                XCTAssertFalse(valid)
+                XCTAssertEqual((error as? URLError)?.code, .cannotParseResponse)
+            }
+        }
     }
 
     func testHealthCheckUsesGetWithoutBearerToken() async throws {
@@ -368,6 +591,36 @@ final class ReceiverClientTests: XCTestCase {
         let credential = try await client.redeem(pendingPairing: pending)
 
         XCTAssertEqual(credential.bearerToken, syntheticDeviceCredential)
+    }
+
+    func testRedeemManualPairingKeepsPathPrefixBeforeBatchEndpoint() async throws {
+        let client = makeClient()
+        let manual = try ReceiverManualPairing(
+            serverURLString: "https://health-bridge.example.test/api/health-bridge/v1/batches",
+            invitationCode: "abcde fghjk mnpqr"
+        )
+
+        let pending = syntheticPendingPairing(manualPairing: manual)
+        MockURLProtocol.requestHandler = { request in
+            XCTAssertEqual(request.httpMethod, "POST")
+            XCTAssertEqual(
+                request.url?.absoluteString,
+                "https://health-bridge.example.test/api/health-bridge/v1/pairing/redeem"
+            )
+            XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+            return pairingCompletionResponse(
+                for: request,
+                receiverURL: "https://health-bridge.example.test/api/health-bridge/v1/batches"
+            )
+        }
+
+        let credential = try await client.redeem(pendingPairing: pending)
+
+        XCTAssertEqual(credential.bearerToken, syntheticDeviceCredential)
+        XCTAssertEqual(
+            credential.receiverURLString,
+            "https://health-bridge.example.test/api/health-bridge/v1/batches"
+        )
     }
 
     func testRedeemErrorDoesNotExposeResponseBody() async throws {
@@ -720,8 +973,15 @@ final class ReceiverClientTests: XCTestCase {
             stateStore: stateStore,
             settingsStore: settingsStore
         )
-        let invitation = try ReceiverPairingInvitation(jsonData: Data(validInvitationJSON.utf8))
-        MockURLProtocol.requestHandler = { _ in throw URLError(.networkConnectionLost) }
+        let explicit = validInvitationJSON
+            .replacingOccurrences(of: "/v1/batches", with: "/nested/a%2Fb/v1/batches")
+            .replacingOccurrences(of: "/v1/pairing/redeem", with: "/legacy/redeem?keep=1")
+        let invitation = try ReceiverPairingInvitation(jsonData: Data(explicit.utf8))
+        let redeem = "https://health-bridge.example.test/legacy/redeem?keep=1"
+        MockURLProtocol.requestHandler = { request in
+            XCTAssertEqual(request.url?.absoluteString, redeem)
+            throw URLError(.networkConnectionLost)
+        }
 
         do {
             _ = try await coordinator.pair(invitation: invitation)
@@ -734,7 +994,12 @@ final class ReceiverClientTests: XCTestCase {
         XCTAssertEqual(settingsStore.receiverURLString, "https://old.example/v1/batches")
         XCTAssertEqual(settingsStore.receiverSettingsGeneration, 1)
 
-        MockURLProtocol.requestHandler = { request in pairingCompletionResponse(for: request) }
+        XCTAssertEqual(pendingAfterLoss.redeemURLString, redeem)
+        XCTAssertEqual(pendingAfterLoss.receiverURLString, "https://health-bridge.example.test/nested/a%2Fb/v1/batches")
+        MockURLProtocol.requestHandler = { request in
+            XCTAssertEqual(request.url?.absoluteString, redeem)
+            return pairingCompletionResponse(for: request, receiverURL: invitation.receiverURLString)
+        }
         let recovered = try await coordinator.resumePendingPairing()
 
         XCTAssertEqual(recovered?.bearerToken, syntheticDeviceCredential)
@@ -1456,6 +1721,52 @@ private func pairingCompletionResponse(
         )!,
         body: Data(body.utf8)
     )
+}
+
+private final class RedirectReceiver: @unchecked Sendable {
+    private let status: Int
+    private let lock = NSLock()
+    private var paths: [String] = []
+
+    init(status: Int) { self.status = status }
+
+    func takePaths() -> [String] {
+        lock.withLock {
+            defer { paths.removeAll() }
+            return paths
+        }
+    }
+
+    func reply(to connection: NWConnection, partial: Data = Data()) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [self] data, _, end, error in
+            let bytes = partial + (data ?? Data())
+            if let separator = bytes.range(of: Data("\r\n\r\n".utf8)) {
+                let lines = String(decoding: bytes[..<separator.lowerBound], as: UTF8.self)
+                    .components(separatedBy: "\r\n")
+                let length = lines.first { $0.lowercased().hasPrefix("content-length:") }
+                    .flatMap { Int($0.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)) } ?? 0
+                if bytes.endIndex - separator.upperBound >= length {
+                    guard let target = lines.first?.split(separator: " ").dropFirst().first else {
+                        connection.cancel()
+                        return XCTFail("Missing synthetic request target")
+                    }
+                    let path = String(target)
+                    lock.withLock { paths.append(path) }
+                    let result = path == "/moved" ? "200 OK" : "\(status) Redirect\r\nLocation: /moved"
+                    let response = "HTTP/1.1 \(result)\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in
+                        connection.cancel()
+                    })
+                    return
+                }
+            }
+            guard !end, error == nil, bytes.count < 16_384 else {
+                connection.cancel()
+                return XCTFail("Incomplete synthetic HTTP request")
+            }
+            reply(to: connection, partial: bytes)
+        }
+    }
 }
 
 private struct MockURLProtocolResponse {

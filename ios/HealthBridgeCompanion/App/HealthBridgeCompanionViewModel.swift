@@ -1377,9 +1377,10 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
 
         do {
             _ = try await receiverClient.healthCheck(forBatchURL: url)
-            return .reachable("Health Bridge connected")
+            return .reachable("Receiver is reachable. Uploads have not been verified.")
         } catch {
             let issue: ConnectionIssue? = switch (error as? URLError)?.code {
+            case .cannotParseResponse: .invalidAddress
             case .notConnectedToInternet: .offline
             case .cannotFindHost, .cannotConnectToHost, .timedOut, .networkConnectionLost:
                 .unreachable

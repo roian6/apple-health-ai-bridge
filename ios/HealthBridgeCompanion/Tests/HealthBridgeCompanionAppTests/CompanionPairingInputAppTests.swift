@@ -5,6 +5,64 @@ import XCTest
 
 @MainActor
 final class CompanionPairingInputAppTests: XCTestCase {
+    func testManualAddressSurvivesUnavailableRedeemWithoutTryingAnotherPath() async throws {
+        for prefix in ["", "/a%2Fb/c%20d"] {
+            let fixture = try NutritionFixture(directPairing: false)
+            defer { fixture.cleanup() }
+            let vm = try await fixture.makeViewModel()
+            let origin = "http://127.0.0.1:8766"
+            let batch = origin + prefix + "/v1/batches"
+            vm.manualPairingServer = prefix.isEmpty ? origin : " \(batch) "
+            vm.manualPairingCode = "abcde fghjk mnpqr"
+            fixture.receiver.redeemStatus = 503
+
+            await vm.redeemManualPairing()
+
+            let pending = try XCTUnwrap(fixture.pairing.loadPending())
+            XCTAssertEqual(pending.receiverURLString, batch)
+            XCTAssertEqual(pending.redeemURLString, origin + prefix + "/v1/pairing/redeem")
+            XCTAssertEqual(pending.invitationCode, "ABCDE-FGHJK-MNPQR")
+            XCTAssertTrue(vm.hasPendingPairing)
+            XCTAssertNil(fixture.settings.receiverBindingID)
+            await vm.checkConnection()
+            XCTAssertNil(vm.connectionCheckNotice)
+            XCTAssertEqual(try fixture.pairing.loadPending(), pending)
+            let route = "POST \(prefix)/v1/pairing/redeem"
+            XCTAssertEqual(fixture.receiver.routes, [route])
+
+            fixture.receiver.redeemStatus = 200
+            await vm.retryPendingPairing()
+
+            XCTAssertEqual(fixture.receiver.routes.filter { $0.hasPrefix("POST") }, [route, route])
+            XCTAssertEqual(fixture.settings.receiverURLString, batch)
+            XCTAssertEqual(try fixture.settings.loadBearerToken(), pending.deviceCredential)
+            XCTAssertNil(try fixture.pairing.loadPending())
+            XCTAssertFalse(vm.hasPendingPairing)
+            XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty)
+            XCTAssertTrue(fixture.reads.isEmpty)
+        }
+    }
+
+    func testInvalidServerAddressLeavesPairingAndQueueUntouched() async throws {
+        let fixture = try NutritionFixture(directPairing: false)
+        defer { fixture.cleanup() }
+        let vm = try await fixture.makeViewModel()
+        var ready = false
+        let observation = vm.$manualPairingServer.combineLatest(vm.$manualPairingCode)
+            .sink { server, code in ready = !server.isEmpty && !code.isEmpty }
+        defer { observation.cancel() }
+        vm.manualPairingServer = "receiver.example.test/private/v1/batches"
+        vm.manualPairingCode = "abcde fghjk mnpqr"
+        XCTAssertTrue(ready)
+        await vm.redeemManualPairing()
+        XCTAssertEqual(vm.pairingInputError, .invalidReceiverURL)
+        XCTAssertTrue(try XCTUnwrap(vm.pairingInputCorrection).contains("https://"))
+        XCTAssertNil(try fixture.pairing.loadPending())
+        XCTAssertNil(fixture.settings.receiverBindingID)
+        XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty)
+        XCTAssertEqual(fixture.receiver.httpRequests, 0)
+    }
+
     func testMalformedPasteExposesTypedErrorWithoutCommittingConnection() async throws {
         let fixture = try NutritionFixture(directPairing: false)
         defer { fixture.cleanup() }

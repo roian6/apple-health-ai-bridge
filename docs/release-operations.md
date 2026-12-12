@@ -10,7 +10,28 @@ The `github-release` environment must retain required reviewers and allow only `
 
 ## Freeze and build a candidate
 
+Batch stabilization fixes on a pull request against main. Open a promotion PR
+to release when there is a component candidate to qualify.
+
+Before merging, run `uv run python scripts/release_tools.py version-summary --repo .` and include the checked version table in the versioned Receiver notes. Explain channel availability separately. Review the rendered notes and validate the exact tag. A local version check alone cannot establish a published baseline.
+
+For a receiver-only release, check these entries in the candidate source receipt.
+
+- `baseline` pins the latest published stable Receiver by release ID, tag, signed tag object and commit. `baseline_commit` stays on that Receiver. It supplies the version and Batch Protocol baseline.
+- `compatibility_baseline` pins the later signed iOS tag, tag object and commit with a null release ID. When no newer eligible checkpoint exists, the field is null and the previous Receiver supplies the app reference as well.
+
+Qualification checks the exact iOS tag push and successful Python and Swift jobs. In the split Python workflow, the worker must pass `Verify iOS checkpoint tag` and the required aggregate must pass `Verify required result` on the same run, attempt and commit. Older combined jobs carry the tag proof directly. The checkpoint must name the published Receiver and preserve its protocol. Compare the entire `ios/` tree, including tests, with the pinned source. For drift, restore the verified tree or qualify the changed app separately. Use a coordinated release when shipping a new app or protocol together with the Receiver.
+
+Failed iOS checkpoints cannot establish compatibility. Their build numbers remain reserved. For a new app in an iOS-only or coordinated release, exceed the highest reserved build across marketing versions and separately check App Store Connect before archiving.
+
+Candidate download, staging and publication repeat qualification. Stop if the reference moves, the approved evidence changes or the checks no longer pass. Resolve the discrepancy and prepare a fresh candidate before retrying. When verifying an already published release, retain its recorded app identity even if a later app has shipped.
+
 Merge the release PR, then wait for the required push checks on its exact merge SHA. Use an independent, clean checkout at that SHA. Follow-up source commits need their own review/check receipts; an already prepared component version need not change simply because its Git parent changed.
+
+During Receiver candidate qualification the native job can reuse the exact
+release push's successful Swift package tests and both unsigned shipping SDK
+builds. It records the source tree and run attempt in the workflow summary.
+Missing or expired evidence runs all three commands on macOS.
 
 Create a genuine annotated SSH-signed tag locally using the registered maintainer identity. Do not push it yet:
 
@@ -37,6 +58,7 @@ Record the successful run ID, attempt and artifact database ID from Actions. Set
 candidate_dist="$release_workspace/candidate-dist"
 candidate_record="$release_workspace/candidate.json"
 uv run python scripts/release_candidate.py --phase download --local --repo . \
+  --tag "$tag" --tag-object "$tag_object" \
   --run-id "$candidate_run_id" --attempt "$candidate_attempt" \
   --artifact-id "$candidate_artifact_id" --dist-dir "$candidate_dist" \
   --output "$candidate_record"

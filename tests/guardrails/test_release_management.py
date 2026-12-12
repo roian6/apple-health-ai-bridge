@@ -16,7 +16,7 @@ from tests.guardrails.test_release_recovery import recovery_transport
 
 ROOT = Path(__file__).parents[2]
 # Published installation baseline; source labels alone do not select this pin.
-PUBLISHED_RECEIVER_VERSION: Final = "1.2.0"
+PUBLISHED_RECEIVER_VERSION: Final = "1.2.1"
 RELEASE_WORKFLOW = ROOT / ".github/workflows/release.yml"
 RELEASE_NOTES = ROOT / ".github/release/notes-receiver-v1.1.1.md"
 HISTORICAL_V101_RELEASE_NOTES = ROOT / ".github/release/notes-v1.0.1.md"
@@ -57,30 +57,21 @@ def test_candidate_notes_selection_uses_planned_tag_on_release_branch(
     assert (tmp_path / "dist/release-notes.md").read_bytes() == notes
 
 
-def _current_ios_setting(setting: str) -> str:
+def _current_ios_setting(key: str) -> str:
     values: set[str] = set()
     for line in XCODE_PROJECT.read_text(encoding="utf-8").splitlines():
-        if line.strip().startswith(f"{setting} ="):
+        if f"{key} =" in line:
             _, _, value = line.partition("=")
             values.add(value.removesuffix(";").strip())
     assert len(values) == 1
     return values.pop()
 
 
-def _current_ios_tag() -> str:
-    return "".join(
-        (
-            "ios-v",
-            _current_ios_setting("MARKETING_VERSION"),
-            "-build.",
-            _current_ios_setting("CURRENT_PROJECT_VERSION"),
-        )
-    )
-
-
 class ValidateOutput(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid", strict=True)
 
+    batch_schema_id: str
+    batch_version: str
     ios_build: str
     ios_marketing_version: str
     project_version: str
@@ -287,24 +278,40 @@ def _mutate_release_metadata(payload: dict[str, object], mutation: str) -> None:
         payload["unexpected"] = True
 
 
+def _current_release_target() -> tuple[str, str]:
+    index = TypeAdapter(dict[str, JsonValue]).validate_json(
+        COMPONENT_VERSIONS.read_bytes()
+    )
+    scope = index["release_scope"]
+    assert isinstance(scope, str)
+    if scope == "ios":
+        version = _current_ios_setting("MARKETING_VERSION")
+        build = _current_ios_setting("CURRENT_PROJECT_VERSION")
+        return scope, f"ios-v{version}-build.{build}"
+    assert scope in ("receiver", "coordinated")
+    return scope, f"receiver-v{__version__}"
+
+
 def test_release_validate_accepts_exact_component_scoped_project_version() -> None:
-    ios_tag = _current_ios_tag()
+    scope, tag = _current_release_target()
     completed = _run_release_tool(
         "validate",
         "--repo",
         str(ROOT),
         "--tag",
-        ios_tag,
+        tag,
     )
 
     assert completed.returncode == 0, completed.stderr
     output = ValidateOutput.model_validate_json(completed.stdout)
     assert output.model_dump() == {
+        "batch_schema_id": "health_bridge.batch.v1",
+        "batch_version": "1.0.0",
         "ios_build": _current_ios_setting("CURRENT_PROJECT_VERSION"),
         "ios_marketing_version": _current_ios_setting("MARKETING_VERSION"),
         "project_version": __version__,
-        "release_scope": "ios",
-        "tag": ios_tag,
+        "release_scope": scope,
+        "tag": tag,
     }
 
 
@@ -320,6 +327,7 @@ def test_release_validate_accepts_exact_component_scoped_project_version() -> No
         ("receiver-v1.1.3", "1.1.3", "receiver-v1.1.3", False),
         ("receiver-v1.1.4", "1.1.4", "Receiver/CLI 1.1.4", False),
         ("receiver-v1.2.0", "1.2.0", "Receiver/CLI 1.2.0", False),
+        ("receiver-v1.2.1", "1.2.1", "Receiver/CLI 1.2.1", False),
         ("receiver-v2.0.0", "2.0.0", "Receiver/CLI 2.0.0", False),
     ],
 )
@@ -384,17 +392,21 @@ def test_component_version_index_matches_current_release_surfaces() -> None:
         json.loads(COMPONENT_VERSIONS.read_text(encoding="utf-8")),
     )
 
+    assert payload["release_scope"] in ("receiver", "ios", "coordinated")
     assert payload == {
         "batch_protocol": {
             "schema_id": "health_bridge.batch.v1",
             "version": "1.0.0",
         },
-        "ios_companion": {"build": "56", "marketing_version": "1.2.1"},
+        "ios_companion": {
+            "build": _current_ios_setting("CURRENT_PROJECT_VERSION"),
+            "marketing_version": _current_ios_setting("MARKETING_VERSION"),
+        },
         "receiver_cli": {
             "release_tag": f"receiver-v{__version__}",
             "version": __version__,
         },
-        "release_scope": "ios",
+        "release_scope": payload["release_scope"],
         "schema_id": "health_bridge.component_versions.v1",
     }
 
@@ -450,15 +462,14 @@ def test_release_validate_rejects_component_version_index_drift(
     assert "component version index" in completed.stderr
 
 
-@pytest.mark.parametrize(
-    "tag", ["1.1.0", "v1.0.0", f"receiver-v{__version__}", "receiver-v1.1.1", "main"]
-)
+@pytest.mark.parametrize("tag", ["1.1.0", "v1.0.0", "receiver-v1.1.1", "main"])
 def test_release_validate_rejects_noncanonical_or_mismatched_tag(tag: str) -> None:
+    _, expected_tag = _current_release_target()
     completed = _run_release_tool("validate", "--repo", str(ROOT), "--tag", tag)
 
     assert completed.returncode == 1
     assert completed.stdout == ""
-    assert _current_ios_tag() in completed.stderr
+    assert completed.stderr.rstrip().endswith(f" {expected_tag}")
 
 
 def test_receiver_and_ios_semver_order_does_not_define_compatibility(
@@ -1072,7 +1083,7 @@ def test_install_commands_are_pinned_to_their_receiver_release() -> None:
     assert re.findall(pin_pattern, readme) == []
     pins = re.findall(pin_pattern, setup)
     assert pins, "No versioned install pin found in docs/setup.md"
-    assert set(pins) == {f"receiver-v{PUBLISHED_RECEIVER_VERSION}"}, (
+    assert set(pins) == {f"receiver-v{__version__}"}, (
         f"Found stale install pins in docs/setup.md: {pins}"
     )
     unpinned = "git+https://github.com/roian6/apple-health-ai-bridge.git\n"
@@ -1098,9 +1109,7 @@ def test_versioned_setup_links_to_matching_mailbox_release_assets() -> None:
 
     assert re.search(r"\]\(setup\.md(?:#[^)]+)?\)", self_build)
     assert "(icloud-mailbox-service.md)" in setup
-    release_notes_path = (
-        ROOT / f".github/release/notes-receiver-v{PUBLISHED_RECEIVER_VERSION}.md"
-    )
+    release_notes_path = ROOT / f".github/release/notes-receiver-v{__version__}.md"
     assert release_notes_path.is_file()
     release_notes = release_notes_path.read_text(encoding="utf-8")
     expected_assets = set(re.findall(r"^- `([^`]+)`[.;]?", release_notes, re.MULTILINE))
@@ -1111,26 +1120,26 @@ def test_versioned_setup_links_to_matching_mailbox_release_assets() -> None:
         re.findall(r"^- `([^`]+)`[.;]?", download_section, re.MULTILINE)
     )
     assert expected_assets == {
-        f"apple_health_ai_bridge-{PUBLISHED_RECEIVER_VERSION}-py3-none-any.whl",
-        f"apple_health_ai_bridge-{PUBLISHED_RECEIVER_VERSION}.tar.gz",
+        f"apple_health_ai_bridge-{__version__}-py3-none-any.whl",
+        f"apple_health_ai_bridge-{__version__}.tar.gz",
         "release-metadata.json",
         "receiver-build-provenance.intoto.jsonl",
-        f"HealthBridgeMailboxAckPublisher-{PUBLISHED_RECEIVER_VERSION}.zip",
-        f"HealthBridgeMailboxAckPublisher-{PUBLISHED_RECEIVER_VERSION}.manifest.json",
+        f"HealthBridgeMailboxAckPublisher-{__version__}.zip",
+        f"HealthBridgeMailboxAckPublisher-{__version__}.manifest.json",
         "SHA256SUMS",
         "receiver-final-provenance.intoto.jsonl",
     }
     assert downloaded_assets == expected_assets
     assert set(
         re.findall(r"apple_health_ai_bridge-[\w.]+-py3-none-any\.whl", mailbox)
-    ) == {f"apple_health_ai_bridge-{PUBLISHED_RECEIVER_VERSION}-py3-none-any.whl"}
+    ) == {f"apple_health_ai_bridge-{__version__}-py3-none-any.whl"}
     assert set(
         re.findall(
             r"HealthBridgeMailboxAckPublisher-[\d.]+(?:zip|manifest\.json)", mailbox
         )
     ) == {
-        f"HealthBridgeMailboxAckPublisher-{PUBLISHED_RECEIVER_VERSION}.zip",
-        f"HealthBridgeMailboxAckPublisher-{PUBLISHED_RECEIVER_VERSION}.manifest.json",
+        f"HealthBridgeMailboxAckPublisher-{__version__}.zip",
+        f"HealthBridgeMailboxAckPublisher-{__version__}.manifest.json",
     }
 
 
@@ -1138,9 +1147,9 @@ def test_versioned_setup_links_to_matching_mailbox_release_assets() -> None:
 def test_versioned_guide_links_published_release_before_commands(guide: str) -> None:
     document = (ROOT / "docs" / guide).read_text(encoding="utf-8")
     repository = "https://github.com/roian6/apple-health-ai-bridge"
-    release_link = f"({repository}/releases/tag/receiver-v{PUBLISHED_RECEIVER_VERSION})"
+    release_link = f"({repository}/releases/tag/receiver-v{__version__})"
     assert document.index(release_link) < document.index("```bash\n")
     if guide == "icloud-mailbox-service.md":
         assert document.index(release_link) < document.index(
-            f"HealthBridgeMailboxAckPublisher-{PUBLISHED_RECEIVER_VERSION}.zip"
+            f"HealthBridgeMailboxAckPublisher-{__version__}.zip"
         )

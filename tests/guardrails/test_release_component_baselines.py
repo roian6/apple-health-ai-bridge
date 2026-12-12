@@ -141,6 +141,7 @@ def legacy_checkpoint_evidence() -> dict[str, list[dict[str, JsonValue]]]:
         "python_runs": [
             {
                 "id": 35818524207,
+                "event": "push",
                 "run_attempt": 1,
                 "head_sha": LEGACY_IOS_COMMIT,
                 "head_branch": LEGACY_IOS_TAG,
@@ -151,6 +152,7 @@ def legacy_checkpoint_evidence() -> dict[str, list[dict[str, JsonValue]]]:
             },
             {
                 "id": 35695122843,
+                "event": "push",
                 "run_attempt": 1,
                 "head_sha": LEGACY_IOS_COMMIT,
                 "head_branch": "main",
@@ -163,21 +165,49 @@ def legacy_checkpoint_evidence() -> dict[str, list[dict[str, JsonValue]]]:
         "python_tag_jobs": [
             {
                 "id": 107045187327,
+                "run_id": 35818524207,
+                "run_attempt": 1,
                 "name": "Python quality and package checks",
                 "head_sha": LEGACY_IOS_COMMIT,
                 "status": "completed",
                 "conclusion": "failure",
                 "steps": [
                     {
-                        "name": "Verify iOS checkpoint tag",
+                        "number": number,
+                        "name": name,
                         "status": "completed",
-                        "conclusion": "failure",
+                        "conclusion": conclusion,
                     }
+                    for number, name, conclusion in (
+                        (1, "Set up job", "success"),
+                        (2, "Check out repository", "success"),
+                        (3, "Scan Git history for credentials", "success"),
+                        (4, "Set up Python", "success"),
+                        (5, "Set up uv", "success"),
+                        (6, "Install locked dependencies", "success"),
+                        (7, "Verify iOS checkpoint tag", "failure"),
+                        (8, "Run public release audit", "skipped"),
+                        (9, "Check formatting", "skipped"),
+                        (10, "Lint", "skipped"),
+                        (11, "Type check", "skipped"),
+                        (12, "Audit Python source", "skipped"),
+                        (13, "Audit installed dependencies", "skipped"),
+                        (14, "Test", "skipped"),
+                        (15, "Build distributions", "skipped"),
+                        (16, "Smoke-test built distributions", "skipped"),
+                        (30, "Post Set up uv", "skipped"),
+                        (31, "Post Set up Python", "skipped"),
+                        (32, "Post Check out repository", "success"),
+                        (33, "Complete job", "success"),
+                    )
                 ],
             }
         ],
         "python_main_jobs": [
             {
+                "id": 101,
+                "run_id": 35695122843,
+                "run_attempt": 1,
                 "name": "Python quality and package checks",
                 "head_sha": LEGACY_IOS_COMMIT,
                 "status": "completed",
@@ -187,6 +217,7 @@ def legacy_checkpoint_evidence() -> dict[str, list[dict[str, JsonValue]]]:
         "ios_runs": [
             {
                 "id": 35818524106,
+                "event": "push",
                 "run_attempt": 1,
                 "head_sha": LEGACY_IOS_COMMIT,
                 "head_branch": LEGACY_IOS_TAG,
@@ -198,6 +229,9 @@ def legacy_checkpoint_evidence() -> dict[str, list[dict[str, JsonValue]]]:
         ],
         "ios_jobs": [
             {
+                "id": 102,
+                "run_id": 35818524106,
+                "run_attempt": 1,
                 "name": "Swift tests and unsigned app builds",
                 "head_sha": LEGACY_IOS_COMMIT,
                 "status": "completed",
@@ -236,7 +270,11 @@ def checkpoint_passed_with_evidence(
         assert key in {"workflow_runs", "jobs"}
         if "/workflows/python.yml/runs?" in route:
             return evidence["python_runs"]
-        if "/runs/35818524207/attempts/1/jobs" in route:
+        if route in {
+            "/actions/runs/35818524207/attempts/1/jobs",
+            "/actions/runs/35818524208/attempts/1/jobs",
+            "/actions/runs/35818524207/attempts/2/jobs",
+        }:
             return evidence["python_tag_jobs"]
         if "/runs/35695122843/attempts/1/jobs" in route:
             return evidence["python_main_jobs"]
@@ -290,7 +328,7 @@ def test_legacy_ios_checkpoint_ci_exception_rejects_near_misses(
         tag_job = obj(evidence["python_tag_jobs"][0])
         steps = tag_job["steps"]
         assert isinstance(steps, list)
-        obj(steps[0])["name"] = value
+        obj(steps[6])["name"] = value
 
     elif mutation == "python_extra_failed_job":
         evidence["python_tag_jobs"].append(
@@ -338,6 +376,65 @@ def test_legacy_ios_checkpoint_rejects_newer_failed_python_tag_run(
 
 
 @pytest.mark.parametrize(
+    "collection", ["python_tag_jobs", "python_main_jobs", "ios_jobs"]
+)
+@pytest.mark.parametrize("field", ["run_id", "run_attempt"])
+@pytest.mark.parametrize("value", [None, True, 2, "1"])
+def test_legacy_job_binds_parent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    collection: str,
+    field: str,
+    value: JsonValue,
+) -> None:
+    evidence = legacy_checkpoint_evidence()
+    job = evidence[collection][0]
+    if value is None:
+        del job[field]
+    else:
+        job[field] = value
+    assert not checkpoint_passed_with_evidence(tmp_path, monkeypatch, evidence)
+
+
+@pytest.mark.parametrize(
+    ("run_id", "attempt"), [(35818524207, 1), (35818524208, 1), (35818524207, 2)]
+)
+def test_success_cannot_replace_historical_python_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_id: int, attempt: int
+) -> None:
+    evidence = legacy_checkpoint_evidence()
+    run = evidence["python_runs"][0]
+    success = run | {"id": run_id, "run_attempt": attempt, "conclusion": "success"}
+    if run_id == run["id"]:
+        evidence["python_runs"][0] = success
+    else:
+        evidence["python_runs"].append(success)
+    evidence["python_tag_jobs"][0].update(
+        run_id=run_id, run_attempt=attempt, conclusion="success"
+    )
+    assert not checkpoint_passed_with_evidence(tmp_path, monkeypatch, evidence)
+
+
+@pytest.mark.parametrize("value", [None, True, "35818524207", {}])
+def test_malformed_legacy_run_id_is_rejected_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: JsonValue
+) -> None:
+    evidence = legacy_checkpoint_evidence()
+    evidence["python_runs"][0]["id"] = value
+    assert not checkpoint_passed_with_evidence(tmp_path, monkeypatch, evidence)
+
+
+@pytest.mark.parametrize("collection", ["python_main_jobs", "ios_jobs"])
+@pytest.mark.parametrize("job_id", [None, True, -1])
+def test_passing_legacy_job_requires_numeric_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, collection: str, job_id: JsonValue
+) -> None:
+    evidence = legacy_checkpoint_evidence()
+    evidence[collection][0]["id"] = job_id
+    assert not checkpoint_passed_with_evidence(tmp_path, monkeypatch, evidence)
+
+
+@pytest.mark.parametrize(
     ("collection", "index"),
     [("python_runs", 0), ("python_runs", 1), ("ios_runs", 0)],
 )
@@ -349,6 +446,80 @@ def test_legacy_ios_checkpoint_rejects_boolean_run_attempts(
 ) -> None:
     evidence = legacy_checkpoint_evidence()
     obj(evidence[collection][index])["run_attempt"] = True
+    assert not checkpoint_passed_with_evidence(tmp_path, monkeypatch, evidence)
+
+
+@pytest.mark.parametrize(
+    ("collection", "index"),
+    [("python_runs", 0), ("python_runs", 1), ("ios_runs", 0)],
+)
+@pytest.mark.parametrize(
+    "event", [None, "workflow_dispatch", "pull_request", {"type": "push"}]
+)
+def test_legacy_ios_checkpoint_requires_push_event(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    collection: str,
+    index: int,
+    event: JsonValue,
+) -> None:
+    evidence = legacy_checkpoint_evidence()
+    run = evidence[collection][index]
+    if event is None:
+        del run["event"]
+    else:
+        run["event"] = event
+    assert not checkpoint_passed_with_evidence(tmp_path, monkeypatch, evidence)
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    ["truncated", "reordered", "duplicate", "extra", "malformed", "missing-steps"],
+)
+def test_legacy_ios_checkpoint_requires_complete_step_sequence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mutation: str
+) -> None:
+    evidence = legacy_checkpoint_evidence()
+    job = evidence["python_tag_jobs"][0]
+    steps = job["steps"]
+    assert isinstance(steps, list)
+    match mutation:
+        case "truncated":
+            job["steps"] = steps[6:7]
+        case "reordered":
+            steps.reverse()
+        case "duplicate":
+            steps[1] = steps[0]
+        case "extra":
+            steps.append(steps[-1])
+        case "malformed":
+            steps[0] = "Set up job"
+        case "missing-steps":
+            del job["steps"]
+        case _:
+            raise AssertionError(mutation)
+    assert not checkpoint_passed_with_evidence(tmp_path, monkeypatch, evidence)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("number", True),
+        ("number", 1.0),
+        ("number", "1"),
+        ("number", 2),
+        ("name", "Set up jobs"),
+        ("status", "in_progress"),
+        ("conclusion", "skipped"),
+    ],
+)
+def test_legacy_ios_checkpoint_requires_exact_step_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, value: JsonValue
+) -> None:
+    evidence = legacy_checkpoint_evidence()
+    steps = evidence["python_tag_jobs"][0]["steps"]
+    assert isinstance(steps, list)
+    obj(steps[0])[field] = value
     assert not checkpoint_passed_with_evidence(tmp_path, monkeypatch, evidence)
 
 
@@ -374,6 +545,17 @@ def test_legacy_ios_checkpoint_pins_the_historical_ios_run(
 ) -> None:
     evidence = legacy_checkpoint_evidence()
     obj(evidence["ios_runs"][0])["id"] = 35818524107
+    assert not checkpoint_passed_with_evidence(tmp_path, monkeypatch, evidence)
+
+
+@pytest.mark.parametrize("conclusion", [[], {}], ids=["array", "object"])
+def test_legacy_ios_checkpoint_rejects_malformed_step_conclusion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, conclusion: JsonValue
+) -> None:
+    evidence = legacy_checkpoint_evidence()
+    steps = evidence["python_tag_jobs"][0]["steps"]
+    assert isinstance(steps, list)
+    obj(steps[0])["conclusion"] = conclusion
     assert not checkpoint_passed_with_evidence(tmp_path, monkeypatch, evidence)
 
 
@@ -548,8 +730,8 @@ def ios_checkpoint_graph(
         }
     ]
     payload[PREFIX + "/git/matching-refs/tags/ios-v?per_page=100&page=1"] = [
-        {"ref": f"refs/tags/{old_ios}"},
-        {"ref": f"refs/tags/{tag}"},
+        {"ref": f"refs/tags/{old_ios}", "object": {"type": "tag", "sha": old_oid}},
+        {"ref": f"refs/tags/{tag}", "object": {"type": "tag", "sha": oid}},
     ]
     for run_id, (workflow, context) in enumerate(
         {
@@ -570,6 +752,7 @@ def ios_checkpoint_graph(
                     "run_attempt": 1,
                     "head_sha": graph.base,
                     "head_branch": old_ios,
+                    "event": "push",
                     "path": f".github/workflows/{workflow}",
                     "status": "completed",
                     "conclusion": "success",
@@ -583,6 +766,16 @@ def ios_checkpoint_graph(
             "jobs": [
                 {
                     "name": context,
+                    "id": run_id * 100,
+                    "run_id": run_id,
+                    "run_attempt": 1,
+                    "steps": [
+                        {
+                            "name": "Verify iOS checkpoint tag",
+                            "status": "completed",
+                            "conclusion": "success",
+                        }
+                    ],
                     "head_sha": graph.base,
                     "status": "completed",
                     "conclusion": "success",
@@ -633,6 +826,11 @@ def test_ios_checkpoint_uses_independent_verified_baseline_after_branch_advance(
             {"key": " ".join(key.with_suffix(".pub").read_text().split()[:2])}
         ]
         del payload[PREFIX + f"/git/ref/tags/{graph.tag}"]
+        refs = payload[PREFIX + "/git/matching-refs/tags/ios-v?per_page=100&page=1"]
+        assert isinstance(refs, list)
+        refs.remove(
+            next(ref for ref in refs if obj(ref)["ref"] == f"refs/tags/{graph.tag}")
+        )
         graph.write(payload)
     _ = git_output(graph.repo, "checkout", "release")
     _ = (graph.repo / "later.txt").write_text("synthetic later development")

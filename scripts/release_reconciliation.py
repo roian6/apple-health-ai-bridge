@@ -13,6 +13,8 @@ from release_authority import (
     command,
     pages,
 )
+from release_baseline import publication_time
+from release_tools import release_title, validate_tag_and_notes
 from release_versions import ReleaseError
 
 if TYPE_CHECKING:
@@ -73,6 +75,21 @@ def selected_release(
     if expected.release_id is not None and release.id != expected.release_id:
         message = "HOLD: pinned release identity changed"
         raise ReleaseError(message)
+    if (
+        release.target_commitish != expected.commit
+        or release.name != expected.title
+        or release.body != expected.notes
+        or release.prerelease
+        or release.draft != (release.published_at is None)
+    ):
+        msg = "HOLD: release source, metadata or publication state mismatch"
+        raise ReleaseError(msg)
+    if not release.draft:
+        try:
+            _ = publication_time(release.published_at)
+        except ReleaseError as exc:
+            msg = "HOLD: invalid release publication timestamp"
+            raise ReleaseError(msg) from exc
     return release
 
 
@@ -84,15 +101,6 @@ def reconcile(expected: ExpectedRelease, releases: list[RemoteRelease]) -> Recov
     release = selected_release(expected, releases)
     if release is None:
         return RecoveryPlan(release_id=None, action="create", missing=sorted(records))
-    if (
-        release.target_commitish != expected.commit
-        or release.name != expected.title
-        or release.body != expected.notes
-        or release.prerelease
-        or release.draft != (release.published_at is None)
-    ):
-        msg = "HOLD: release source, metadata or publication state mismatch"
-        raise ReleaseError(msg)
     remote = {asset.name: asset for asset in release.assets}
     if len(remote) != len(release.assets) or not set(remote) <= set(records):
         msg = "HOLD: unknown or duplicate remote assets"
@@ -119,6 +127,26 @@ def snapshot(repo: Path, tag: str) -> list[RemoteRelease]:
         for value in pages(repo, "/releases")
         if value.get("tag_name") == tag
     ]
+
+
+def publication_preflight(
+    repo: Path, tag: str, commit: str, release_id: int | None
+) -> tuple[ExpectedRelease, RemoteRelease | None]:
+    title = release_title(tag)
+    releases = snapshot(repo, tag)
+    _, notes = validate_tag_and_notes(repo, tag)
+    expected = ExpectedRelease(
+        release_id=release_id,
+        tag=tag,
+        commit=commit,
+        title=title,
+        notes=notes,
+        assets=[],
+    )
+    release = selected_release(expected, releases)
+    if release is not None:
+        expected = expected.model_copy(update={"release_id": release.id})
+    return expected, release
 
 
 def verify_remote_bytes(repo: Path, release: RemoteRelease, dist: Path) -> None:
