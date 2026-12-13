@@ -81,6 +81,17 @@ def obj(value: JsonValue) -> dict[str, JsonValue]:
     return value
 
 
+def review_pr(payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    repository = obj(obj(obj(payload["graphql"])["data"])["repository"])
+    return obj(repository["pullRequest"])
+
+
+def review_nodes(payload: dict[str, JsonValue]) -> list[JsonValue]:
+    nodes = obj(review_pr(payload)["latestOpinionatedReviews"])["nodes"]
+    assert isinstance(nodes, list)
+    return nodes
+
+
 def policy_document() -> dict[str, JsonValue]:
     policy = TypeAdapter(dict[str, JsonValue]).validate_json(
         (ROOT / POLICY).read_text()
@@ -173,10 +184,31 @@ def release_graph(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ReleaseGra
             "data": {
                 "repository": {
                     "pullRequest": {
+                        "headRefOid": target,
+                        "mergeCommit": {"oid": target},
+                        "reviewDecision": "APPROVED",
+                        "mergedAt": "2026-01-01T01:00:00Z",
+                        "author": {"databaseId": 1},
+                        "latestOpinionatedReviews": {
+                            "nodes": [
+                                {
+                                    "state": "APPROVED",
+                                    "submittedAt": "2026-01-01T00:30:00Z",
+                                    "authorCanPushToRepository": True,
+                                    "commit": {"oid": target},
+                                    "author": {
+                                        "login": "coderabbitai",
+                                        "__typename": "Bot",
+                                        "databaseId": 136622811,
+                                    },
+                                }
+                            ],
+                            "pageInfo": {"hasNextPage": False, "endCursor": None},
+                        },
                         "reviewThreads": {
                             "nodes": [],
                             "pageInfo": {"hasNextPage": False, "endCursor": None},
-                        }
+                        },
                     }
                 }
             }
@@ -243,14 +275,6 @@ def release_graph(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ReleaseGra
                 "repo": {"full_name": REPOSITORY},
             },
         },
-        prefix + "/pulls/42/reviews?per_page=100&page=1": [
-            {
-                "state": "APPROVED",
-                "author_association": "NONE",
-                "commit_id": target,
-                "user": {"login": "coderabbitai[bot]", "type": "Bot"},
-            }
-        ],
         prefix + "/releases?per_page=100&page=1": [
             {
                 "id": 3,

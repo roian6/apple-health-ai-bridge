@@ -21,6 +21,8 @@ from tests.guardrails.release_policy_fixtures import (
     policy_document,
     release_graph,
     replace_target,
+    review_nodes,
+    review_pr,
 )
 from tests.guardrails.release_version_fixtures import (
     ROOT,
@@ -224,130 +226,140 @@ def test_wrong_source_or_governance_holds_before_qualification(
 
 
 @pytest.mark.parametrize(
-    "state", ["COMMENTED", "DISMISSED", "CHANGES_REQUESTED", "SKIPPED"]
+    ("actor", "can_push", "accepted"),
+    [
+        (("greptile-apps", "Bot", 165735046), True, True),
+        (("coderabbitai", "Bot", 136622811), True, True),
+        (("reviewer", "User", 2), True, True),
+        (("author", "User", 1), True, False),
+        (("reviewer", "User", 2), False, False),
+        (("coderabbitai", "User", 3), True, False),
+        (("greptile-apps", "User", 4), True, False),
+        (("greptile-apps", "Bot", 42), True, False),
+        (("unknown", "Bot", 136622811), True, False),
+        (("unknown", "Bot", 42), True, False),
+        (("coderabbitai", "Bot", 136622811), False, False),
+    ],
+)
+def test_independent_approval_on_its_own(
+    graph: ReleaseGraph,
+    actor: tuple[str, str, int],
+    can_push: bool,
+    accepted: bool,
+) -> None:
+    payload = graph.read()
+    review = obj(review_nodes(payload)[0])
+    login, kind, identity = actor
+    review["author"] = {"login": login, "__typename": kind, "databaseId": identity}
+    review["authorCanPushToRepository"] = can_push
+    graph.write(payload)
+    result = run_source(graph)
+    assert (result.returncode == 0) is accepted, result.stderr
+
+
+@pytest.mark.parametrize(
+    "state", ["COMMENTED", "DISMISSED", "CHANGES_REQUESTED", "SKIPPED", "PENDING"]
 )
 def test_review_skip_is_never_approval(graph: ReleaseGraph, state: str) -> None:
     payload = graph.read()
-    payload[PREFIX + "/pulls/42/reviews?per_page=100&page=1"] = [
-        {"state": state, "commit_id": graph.target, "user": {"login": "reviewer"}}
-    ]
+    obj(review_nodes(payload)[0])["state"] = state
     graph.write(payload)
     assert run_source(graph).returncode == 1
 
 
-def reviews_requiring_two_approvals(payload: dict[str, JsonValue]) -> list[JsonValue]:
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("reviewDecision", "REVIEW_REQUIRED"),
+        ("reviewDecision", "CHANGES_REQUESTED"),
+        ("reviewDecision", None),
+        ("headRefOid", "a" * 40),
+        ("mergeCommit", {"oid": "b" * 40}),
+        ("mergedAt", "2025-01-01T00:00:00Z"),
+    ],
+)
+def test_github_must_accept_last_push_on_the_same_merge(
+    graph: ReleaseGraph, field: str, value: JsonValue
+) -> None:
+    payload = graph.read()
+    review_pr(payload)[field] = value
+    graph.write(payload)
+    assert run_source(graph).returncode == 1
+
+
+@pytest.mark.parametrize(
+    "change", ["stale", "empty", "errors", "missing-page", "changes", "untrusted"]
+)
+def test_incomplete_or_conflicting_review_proof(
+    graph: ReleaseGraph, change: str
+) -> None:
+    payload = graph.read()
+    reviews = review_nodes(payload)
+    review = obj(reviews[0])
+    if change == "stale":
+        review["commit"] = {"oid": graph.base}
+    elif change == "empty":
+        reviews.clear()
+    elif change == "errors":
+        obj(payload["graphql"])["errors"] = [{"message": "partial data"}]
+    elif change == "missing-page":
+        obj(review_pr(payload)["latestOpinionatedReviews"])["pageInfo"] = {
+            "hasNextPage": True
+        }
+    else:
+        reviews.append(
+            {
+                **review,
+                "state": "CHANGES_REQUESTED" if change == "changes" else "APPROVED",
+                "author": {"login": "other", "__typename": "Bot", "databaseId": 45},
+            }
+        )
+    graph.write(payload)
+    assert run_source(graph).returncode == 1
+
+
+@pytest.mark.parametrize(
+    "flag",
+    [
+        "require_last_push_approval",
+        "dismiss_stale_reviews_on_push",
+        "required_review_thread_resolution",
+    ],
+)
+def test_aggregate_approval_requires_active_review_protection(
+    graph: ReleaseGraph, flag: str
+) -> None:
+    payload = graph.read()
+    rules = payload[PREFIX + "/rules/branches/release?per_page=100&page=1"]
+    assert isinstance(rules, list)
+    review_rule = next(
+        obj(rule) for rule in rules if obj(rule)["type"] == "pull_request"
+    )
+    obj(review_rule["parameters"])[flag] = False
+    graph.write(payload)
+    result = run_source(graph)
+    assert result.returncode == 1
+    assert "release review protection is incomplete" in result.stderr
+
+
+@pytest.mark.parametrize("second", ["duplicate", "independent"])
+def test_count_distinct_reviewers_under_stricter_rules(
+    graph: ReleaseGraph, second: str
+) -> None:
+    payload = graph.read()
     rules = payload[PREFIX + "/rules/branches/release?per_page=100&page=1"]
     assert isinstance(rules, list)
     review_rule = next(
         obj(rule) for rule in rules if obj(rule)["type"] == "pull_request"
     )
     obj(review_rule["parameters"])["required_approving_review_count"] = 2
-    reviews = payload[PREFIX + "/pulls/42/reviews?per_page=100&page=1"]
-    assert isinstance(reviews, list)
-    return reviews
-
-
-@pytest.mark.parametrize(
-    ("reviewer", "sha", "accepted"),
-    [
-        ("synthetic-author", "target", False),
-        ("reviewer", "base", False),
-        ("reviewer", "target", True),
-    ],
-)
-def test_review_must_approve_latest_head_by_other_author(
-    graph: ReleaseGraph, reviewer: str, sha: str, accepted: bool
-) -> None:
-    payload = graph.read()
-    reviews_requiring_two_approvals(payload).append(
-        {
-            "state": "APPROVED",
-            "commit_id": getattr(graph, sha),
-            "author_association": "COLLABORATOR",
-            "user": {"login": reviewer, "type": "User"},
-        }
-    )
+    reviews = review_nodes(payload)
+    extra = obj(reviews[0]).copy()
+    if second == "independent":
+        extra["author"] = {"login": "reviewer", "__typename": "User", "databaseId": 2}
+    reviews.append(extra)
     graph.write(payload)
-    result = run_source(graph)
-    if accepted:
-        assert result.returncode == 0, result.stderr
-    else:
-        assert result.returncode == 1
-        assert "PR requires current-head approval" in result.stderr
-
-
-@pytest.mark.parametrize(
-    ("reviewer", "reviewer_type", "accepted"),
-    [
-        ("greptile-apps[bot]", "Bot", True),
-        ("greptile-apps[bot]", "User", False),
-        ("untrusted-reviewer[bot]", "Bot", False),
-    ],
-)
-def test_only_named_review_app_bots_can_supply_release_approval(
-    graph: ReleaseGraph,
-    reviewer: str,
-    reviewer_type: str,
-    accepted: bool,
-) -> None:
-    payload = graph.read()
-    reviews_requiring_two_approvals(payload).append(
-        {
-            "state": "APPROVED",
-            "commit_id": graph.target,
-            "author_association": "NONE",
-            "user": {"login": reviewer, "type": reviewer_type},
-        }
-    )
-    graph.write(payload)
-    assert (run_source(graph).returncode == 0) is accepted
-
-
-@pytest.mark.parametrize(
-    ("state", "kind", "current"),
-    [
-        ("absent", "Bot", True),
-        ("APPROVED", "User", True),
-        ("APPROVED", "Bot", False),
-        ("COMMENTED", "Bot", True),
-        ("SKIPPED", "Bot", True),
-        ("DISMISSED", "Bot", True),
-        ("CHANGES_REQUESTED", "Bot", True),
-    ],
-)
-def test_other_approval_cannot_replace_current_coderabbit_bot_review(
-    graph: ReleaseGraph, state: str, kind: str, current: bool
-) -> None:
-    payload = graph.read()
-    reviews: list[JsonValue] = [
-        {
-            "state": "APPROVED",
-            "commit_id": graph.target,
-            "author_association": "NONE",
-            "user": {"login": "greptile-apps[bot]", "type": "Bot"},
-        }
-    ]
-    if state != "absent":
-        if state in {"COMMENTED", "SKIPPED", "DISMISSED", "CHANGES_REQUESTED"}:
-            reviews.append(
-                {
-                    "state": "APPROVED",
-                    "commit_id": graph.target,
-                    "author_association": "NONE",
-                    "user": {"login": "coderabbitai[bot]", "type": "Bot"},
-                }
-            )
-        reviews.append(
-            {
-                "state": state,
-                "commit_id": graph.target if current else graph.base,
-                "author_association": "COLLABORATOR",
-                "user": {"login": "coderabbitai[bot]", "type": kind},
-            }
-        )
-    payload[PREFIX + "/pulls/42/reviews?per_page=100&page=1"] = reviews
-    graph.write(payload)
-    assert run_source(graph).returncode == 1
+    assert (run_source(graph).returncode == 0) is (second == "independent")
 
 
 @pytest.mark.parametrize(
@@ -439,14 +451,8 @@ def test_frozen_source_uses_published_baseline_across_reviewed_graphs(
         obj(obj(payload[PREFIX + "/pulls/42"])["head"]).update(
             {"ref": "main", "sha": graph.main}
         )
-        payload[PREFIX + "/pulls/42/reviews?per_page=100&page=1"] = [
-            {
-                "state": "APPROVED",
-                "author_association": "COLLABORATOR",
-                "commit_id": graph.main,
-                "user": {"login": "coderabbitai[bot]", "type": "Bot"},
-            }
-        ]
+        review_pr(payload)["headRefOid"] = graph.main
+        obj(review_nodes(payload)[0])["commit"] = {"oid": graph.main}
         graph.write(payload)
     result = run_source(graph)
     accepted = shape in {"followup", "reviewed-merge"}
@@ -483,8 +489,7 @@ def test_frozen_source_uses_published_baseline_across_reviewed_graphs(
 
 def test_unresolved_threads_block_even_with_approval(graph: ReleaseGraph) -> None:
     payload = graph.read()
-    repository = obj(obj(payload["graphql"])["data"])
-    threads = obj(obj(obj(repository["repository"])["pullRequest"])["reviewThreads"])
+    threads = obj(review_pr(payload)["reviewThreads"])
     threads["nodes"] = [{"isResolved": False}]
     graph.write(payload)
     result = run_source(graph)
