@@ -1108,6 +1108,127 @@ def test_install_commands_are_pinned_to_their_receiver_release() -> None:
     assert unpinned not in setup
 
 
+def test_receiver_130_notes_link_to_matching_install_and_verification_steps() -> None:
+    tag = "receiver-v1.3.0"
+    notes = (ROOT / f".github/release/notes-{tag}.md").read_text(encoding="utf-8")
+    repository = "https://github.com/roian6/apple-health-ai-bridge"
+    guide_path = f"docs/{tag}.md"
+    links: list[str] = re.findall(
+        r"\]\((https://github\.com/[^)]+/blob/[^)]+)\)", notes
+    )
+    assert set(links) == {
+        f"{repository}/blob/{tag}/{guide_path}#{anchor}"
+        for anchor in ("verify-the-release", "direct", "mailbox", "verify-the-helper")
+    }
+    guide = (ROOT / guide_path).read_text(encoding="utf-8")
+    headings: list[str] = re.findall(r"^#{2,3} (.+)$", guide, re.MULTILINE)
+    anchors = {heading.lower().replace(" ", "-") for heading in headings}
+    assert all(link.split("#")[1] in anchors for link in links)
+
+    assert f"({repository}/releases/tag/{tag})" in guide
+    assert set(re.findall(r"receiver-v[\d.]+", guide)) == {tag}
+    assets = {
+        "apple_health_ai_bridge-1.3.0-py3-none-any.whl",
+        "apple_health_ai_bridge-1.3.0.tar.gz",
+        "HealthBridgeMailboxAckPublisher-1.3.0.zip",
+        "HealthBridgeMailboxAckPublisher-1.3.0.manifest.json",
+        "release-metadata.json",
+        "receiver-build-provenance.intoto.jsonl",
+        "SHA256SUMS",
+        "receiver-final-provenance.intoto.jsonl",
+    }
+    for document in (notes, guide):
+        listed = re.findall(r"^- `([^`]+)`$", document, re.MULTILINE)
+        assert sorted(listed) == sorted(assets)
+    commands = "\n".join(re.findall(r"```bash\n(.*?)```", guide, re.DOTALL))
+    filenames = set(
+        re.findall(
+            r"(?:apple_health_ai_bridge|HealthBridgeMailboxAckPublisher)-[\w.-]+",
+            commands,
+        )
+    )
+    assert filenames == {
+        name for name in assets if name.endswith((".whl", ".zip", ".manifest.json"))
+    }
+    assert "release_tools.py verify-final" in commands
+    assert "verify_helper_distribution.py" in commands
+    assert "health-bridge receiver start" in commands
+    assert "health-bridge mailbox helper install" in commands
+
+
+def test_receiver_130_first_installations_reach_pairing_and_receipt() -> None:
+    guide = (ROOT / "docs/receiver-v1.3.0.md").read_text(encoding="utf-8")
+    for route in ("Direct", "Mailbox"):
+        first, upgrade = guide.split(f"### New {route} Receiver\n", 1)[1].split(
+            f"### Existing {route} Receiver\n", 1
+        )
+        upgrade = upgrade.split("\n## ", 1)[0]
+        start = first.index("health-bridge receiver start")
+        assert start < first.index("(#pair-the-iphone)")
+        assert "health-bridge setup" not in upgrade
+        assert "create-pairing" not in upgrade
+        if route == "Direct":
+            assert first.index("health-bridge setup") < first.index("--json") < start
+            assert "receiver_start_command" in first
+            assert "receiver_health_url" in first
+        else:
+            create = first.index("health-bridge receiver create-pairing")
+            assert first.index("health-bridge init") < create < start
+            assert "--transport icloud-mailbox" in first[create:start]
+            assert "--format setup-page" in first[create:start]
+            for option in ("--db", "--mailbox-root", "--icloud-container-identifier"):
+                assert option in first[create:start]
+                assert option in first[start:]
+
+    pairing, receipt = guide.split("## Pair the iPhone\n", 1)[1].split(
+        "## Confirm receipt\n", 1
+    )
+    assert "QR" in pairing
+    assert "Sync Now" in pairing
+    assert "health-bridge status" in receipt
+    assert "health-bridge query synced-metrics" in receipt
+
+
+def test_receiver_130_upgrades_require_a_new_successful_sync() -> None:
+    guide = (ROOT / "docs/receiver-v1.3.0.md").read_text(encoding="utf-8")
+    before, routes = guide.split("\n## Direct\n", 1)
+    assert "health-bridge status" in before
+    assert "latest_sync.sync_run_id" in before
+    for route in ("Direct", "Mailbox"):
+        upgrade = routes.split(f"### Existing {route} Receiver\n", 1)[1]
+        assert "(#confirm-receipt)" in upgrade.split("\n## ", 1)[0]
+    receipt = routes.split("## Confirm receipt\n", 1)[1]
+    assert receipt.index("Sync Now") < receipt.index("health-bridge status")
+    assert "latest_sync.sync_run_id" in receipt
+    assert "greater than" in receipt
+    assert "latest_sync.status" in receipt
+    assert "succeeded" in receipt
+
+
+def test_receiver_130_replaces_unused_invitations_by_route() -> None:
+    guide = (ROOT / "docs/receiver-v1.3.0.md").read_text(encoding="utf-8")
+    pairing = guide.split("## Pair the iPhone\n", 1)[1].split("## Confirm receipt", 1)[
+        0
+    ]
+    assert "Retry Pairing" in pairing
+    commands: list[str] = re.findall(
+        r"```bash\n(health-bridge receiver create-pairing.*?)```", pairing, re.DOTALL
+    )
+    direct, mailbox = commands
+    for command in commands:
+        assert '--db "$HEALTH_BRIDGE_DB"' in command
+        assert "--label iPhone" in command
+        assert '--format setup-page --setup-page "$HEALTH_BRIDGE_SETUP_PAGE"' in command
+    assert '--receiver-url "$HEALTH_BRIDGE_RECEIVER_URL"' in direct
+    assert "--receiver-url" not in mailbox
+    assert "--transport icloud-mailbox" in mailbox
+    assert '--mailbox-root "$HEALTH_BRIDGE_MAILBOX_ROOT"' in mailbox
+    assert (
+        '--icloud-container-identifier "$HEALTH_BRIDGE_ICLOUD_CONTAINER_IDENTIFIER"'
+        in mailbox
+    )
+
+
 def test_roadmap_links_to_readme_default_receiver_release() -> None:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     roadmap = (ROOT / "docs/roadmap.md").read_text(encoding="utf-8")
