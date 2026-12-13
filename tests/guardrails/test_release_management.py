@@ -1102,20 +1102,25 @@ def test_install_commands_require_one_verified_local_wheel() -> None:
     portable = "(icloud-mailbox-service.md#verify-published-release-provenance)"
     assert setup.index(portable) < setup.index("uv tool install")
     assert "## Verify published release provenance" in mailbox
-    replacement = mailbox.split("## Replace the installed helper", 1)[1]
+    shared = mailbox.split("## Verify the helper on macOS", 1)[1]
     for guide, command in (
         (setup, "uv tool install"),
-        (replacement, "health-bridge mailbox service uninstall"),
+        (shared, "uv tool install"),
+        (shared, "health-bridge mailbox service uninstall"),
     ):
         assert guide.index("${tag:?") < guide.index('version="${tag#receiver-v}"')
         assert guide.index('version="${tag#receiver-v}"') < guide.index(command)
 
 
-def test_mailbox_replacement_checks_isolated_helper_before_service_removal() -> None:
+def test_mailbox_checks_isolated_helper_before_install_or_replacement() -> None:
     setup = (ROOT / "docs/setup.md").read_text(encoding="utf-8")
     mailbox = (ROOT / "docs/icloud-mailbox-service.md").read_text(encoding="utf-8")
-    replacement = mailbox.split("## Replace the installed helper", 1)[1]
-    preflight = replacement.split("```bash\n", 1)[1].split("\n```", 1)[0]
+    shared = mailbox.split("## Verify the helper on macOS", 1)[1]
+    checks, install = shared.split("## Install the verified wheel and helper", 1)
+    fresh, replacement = install.split("## Replace the installed helper", 1)
+    preflight = checks.split("```bash\n", 1)[1].split("\n```", 1)[0]
+    assert mailbox.count("scripts/verify_helper_distribution.py") == 1
+    assert mailbox.index(preflight) < mailbox.index("uv tool install")
     assert "set -euo pipefail" in preflight
     assert 'wheel="./apple_health_ai_bridge-${version}-py3-none-any.whl"' in preflight
     assert 'helper="./HealthBridgeMailboxAckPublisher-${version}"' in preflight
@@ -1129,12 +1134,16 @@ def test_mailbox_replacement_checks_isolated_helper_before_service_removal() -> 
     assert "uv tool install" not in preflight
     assert "health-bridge mailbox" not in preflight
     success = "`helper distribution verified`"
-    assert (
-        replacement.index(preflight)
-        < replacement.index(success)
-        < replacement.index("health-bridge mailbox service uninstall")
-    )
+    assert checks.index(preflight) < checks.index(success)
+    for path, command in (
+        (fresh, "uv tool install"),
+        (replacement, "health-bridge mailbox service uninstall"),
+    ):
+        assert path.index("(#verify-the-helper-on-macos)") < path.index(command)
+        assert path.index(success) < path.index(command)
+    assert "(#replace-the-installed-helper)" in checks
     upgrade = setup.split("## Upgrade the Receiver", 1)[1]
+    assert "(icloud-mailbox-service.md#verify-the-helper-on-macos)" in upgrade
     assert upgrade.index(success) < upgrade.index("Stop the Receiver")
 
 

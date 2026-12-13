@@ -28,8 +28,8 @@ The [latest Receiver/CLI release](https://github.com/roian6/apple-health-ai-brid
 contains the IPC publication boundary and its matching signed, notarized helper.
 Use the exact eight-asset packet from that release. All installations require
 the [portable proof checks](#verify-published-release-provenance). Mailbox
-also requires the macOS helper signature, notarization, stapled ticket and
-Gatekeeper checks before installation or replacement.
+also requires [helper verification on macOS](#verify-the-helper-on-macos)
+before installing the wheel or stopping an existing service.
 
 Receiver/CLI `1.2.0` and its helper use the legacy file handoff and are not an
 IPC-qualified pair. Do not mix wheels and helpers from different releases,
@@ -171,27 +171,65 @@ supporting these verification flags. Native proof failure is a release blocker.
 These attestations identify the workflow and source; they do not replace the
 helper's macOS signing, notarization, and Gatekeeper checks.
 
-## Install the verified wheel and helper
+## Verify the helper on macOS
 
-After every proof and checksum check succeeds, set `version` in your current
-shell from the same verified tag (the verification block runs in a subshell).
-Install the wheel, structurally validate the helper, and explicitly install it:
+Run this check for both first-time Mailbox installations and upgrades. Direct
+users can skip it. Complete the [eight-asset verification](#verify-published-release-provenance)
+first. On a Mac with Xcode and `xcrun stapler`, stay in the verified `assets`
+directory in the same Bash session. Use the `tag` and `commit` from
+[Verify the signed tag](setup.md#verify-the-signed-tag).
+
+The verifier comes from that exact commit in `../source`. It runs with the
+matching wheel in an isolated Python environment and installs the new helper
+in a temporary home for signature, provisioning, notarization and Gatekeeper
+checks. It leaves the installed CLI, helper and service in place.
 
 ```bash
 : "${tag:?Set the verified receiver tag}"
 version="${tag#receiver-v}"
-: "${version:?Set the verified matching release version}"
-uv tool install "./apple_health_ai_bridge-${version}-py3-none-any.whl"
-health-bridge mailbox helper verify \
-  --archive "./HealthBridgeMailboxAckPublisher-${version}.zip" \
-  --manifest "./HealthBridgeMailboxAckPublisher-${version}.manifest.json" \
-  --json
-health-bridge mailbox helper install \
-  --archive "./HealthBridgeMailboxAckPublisher-${version}.zip" \
-  --manifest "./HealthBridgeMailboxAckPublisher-${version}.manifest.json" \
-  --json
-health-bridge mailbox helper status --json
+(
+  set -euo pipefail
+  : "${commit:?Set the verified tag target commit}"
+  wheel="./apple_health_ai_bridge-${version}-py3-none-any.whl"
+  helper="./HealthBridgeMailboxAckPublisher-${version}"
+  test -f "$wheel"
+  test -f "$helper.zip"
+  test -f "$helper.manifest.json"
+  git -C ../source cat-file blob "${commit}:scripts/verify_helper_distribution.py" |
+    uv run --no-project --isolated --python 3.11 --with "$wheel" python -I - \
+      --archive "$helper.zip" --manifest "$helper.manifest.json"
+)
 ```
+
+**Stop unless the command succeeds and prints `helper distribution verified`.**
+On failure, leave the CLI, helper and service unchanged. On success, keep the
+files unchanged and continue in the same shell with the appropriate steps.
+
+- For a new installation, [install the wheel and helper](#install-the-verified-wheel-and-helper).
+- For an existing installation, skip the first-time steps and
+  [replace the installed helper](#replace-the-installed-helper).
+
+## Install the verified wheel and helper
+
+For a first installation only, require `helper distribution verified` from the
+[macOS helper check](#verify-the-helper-on-macos) before installing the wheel.
+Use the same `version` set by that check. Stop if any command fails.
+
+```bash
+: "${version:?Run the macOS helper check first}"
+uv tool install "./apple_health_ai_bridge-${version}-py3-none-any.whl" &&
+  health-bridge mailbox helper verify \
+    --archive "./HealthBridgeMailboxAckPublisher-${version}.zip" \
+    --manifest "./HealthBridgeMailboxAckPublisher-${version}.manifest.json" \
+    --json &&
+  health-bridge mailbox helper install \
+    --archive "./HealthBridgeMailboxAckPublisher-${version}.zip" \
+    --manifest "./HealthBridgeMailboxAckPublisher-${version}.manifest.json" \
+    --json &&
+  health-bridge mailbox helper status --json
+```
+
+Require `{"code": "ready"}` before pairing.
 
 Native URL-free pairing requires a qualified compatible Companion and matching
 Receiver/CLI and helper artifacts. Check the release's compatibility and native
@@ -444,37 +482,9 @@ already-owned release is idempotent.
 
 ## Replace the installed helper
 
-Keep the existing Receiver and Mailbox service running while you check the
-replacement. Complete the [eight-asset verification](#verify-published-release-provenance)
-first. On a Mac with Xcode and `xcrun stapler`, stay in the verified `assets`
-directory in the same Bash session. Use the `tag` and `commit` from
-[Verify the signed tag](setup.md#verify-the-signed-tag).
-
-The verifier comes from that exact commit in `../source`. It runs with the
-matching wheel in an isolated Python environment and installs the new helper
-in a temporary home for signature, provisioning, notarization and Gatekeeper
-checks. It leaves the installed CLI, helper and service in place.
-
-```bash
-: "${tag:?Set the verified receiver tag}"
-version="${tag#receiver-v}"
-(
-  set -euo pipefail
-  : "${commit:?Set the verified tag target commit}"
-  wheel="./apple_health_ai_bridge-${version}-py3-none-any.whl"
-  helper="./HealthBridgeMailboxAckPublisher-${version}"
-  test -f "$wheel"
-  test -f "$helper.zip"
-  test -f "$helper.manifest.json"
-  git -C ../source cat-file blob "${commit}:scripts/verify_helper_distribution.py" |
-    uv run --no-project --isolated --python 3.11 --with "$wheel" python -I - \
-      --archive "$helper.zip" --manifest "$helper.manifest.json"
-)
-```
-
-**Stop unless the command succeeds and prints `helper distribution verified`.**
-On failure, keep the current service and helper in place. Stay in this shell
-for the replacement.
+Keep the existing service or foreground Receiver running until the
+[macOS helper check](#verify-the-helper-on-macos) succeeds and prints
+`helper distribution verified`. Continue in the same shell and asset directory.
 
 Have the exact service executable, database,
 mailbox, and container values ready before removing the service configuration.
