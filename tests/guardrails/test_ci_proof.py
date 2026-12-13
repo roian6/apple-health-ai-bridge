@@ -428,7 +428,7 @@ def test_protected_check_policy_fails_closed_on_drift(
 
 @pytest.mark.parametrize(
     "change",
-    ["last-push", "rule", "changes", "threads", "permission", "unknown-bot", "author"],
+    ["last-push", "rule", "changes", "threads", "permission", "unknown-type", "author"],
 )
 def test_review_evidence_must_be_independent_before_reuse(change: str) -> None:
     data = main_metadata("full")
@@ -445,10 +445,60 @@ def test_review_evidence_must_be_independent_before_reuse(change: str) -> None:
         obj(pr["reviewThreads"])["nodes"] = [{"isResolved": False}]
     elif change == "permission":
         review["authorCanPushToRepository"] = False
-    elif change == "unknown-bot":
-        obj(review["author"])["__typename"] = "Bot"
+    elif change == "unknown-type":
+        obj(review["author"])["__typename"] = "Organization"
     else:
         obj(review["author"])["databaseId"] = 1
+    with pytest.raises(EvidenceError):
+        _ = ci_proof.main_push(reader(data), SOURCE, TREE, BASE, "full")
+
+
+def test_independent_app_can_approve_without_a_provider_list() -> None:
+    data = main_metadata("full")
+    review = rows(opinions(data)["nodes"])[0]
+    review["author"] = {"login": "custom-review", "__typename": "Bot", "databaseId": 73}
+    assert ci_proof.main_push(reader(data), SOURCE, TREE, BASE, "full")
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("authorCanPushToRepository", False),
+        ("authorCanPushToRepository", None),
+        ("authorCanPushToRepository", 1),
+        ("commit", {"oid": BASE}),
+        ("submittedAt", "2100-01-01T00:00:00Z"),
+        ("state", "CHANGES_REQUESTED"),
+    ],
+)
+def test_app_approval_requires_current_authorized_review(
+    field: str, value: object
+) -> None:
+    data = main_metadata("full")
+    review = rows(opinions(data)["nodes"])[0]
+    obj(review["author"])["__typename"] = "Bot"
+    review[field] = value
+    with pytest.raises(EvidenceError):
+        _ = ci_proof.main_push(reader(data), SOURCE, TREE, BASE, "full")
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("databaseId", 1),
+        ("databaseId", True),
+        ("databaseId", "2"),
+        ("databaseId", -1),
+        ("login", ""),
+        ("login", None),
+        ("login", "bad login"),
+    ],
+)
+def test_app_identity_must_be_valid_and_independent(field: str, value: object) -> None:
+    data = main_metadata("full")
+    actor = obj(rows(opinions(data)["nodes"])[0]["author"])
+    actor["__typename"] = "Bot"
+    actor[field] = value
     with pytest.raises(EvidenceError):
         _ = ci_proof.main_push(reader(data), SOURCE, TREE, BASE, "full")
 
