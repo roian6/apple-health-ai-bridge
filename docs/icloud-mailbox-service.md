@@ -83,7 +83,7 @@ Helper status uses fixed, path-free codes:
 ## Verify published release provenance
 
 These checks work on Linux and macOS. Direct users
-return to the [setup guide](setup.md#verify-the-receiver-release) after
+return to [Select the verified wheel](setup.md#select-the-verified-wheel) after
 checking the proofs and checksums. Only Mailbox requires macOS helper checks.
 
 For Receiver/CLI `1.1.3` and later, verify the two required provenance assets:
@@ -108,10 +108,9 @@ Stop on any mismatch. These commands verify published artifact proofs; they do
 not replace source eligibility, native helper qualification, or candidate
 receipt checks. See [release operations](release-operations.md).
 
-Keep all eight downloaded assets in a new directory. Obtain the expected commit
-by independently verifying the signed
-annotated tag, and check its tree against the source-bound release metadata and
-helper manifest. Do not choose the expected commit solely from the downloaded
+Follow [Verify the signed tag](setup.md#verify-the-signed-tag) to obtain the
+expected commit and compare its tree with the metadata and helper manifest.
+Do not choose the expected commit solely from the downloaded
 metadata. From the asset directory, set `tag` to the verified `receiver-v<version>` and
 `commit` to its verified 40-character target SHA, then run:
 

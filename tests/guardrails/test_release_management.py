@@ -1111,6 +1111,29 @@ def test_install_commands_require_one_verified_local_wheel() -> None:
         assert guide.index('version="${tag#receiver-v}"') < guide.index(command)
 
 
+def test_setup_verifies_signed_tag_before_trusting_asset_metadata() -> None:
+    setup = (ROOT / "docs/setup.md").read_text(encoding="utf-8")
+    mailbox = (ROOT / "docs/icloud-mailbox-service.md").read_text(encoding="utf-8")
+    assert "(setup.md#verify-the-signed-tag)" in mailbox
+    guide = setup.split("### Verify the signed tag", 1)[1]
+    steps = (
+        'git clone --no-checkout --single-branch --branch "$tag"',
+        "gh api users/roian6/ssh_signing_keys",
+        'gpg.ssh.allowedSignersFile="$PWD/allowed_signers"',
+        "verify-tag --format='%(tag)'",
+        'test "$signed_tag" = "$tag"',
+        'tag_object=$(git -C source rev-parse --verify "$ref^{tag}")',
+        'commit=$(git -C source rev-parse --verify "$ref^{commit}")',
+        'tree=$(git -C source rev-parse --verify "$commit^{tree}")',
+        ".[0].git == {$tag, $tag_object, $commit, $tree}",
+        ".[1].release == .[0].git",
+        "(icloud-mailbox-service.md#verify-published-release-provenance)",
+        "uv tool install",
+    )
+    positions = [guide.index(step) for step in steps]
+    assert positions == sorted(positions)
+
+
 def test_versioned_setup_links_to_matching_mailbox_release_assets() -> None:
     setup = (ROOT / "docs/setup.md").read_text(encoding="utf-8")
     self_build = (ROOT / "docs/self-build.md").read_text(encoding="utf-8")

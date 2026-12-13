@@ -142,9 +142,37 @@ After setup, use the printed receiver command with the same bind and port. Keep 
 
 Follow the verification instructions linked from the selected release. Keep the same signed `receiver-v<VERSION>` tag for all steps, even if a newer release appears. Verify all eight files, including both provenance bundles and `SHA256SUMS`, before installation. Stop on any mismatch. Never install from `main`.
 
-**Direct on Linux or macOS.** Use the [portable provenance and checksum checks](icloud-mailbox-service.md#verify-published-release-provenance) for all eight assets with Bash, GitHub CLI and `shasum`. Verify the signed tag and its target independently as described in the release notes. Only Mailbox installations need the additional macOS helper signature, notarization and Gatekeeper checks. Direct does not install the helper.
+### Verify the signed tag
 
-In the verified asset directory, keep the files unchanged and set `tag` to the exact signed tag you verified. Derive the wheel version in your current shell, since the proof runs in a subshell.
+On Linux or macOS, put the eight downloads in an `assets` folder inside a new private directory. Start Bash in that parent directory with Git supporting SSH signatures, an authenticated GitHub CLI and `jq`. Enter the exact tag from the selected release. These commands trust the SSH signing keys registered to the maintainer’s GitHub account (`roian6`).
+
+```bash
+unset commit
+read -r -p 'Receiver tag (receiver-vX.Y.Z): ' tag &&
+  [[ $tag =~ ^receiver-v[0-9]+\.[0-9]+\.[0-9]+$ ]] &&
+  git clone --no-checkout --single-branch --branch "$tag" \
+    https://github.com/roian6/apple-health-ai-bridge.git source &&
+  gh api users/roian6/ssh_signing_keys --jq '.[] | "roian6 \(.key)"' > allowed_signers &&
+  ref="refs/tags/$tag" &&
+  signed_tag=$(git -C source -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="$PWD/allowed_signers" \
+    verify-tag --format='%(tag)' "$ref") &&
+  test "$signed_tag" = "$tag" &&
+  tag_object=$(git -C source rev-parse --verify "$ref^{tag}") &&
+  commit=$(git -C source rev-parse --verify "$ref^{commit}") &&
+  tree=$(git -C source rev-parse --verify "$commit^{tree}") &&
+  cd assets &&
+  jq -es --arg tag "$tag" --arg tag_object "$tag_object" --arg commit "$commit" --arg tree "$tree" \
+    'length == 2 and .[0].schema_id == "health_bridge.release.v4" and
+     .[0].git == {$tag, $tag_object, $commit, $tree} and .[1].release == .[0].git' \
+    release-metadata.json "HealthBridgeMailboxAckPublisher-${tag#receiver-v}.manifest.json" &&
+  echo "Verified tag target: $commit"
+```
+
+Stop unless you see `Verified tag target` and its commit. In the same shell, stay in `assets` and use the verified `tag` and `commit` for the [portable provenance and checksum checks](icloud-mailbox-service.md#verify-published-release-provenance) with GitHub CLI and `shasum`. Only Mailbox installations need the additional macOS helper signature, notarization and Gatekeeper checks. Direct does not install the helper.
+
+### Select the verified wheel
+
+After the proofs pass, derive the wheel version in the current shell. Keep the verified files unchanged.
 
 ```bash
 : "${tag:?Set the verified receiver tag}"
