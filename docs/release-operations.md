@@ -4,7 +4,9 @@ Use one protected `release` branch for stable source. `main` remains the develop
 
 ## Prerequisites
 
-Keep the existing required checks and review conditions on both branches. Main retains squash-only and linear history. Release permits reviewed two-parent merges from main and squash merges for short fixes, with no bypass actors, no force pushes and no deletions. Enable merge commits at repository level without relaxing main's rules. CodeRabbit must actually review the PR; skipped review is not approval.
+Keep the existing required checks and review conditions on both branches. Main retains squash-only and linear history. Release permits reviewed two-parent merges from main and squash merges for short fixes, with no bypass actors, no force pushes and no deletions. Enable merge commits at repository level without relaxing main's rules. GitHub must report `APPROVED` under the rule requiring approval from someone other than the last pusher. Commit metadata alone cannot identify the pusher.
+
+Qualification checks each reviewer’s latest decision on the merged PR. An independent person with push access or the verified CodeRabbit or Greptile bot can approve the exact PR head before merge. Either bot can qualify alone when one approval is required. Skipped reviews, comments, dismissed approvals and checks do not count. Resolve outstanding change requests and conversations before merging. If a reviewer with push access approved a different commit or an unrecognized app supplied an approval with push access, obtain unambiguous review evidence before qualification. GitHub reports the last-push decision for the PR as a whole.
 
 The `github-release` environment must retain required reviewers and allow only `receiver-v*` tags. Protect stable tag creation, updates and deletion, and enable immutable Releases. Source files do not provision these hosted settings. The policy resolver reads effective release rules and the current protected main policy on every qualification. GitHub hides ruleset bypass lists from read-only callers; an administrator must separately read back the no-bypass setting. Qualification independently checks exact PR approvals, resolved threads and successful source checks, and rejects a nonempty bypass list whenever the API exposes it.
 
@@ -12,6 +14,15 @@ The `github-release` environment must retain required reviewers and allow only `
 
 Batch stabilization fixes on a pull request against main. Open a promotion PR
 to release when there is a component candidate to qualify.
+
+For a Receiver promotion, start from the current `release` branch and integrate
+the reviewed changes from `main` on a promotion branch. Preserve the target’s
+`.coderabbit.yaml`, the approval assertions in
+`tests/guardrails/test_repository_automation.py` and the corresponding
+[maintainer guidance](maintainer-guide.md#current-repository-ruleset). Both
+branches use quiet feedback. Only `main` sets a Major blocking threshold.
+Check the promotion diff against `release` before opening the PR. Changing
+approval settings in the same PR can prevent automatic approval.
 
 Before merging any release, run `uv run python scripts/release_tools.py version-summary --repo .` and check the component versions. For `receiver` and `coordinated` releases, include that table in the new versioned Receiver notes, explain channel availability separately, and review the rendered notes. For an `ios` release, leave the published Receiver notes unchanged. Validate the exact tag in every case. A local version check alone cannot establish a published baseline.
 

@@ -2,6 +2,7 @@ language: en-US
 reviews:
   request_changes_workflow: true
   allow_author_approval: false
+  profile: quiet
   high_level_summary_in_walkthrough: true
   auto_review:
     enabled: true
@@ -9,7 +10,6 @@ reviews:
     drafts: false
     base_branches:
       - "^release$"
-      - "^(?:fix|feat|docs|chore)/.+$"
   suggested_labels: true
   auto_apply_labels: true
   # Keep one classification policy for PRs and free-form issues.
