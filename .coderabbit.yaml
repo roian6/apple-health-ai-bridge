@@ -1,11 +1,7 @@
 language: en-US
 reviews:
-  profile: quiet
-  auto_approvals:
-    enabled: true
-    min_blocking_severity: major
-    allow_author_approval: false
-    approve_on_skipped_review: false
+  request_changes_workflow: true
+  allow_author_approval: false
   high_level_summary_in_walkthrough: true
   auto_review:
     enabled: true
@@ -13,6 +9,7 @@ reviews:
     drafts: false
     base_branches:
       - "^release$"
+      - "^(?:fix|feat|docs|chore)/.+$"
   suggested_labels: true
   auto_apply_labels: true
   # Keep one classification policy for PRs and free-form issues.
