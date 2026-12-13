@@ -69,7 +69,15 @@ mkdir -p "$HOME/.local/share" &&
   HEALTH_BRIDGE_SETUP_PAGE="$state_dir/pairing.html"
 ```
 
-**Upgrade only.** Record the original launch command and settings, let pending transfers finish and set `HEALTH_BRIDGE_DB` to the absolute path of the existing database. Keep your pairing, credentials and queue. After stopping the Receiver and before replacing the CLI, confirm no process is using the database and make a verified owner-only SQLite backup including any remaining sidecars. Keep it for rollback. Skip all first-install and pairing steps.
+**Upgrade only.** Record the original launch command and settings, let pending transfers finish and set `HEALTH_BRIDGE_DB` to the absolute path of the existing database. Keep your pairing, credentials and queue. Skip all first-install and pairing steps.
+
+After stopping the Receiver and before replacing the CLI, use the current CLI to check the last run privately.
+
+```bash
+health-bridge status --db "${HEALTH_BRIDGE_DB:?Set the existing database path}" --json
+```
+
+Record `latest_sync.sync_run_id` locally, or note that there is no previous run if `latest_sync` is `null`. Confirm no process is using the database and make a verified owner-only SQLite backup including any remaining sidecars. Keep it for rollback.
 
 ## Direct
 
@@ -240,9 +248,34 @@ For a new Receiver only, open the generated `pairing.html` locally on a trusted 
 
 Wait for pairing to complete. For a pending Mailbox attempt, keep the same worker running and use **Retry Pairing** to retrieve a missed completion. Do not reset the queue or create a second invitation for the same pending request.
 
+If an **unused** invitation expires before scanning, remove every copy of the expired page. Once the route checks pass, keep the Receiver running and use a separate terminal with the same private paths and route settings. Run only the command for your route.
+
+**Direct** uses the same private batch URL, including any path prefix.
+
+```bash
+health-bridge receiver create-pairing \
+  --db "$HEALTH_BRIDGE_DB" --label iPhone \
+  --receiver-url "$HEALTH_BRIDGE_RECEIVER_URL" \
+  --format setup-page --setup-page "$HEALTH_BRIDGE_SETUP_PAGE"
+```
+
+**Mailbox** uses the same mailbox root and container on the Mac.
+
+```bash
+health-bridge receiver create-pairing \
+  --db "$HEALTH_BRIDGE_DB" --label iPhone --transport icloud-mailbox \
+  --mailbox-root "$HEALTH_BRIDGE_MAILBOX_ROOT" \
+  --icloud-container-identifier "$HEALTH_BRIDGE_ICLOUD_CONTAINER_IDENTIFIER" \
+  --format setup-page --setup-page "$HEALTH_BRIDGE_SETUP_PAGE"
+```
+
+Scan only the new private page as described above. Remove all copies after pairing or expiry.
+
 Tap **Allow Health Access**, choose the types you want to share, then use **Sync Now**. Enable **Automatic Sync** if desired. Wait for the Receiver acknowledgment. Mailbox sync can take longer because the Mac must import the delivery and send the acknowledgment through iCloud.
 
 ## Confirm receipt
+
+After either upgrade, tap **Sync Now** on the paired iPhone once the updated Receiver is running. Wait for the Receiver acknowledgment, including the return trip through iCloud for Mailbox.
 
 Keep the Receiver running. In another terminal on the same host, set `HEALTH_BRIDGE_DB` to the same absolute database path. For the new installation above, use `HEALTH_BRIDGE_DB="$HOME/.local/share/health-bridge/health.sqlite"`. Run these read-only checks locally.
 
@@ -252,4 +285,6 @@ health-bridge status --db "${HEALTH_BRIDGE_DB:?Set the Receiver database path}" 
   health-bridge mcp smoke --db "$HEALTH_BRIDGE_DB"
 ```
 
-Check that `latest_sync.status` is `succeeded` for the new sync and that the metric catalog includes the records you expected. A healthy listener or a passing MCP smoke check alone cannot confirm delivery. Keep the results private. Confirm receipt before retiring any previous route. If an upgrade fails, preserve the queue and backup. Restore a verified compatible backup before reverting to an older Receiver.
+Require `latest_sync.status` to be `succeeded` for the requested sync. After an upgrade, `latest_sync.sync_run_id` must be greater than the ID recorded before the upgrade. If there was no previous run, require a new entry. An unchanged ID means the old result is still on display, even if it says `succeeded`.
+
+Check that the metric catalog includes the records you expected. A healthy listener or a passing MCP smoke check alone cannot confirm delivery. Keep the results private. Confirm receipt before retiring any previous route. If an upgrade fails, preserve the queue and backup. Restore a verified compatible backup before reverting to an older Receiver.

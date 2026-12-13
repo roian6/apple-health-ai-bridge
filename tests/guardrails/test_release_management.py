@@ -1189,6 +1189,46 @@ def test_receiver_130_first_installations_reach_pairing_and_receipt() -> None:
     assert "health-bridge query synced-metrics" in receipt
 
 
+def test_receiver_130_upgrades_require_a_new_successful_sync() -> None:
+    guide = (ROOT / "docs/receiver-v1.3.0.md").read_text(encoding="utf-8")
+    before, routes = guide.split("\n## Direct\n", 1)
+    assert "health-bridge status" in before
+    assert "latest_sync.sync_run_id" in before
+    for route in ("Direct", "Mailbox"):
+        upgrade = routes.split(f"### Existing {route} Receiver\n", 1)[1]
+        assert "(#confirm-receipt)" in upgrade.split("\n## ", 1)[0]
+    receipt = routes.split("## Confirm receipt\n", 1)[1]
+    assert receipt.index("Sync Now") < receipt.index("health-bridge status")
+    assert "latest_sync.sync_run_id" in receipt
+    assert "greater than" in receipt
+    assert "latest_sync.status" in receipt
+    assert "succeeded" in receipt
+
+
+def test_receiver_130_replaces_unused_invitations_by_route() -> None:
+    guide = (ROOT / "docs/receiver-v1.3.0.md").read_text(encoding="utf-8")
+    pairing = guide.split("## Pair the iPhone\n", 1)[1].split("## Confirm receipt", 1)[
+        0
+    ]
+    assert "Retry Pairing" in pairing
+    commands: list[str] = re.findall(
+        r"```bash\n(health-bridge receiver create-pairing.*?)```", pairing, re.DOTALL
+    )
+    direct, mailbox = commands
+    for command in commands:
+        assert '--db "$HEALTH_BRIDGE_DB"' in command
+        assert "--label iPhone" in command
+        assert '--format setup-page --setup-page "$HEALTH_BRIDGE_SETUP_PAGE"' in command
+    assert '--receiver-url "$HEALTH_BRIDGE_RECEIVER_URL"' in direct
+    assert "--receiver-url" not in mailbox
+    assert "--transport icloud-mailbox" in mailbox
+    assert '--mailbox-root "$HEALTH_BRIDGE_MAILBOX_ROOT"' in mailbox
+    assert (
+        '--icloud-container-identifier "$HEALTH_BRIDGE_ICLOUD_CONTAINER_IDENTIFIER"'
+        in mailbox
+    )
+
+
 def test_roadmap_links_to_readme_default_receiver_release() -> None:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     roadmap = (ROOT / "docs/roadmap.md").read_text(encoding="utf-8")
