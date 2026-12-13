@@ -54,18 +54,53 @@ Use the verifier from the signed checkout. It matches the release metadata and h
 )
 ```
 
-Choose [Direct](#direct) or [Mailbox](#mailbox). For an upgrade, record the original launch command and settings, let pending transfers finish and set `HEALTH_BRIDGE_DB` to the absolute path of the existing database. Keep your pairing, credentials and queue. For either route, after stopping the Receiver and before replacing the CLI, confirm no process is using the database and make a verified owner-only SQLite backup including any remaining sidecars. Keep it for rollback.
+### Choose your installation
+
+Use one route, [Direct](#direct) or [Mailbox](#mailbox). Install the compatible Companion on the iPhone before creating a time-limited invitation.
+
+**First installation only.** In the same Bash session, create a private local directory outside cloud storage for the database and pairing page. Stop if the directory already exists and check for an existing installation before continuing.
+
+```bash
+umask 077
+state_dir="$HOME/.local/share/health-bridge"
+mkdir -p "$HOME/.local/share" &&
+  mkdir -m 700 "$state_dir" &&
+  HEALTH_BRIDGE_DB="$state_dir/health.sqlite" &&
+  HEALTH_BRIDGE_SETUP_PAGE="$state_dir/pairing.html"
+```
+
+**Upgrade only.** Record the original launch command and settings, let pending transfers finish and set `HEALTH_BRIDGE_DB` to the absolute path of the existing database. Keep your pairing, credentials and queue. After stopping the Receiver and before replacing the CLI, confirm no process is using the database and make a verified owner-only SQLite backup including any remaining sidecars. Keep it for rollback. Skip all first-install and pairing steps.
 
 ## Direct
 
-First [verify the release](#verify-the-release). Stop the existing Receiver using its supervisor or stop the foreground process, then complete the backup above. Install the verified wheel as the Receiver owner.
+First [verify the release](#verify-the-release) and [prepare your paths](#choose-your-installation). For an upgrade, stop the existing Receiver using its supervisor or stop the foreground process, then complete the backup above. Install the verified wheel as the Receiver owner.
 
 ```bash
 uv tool install --force ./assets/apple_health_ai_bridge-1.3.0-py3-none-any.whl &&
   health-bridge --version
 ```
 
-Require `health-bridge 1.3.0`. For a first installation, use `health-bridge setup --receiver-url "$HEALTH_BRIDGE_RECEIVER_URL"` with your private HTTPS batch URL and the default loopback bind. Start the printed `receiver_start_command` and keep the pairing page private. Skip the upgrade steps below.
+Require `health-bridge 1.3.0`. If already paired, go to [Existing Direct Receiver](#existing-direct-receiver).
+
+### New Direct Receiver
+
+Configure a private HTTPS proxy on the Receiver host that forwards to `127.0.0.1:8765`. Set `HEALTH_BRIDGE_RECEIVER_URL` to the full URL your phone can reach, ending in `/v1/batches` without a query or fragment. Forward health, pairing, capabilities and uploads under the same prefix without redirects. Strip the prefix once before forwarding to the Receiver. Keep the service off the public internet.
+
+```bash
+health-bridge setup --json \
+  --receiver-url "${HEALTH_BRIDGE_RECEIVER_URL:?Set the private HTTPS batch URL}" \
+  --db "$HEALTH_BRIDGE_DB" --setup-page "$HEALTH_BRIDGE_SETUP_PAGE"
+```
+
+Check the returned `db`, `setup_page` and `receiver_health_url` locally. Require `local_mcp_status` to be `verified`. The JSON field `receiver_start_command` is an argument array for a supervisor. For the default bind above, the equivalent foreground command is below. Start only one instance and leave it running.
+
+```bash
+health-bridge receiver start --db "$HEALTH_BRIDGE_DB" --host 127.0.0.1 --port 8765
+```
+
+In another terminal, check `http://127.0.0.1:8765/health`. On the iPhone, open the exact `receiver_health_url` from setup. Require HTTP 200 and `status` equal to `ok` on both before you [pair the iPhone](#pair-the-iphone). Skip the upgrade instructions.
+
+### Existing Direct Receiver
 
 For an upgrade, keep the Receiver stopped while initializing the same database. Do not run setup again.
 
@@ -90,7 +125,7 @@ Check the existing private health URL, then [confirm receipt](#confirm-receipt).
 
 ## Mailbox
 
-Encrypted iCloud Mailbox is an opt-in Mac-only Beta. First [verify all eight files](#verify-the-release), then [verify the helper](#verify-the-helper). Use the 1.3.0 wheel, ZIP and manifest from the same download. Do not unpack the ZIP or mix versions.
+Encrypted iCloud Mailbox is an opt-in Mac-only Beta. First [verify all eight files](#verify-the-release), [prepare your paths](#choose-your-installation) and [verify the helper](#verify-the-helper). Use the 1.3.0 wheel, ZIP and manifest from the same download. Do not unpack the ZIP or mix versions.
 
 ### Verify the helper
 
@@ -143,7 +178,44 @@ health-bridge mailbox helper install \
   health-bridge mailbox helper status --json
 ```
 
-For a first helper installation on a new Receiver, this completes helper installation. The remaining steps restore an existing Receiver. Initialize the same database before restarting. If initialization fails, leave the Receiver stopped.
+If already paired, go to [Existing Mailbox Receiver](#existing-mailbox-receiver).
+
+### New Mailbox Receiver
+
+Use the same Apple Account for iCloud Drive on the Mac and iPhone. Both apps must support the same container. Read its identifier from the verified 1.3.0 manifest. The container's `Documents` directory must already be available on the Mac. Stop if it is missing. The Receiver creates the final mailbox directories inside it.
+
+```bash
+HEALTH_BRIDGE_ICLOUD_CONTAINER_IDENTIFIER="$(jq -er '.bundle.icloud_container_identifier | select(startswith("iCloud."))' ./assets/HealthBridgeMailboxAckPublisher-1.3.0.manifest.json)" &&
+  container_dir="$(printf '%s' "$HEALTH_BRIDGE_ICLOUD_CONTAINER_IDENTIFIER" | tr '.' '~')" &&
+  documents="$HOME/Library/Mobile Documents/$container_dir/Documents" &&
+  test -d "$documents" &&
+  HEALTH_BRIDGE_MAILBOX_ROOT="$documents/HealthBridgeMailbox/v1"
+```
+
+Initialize the local database and create a private, single-use invitation. This route requires no Receiver URL.
+
+```bash
+health-bridge init --db "$HEALTH_BRIDGE_DB" &&
+  health-bridge receiver create-pairing \
+    --db "$HEALTH_BRIDGE_DB" --label iPhone --transport icloud-mailbox \
+    --mailbox-root "$HEALTH_BRIDGE_MAILBOX_ROOT" \
+    --icloud-container-identifier "$HEALTH_BRIDGE_ICLOUD_CONTAINER_IDENTIFIER" \
+    --format setup-page --setup-page "$HEALTH_BRIDGE_SETUP_PAGE"
+```
+
+Before scanning, start one foreground Receiver with the same values. Leave it running to process pairing requests, import deliveries and acknowledge them.
+
+```bash
+health-bridge receiver start --db "$HEALTH_BRIDGE_DB" \
+  --mailbox-root "$HEALTH_BRIDGE_MAILBOX_ROOT" \
+  --icloud-container-identifier "$HEALTH_BRIDGE_ICLOUD_CONTAINER_IDENTIFIER"
+```
+
+In another terminal on the Mac, check `http://127.0.0.1:8765/health`. Require HTTP 200 and `status` equal to `ok`, then [pair the iPhone](#pair-the-iphone). Keep the Mac and iPhone online while iCloud delivers the request and completion. Skip the restore steps below.
+
+### Existing Mailbox Receiver
+
+These steps restore an existing Receiver. Initialize the same database before restarting. If initialization fails, leave the Receiver stopped.
 
 ```bash
 health-bridge init --db "${HEALTH_BRIDGE_DB:?Set the existing database path}"
@@ -160,11 +232,24 @@ health-bridge mailbox service install \
   health-bridge mailbox service status --json
 ```
 
+Once the original worker is running, [confirm receipt](#confirm-receipt).
+
+## Pair the iPhone
+
+For a new Receiver only, open the generated `pairing.html` locally on a trusted screen after the health checks pass. If the host is headless, transfer only that file securely to a trusted screen. Keep the page, QR code and setup link out of chat, logs and web servers. Scan the QR code with iPhone Camera, open the link in the Companion and confirm the connection. The invitation normally expires in 20 minutes. Remove the private page after pairing or expiry.
+
+Wait for pairing to complete. For a pending Mailbox attempt, keep the same worker running and use **Retry Pairing** to retrieve a missed completion. Do not reset the queue or create a second invitation for the same pending request.
+
+Tap **Allow Health Access**, choose the types you want to share, then use **Sync Now**. Enable **Automatic Sync** if desired. Wait for the Receiver acknowledgment. Mailbox sync can take longer because the Mac must import the delivery and send the acknowledgment through iCloud.
+
 ## Confirm receipt
 
-Run these read-only checks against the original database. Confirm the next sync arrives before retiring any prior route. If an upgrade fails, preserve the queue and backup. Restore a verified compatible backup before reverting to an older Receiver.
+Keep the Receiver running. In another terminal on the same host, set `HEALTH_BRIDGE_DB` to the same absolute database path. For the new installation above, use `HEALTH_BRIDGE_DB="$HOME/.local/share/health-bridge/health.sqlite"`. Run these read-only checks locally.
 
 ```bash
-health-bridge status --db "${HEALTH_BRIDGE_DB:?Set the existing database path}" --json &&
+health-bridge status --db "${HEALTH_BRIDGE_DB:?Set the Receiver database path}" --json &&
+  health-bridge query synced-metrics --db "$HEALTH_BRIDGE_DB" &&
   health-bridge mcp smoke --db "$HEALTH_BRIDGE_DB"
 ```
+
+Check that `latest_sync.status` is `succeeded` for the new sync and that the metric catalog includes the records you expected. A healthy listener or a passing MCP smoke check alone cannot confirm delivery. Keep the results private. Confirm receipt before retiring any previous route. If an upgrade fails, preserve the queue and backup. Restore a verified compatible backup before reverting to an older Receiver.

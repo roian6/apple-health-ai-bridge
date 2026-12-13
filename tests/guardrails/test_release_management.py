@@ -1156,6 +1156,39 @@ def test_receiver_130_notes_link_to_matching_install_and_verification_steps() ->
     assert "health-bridge mailbox helper install" in commands
 
 
+def test_receiver_130_first_installations_reach_pairing_and_receipt() -> None:
+    guide = (ROOT / "docs/receiver-v1.3.0.md").read_text(encoding="utf-8")
+    for route in ("Direct", "Mailbox"):
+        first, upgrade = guide.split(f"### New {route} Receiver\n", 1)[1].split(
+            f"### Existing {route} Receiver\n", 1
+        )
+        upgrade = upgrade.split("\n## ", 1)[0]
+        start = first.index("health-bridge receiver start")
+        assert start < first.index("(#pair-the-iphone)")
+        assert "health-bridge setup" not in upgrade
+        assert "create-pairing" not in upgrade
+        if route == "Direct":
+            assert first.index("health-bridge setup") < first.index("--json") < start
+            assert "receiver_start_command" in first
+            assert "receiver_health_url" in first
+        else:
+            create = first.index("health-bridge receiver create-pairing")
+            assert first.index("health-bridge init") < create < start
+            assert "--transport icloud-mailbox" in first[create:start]
+            assert "--format setup-page" in first[create:start]
+            for option in ("--db", "--mailbox-root", "--icloud-container-identifier"):
+                assert option in first[create:start]
+                assert option in first[start:]
+
+    pairing, receipt = guide.split("## Pair the iPhone\n", 1)[1].split(
+        "## Confirm receipt\n", 1
+    )
+    assert "QR" in pairing
+    assert "Sync Now" in pairing
+    assert "health-bridge status" in receipt
+    assert "health-bridge query synced-metrics" in receipt
+
+
 def test_roadmap_links_to_readme_default_receiver_release() -> None:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     roadmap = (ROOT / "docs/roadmap.md").read_text(encoding="utf-8")
