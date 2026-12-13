@@ -1108,6 +1108,54 @@ def test_install_commands_are_pinned_to_their_receiver_release() -> None:
     assert unpinned not in setup
 
 
+def test_receiver_130_notes_link_to_matching_install_and_verification_steps() -> None:
+    tag = "receiver-v1.3.0"
+    notes = (ROOT / f".github/release/notes-{tag}.md").read_text(encoding="utf-8")
+    repository = "https://github.com/roian6/apple-health-ai-bridge"
+    guide_path = f"docs/{tag}.md"
+    links: list[str] = re.findall(
+        r"\]\((https://github\.com/[^)]+/blob/[^)]+)\)", notes
+    )
+    assert set(links) == {
+        f"{repository}/blob/{tag}/{guide_path}#{anchor}"
+        for anchor in ("verify-the-release", "direct", "mailbox", "verify-the-helper")
+    }
+    guide = (ROOT / guide_path).read_text(encoding="utf-8")
+    headings: list[str] = re.findall(r"^#{2,3} (.+)$", guide, re.MULTILINE)
+    anchors = {heading.lower().replace(" ", "-") for heading in headings}
+    assert all(link.split("#")[1] in anchors for link in links)
+
+    assert f"({repository}/releases/tag/{tag})" in guide
+    assert set(re.findall(r"receiver-v[\d.]+", guide)) == {tag}
+    assets = {
+        "apple_health_ai_bridge-1.3.0-py3-none-any.whl",
+        "apple_health_ai_bridge-1.3.0.tar.gz",
+        "HealthBridgeMailboxAckPublisher-1.3.0.zip",
+        "HealthBridgeMailboxAckPublisher-1.3.0.manifest.json",
+        "release-metadata.json",
+        "receiver-build-provenance.intoto.jsonl",
+        "SHA256SUMS",
+        "receiver-final-provenance.intoto.jsonl",
+    }
+    for document in (notes, guide):
+        listed = re.findall(r"^- `([^`]+)`$", document, re.MULTILINE)
+        assert sorted(listed) == sorted(assets)
+    commands = "\n".join(re.findall(r"```bash\n(.*?)```", guide, re.DOTALL))
+    filenames = set(
+        re.findall(
+            r"(?:apple_health_ai_bridge|HealthBridgeMailboxAckPublisher)-[\w.-]+",
+            commands,
+        )
+    )
+    assert filenames == {
+        name for name in assets if name.endswith((".whl", ".zip", ".manifest.json"))
+    }
+    assert "release_tools.py verify-final" in commands
+    assert "verify_helper_distribution.py" in commands
+    assert "health-bridge receiver start" in commands
+    assert "health-bridge mailbox helper install" in commands
+
+
 def test_roadmap_links_to_readme_default_receiver_release() -> None:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     roadmap = (ROOT / "docs/roadmap.md").read_text(encoding="utf-8")

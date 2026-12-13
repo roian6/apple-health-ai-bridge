@@ -22,17 +22,12 @@ This release updates the Receiver and CLI only. At publication, the [App Store](
 
 ## Install or upgrade
 
-Before upgrading, let pending transfers finish, stop the Receiver and make a verified private backup of the existing database. Keep the service configuration, credentials, pairing and database path. Do not delete the iPhone app or generate a new invitation to upgrade.
+Start by [downloading and verifying the 1.3.0 release](https://github.com/roian6/apple-health-ai-bridge/blob/receiver-v1.3.0/docs/receiver-v1.3.0.md#verify-the-release). Before upgrading, let pending transfers finish, record your service configuration, stop the Receiver and make a verified private backup of the existing database. Keep your credentials, pairing and database path. Do not delete the iPhone app or generate a new invitation to upgrade.
 
-For Direct, follow the [setup guide](https://github.com/roian6/apple-health-ai-bridge/blob/receiver-v1.3.0/docs/setup.md). After verifying the release, install its exact tag.
+- **[Direct](https://github.com/roian6/apple-health-ai-bridge/blob/receiver-v1.3.0/docs/receiver-v1.3.0.md#direct)** users can install the verified 1.3.0 wheel, initialize the same database and restart their existing Receiver. Direct does not need the Mac helper.
+- **[Encrypted iCloud Mailbox](https://github.com/roian6/apple-health-ai-bridge/blob/receiver-v1.3.0/docs/receiver-v1.3.0.md#mailbox)** users need the 1.3.0 wheel and signed 1.3.0 helper together. If you use the Mailbox LaunchAgent, remove it with the current CLI before updating the wheel. Reconfiguring the service alone does not replace the helper.
 
-```bash
-uv tool install --force "git+https://github.com/roian6/apple-health-ai-bridge.git@receiver-v1.3.0"
-```
-
-Restart the existing service against the same database. Check the private health endpoint, then sync and verify receipt before retiring any previous route. If a check fails, preserve the queue and backup. Do not reset the connection or start an older service against a modified database without verifying compatibility first.
-
-For Encrypted iCloud Mailbox, use the matching wheel and signed helper together. Follow [Replace the installed helper](https://github.com/roian6/apple-health-ai-bridge/blob/receiver-v1.3.0/docs/icloud-mailbox-service.md#replace-the-installed-helper). Changing the service configuration alone does not replace the helper. Direct does not need this helper.
+Check the private health endpoint, then sync and verify receipt before retiring any previous route. If a check fails, preserve the queue and backup. Do not reset the connection or start an older service against a modified database without verifying compatibility first.
 
 ## Limits and privacy
 
@@ -52,6 +47,6 @@ Verify all eight files before installation.
 - `SHA256SUMS`
 - `receiver-final-provenance.intoto.jsonl`
 
-Follow the [verification procedure](https://github.com/roian6/apple-health-ai-bridge/blob/receiver-v1.3.0/docs/release-operations.md) to check the signed tag, source, release metadata and both attestations. The checksums cover both Python packages, release metadata, build proof, helper archive and manifest. The final provenance covers the archive, manifest and checksums. Check the helper's Developer ID signature, notarization, stapled ticket and Gatekeeper result before installing it.
+The [release verification commands](https://github.com/roian6/apple-health-ai-bridge/blob/receiver-v1.3.0/docs/receiver-v1.3.0.md#verify-the-release) check the signed tag, source, release metadata, checksums and both attestations. The checksums cover both Python packages, release metadata, build proof, helper archive and manifest. The final provenance covers the archive, manifest and checksums. On macOS, [verify the helper](https://github.com/roian6/apple-health-ai-bridge/blob/receiver-v1.3.0/docs/receiver-v1.3.0.md#verify-the-helper) for its Developer ID signature, notarization, stapled ticket and Gatekeeper result before installing it.
 
 </details>
