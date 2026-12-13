@@ -1,3 +1,3 @@
 from typing import Final
 
-__version__: Final = "1.2.1"
+__version__: Final = "1.3.0"
