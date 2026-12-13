@@ -142,7 +142,16 @@ After setup, use the printed receiver command with the same bind and port. Keep 
 
 Follow the verification instructions linked from the selected release. Keep the same signed `receiver-v<VERSION>` tag for all steps, even if a newer release appears. Verify all eight files, including both provenance bundles and `SHA256SUMS`, before installation. Stop on any mismatch. Never install from `main`.
 
-For Direct, open the directory containing the verified assets and set the shell variable `version` to the numeric part of that verified tag (omit `receiver-v`). Keep the files unchanged. New users can skip to [Install and run core setup](#install-and-run-core-setup).
+**Direct on Linux or macOS.** Use the [portable provenance and checksum checks](icloud-mailbox-service.md#verify-published-release-provenance) for all eight assets with Bash, GitHub CLI and `shasum`. Verify the signed tag and its target independently as described in the release notes. Only Mailbox installations need the additional macOS helper signature, notarization and Gatekeeper checks. Direct does not install the helper.
+
+In the verified asset directory, keep the files unchanged and set `tag` to the exact signed tag you verified. Derive the wheel version in your current shell, since the proof runs in a subshell.
+
+```bash
+: "${tag:?Set the verified receiver tag}"
+version="${tag#receiver-v}"
+```
+
+New Direct users can skip to [Install and run core setup](#install-and-run-core-setup).
 
 <a id="existing-users-conditional-receivercli-120-upgrade"></a>
 <a id="existing-users-receivercli-120-upgrade"></a>
@@ -152,8 +161,8 @@ For Direct, open the directory containing the verified assets and set the shell 
 
 Let pending transfers finish. Check your installed app version and build against the selected release notes. Keep your existing database, device credentials, pairing, and receiver route.
 
-1. Record the exact database path and existing receiver launch configuration. Stop the Receiver through its current service manager and confirm no process is using the database. Using your established SQLite backup procedure, create and verify an owner-only backup of that database before upgrading, including any SQLite sidecar files that remain. Do not copy a live database.
-2. Follow [Verify the Receiver release](#verify-the-receiver-release) and confirm compatibility with your signed iOS app build. Do not install from `main`, an unverified checkout, or an older helper.
+1. Follow [Verify the Receiver release](#verify-the-receiver-release) and confirm compatibility with your signed iOS app build. Do not install from `main`, an unverified checkout, or an older helper. For Mailbox, complete the [replacement preflight](icloud-mailbox-service.md#replace-the-installed-helper) through the file checks before stopping the Receiver.
+2. Record the exact database path and existing receiver launch configuration. Stop the Receiver through its current service manager and confirm no process is using the database. Using your established SQLite backup procedure, create and verify an owner-only backup of that database before upgrading, including any SQLite sidecar files that remain. Do not copy a live database.
 3. Set `HEALTH_BRIDGE_DB` to the same database path used by the existing Receiver. If you already use Mailbox, follow [Replace the installed helper](icloud-mailbox-service.md#replace-the-installed-helper) with the verified wheel and matching signed helper. Use the currently installed CLI to uninstall an owned Mailbox service before replacing its CLI. Pause when the replacement helper reports `ready`, before restoring the service or restarting the foreground Receiver. For Direct without Mailbox, install the verified wheel from the asset directory and check its version before continuing:
 
    ```bash

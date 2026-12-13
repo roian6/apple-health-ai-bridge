@@ -26,9 +26,10 @@ that developer-no-access boundary remains true.
 
 The [latest Receiver/CLI release](https://github.com/roian6/apple-health-ai-bridge/releases/latest)
 contains the IPC publication boundary and its matching signed, notarized helper.
-Use the exact eight-asset packet from that release. Its checksums, attestations,
-helper manifest, signature, notarization, stapled ticket, and Gatekeeper result
-must all verify before installation.
+Use the exact eight-asset packet from that release. All installations require
+the [portable proof checks](#verify-published-release-provenance). Mailbox
+also requires the macOS helper signature, notarization, stapled ticket and
+Gatekeeper checks before installation or replacement.
 
 Receiver/CLI `1.2.0` and its helper use the legacy file handoff and are not an
 IPC-qualified pair. Do not mix wheels and helpers from different releases,
@@ -51,8 +52,8 @@ does not silently download them:
 - `SHA256SUMS`;
 - `receiver-final-provenance.intoto.jsonl`.
 
-Do not extract the helper zip yourself. Verify the exact release asset set and
-native proofs below before installing the wheel or helper.
+Do not extract the helper zip yourself. For Mailbox, verify the exact release
+asset set and native proofs below before installing the wheel or helper.
 
 The expected final result is `{"code": "ready"}`. Structural `verify` is
 available on non-macOS hosts for synthetic or downloaded packets. Installation
@@ -80,6 +81,10 @@ Helper status uses fixed, path-free codes:
 | `unsupported_host` | Installed-helper inspection is unavailable on this host. |
 
 ## Verify published release provenance
+
+These checks work on Linux and macOS. Direct users
+return to the [setup guide](setup.md#verify-the-receiver-release) after
+checking the proofs and checksums. Only Mailbox requires macOS helper checks.
 
 For Receiver/CLI `1.1.3` and later, verify the two required provenance assets:
 `receiver-build-provenance.intoto.jsonl` and
@@ -440,8 +445,22 @@ already-owned release is idempotent.
 
 ## Replace the installed helper
 
-First complete the eight-asset provenance and checksum procedure above, and
-confirm the new helper archive and manifest are from the intended release.
+First complete the [eight-asset verification](#verify-published-release-provenance)
+and the release's native macOS helper checks. Before stopping the Receiver or
+removing a service, run this in the verified asset directory with `tag` set to
+the signed tag you verified. The proof subshell does not retain `version`.
+Continue only if you see `Replacement files found.` Stay in this shell for the replacement.
+
+```bash
+: "${tag:?Set the verified receiver tag}"
+version="${tag#receiver-v}"
+: "${version:?Set the verified matching release version}"
+test -f "./apple_health_ai_bridge-${version}-py3-none-any.whl" &&
+  test -f "./HealthBridgeMailboxAckPublisher-${version}.zip" &&
+  test -f "./HealthBridgeMailboxAckPublisher-${version}.manifest.json" &&
+  echo "Replacement files found."
+```
+
 Helper verification and installation require that release version to match the
 installed Receiver/CLI version. Have the exact service executable, database,
 mailbox, and container values ready before removing the service configuration.

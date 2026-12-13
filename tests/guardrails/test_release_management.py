@@ -1099,6 +1099,16 @@ def test_install_commands_require_one_verified_local_wheel() -> None:
         f"{wheel} &&",
     ]
     assert setup.index("SHA256SUMS") < setup.index("uv tool install")
+    portable = "(icloud-mailbox-service.md#verify-published-release-provenance)"
+    assert setup.index(portable) < setup.index("uv tool install")
+    assert "## Verify published release provenance" in mailbox
+    replacement = mailbox.split("## Replace the installed helper", 1)[1]
+    for guide, command in (
+        (setup, "uv tool install"),
+        (replacement, "health-bridge mailbox service uninstall"),
+    ):
+        assert guide.index("${tag:?") < guide.index('version="${tag#receiver-v}"')
+        assert guide.index('version="${tag#receiver-v}"') < guide.index(command)
 
 
 def test_versioned_setup_links_to_matching_mailbox_release_assets() -> None:
