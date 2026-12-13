@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 import copy
+import json
 from datetime import UTC, datetime
-from typing import Final, Literal
+from typing import TYPE_CHECKING, Final, Literal, cast
 
 import pytest
 from scripts.ci import proof as ci_proof
 from scripts.ci.jobs import EvidenceError, Row, obj, rows
+from scripts.ci.reviews import verify_reviews
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 REPO: Final = "roian6/apple-health-ai-bridge"
 SOURCE: Final = "a" * 40
@@ -169,6 +174,20 @@ def main_jobs(run_id: int, workflow: str, mode: str, policy: str) -> list[Row]:
     return jobs
 
 
+def reader(data: Row) -> Callable[[str | bytes], object]:
+    def read(route: str | bytes) -> object:
+        if isinstance(route, bytes):
+            assert json.loads(route)["variables"]["number"] == 7
+            return {"data": {"repository": {"pullRequest": data["graphql"]}}}
+        return data[route]
+
+    return read
+
+
+def opinions(data: Row) -> Row:
+    return obj(obj(data["graphql"])["latestOpinionatedReviews"])
+
+
 def main_metadata(mode: str, approvals: int = 1) -> dict[str, object]:
     timestamp = datetime.now(UTC).isoformat()
     repo = {"full_name": REPO}
@@ -213,14 +232,30 @@ def main_metadata(mode: str, approvals: int = 1) -> dict[str, object]:
         "/rules/branches/main?per_page=100": rules,
         "/pulls/7": pr,
         f"/commits/{SOURCE}/pulls?per_page=100": [pr],
-        "/pulls/7/reviews?per_page=100": [
-            {
-                "state": "APPROVED",
-                "commit_id": HEAD,
-                "user": {"login": "reviewer", "type": "User"},
-                "author_association": "MEMBER",
-            }
-        ],
+        "graphql": {
+            "author": {"databaseId": 1},
+            "headRefOid": HEAD,
+            "mergeCommit": {"oid": SOURCE},
+            "mergedAt": timestamp,
+            "reviewDecision": "APPROVED",
+            "reviewThreads": {"nodes": [], "pageInfo": {"hasNextPage": False}},
+            "latestOpinionatedReviews": {
+                "nodes": [
+                    {
+                        "state": "APPROVED",
+                        "submittedAt": timestamp,
+                        "commit": {"oid": HEAD},
+                        "author": {
+                            "login": "reviewer",
+                            "__typename": "User",
+                            "databaseId": 2,
+                        },
+                        "authorCanPushToRepository": True,
+                    }
+                ],
+                "pageInfo": {"hasNextPage": False},
+            },
+        },
         "/git/commits/" + MERGE: {
             "sha": MERGE,
             "tree": {"sha": TREE},
@@ -272,7 +307,7 @@ def main_metadata(mode: str, approvals: int = 1) -> dict[str, object]:
 )
 def test_ready_workers_cover_the_selected_merge_tree(mode: str) -> None:
     data = main_metadata(mode)
-    receipt = ci_proof.main_push(data.__getitem__, SOURCE, TREE, BASE, mode)
+    receipt = ci_proof.main_push(reader(data), SOURCE, TREE, BASE, mode)
     assert "1/attempts/2" in receipt
     assert "2/attempts/2" in receipt
 
@@ -319,8 +354,8 @@ def test_uncertain_or_incomplete_ready_work_rejects_reuse(change: str) -> None:
             99,
         ),
         "stale-review": (
-            rows(data["/pulls/7/reviews?per_page=100"])[0],
-            "commit_id",
+            obj(rows(opinions(data)["nodes"])[0]["commit"]),
+            "oid",
             BASE,
         ),
         "wrong-base": (rows(commit["parents"])[0], "sha", SOURCE),
@@ -338,20 +373,23 @@ def test_uncertain_or_incomplete_ready_work_rejects_reuse(change: str) -> None:
     item, key, value = mutations[change]
     item[key] = value
     with pytest.raises((EvidenceError, KeyError)):
-        _ = ci_proof.main_push(data.__getitem__, SOURCE, TREE, BASE, "combined")
+        _ = ci_proof.main_push(reader(data), SOURCE, TREE, BASE, "combined")
 
 
 def test_ready_reuse_requires_as_many_independent_approvals_as_the_active_rule() -> (
     None
 ):
     data = main_metadata("full", approvals=2)
-    reviews = rows(data["/pulls/7/reviews?per_page=100"])
-    data["/pulls/7/reviews?per_page=100"] = [reviews[0], reviews[0]]
+    reviews = rows(opinions(data)["nodes"])
+    opinions(data)["nodes"] = [reviews[0], reviews[0]]
     with pytest.raises(EvidenceError):
-        _ = ci_proof.main_push(data.__getitem__, SOURCE, TREE, BASE, "full")
-    independent = {**reviews[0], "user": {"login": "second-reviewer", "type": "User"}}
-    data["/pulls/7/reviews?per_page=100"] = [reviews[0], independent]
-    assert ci_proof.main_push(data.__getitem__, SOURCE, TREE, BASE, "full")
+        _ = ci_proof.main_push(reader(data), SOURCE, TREE, BASE, "full")
+    independent = {
+        **reviews[0],
+        "author": {"login": "second-reviewer", "__typename": "User", "databaseId": 3},
+    }
+    opinions(data)["nodes"] = [reviews[0], independent]
+    assert ci_proof.main_push(reader(data), SOURCE, TREE, BASE, "full")
 
 
 def test_protected_checks_allow_the_live_unpinned_worker_contexts() -> None:
@@ -367,7 +405,7 @@ def test_protected_checks_allow_the_live_unpinned_worker_contexts() -> None:
     for run_id, workflow in enumerate(("python", "ios"), 1):
         attempt = obj(data[f"/actions/runs/{run_id}/attempts/2/jobs?per_page=20"])
         attempt["jobs"] = main_jobs(run_id, workflow, "maintenance", digest)
-    assert ci_proof.main_push(data.__getitem__, SOURCE, TREE, BASE, "maintenance")
+    assert ci_proof.main_push(reader(data), SOURCE, TREE, BASE, "maintenance")
 
 
 @pytest.mark.parametrize("change", ["not-strict", "wrong-provider", "codeql-unpinned"])
@@ -389,19 +427,62 @@ def test_protected_check_policy_fails_closed_on_drift(
 
 
 @pytest.mark.parametrize(
-    ("login", "expected"),
-    [("greptile-apps[bot]", 1), ("coderabbitai[bot]", 1), ("unknown-app[bot]", 0)],
+    "change",
+    ["last-push", "rule", "changes", "threads", "permission", "unknown-bot", "author"],
 )
-def test_only_trusted_review_apps_count_when_they_actually_approve(
-    login: str, expected: int
-) -> None:
+def test_review_evidence_must_be_independent_before_reuse(change: str) -> None:
     data = main_metadata("full")
-    review = rows(data["/pulls/7/reviews?per_page=100"])[0]
-    review["user"] = {"login": login, "type": "Bot"}
-    review["author_association"] = "NONE"
-    assert ci_proof.approval_count(data.__getitem__, 7, "author", HEAD) == expected
+    pr = obj(data["graphql"])
+    review = rows(opinions(data)["nodes"])[0]
+    if change == "last-push":
+        pr["reviewDecision"] = "REVIEW_REQUIRED"
+    elif change == "rule":
+        rule = rows(data["/rules/branches/main?per_page=100"])[0]
+        obj(rule["parameters"])["require_last_push_approval"] = False
+    elif change == "changes":
+        review["state"] = "CHANGES_REQUESTED"
+    elif change == "threads":
+        obj(pr["reviewThreads"])["nodes"] = [{"isResolved": False}]
+    elif change == "permission":
+        review["authorCanPushToRepository"] = False
+    elif change == "unknown-bot":
+        obj(review["author"])["__typename"] = "Bot"
+    else:
+        obj(review["author"])["databaseId"] = 1
+    with pytest.raises(EvidenceError):
+        _ = ci_proof.main_push(reader(data), SOURCE, TREE, BASE, "full")
 
 
 def test_complete_ready_workers_cover_a_narrower_squash_delta() -> None:
     data = main_metadata("full")
-    assert ci_proof.main_push(data.__getitem__, SOURCE, TREE, BASE, "maintenance")
+    assert ci_proof.main_push(reader(data), SOURCE, TREE, BASE, "maintenance")
+
+
+@pytest.mark.parametrize("connection", ["reviewThreads", "latestOpinionatedReviews"])
+def test_check_later_pages_of_both_review_connections(connection: str) -> None:
+    data = main_metadata("full")
+    pr = obj(data["graphql"])
+    page = obj(pr[connection])
+    calls = 0
+
+    def query(payload: bytes) -> object:
+        nonlocal calls
+        calls += 1
+        variables = obj(obj(cast("object", json.loads(payload)))["variables"])
+        if calls == 1:
+            page["pageInfo"] = {"hasNextPage": True, "endCursor": "next"}
+        else:
+            assert calls == 2
+            is_threads = connection == "reviewThreads"
+            assert variables["getThreads"] is is_threads
+            assert variables["getReviews"] is not is_threads
+            assert variables["threads" if is_threads else "reviews"] == "next"
+            page["pageInfo"] = {"hasNextPage": False}
+            page["nodes"] = [
+                {"isResolved": False} if is_threads else {"state": "CHANGES_REQUESTED"}
+            ]
+        return {"data": {"repository": {"pullRequest": pr}}}
+
+    with pytest.raises(EvidenceError):
+        verify_reviews(query, 7, HEAD, SOURCE, 1)
+    assert calls == 2

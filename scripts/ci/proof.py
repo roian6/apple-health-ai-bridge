@@ -24,27 +24,32 @@ from scripts.ci.jobs import (
     rows,
     sha,
 )
+from scripts.ci.reviews import verify_reviews
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from scripts.ci.jobs import Reader
 
 ACTIONS_APP: Final = 15368
 MAX_BYTES: Final = 512 * 1024
-TRUSTED_REVIEW_APPS: Final = frozenset({"coderabbitai[bot]", "greptile-apps[bot]"})
 
 
-def github(route: str) -> object:
+def github(route: str | bytes) -> object:
+    payload = route if isinstance(route, bytes) else None
     with closing(
         HTTPSConnection(
             "api.github.com", timeout=5, context=ssl.create_default_context()
         )
     ) as conn:
         conn.request(
-            "GET",
-            f"/repos/{REPO}{route}",
+            "GET" if payload is None else "POST",
+            f"/repos/{REPO}{route}" if payload is None else "/graphql",
+            body=payload,
             headers={
                 "Authorization": "Bearer " + os.environ["GH_TOKEN"],
                 "Accept": "application/vnd.github+json",
+                "Content-Type": "application/json",
                 "User-Agent": "bridge-ci-proof",
             },
         )
@@ -105,32 +110,9 @@ def review_policy(read: Reader) -> ReviewPolicy:
     )
 
 
-def approval_count(read: Reader, number: int, author: str, head: str) -> int:
-    latest: dict[str, tuple[object, object, object, object]] = {}
-    for review in rows(read(f"/pulls/{number}/reviews?per_page=100")):
-        state = review["state"]
-        if state in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
-            user = obj(review["user"])
-            latest[str(user["login"])] = (
-                state,
-                review["commit_id"],
-                user["type"],
-                review["author_association"],
-            )
-    require(all(state != "CHANGES_REQUESTED" for state, *_ in latest.values()))
-    return sum(
-        login != author
-        and state == "APPROVED"
-        and commit == head
-        and (
-            (login in TRUSTED_REVIEW_APPS and kind == "Bot")
-            or (kind == "User" and association in ("OWNER", "MEMBER", "COLLABORATOR"))
-        )
-        for login, (state, commit, kind, association) in latest.items()
-    )
-
-
-def main_push(read: Reader, after: str, tree: str, before: str, mode: str) -> str:
+def main_push(
+    read: Callable[[str | bytes], object], after: str, tree: str, before: str, mode: str
+) -> str:
     require(
         mode
         in {
@@ -164,10 +146,7 @@ def main_push(read: Reader, after: str, tree: str, before: str, mode: str) -> st
     )
     head_sha = sha(head["sha"])
     policy = review_policy(read)
-    require(
-        approval_count(read, number, str(obj(pr["user"])["login"]), head_sha)
-        >= policy.approvals
-    )
+    verify_reviews(read, number, head_sha, after, policy.approvals)
     links: list[str] = []
     commits: set[str] = set()
     for workflow in ("python", "ios"):

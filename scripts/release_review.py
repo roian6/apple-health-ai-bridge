@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
-import json
 from typing import TYPE_CHECKING, Final
 
+from ci.jobs import EvidenceError
+from ci.reviews import verify_reviews
 from pydantic import JsonValue, TypeAdapter
 from release_authority import (
     REPOSITORY,
@@ -25,8 +26,6 @@ if TYPE_CHECKING:
 
 GITHUB_ACTIONS_APP: Final = 15368
 MERGE_PARENTS: Final = 2
-REQUIRED_REVIEW_BOT: Final = "coderabbitai[bot]"
-TRUSTED_REVIEW_BOTS: Final = frozenset({REQUIRED_REVIEW_BOT, "greptile-apps[bot]"})
 
 
 def protected_release(repo: Path, policy: ReleasePolicy) -> tuple[str, int]:
@@ -139,84 +138,21 @@ def reviewed_merge(repo: Path, commit: str, approvals: int) -> tuple[int, str]:
     if head.get("ref") == "main" and len(parents) != MERGE_PARENTS:
         msg = "main promotion must preserve reviewed merge ancestry"
         raise ReleaseError(msg)
-    latest: dict[str, tuple[str, str, bool]] = {}
-    for review in pages(repo, f"/pulls/{number}/reviews"):
-        state = string(review.get("state"))
-        user = object_value(review.get("user"))
-        login = string(user.get("login"))
-        if login == REQUIRED_REVIEW_BOT or state in {
-            "APPROVED",
-            "CHANGES_REQUESTED",
-            "DISMISSED",
-        }:
-            eligible = (
-                user.get("type") == "Bot"
-                if login in TRUSTED_REVIEW_BOTS
-                else review.get("author_association")
-                in {"OWNER", "MEMBER", "COLLABORATOR"}
-            )
-            latest[login] = (state, string(review.get("commit_id")), eligible)
-    author = string(object_value(pr.get("user")).get("login"))
-    if author == REQUIRED_REVIEW_BOT or latest.get(REQUIRED_REVIEW_BOT) != (
-        "APPROVED",
-        head_sha,
-        True,
-    ):
-        msg = (
-            "PR requires current-head CodeRabbit bot approval; skipped is not approval"
+
+    def query(payload: bytes) -> JsonValue:
+        return TypeAdapter[JsonValue](JsonValue).validate_json(
+            command(repo, "gh", "api", "graphql", "--input", "-", data=payload)
         )
-        raise ReleaseError(msg)
-    if (
-        any(state == "CHANGES_REQUESTED" for state, _, _ in latest.values())
-        or sum(
-            state == "APPROVED" and sha == head_sha and login != author and eligible
-            for login, (state, sha, eligible) in latest.items()
-        )
-        < approvals
-    ):
-        msg = "PR requires current-head approval; skipped is not approval"
-        raise ReleaseError(msg)
-    resolved_threads(repo, number)
+
+    try:
+        verify_reviews(query, number, head_sha, commit, approvals)
+    except EvidenceError as exc:
+        message = str(exc) or "PR requires current-head approval and resolved threads"
+        raise ReleaseError(message) from exc
+    except (KeyError, TypeError, ValueError) as exc:
+        message = "Incomplete GitHub review evidence"
+        raise ReleaseError(message) from exc
     return number, head_sha
-
-
-def resolved_threads(repo: Path, number: int) -> None:
-    query = """query($number:Int!,$cursor:String){
-      repository(owner:"roian6",name:"apple-health-ai-bridge"){
-        pullRequest(number:$number){reviewThreads(first:100,after:$cursor){
-          nodes{isResolved} pageInfo{hasNextPage endCursor}
-        }}
-      }
-    }"""
-    cursor: str | None = None
-    for _ in range(100):
-        payload = json.dumps(
-            {"query": query, "variables": {"number": number, "cursor": cursor}}
-        ).encode()
-        response = object_value(
-            TypeAdapter[JsonValue](JsonValue).validate_json(
-                command(repo, "gh", "api", "graphql", "--input", "-", data=payload)
-            )
-        )
-        if "errors" in response:
-            message = "PR thread proof lookup failed"
-            raise ReleaseError(message)
-        repository = object_value(object_value(response.get("data")).get("repository"))
-        threads = object_value(
-            object_value(repository.get("pullRequest")).get("reviewThreads")
-        )
-        if any(
-            object_value(node).get("isResolved") is not True
-            for node in array_value(threads.get("nodes"))
-        ):
-            message = "PR has unresolved review threads"
-            raise ReleaseError(message)
-        page = object_value(threads.get("pageInfo"))
-        if page.get("hasNextPage") is False:
-            return
-        cursor = string(page.get("endCursor"))
-    message = "PR thread proof exceeds bounded pagination"
-    raise ReleaseError(message)
 
 
 def exact_checks(repo: Path, commit: str, policy: ReleasePolicy) -> dict[str, int]:
