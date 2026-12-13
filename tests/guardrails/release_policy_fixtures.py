@@ -197,9 +197,9 @@ def release_graph(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ReleaseGra
                                     "authorCanPushToRepository": True,
                                     "commit": {"oid": target},
                                     "author": {
-                                        "login": "coderabbitai",
+                                        "login": "review-app",
                                         "__typename": "Bot",
-                                        "databaseId": 136622811,
+                                        "databaseId": 42,
                                     },
                                 }
                             ],

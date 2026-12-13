@@ -228,17 +228,17 @@ def test_wrong_source_or_governance_holds_before_qualification(
 @pytest.mark.parametrize(
     ("actor", "can_push", "accepted"),
     [
-        (("greptile-apps", "Bot", 165735046), True, True),
-        (("coderabbitai", "Bot", 136622811), True, True),
+        (("review-app", "Bot", 42), True, True),
+        (("another-app", "Bot", 73), True, True),
         (("reviewer", "User", 2), True, True),
         (("author", "User", 1), True, False),
+        (("author-app", "Bot", 1), True, False),
         (("reviewer", "User", 2), False, False),
-        (("coderabbitai", "User", 3), True, False),
-        (("greptile-apps", "User", 4), True, False),
-        (("greptile-apps", "Bot", 42), True, False),
-        (("unknown", "Bot", 136622811), True, False),
-        (("unknown", "Bot", 42), True, False),
-        (("coderabbitai", "Bot", 136622811), False, False),
+        (("review-app", "Bot", 42), False, False),
+        (("review-app[BoT]", "User", 3), True, False),
+        (("other", "Organization", 4), True, False),
+        ((" ", "Bot", 5), True, False),
+        (("review-app", "Bot", 0), True, False),
     ],
 )
 def test_independent_approval_on_its_own(
@@ -288,7 +288,7 @@ def test_github_must_accept_last_push_on_the_same_merge(
 
 
 @pytest.mark.parametrize(
-    "change", ["stale", "empty", "errors", "missing-page", "changes", "untrusted"]
+    "change", ["stale", "empty", "errors", "missing-page", "changes", "stale-extra"]
 )
 def test_incomplete_or_conflicting_review_proof(
     graph: ReleaseGraph, change: str
@@ -311,6 +311,9 @@ def test_incomplete_or_conflicting_review_proof(
             {
                 **review,
                 "state": "CHANGES_REQUESTED" if change == "changes" else "APPROVED",
+                "commit": {
+                    "oid": graph.base if change == "stale-extra" else graph.target
+                },
                 "author": {"login": "other", "__typename": "Bot", "databaseId": 45},
             }
         )
