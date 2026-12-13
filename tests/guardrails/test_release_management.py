@@ -5,7 +5,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import ClassVar, Final, Literal, cast
+from typing import ClassVar, Literal, cast
 
 import pytest
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
@@ -15,8 +15,7 @@ from tests.guardrails.release_cli import run_release_tool as _run_release_tool
 from tests.guardrails.test_release_recovery import recovery_transport
 
 ROOT = Path(__file__).parents[2]
-# Published installation baseline; source labels alone do not select this pin.
-PUBLISHED_RECEIVER_VERSION: Final = "1.2.1"
+LATEST_RELEASE = "https://github.com/roian6/apple-health-ai-bridge/releases/latest"
 RELEASE_WORKFLOW = ROOT / ".github/workflows/release.yml"
 RELEASE_NOTES = ROOT / ".github/release/notes-receiver-v1.1.1.md"
 HISTORICAL_V101_RELEASE_NOTES = ROOT / ".github/release/notes-v1.0.1.md"
@@ -1064,36 +1063,42 @@ def test_brand_readme_local_links_resolve_inside_repository() -> None:
         assert target.exists(), destination
 
 
-def test_install_commands_are_pinned_to_their_receiver_release() -> None:
+@pytest.mark.parametrize(
+    "path",
+    [
+        "README.md",
+        "docs/roadmap.md",
+        "docs/versioning.md",
+        "docs/setup.md",
+        "docs/icloud-mailbox-service.md",
+        ".github/SECURITY.md",
+    ],
+)
+def test_installation_guides_point_to_stable_releases(path: str) -> None:
+    text = (ROOT / path).read_text(encoding="utf-8")
+    assert f"({LATEST_RELEASE})" in text
+    assert "/releases/tag/receiver-v" not in text
+    assert "/releases/download/receiver-v" not in text
+    assert "git+https://github.com/roian6/apple-health-ai-bridge.git" not in text
+
+
+def test_install_commands_require_one_verified_local_wheel() -> None:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     setup = (ROOT / "docs/setup.md").read_text(encoding="utf-8")
+    mailbox = (ROOT / "docs/icloud-mailbox-service.md").read_text(encoding="utf-8")
 
-    pin_pattern = (
-        r'git\+https://github\.com/roian6/apple-health-ai-bridge\.git@([^\s"]+)'
-    )
-    assert f"/releases/tag/receiver-v{PUBLISHED_RECEIVER_VERSION})" in readme
     assert "(docs/setup.md)" in readme
     assert "(docs/icloud-mailbox-service.md)" in readme
-    assert re.findall(pin_pattern, readme) == []
-    pins = re.findall(pin_pattern, setup)
-    assert pins, "No versioned install pin found in docs/setup.md"
-    assert set(pins) == {f"receiver-v{__version__}"}, (
-        f"Found stale install pins in docs/setup.md: {pins}"
-    )
-    unpinned = "git+https://github.com/roian6/apple-health-ai-bridge.git\n"
-    assert unpinned not in readme
-    assert unpinned not in setup
-
-
-def test_roadmap_links_to_readme_default_receiver_release() -> None:
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    roadmap = (ROOT / "docs/roadmap.md").read_text(encoding="utf-8")
-    current_receiver = re.search(r"/releases/tag/receiver-v([^\s)]+)", readme)
-
-    assert current_receiver is not None
-    assert current_receiver.group(1) == PUBLISHED_RECEIVER_VERSION
-    roadmap_releases = set(re.findall(r"/releases/tag/receiver-v([^\s)]+)", roadmap))
-    assert current_receiver.group(1) in roadmap_releases
+    assert "(docs/setup.md#upgrade-the-receiver)" in readme
+    assert "(setup.md#upgrade-the-receiver)" in mailbox
+    assert "## Upgrade the Receiver" in setup
+    assert "uv tool install" not in readme
+    wheel = '"./apple_health_ai_bridge-${version:?Set version}-py3-none-any.whl"'
+    assert re.findall(r"uv tool install (.+)", setup) == [
+        f"--force {wheel} &&",
+        f"{wheel} &&",
+    ]
+    assert setup.index("SHA256SUMS") < setup.index("uv tool install")
 
 
 def test_versioned_setup_links_to_matching_mailbox_release_assets() -> None:
@@ -1110,9 +1115,10 @@ def test_versioned_setup_links_to_matching_mailbox_release_assets() -> None:
     download_section = mailbox.split("download them:\n", 1)[1].split(
         "Do not extract the helper", 1
     )[0]
-    downloaded_assets = set(
-        re.findall(r"^- `([^`]+)`[.;]?", download_section, re.MULTILINE)
+    asset_names: list[str] = re.findall(
+        r"^- `([^`]+)`[.;]?", download_section, re.MULTILINE
     )
+    downloaded_assets = {name.replace("<VERSION>", __version__) for name in asset_names}
     assert expected_assets == {
         f"apple_health_ai_bridge-{__version__}-py3-none-any.whl",
         f"apple_health_ai_bridge-{__version__}.tar.gz",
@@ -1124,26 +1130,17 @@ def test_versioned_setup_links_to_matching_mailbox_release_assets() -> None:
         "receiver-final-provenance.intoto.jsonl",
     }
     assert downloaded_assets == expected_assets
-    assert set(
-        re.findall(r"apple_health_ai_bridge-[\w.]+-py3-none-any\.whl", mailbox)
-    ) == {f"apple_health_ai_bridge-{__version__}-py3-none-any.whl"}
-    assert set(
-        re.findall(
-            r"HealthBridgeMailboxAckPublisher-[\d.]+(?:zip|manifest\.json)", mailbox
-        )
-    ) == {
-        f"HealthBridgeMailboxAckPublisher-{__version__}.zip",
-        f"HealthBridgeMailboxAckPublisher-{__version__}.manifest.json",
-    }
+    assert not re.search(
+        r"(?:apple_health_ai_bridge|HealthBridgeMailboxAckPublisher)-\d", mailbox
+    )
 
 
 @pytest.mark.parametrize("guide", ["setup.md", "icloud-mailbox-service.md"])
 def test_versioned_guide_links_published_release_before_commands(guide: str) -> None:
     document = (ROOT / "docs" / guide).read_text(encoding="utf-8")
-    repository = "https://github.com/roian6/apple-health-ai-bridge"
-    release_link = f"({repository}/releases/tag/receiver-v{__version__})"
+    release_link = f"({LATEST_RELEASE})"
     assert document.index(release_link) < document.index("```bash\n")
     if guide == "icloud-mailbox-service.md":
         assert document.index(release_link) < document.index(
-            f"HealthBridgeMailboxAckPublisher-{__version__}.zip"
+            "HealthBridgeMailboxAckPublisher-<VERSION>.zip"
         )

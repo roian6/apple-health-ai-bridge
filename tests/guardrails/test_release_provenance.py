@@ -13,6 +13,7 @@ from pydantic import JsonValue, TypeAdapter
 from ruamel.yaml import YAML
 from typing_extensions import TypedDict
 
+from health_bridge import __version__
 from tests.guardrails.release_cli import run_release_tool as run_tool
 from tests.guardrails.release_policy_fixtures import obj
 from tests.guardrails.release_version_fixtures import (
@@ -28,7 +29,7 @@ BUILD = "receiver-build-provenance.intoto.jsonl"
 FINAL = "receiver-final-provenance.intoto.jsonl"
 REPOSITORY = "roian6/apple-health-ai-bridge"
 TAG = "receiver-v1.1.3"
-DOCUMENTED_TAG = "receiver-v1.2.1"
+DOCUMENTED_TAG = f"receiver-v{__version__}"
 
 
 def run_documented_proof(

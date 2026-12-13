@@ -2,14 +2,14 @@
 
 The normal path is: install the iPhone companion, prepare a receiver on the computer that will store your data, establish a private route that the iPhone can reach away from home, pair once, connect your AI client, and ask about the records that arrive.
 
-This guide uses the coordinated installation default: [Receiver/CLI `1.2.1`](https://github.com/roian6/apple-health-ai-bridge/releases/tag/receiver-v1.2.1), iOS Companion `1.2.1` (build `56`), and Batch Protocol `health_bridge.batch.v1` (`1.0.0`). Check the installed app version and build before pairing or upgrading. For the optional Mac-only Mailbox Beta, verify the matching helper and complete release assets using the maintained [mailbox installation guide](icloud-mailbox-service.md), which also covers helper replacement; do not install Receiver or helper code from `main` or substitute an older helper.
+Open the [latest Receiver/CLI release](https://github.com/roian6/apple-health-ai-bridge/releases/latest). Check the release notes against the version and build installed on your iPhone and Batch Protocol `health_bridge.batch.v1` (`1.0.0`). A compatible iOS checkpoint can precede App Store availability. Keep using the root path until both installed components support a prefix. For the optional Mac-only Mailbox Beta, follow the [mailbox installation guide](icloud-mailbox-service.md) for helper verification and replacement.
 
 ## Before you start
 
 You need:
 
 - an iPhone running iOS 18 or later;
-- iOS Companion `1.2.1` (build `56`) from the [App Store](https://apps.apple.com/us/app/health-bridge-for-ai/id6786152806), listed as Health Bridge for AI. [TestFlight](https://testflight.apple.com/join/GF4dbSEV) is a separate beta channel, so verify its installed version and build before pairing. Advanced users can instead follow the [self-build guide](self-build.md);
+- the iOS Companion from the [App Store](https://apps.apple.com/us/app/health-bridge-for-ai/id6786152806), listed as Health Bridge for AI. [TestFlight](https://testflight.apple.com/join/GF4dbSEV) is a separate beta channel, so verify its installed version and build before pairing. Advanced users can instead follow the [self-build guide](self-build.md);
 - a macOS or Linux computer for the receiver and private database; native Windows is not currently supported;
 - [`uv`](https://docs.astral.sh/uv/);
 - for continuous sync away from home, either an existing Tailscale connection or an agent-assisted private HTTPS ingress; for an explicit local-only evaluation, a same-LAN route with the limitations below;
@@ -97,7 +97,7 @@ Ask the setup agent to follow this provider-neutral ingress checklist:
 5. **Stop at a public-only design.** If the only workable route is publicly reachable, do not silently publish it. Explain that it needs a deployment-specific hardening review outside this private-ingress guide.
 6. **Prepare the common handoff.** Set `HEALTH_BRIDGE_RECEIVER_URL` to the approved private HTTPS base (including its port and any path prefix) plus `/v1/batches`. Continue with setup, receiver start and physical-iPhone verification below.
 
-**Private path prefixes.** The published Receiver/CLI `1.2.1` requires root paths. Use a prefix only when both the installed companion and Receiver/CLI support it. For a mount at `/team/bridge`, configure all four paths above under `/team/bridge` and strip that prefix exactly once before forwarding to `127.0.0.1:8765`. For example, `/team/bridge/v1/batches` reaches `/v1/batches` and `/team/bridge/health` reaches `/health`. Forward requests internally: the app does not follow redirects for health, capabilities or pairing redemption. Keep the local probe at `/health`. Preserve percent escapes and omit queries and fragments from the setup URL. Direct LAN HTTP uses root paths.
+**Private path prefixes.** Use a prefix only when both the installed companion and Receiver/CLI support it. For a mount at `/team/bridge`, configure all four paths above under `/team/bridge` and strip that prefix exactly once before forwarding to `127.0.0.1:8765`. For example, `/team/bridge/v1/batches` reaches `/v1/batches` and `/team/bridge/health` reaches `/health`. Forward requests internally: the app does not follow redirects for health, capabilities or pairing redemption. Keep the local probe at `/health`. Preserve percent escapes and omit queries and fragments from the setup URL. Direct LAN HTTP uses root paths.
 
 **Migrating a split route.** If uploads use a prefix but probes or redemption use the root, add the prefixed routes first. Keep the existing private root routes until older clients have upgraded and outstanding invitations and retries have finished or expired. Verify the prefixed health check and an accepted sync before retiring unused routes. Keep the saved batch URL and queued data. See the [local integration example](receiver-capabilities.md#local-integration-example).
 
@@ -138,19 +138,27 @@ Continue with the common setup sequence below. Route C must use its explicit `0.
 
 After setup, use the printed receiver command with the same bind and port. Keep the iPhone on that LAN, grant the app's iOS Local Network permission, derive the health URL as `${HEALTH_BRIDGE_RECEIVER_URL%/v1/batches}/health`, and open that exact URL on the physical iPhone before pairing. The Local Network permission alert may fail to resolve the first attempt if access is denied or the route does not recover in time. If an exit node is active, enable **Allow LAN access** or use Route A or Route B instead.
 
+## Verify the Receiver release
+
+Follow the verification instructions linked from the selected release. Keep the same signed `receiver-v<VERSION>` tag for all steps, even if a newer release appears. Verify all eight files, including both provenance bundles and `SHA256SUMS`, before installation. Stop on any mismatch. Never install from `main`.
+
+For Direct, open the directory containing the verified assets and set the shell variable `version` to the numeric part of that verified tag (omit `receiver-v`). Keep the files unchanged. New users can skip to [Install and run core setup](#install-and-run-core-setup).
+
 <a id="existing-users-conditional-receivercli-120-upgrade"></a>
 <a id="existing-users-receivercli-120-upgrade"></a>
+<a id="existing-users-receivercli-121-upgrade"></a>
 
-## Existing users: Receiver/CLI 1.2.1 upgrade
+## Upgrade the Receiver
 
-Upgrade Receiver/CLI `1.2.0` or `1.1.5` to `1.2.1` together with the matching signed iOS Companion `1.2.1` (build `56`). If your installed app still shows an older build, update it through the App Store before using this matched set. TestFlight is a separate beta channel and is suitable only when the installed version and build match this guide. Keep your existing database, device credentials, pairing, and receiver route.
+Let pending transfers finish. Check your installed app version and build against the selected release notes. Keep your existing database, device credentials, pairing, and receiver route.
 
 1. Record the exact database path and existing receiver launch configuration. Stop the Receiver through its current service manager and confirm no process is using the database. Using your established SQLite backup procedure, create and verify an owner-only backup of that database before upgrading, including any SQLite sidecar files that remain. Do not copy a live database.
-2. Verify the complete Receiver/CLI `1.2.1` release packet and the matching signed iOS app build. Do not install from `main`, an unverified checkout, or an older helper.
-3. Set `HEALTH_BRIDGE_DB` to the same database path used by the existing Receiver. If you already use Mailbox, follow [Replace the installed helper](icloud-mailbox-service.md#replace-the-installed-helper) with the verified 1.2.1 wheel and matching signed helper. Use the currently installed CLI to uninstall an owned Mailbox service before replacing its CLI. Pause when the replacement helper reports `ready`, before restoring the service or restarting the foreground Receiver. For Direct without Mailbox, install the tagged release:
+2. Follow [Verify the Receiver release](#verify-the-receiver-release) and confirm compatibility with your signed iOS app build. Do not install from `main`, an unverified checkout, or an older helper.
+3. Set `HEALTH_BRIDGE_DB` to the same database path used by the existing Receiver. If you already use Mailbox, follow [Replace the installed helper](icloud-mailbox-service.md#replace-the-installed-helper) with the verified wheel and matching signed helper. Use the currently installed CLI to uninstall an owned Mailbox service before replacing its CLI. Pause when the replacement helper reports `ready`, before restoring the service or restarting the foreground Receiver. For Direct without Mailbox, install the verified wheel from the asset directory and check its version before continuing:
 
    ```bash
-   uv tool install --force "git+https://github.com/roian6/apple-health-ai-bridge.git@receiver-v1.2.1"
+   uv tool install --force "./apple_health_ai_bridge-${version:?Set version}-py3-none-any.whl" &&
+     health-bridge --version
    ```
 
 4. Initialize the same database while the Receiver is still stopped:
@@ -159,7 +167,7 @@ Upgrade Receiver/CLI `1.2.0` or `1.1.5` to `1.2.1` together with the matching si
    health-bridge init --db "$HEALTH_BRIDGE_DB"
    ```
 
-   Initialization applies any missing migrations, including `012_catalogue_coverage_index`, `013_mailbox_enrollment`, and `014_uv_raw_aggregation`. An existing `1.2.0` database normally already contains them; `1.2.1` adds no new schema migration. Migration 012 builds its index synchronously and may need extra disk space or wait for database readers or writers. Migration 013 adds native Mailbox enrollment state. Migration 014 changes legacy raw UV samples from sum aggregation to min/max/average aggregation. Do not run an older Receiver/CLI against a database after applying migrations it does not support. To downgrade, stop the Receiver and restore the verified pre-upgrade database backup before reinstalling the older version.
+   Initialization applies any missing migrations, including `012_catalogue_coverage_index`, `013_mailbox_enrollment`, and `014_uv_raw_aggregation`. Migration 012 builds its index synchronously and may need extra disk space or wait for database readers or writers. Migration 013 adds native Mailbox enrollment state. Migration 014 changes legacy raw UV samples from sum aggregation to min/max/average aggregation. Do not run an older Receiver/CLI against a database after applying migrations it does not support. To downgrade, stop the Receiver and restore the verified pre-upgrade database backup before reinstalling the older version.
 5. After initialization succeeds, resume the helper replacement procedure for Mailbox and restore the owned service with its original settings, or restart the original foreground command. For Direct without Mailbox, restart the Receiver using its existing supervisor and launch configuration. Keep the same database path, bind address, port, route, credential files, and paired devices. Do not run `health-bridge setup`, create a new pairing, reset private sync state, or change the phone's pairing.
 6. Reload or restart the existing MCP client using its documented configuration-reload procedure. Confirm the local MCP surface and database status:
 
@@ -174,10 +182,11 @@ The Companion uses a newer queue format after splitting a mixed nutrition batch.
 
 ## Install and run core setup
 
-Install the published Receiver/CLI `1.2.1` for iOS Companion `1.2.1` (build `56`):
+For a new Direct installation, use the verified wheel in the asset directory and the exact `version` selected above. If you already installed the verified wheel, skip installation and run `health-bridge --version`. Stop if the version differs from the verified release.
 
 ```bash
-uv tool install "git+https://github.com/roian6/apple-health-ai-bridge.git@receiver-v1.2.1"
+uv tool install "./apple_health_ai_bridge-${version:?Set version}-py3-none-any.whl" &&
+  health-bridge --version
 ```
 
 After the selected route has set `HEALTH_BRIDGE_RECEIVER_URL` to its real, configured `/v1/batches` URL, run exactly one setup command.

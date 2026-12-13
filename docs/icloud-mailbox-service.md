@@ -14,7 +14,7 @@ as an optional per-user macOS LaunchAgent. The receiver remains the only owner
 of mailbox discovery, import, database writes, and acknowledgements.
 
 This service and its signed ACK helper are optional. Direct and Tailscale setups
-do not download, install, validate, or enable either component, and
+do not install or enable either component, and
 `health-bridge setup` never installs them implicitly.
 
 The iCloud container and receiver are owned and operated by the user. The
@@ -24,25 +24,28 @@ that developer-no-access boundary remains true.
 
 ## Release availability
 
-The published [Receiver/CLI 1.2.1 release](https://github.com/roian6/apple-health-ai-bridge/releases/tag/receiver-v1.2.1)
+The [latest Receiver/CLI release](https://github.com/roian6/apple-health-ai-bridge/releases/latest)
 contains the IPC publication boundary and its matching signed, notarized helper.
 Use the exact eight-asset packet from that release. Its checksums, attestations,
 helper manifest, signature, notarization, stapled ticket, and Gatekeeper result
 must all verify before installation.
 
 Receiver/CLI `1.2.0` and its helper use the legacy file handoff and are not an
-IPC-qualified pair. Do not combine a `1.2.0` wheel or helper with `1.2.1`,
+IPC-qualified pair. Do not mix wheels and helpers from different releases,
 substitute code from `main`, or treat a version number or helper `ready` status
 as release qualification.
 
 ## Install and verify the signed helper
-For the published `1.2.1` release, download the release's files with a browser
-into one private local directory; Health Bridge does not silently download them:
 
-- `apple_health_ai_bridge-1.2.1-py3-none-any.whl`;
-- `apple_health_ai_bridge-1.2.1.tar.gz`;
-- `HealthBridgeMailboxAckPublisher-1.2.1.zip`;
-- `HealthBridgeMailboxAckPublisher-1.2.1.manifest.json`;
+Choose one signed `receiver-v<VERSION>` tag. Replace `<VERSION>` below with
+the numeric part of that tag. Follow the release's verification instructions
+and keep all eight files together in a private local directory. Health Bridge
+does not silently download them:
+
+- `apple_health_ai_bridge-<VERSION>-py3-none-any.whl`;
+- `apple_health_ai_bridge-<VERSION>.tar.gz`;
+- `HealthBridgeMailboxAckPublisher-<VERSION>.zip`;
+- `HealthBridgeMailboxAckPublisher-<VERSION>.manifest.json`;
 - `release-metadata.json`;
 - `receiver-build-provenance.intoto.jsonl`;
 - `SHA256SUMS`;
@@ -166,10 +169,13 @@ helper's macOS signing, notarization, and Gatekeeper checks.
 
 ## Install the verified wheel and helper
 
-After every proof and checksum check succeeds, install the wheel, structurally
-validate the helper, and explicitly install it:
+After every proof and checksum check succeeds, set `version` in your current
+shell from the same verified tag (the verification block runs in a subshell).
+Install the wheel, structurally validate the helper, and explicitly install it:
 
 ```bash
+: "${tag:?Set the verified receiver tag}"
+version="${tag#receiver-v}"
 : "${version:?Set the verified matching release version}"
 uv tool install "./apple_health_ai_bridge-${version}-py3-none-any.whl"
 health-bridge mailbox helper verify \
@@ -490,7 +496,7 @@ health-bridge mailbox helper status --json
 ```
 
 No helper `upgrade` command exists. Wait for helper status to report
-`{"code": "ready"}`. For the [Receiver/CLI 1.2.1 upgrade](setup.md#existing-users-receivercli-121-upgrade),
+`{"code": "ready"}`. For the [Receiver/CLI upgrade](setup.md#upgrade-the-receiver),
 keep the Receiver stopped and initialize the **existing** database with the
 updated CLI. Use the same `HEALTH_BRIDGE_DB` path you backed up before upgrading:
 
