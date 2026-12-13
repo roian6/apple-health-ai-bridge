@@ -444,24 +444,39 @@ already-owned release is idempotent.
 
 ## Replace the installed helper
 
-First complete the [eight-asset verification](#verify-published-release-provenance)
-and the release's native macOS helper checks. Before stopping the Receiver or
-removing a service, run this in the verified asset directory with `tag` set to
-the signed tag you verified. The proof subshell does not retain `version`.
-Continue only if you see `Replacement files found.` Stay in this shell for the replacement.
+Keep the existing Receiver and Mailbox service running while you check the
+replacement. Complete the [eight-asset verification](#verify-published-release-provenance)
+first. On a Mac with Xcode and `xcrun stapler`, stay in the verified `assets`
+directory in the same Bash session. Use the `tag` and `commit` from
+[Verify the signed tag](setup.md#verify-the-signed-tag).
+
+The verifier comes from that exact commit in `../source`. It runs with the
+matching wheel in an isolated Python environment and installs the new helper
+in a temporary home for signature, provisioning, notarization and Gatekeeper
+checks. It leaves the installed CLI, helper and service in place.
 
 ```bash
 : "${tag:?Set the verified receiver tag}"
 version="${tag#receiver-v}"
-: "${version:?Set the verified matching release version}"
-test -f "./apple_health_ai_bridge-${version}-py3-none-any.whl" &&
-  test -f "./HealthBridgeMailboxAckPublisher-${version}.zip" &&
-  test -f "./HealthBridgeMailboxAckPublisher-${version}.manifest.json" &&
-  echo "Replacement files found."
+(
+  set -euo pipefail
+  : "${commit:?Set the verified tag target commit}"
+  wheel="./apple_health_ai_bridge-${version}-py3-none-any.whl"
+  helper="./HealthBridgeMailboxAckPublisher-${version}"
+  test -f "$wheel"
+  test -f "$helper.zip"
+  test -f "$helper.manifest.json"
+  git -C ../source cat-file blob "${commit}:scripts/verify_helper_distribution.py" |
+    uv run --no-project --isolated --python 3.11 --with "$wheel" python -I - \
+      --archive "$helper.zip" --manifest "$helper.manifest.json"
+)
 ```
 
-Helper verification and installation require that release version to match the
-installed Receiver/CLI version. Have the exact service executable, database,
+**Stop unless the command succeeds and prints `helper distribution verified`.**
+On failure, keep the current service and helper in place. Stay in this shell
+for the replacement.
+
+Have the exact service executable, database,
 mailbox, and container values ready before removing the service configuration.
 Use the existing paths and identity unless you intend to reconfigure them.
 
@@ -480,8 +495,8 @@ copy a live database. If you cannot verify the backup, stop here and leave the
 Receiver stopped. Keep the verified pre-upgrade backup for rollback; a copy
 made after schema migration is not a pre-upgrade backup.
 
-Update the Receiver/CLI from the verified matching wheel before the first
-helper verification command:
+Update the Receiver/CLI from the verified matching wheel before checking
+the helper with the installed CLI:
 
 ```bash
 : "${version:?Set the verified matching release version}"

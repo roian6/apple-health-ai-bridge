@@ -1111,6 +1111,33 @@ def test_install_commands_require_one_verified_local_wheel() -> None:
         assert guide.index('version="${tag#receiver-v}"') < guide.index(command)
 
 
+def test_mailbox_replacement_checks_isolated_helper_before_service_removal() -> None:
+    setup = (ROOT / "docs/setup.md").read_text(encoding="utf-8")
+    mailbox = (ROOT / "docs/icloud-mailbox-service.md").read_text(encoding="utf-8")
+    replacement = mailbox.split("## Replace the installed helper", 1)[1]
+    preflight = replacement.split("```bash\n", 1)[1].split("\n```", 1)[0]
+    assert "set -euo pipefail" in preflight
+    assert 'wheel="./apple_health_ai_bridge-${version}-py3-none-any.whl"' in preflight
+    assert 'helper="./HealthBridgeMailboxAckPublisher-${version}"' in preflight
+    verifier = "${commit}:scripts/verify_helper_distribution.py"
+    assert f'git -C ../source cat-file blob "{verifier}" |' in preflight
+    assert (
+        'uv run --no-project --isolated --python 3.11 --with "$wheel" python -I -'
+        in preflight
+    )
+    assert '--archive "$helper.zip" --manifest "$helper.manifest.json"' in preflight
+    assert "uv tool install" not in preflight
+    assert "health-bridge mailbox" not in preflight
+    success = "`helper distribution verified`"
+    assert (
+        replacement.index(preflight)
+        < replacement.index(success)
+        < replacement.index("health-bridge mailbox service uninstall")
+    )
+    upgrade = setup.split("## Upgrade the Receiver", 1)[1]
+    assert upgrade.index(success) < upgrade.index("Stop the Receiver")
+
+
 def test_setup_verifies_signed_tag_before_trusting_asset_metadata() -> None:
     setup = (ROOT / "docs/setup.md").read_text(encoding="utf-8")
     mailbox = (ROOT / "docs/icloud-mailbox-service.md").read_text(encoding="utf-8")
