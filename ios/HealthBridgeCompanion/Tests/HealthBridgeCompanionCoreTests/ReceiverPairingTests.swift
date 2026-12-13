@@ -171,6 +171,48 @@ final class ReceiverPairingTests: XCTestCase {
         XCTAssertEqual(manual.redeemURL.absoluteString, "https://health-bridge.example.test/v1/pairing/redeem")
     }
 
+    func testManualPairingKeepsPathPrefixBeforeBatchEndpoint() throws {
+        let encoded = "https://health-bridge.example.test:8443/a%2Fb/c%20d"
+        let original = encoded + "/v1/batches?keep=1#fragment"
+        let pairing = try ReceiverManualPairing(serverURLString: original, invitationCode: "abcde-fghjk-mnpqr")
+        XCTAssertEqual(pairing.receiverURL.absoluteString, original)
+        XCTAssertEqual(pairing.redeemURL.absoluteString, encoded + "/v1/pairing/redeem")
+
+        let manual = try ReceiverManualPairing(
+            serverURLString: " https://health-bridge.example.test:8443/api/health-bridge/v1/batches ",
+            invitationCode: "abcde-fghjk-mnpqr"
+        )
+
+        XCTAssertEqual(
+            manual.receiverURL.absoluteString,
+            "https://health-bridge.example.test:8443/api/health-bridge/v1/batches"
+        )
+        XCTAssertEqual(
+            manual.redeemURL.absoluteString,
+            "https://health-bridge.example.test:8443/api/health-bridge/v1/pairing/redeem"
+        )
+    }
+
+    func testManualPairingRedeemsAtOriginRootWhenServerPathIsNotTheBatchEndpoint() throws {
+        for serverURLString in [
+            "https://health-bridge.example.test/v1/batches",
+            "https://health-bridge.example.test/custom/upload",
+            "https://health-bridge.example.test/api/health-bridge",
+        ] {
+            let manual = try ReceiverManualPairing(
+                serverURLString: serverURLString,
+                invitationCode: "abcde-fghjk-mnpqr"
+            )
+
+            XCTAssertEqual(manual.receiverURL.absoluteString, serverURLString)
+            XCTAssertEqual(
+                manual.redeemURL.absoluteString,
+                "https://health-bridge.example.test/v1/pairing/redeem",
+                serverURLString
+            )
+        }
+    }
+
     func testIncomingPairingPolicyImportsWhenNothingIsPending() {
         XCTAssertEqual(
             ReceiverIncomingPairingPolicy.decision(

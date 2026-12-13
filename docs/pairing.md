@@ -1,6 +1,6 @@
 # Pairing and receiver setup
 
-For released iOS Companion `1.2.0` (build `51`) with Receiver/CLI `1.2.0`, start with the maintained [setup guide](setup.md). This protocol reference also describes later development behavior: the explicit lost-key recovery and authenticated cancellation retry corrections remain [Unreleased](../CHANGELOG.md#unreleased) and are not included in build `51`. Do not rely on those recovery corrections when operating that build.
+For released iOS Companion `1.2.1` (build `56`) with Receiver/CLI `1.2.1`, start with the maintained [setup guide](setup.md). Earlier build `51` predates the explicit lost-key recovery, authenticated cancellation retry, and retained-delivery corrections included in the current coordinated installation default.
 
 Pairing connects the iOS companion to a receiver that you run. The default flow is **QR-first secure invitation pairing**: setup material contains a short-lived, single-use invitation, not the receiver bearer credential used for later health uploads.
 
@@ -84,6 +84,10 @@ Use these in order:
 | `devicectl --payload-url` | Local development/QA only | Developer shortcut | Not a public onboarding path and not evidence that normal user pairing is understandable. |
 
 The manual code uses an unambiguous `5-5-5` shape. Its public selector allows the receiver to count failures against the correct invitation; the remaining 10 characters provide 50 bits of secret entropy and are stored with a salted memory-hard hash.
+
+For manual entry, paste the whole Server URL from setup, including the scheme, port and any path through `/v1/batches`. The app replaces that suffix with `/v1/pairing/redeem` and drops any query or fragment for redemption. A bare origin still works for root installations. Other upload paths keep origin-root redemption. The app never retries at a different path.
+
+QR and link pairing use the explicit redemption URL. Retry preserves the pending invitation and its original URLs. A successful connection check confirms reachability only. Verify delivery with the first accepted sync.
 
 ## Create a setup page
 

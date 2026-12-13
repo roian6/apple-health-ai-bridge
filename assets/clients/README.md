@@ -34,6 +34,11 @@ width/height attributes. Preserve aspect ratio and the entire viewBox.
 | Amp | `amp.svg` | 1024 x 1024 | White/light or dark; preserve original tile/transparency |
 | Factory Droid | `factory-droid.svg` | 508 x 508 | White/light or dark; preserve original tile/transparency |
 | GitHub Copilot | `github-copilot.svg` | 256 x 256 | White/light or dark; preserve original tile/transparency |
+| Grok Build | `grok-build.svg`, `grok-build-dark.svg` | 466.73 x 532.09 | Theme-matched Cursor cube shown on the [Grok Build product page](https://grok.com/product/build) |
+| Grok Bot | `grok-bot.png` | 512 x 512 | App icon from the [official Grok Bot download](https://grok.com/bot/download) |
+| OpenAI dots | `openai-dot.svg` | 20 x 20 | Dot avatar from the [dots documentation](https://learn.chatgpt.com/docs/dots) |
+| Muse | `muse.svg` | 100 x 100 | Original [Muse logo](https://muse.ai/images/landing/brand/muse-logo.svg) |
+| Tasks in Gemini | `gemini.svg` | 192 x 192 | Sparkle from the [Gemini app](https://gemini.google.com/app) |
 
 Suggested layout sizes, not vendor minimum sizes: cube 28.07 x 32 CSS pixels,
 OpenCode 25.6 x 32, VS Code 32 x 32, Cursor horizontal lockup 134.63 x 32.
@@ -51,10 +56,10 @@ The Cursor, OpenCode and VS Code archive sources below were accessed
 **2026-10-23**. Their only packaging change is line-ending normalization and a
 terminal newline. Additional sources were accessed **2026-10-24**, as recorded
 per file in `provenance.json`, with exact URLs and original/packaged SHA-256 hashes.
-New catalog sources were revalidated on **2026-11-02** against the official
-pages and download URLs below. No archives or macOS metadata are packaged.
-Eight official PNG icons are embedded unchanged in self-contained SVG wrappers;
-the other artwork remains native SVG. Factory adds only a terminal newline.
+See [provenance.json](provenance.json) for source URLs, archive members and
+packaged checksums. Eight PNG icons are embedded in self-contained SVG
+wrappers. Grok Bot uses its original PNG. The other artwork remains native
+SVG. Factory adds only a terminal newline.
 Paths, colors, backgrounds, transparency, viewBoxes, masks and filters are preserved.
 
 ### Cursor

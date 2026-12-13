@@ -8,7 +8,7 @@ import socket
 import subprocess  # nosec B404
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar, Literal, cast
-from urllib.parse import ParseResult, urlparse
+from urllib.parse import SplitResult, urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -16,6 +16,7 @@ from health_bridge.cli_dev import (
     DevDeviceSessionRequest,
     build_dev_device_session_manifest,
 )
+from health_bridge.receiver.invitations import receiver_mount_prefix
 from health_bridge.receiver.transports import (
     PublicReceiverTransport,
     ReceiverTransport,
@@ -417,7 +418,7 @@ def _numeric_http_notice(
     return notice + compatibility_notice
 
 
-def _validated_url_port(request: SetupRequest, parsed: ParseResult) -> int | None:
+def _validated_url_port(request: SetupRequest, parsed: SplitResult) -> int | None:
     if not MIN_RECEIVER_PORT <= request.receiver_port <= MAX_RECEIVER_PORT:
         message = "Receiver bind port must be between 1 and 65535."
         raise ValueError(message)
@@ -433,7 +434,7 @@ def _validated_url_port(request: SetupRequest, parsed: ParseResult) -> int | Non
 
 
 def _setup_transport_notice(request: SetupRequest) -> str:
-    parsed = urlparse(request.receiver_url)
+    parsed = urlsplit(request.receiver_url)
     host = parsed.hostname
     url_port = _validated_url_port(request, parsed)
     if parsed.scheme not in {"http", "https"} or host is None:
@@ -443,8 +444,17 @@ def _setup_transport_notice(request: SetupRequest) -> str:
         message = "Receiver URL must not contain a username or password."
         raise ValueError(message)
     _reject_documentation_host(host)
-    if parsed.path != "/v1/batches" or parsed.params or parsed.query or parsed.fragment:
-        message = "Receiver URL must end at /v1/batches without query or fragment data."
+    prefix = receiver_mount_prefix(parsed.path)
+    if (
+        prefix is None
+        or (prefix and parsed.scheme != "https")
+        or parsed.query
+        or parsed.fragment
+    ):
+        message = (
+            "Receiver URL must end at /v1/batches without query or fragment data. "
+            "Path prefixes require HTTPS."
+        )
         raise ValueError(message)
     if _is_loopback_host(host):
         message = (

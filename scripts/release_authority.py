@@ -120,6 +120,14 @@ class SourceReceipt(Document):
     reviewed_head: GitSha
     check_runs: dict[str, int]
 
+    def matches_evidence(self, frozen: SourceReceipt) -> bool:
+        return self == frozen.model_copy(
+            update={
+                "default_main_commit": self.default_main_commit,
+                "remote_tag_verification": self.remote_tag_verification,
+            }
+        )
+
 
 def command(
     repo: Path, executable: str, *args: str, data: bytes | None = None

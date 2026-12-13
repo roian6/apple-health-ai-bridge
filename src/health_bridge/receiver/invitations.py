@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Final, Literal, TypeAlias
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import urlsplit, urlunsplit
 from uuid import UUID, uuid4
 
 from pydantic import TypeAdapter
@@ -251,7 +251,9 @@ def create_pairing_invitation(  # noqa: PLR0913 - test hooks allow deterministic
             invitation_id=invitation_id,
             label=label,
             receiver_url=normalized_url or None,
-            redeem_url=_redeem_url(normalized_url) if normalized_url else None,
+            redeem_url=receiver_endpoint_url(normalized_url, "/v1/pairing/redeem")
+            if normalized_url
+            else None,
             invitation_secret=secret,
             invitation_code=code,
             created_at=issued_at_text,
@@ -713,16 +715,22 @@ def _hash_code_secret(selector: str, secret: str, salt: bytes) -> str:
 
 
 def _validate_receiver_url(value: str) -> str:
-    parsed = urlparse(value)
+    parsed = urlsplit(value)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         message = "Receiver URL must use http or https and include a host."
         raise PairingInvitationError(message)
     return value
 
 
-def _redeem_url(receiver_url: str) -> str:
-    parsed = urlparse(receiver_url)
-    return urlunparse((parsed.scheme, parsed.netloc, "/v1/pairing/redeem", "", "", ""))
+def receiver_mount_prefix(path: str) -> str | None:
+    suffix = "/v1/batches"
+    return path.removesuffix(suffix) if path.endswith(suffix) else None
+
+
+def receiver_endpoint_url(receiver_url: str, endpoint: str) -> str:
+    parsed = urlsplit(receiver_url)
+    prefix = receiver_mount_prefix(parsed.path) or ""
+    return urlunsplit((parsed.scheme, parsed.netloc, prefix + endpoint, "", ""))
 
 
 def _normalized_now(value: datetime | None) -> datetime:

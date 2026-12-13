@@ -38,8 +38,14 @@ def test_release_check_groups_are_pinned_to_sha_not_a_shared_pending_queue(
     # GitHub replaces a pending run even when cancel-in-progress is false.
     # Distinct release SHAs therefore need distinct groups; other refs keep
     # their existing per-ref key so obsolete main/PR checks can be cancelled.
+    selector = RELEASE_SELECTOR
+    if filename != "codeql.yml":
+        selector = selector.replace(
+            "github.ref ==",
+            "github.event_name == 'schedule' && github.run_id || github.ref ==",
+        )
     assert _concurrency(filename, YAML(typ="safe"))["group"] == (
-        f"{prefix}${{{{ github.workflow }}}}-{RELEASE_SELECTOR}"
+        f"{prefix}${{{{ github.workflow }}}}-{selector}"
     )
 
 

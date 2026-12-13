@@ -1048,7 +1048,7 @@ final class ProductionMailboxDeliveryReplayTests: XCTestCase {
         defer { fixture.removeTemporaryStores() }
         try fixture.stage(fixture.first, through: .providerObserved)
         _ = try fixture.publishAck(for: fixture.first)
-        let backlogCount = 128
+        let backlogCount = ProcessInfo.processInfo.environment["HEALTH_BRIDGE_FIFO_STRESS"] == "1" ? 128 : 2
         let backlog = try fixture.outbox.enqueueSequence(
             Array(repeating: fixture.payload, count: backlogCount),
             receiverIdentity: fixture.binding

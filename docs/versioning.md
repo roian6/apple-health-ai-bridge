@@ -6,18 +6,13 @@ Apple Health AI Bridge contains independently released components. Always includ
 
 | Surface | Version | Identifier or distribution |
 | --- | --- | --- |
-| Receiver/CLI | `1.2.0` | Published as `receiver-v1.2.0` |
-| iOS Companion | `1.2.0` (build `51`) | [App Store](https://apps.apple.com/us/app/health-bridge-for-ai/id6786152806) or [TestFlight](https://testflight.apple.com/join/GF4dbSEV) |
+| Receiver/CLI | `1.2.1` | Published as `receiver-v1.2.1` |
+| iOS Companion | `1.2.1` (build `56`) | [App Store](https://apps.apple.com/us/app/health-bridge-for-ai/id6786152806); [TestFlight](https://testflight.apple.com/join/GF4dbSEV) is a separate beta whose installed build must be checked |
 | Batch Protocol | `1.0.0` | `health_bridge.batch.v1` |
 
-Use the maintained [setup guide](setup.md) for installation and existing-user upgrades, and check the installed app version and build before pairing. Encrypted iCloud Mailbox remains an explicit opt-in, Mac-only Beta with a separately verified `1.2.0` helper; Direct remains the default transport.
+Use the maintained [setup guide](setup.md) for installation and existing-user upgrades, and check the installed app version and build before pairing. Encrypted iCloud Mailbox remains an explicit opt-in, Mac-only Beta with the separately verified `1.2.1` helper from the same release; Direct remains the default transport.
 
-The authoritative machine-readable source mapping is [`component-versions.json`](../component-versions.json). It declares `release_scope` explicitly. Validation compares the index with the Python package, Xcode settings and canonical Batch fixture. Matching source version labels do not mean every commit on `main` shipped in build `51`: the later iOS corrections in #147, #150, and #152 remain [Unreleased](../CHANGELOG.md#unreleased). Published tags, signed source notes, and release assets retain their frozen identities.
-
-The [Receiver/CLI 1.2.1 candidate notes](../.github/release/notes-receiver-v1.2.1.md)
-describe the coordinated source draft, including the proposed Companion version
-`1.2.1 (56)`. The published install pins are unchanged. App Store Connect
-eligibility for the proposed build remains unverified.
+The authoritative machine-readable source mapping is [`component-versions.json`](../component-versions.json). It declares `release_scope` explicitly. Validation compares the index with the Python package, Xcode settings and canonical Batch fixture. Matching source version labels do not mean every later commit on `main` shipped in build `56`; only the signed iOS checkpoint and App Store Connect distribution record identify that build's exact source. Published tags, signed source notes, and release assets retain their frozen identities.
 
 ### One stable release branch
 
@@ -29,7 +24,7 @@ A candidate identifies an exact source commit/tree, component baseline, genuine 
 
 Receiver transitions use the last actually published stable Receiver release. Drafts and existing tags do not establish a published baseline. Same-line patch gaps require exact retired unpublished tag records; the records preserve the original tag object and explain the skipped number. The unconsumed `receiver-v1.1.4` maintenance grant is retired; its existing tag remains immutable. The retirement does not prohibit descendants of its source.
 
-A preparation commit and later reviewed fixes may retain the candidate version. The final source is compared with the published baseline, not its immediate parent. Receiver-only patches preserve compatible iOS source/version/build and Batch Protocol. iOS checkpoints use their own previous signed checkpoint with successful exact-tag verification, independently of the Receiver published baseline. Source checkpoints do not assert App Store or TestFlight distribution.
+A preparation commit and later reviewed fixes may retain the candidate version. Compare the final source with the published Receiver and the appropriate iOS checkpoint. For example, Receiver/CLI `1.2.1` records iOS build `52`. Build `54` passed the required tag checks. Builds `55` and `56` did not, so their numbers remain reserved but they cannot establish compatibility for a Receiver-only release. A later eligible checkpoint can replace the app reference without changing the published Receiver metadata. App Store and TestFlight availability require separate distribution evidence.
 
 ### Candidate and publication provenance
 
@@ -82,8 +77,8 @@ Batch Protocol versions describe the wire contract, not either product artifact.
 - Historical release notes remain as published. When their prose predates explicit component labels, use the immutable tagged source and `release-metadata.json` to establish exact compatibility rather than rewriting history.
 - `component-versions.json` must change in the same commit as any authoritative version source.
 - Receiver-only releases still run the iOS source gates and record the compatible app build.
-- Receiver-only transitions keep iOS Companion and Batch Protocol values identical to the predecessor baseline while Receiver/CLI advances.
-- iOS-only transitions declare `release_scope` as `ios`, keep Receiver/CLI and Batch Protocol identical to the predecessor baseline, and advance the iOS marketing version and/or build with a higher build number.
+- For `receiver`, advance Receiver/CLI and preserve the latest published Receiver's Batch Protocol version and schema. Reuse the latest verified newer iOS checkpoint for that Receiver. If none exists, retain the previous published pair. The app marketing version, build and full `ios/` Git tree must match the selected source, including tests and project settings.
+- For `ios`, compare the app with its own previous verified checkpoint. Increase the build and keep or advance the marketing version. Verify Receiver/CLI version, tag and Batch Protocol against the declared published Receiver.
 - Coordinated transitions declare `release_scope` as `coordinated`, advance Receiver/CLI plus at least one other component, and must not regress any component.
 - App-only releases verify compatibility with the published receiver before TestFlight or App Store promotion.
 - Existing `v1.0.0` and `v1.0.1` tags remain immutable. They are historical receiver release tags and are not renamed.
@@ -91,7 +86,7 @@ Batch Protocol versions describe the wire contract, not either product artifact.
 
 ## Release presentation
 
-Release titles use the component/version format validated by `release_tools.py`. The committed notes must retain complete `Compatible iOS Companion` and `Compatible Batch Protocol` declarations matching `component-versions.json`; do not split a declaration across Markdown table cells.
+Generate the Markdown version table with `uv run python scripts/release_tools.py version-summary --repo .` before signing. The command checks the source mapping without requiring an existing notes file. `validate` reports the machine-readable scope, tag, package version, app version/build and protocol schema/version. The versioned notes may use different wording or a table. Preserve the install pin `@receiver-v<version>`, the pair `<marketing-version> (<build>)` and the pair `<schema-id> (<protocol-version>)`. Remove stale values and contradictory scope declarations. The release title comes from `tag-info`.
 
 During initial staging, publication and recovery, the hosted title and body must exactly match the source-bound notes at the signed tag. This keeps publication retries deterministic and prevents an unexplained identity mismatch from being accepted.
 

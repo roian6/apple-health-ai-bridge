@@ -141,6 +141,12 @@ def test_dependabot_keeps_security_updates_without_version_prs() -> None:
         ("success", "native", "success"),
         ("success", "native", "skipped"),
         ("success", "", "success"),
+        ("success", "draft", "success"),
+        ("success", "draft", "skipped"),
+        ("success", "reused", "skipped"),
+        ("success", "combined", "success"),
+        ("success", "helper", "success"),
+        ("success", "qa", "success"),
     ],
 )
 def test_required_gate_executes_actual_dependency_result_contract(
@@ -154,8 +160,14 @@ def test_required_gate_executes_actual_dependency_result_contract(
     gate = required_object(jobs[gate_id])
     assert gate["name"] == context
     assert gate["if"] == "always()"
-    assert gate["needs"] == ["scope", worker_id]
-    step = required_object(required_list(gate["steps"])[-1])
+    dependencies = ["scope", worker_id]
+    if path == PYTHON_WORKFLOW:
+        dependencies.append("fuzz")
+    assert gate["needs"] == dependencies
+    steps = [required_object(step) for step in required_list(gate["steps"])]
+    cancelled = next(step for step in steps if step.get("if") == "cancelled()")
+    assert cancelled["run"] == "exit 1"
+    step = steps[-1]
     assert step["env"] == {
         "SCOPE_RESULT": "${{ needs.scope.result }}",
         "MODE": "${{ needs.scope.outputs.mode }}",
@@ -180,12 +192,22 @@ def test_required_gate_executes_actual_dependency_result_contract(
     # Then: only the selected successful work, or justified native skip, passes.
     expected_worker = (
         "skipped"
-        if path == IOS_WORKFLOW and mode in {"maintenance", "python"}
+        if path == IOS_WORKFLOW and mode in {"maintenance", "python", "reused"}
         else "success"
     )
     expected = (
         scope_result == "success"
-        and mode in {"maintenance", "python", "native", "full"}
+        and mode
+        in {
+            "maintenance",
+            "python",
+            "native",
+            "full",
+            "reused",
+            "combined",
+            "helper",
+            "qa",
+        }
         and worker_result == expected_worker
     )
     assert (result.returncode == 0) is expected, result.stdout + result.stderr
@@ -197,7 +219,14 @@ def test_selection_keeps_full_events_and_uses_the_same_local_runner() -> None:
     native = _workflow(IOS_WORKFLOW, YAML(typ="safe"))
     for workflow in (python, native):
         events = required_object(workflow["on"])
-        assert events["pull_request"] is None
+        assert required_object(events["pull_request"])["types"] == [
+            "opened",
+            "reopened",
+            "synchronize",
+            "edited",
+            "ready_for_review",
+            "converted_to_draft",
+        ]
         assert events["workflow_dispatch"] is None
         push = required_object(events["push"])
         assert push["branches"] == ["main", "release"]
@@ -207,7 +236,8 @@ def test_selection_keeps_full_events_and_uses_the_same_local_runner() -> None:
     worker = required_object(native_jobs["native-checks"])
     assert worker["needs"] == "scope"
     assert worker["if"] == (
-        "needs.scope.outputs.mode == 'full' || needs.scope.outputs.mode == 'native'"
+        """contains(fromJSON('["full","native","combined","qa","helper"]'), """
+        "needs.scope.outputs.mode)"
     )
     python_jobs = required_object(python["jobs"])
     checks = required_object(python_jobs["python-checks"])
@@ -230,3 +260,62 @@ def test_selection_keeps_full_events_and_uses_the_same_local_runner() -> None:
     assert required_object(selected_native["env"])["MODE"] == (
         "${{ needs.scope.outputs.mode }}"
     )
+
+
+@pytest.mark.parametrize("available", [False, True])
+def test_receiver_candidate_reuses_or_runs_native_at_pinned_checkout(
+    tmp_path: Path,
+    available: bool,
+) -> None:
+    release = _workflow(Path(".github/workflows/release.yml"), YAML(typ="safe"))
+    native = required_object(required_object(release["jobs"])["ios"])
+    assert native["runs-on"] == "macos-26"
+    steps = [required_object(step) for step in required_list(native["steps"])]
+    assert not any(
+        str(step.get("uses", "")).startswith("actions/setup-python@")
+        and step.get("continue-on-error") is not True
+        for step in steps
+    ), "Optional native evidence must not make Python setup a prerequisite for Xcode"
+    lookup = next(step for step in steps if step.get("id") == "native")
+    source = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    tree = subprocess.check_output(
+        ["git", "rev-parse", "HEAD^{tree}"], text=True
+    ).strip()
+    proof = tmp_path / "python3"
+    _ = proof.write_text(
+        """#!/bin/sh
+test "$1 $2 $3" = "-m scripts.ci.proof release" || exit 2
+test "$4 $5" = "$PINNED_TARGET_COMMIT_SHA $TREE" || exit 2
+test "$AVAILABLE" = yes || exit 1
+echo fixture-run/attempts/2
+"""
+    )
+    proof.chmod(0o755)
+    output, summary = tmp_path / "output", tmp_path / "summary"
+    command = lookup["run"]
+    assert isinstance(command, str)
+    _ = subprocess.run(
+        ["bash", "-ec", command],
+        env={
+            **os.environ,
+            "GITHUB_OUTPUT": str(output),
+            "GITHUB_STEP_SUMMARY": str(summary),
+            "PATH": f"{tmp_path}:{os.environ['PATH']}",
+            "PINNED_TARGET_COMMIT_SHA": source,
+            "AVAILABLE": "yes" if available else "no",
+            "TREE": tree,
+        },
+        check=True,
+    )
+    assert output.read_text().strip() == f"qualified={str(available).lower()}"
+    if available:
+        assert tree in summary.read_text()
+        assert "fixture-run/attempts/2" in summary.read_text()
+    for name, invocation in (
+        ("Run Swift package tests", "swift test"),
+        ("Build unsigned iPhone simulator app", "-sdk iphonesimulator"),
+        ("Build unsigned generic iPhone app", "-sdk iphoneos"),
+    ):
+        step = next(s for s in steps if s.get("name") == name)
+        assert step["if"] == "steps.native.outputs.qualified != 'true'"
+        assert invocation in str(step["run"])

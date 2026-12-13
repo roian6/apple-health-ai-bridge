@@ -98,10 +98,14 @@ def test_native_ci_requires_campaign_and_dependency_audit() -> None:
     assert 'uv run --no-sync python -m scripts.fuzz.campaign "$scratch"' in job
     assert "uv run --no-sync basedpyright scripts/fuzz" in job
     assert "mktemp -d" in job
+    assert "continue-on-error" not in job
+    header, steps = job.split("    steps:", 1)
+    modes = """'["full","python","combined"]'"""
+    condition = f"    if: contains(fromJSON({modes}), needs.scope.outputs.mode)"
+    assert condition in header.splitlines()
     assert all(
-        token not in job
+        token not in steps
         for token in (
-            "continue-on-error",
             "|| true",
             "if:",
             "pytest",

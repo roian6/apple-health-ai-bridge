@@ -32,16 +32,16 @@ Automatic sync brings new records into the same local history, without another e
 
 You'll need an **iPhone running iOS 18 or later**, a **macOS or Linux computer** that can stay awake to receive records, and an AI assistant.
 
-1. **Install the app.** Download [the iPhone app from the App Store](https://apps.apple.com/us/app/health-bridge-for-ai/id6786152806). Use iOS Companion **1.2.0 (build 51)** with the Receiver below.
-2. **Set up the receiver.** Install the published [Receiver/CLI 1.2.0](https://github.com/roian6/apple-health-ai-bridge/releases/tag/receiver-v1.2.0) using the [setup guide](docs/setup.md), including a private HTTPS route for sync away from home.
+1. **Install the app.** Download [the iPhone app from the App Store](https://apps.apple.com/us/app/health-bridge-for-ai/id6786152806). Use iOS Companion **1.2.1 (build 56)** with the Receiver below.
+2. **Set up the receiver.** Install the published [Receiver/CLI 1.2.1](https://github.com/roian6/apple-health-ai-bridge/releases/tag/receiver-v1.2.1) using the [setup guide](docs/setup.md), including a private HTTPS route for sync away from home.
 3. **Pair your iPhone.** [Scan the pairing QR](docs/setup.md#pair-the-iphone), review Apple's Health permissions, and enable **Automatic Sync**.
 4. **Connect your AI.** [Choose your client](#choose-your-ai), then [ask your first question](docs/setup.md#ask-your-first-question).
 
-These versions use Batch Protocol `health_bridge.batch.v1` (1.0.0). Already using the bridge? Follow the [upgrade steps](docs/setup.md#existing-users-receivercli-120-upgrade) to keep your database and pairing. For the optional Mac-only iCloud Mailbox Beta, use the [helper verification and installation guide](docs/icloud-mailbox-service.md), including its separate helper-replacement steps.
+These versions use Batch Protocol `health_bridge.batch.v1` (1.0.0). Already using the bridge? Follow the [upgrade steps](docs/setup.md#existing-users-receivercli-121-upgrade) to keep your database and pairing. For the optional Mac-only iCloud Mailbox Beta, use the [helper verification and installation guide](docs/icloud-mailbox-service.md), including its separate helper-replacement steps.
 
 ## Choose your AI
 
-Find your assistant's setup guide below.
+Choose a local setup guide or check the connection options for a cloud agent.
 
 ### AI chat apps
 
@@ -78,7 +78,7 @@ Find your assistant's setup guide below.
 </tr>
 <tr>
 <td width="50%" align="center"><a href="docs/clients.md#github-copilot-cli"><img src="assets/clients/github-copilot.svg" alt="" width="24" height="24"><br>GitHub Copilot CLI</a></td>
-<td width="50%" align="center"><a href="docs/clients.md#cursor"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/clients/cursor-cube-2d-dark.svg"><img src="assets/clients/cursor-cube-2d-light.svg" alt="" width="21" height="24"></picture><br>Cursor</a></td>
+<td width="50%" align="center"><a href="docs/clients.md#grok-build"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/clients/grok-build-dark.svg"><img src="assets/clients/grok-build.svg" alt="" width="21" height="24"></picture><br>Grok Build</a></td>
 </tr>
 <tr>
 <td width="50%" align="center"><a href="docs/clients.md#vs-code-local-format"><img src="assets/clients/vscode.svg" alt="" width="24" height="24"><br>Visual Studio Code</a></td>
@@ -96,6 +96,21 @@ Find your assistant's setup guide below.
 
 [Other local MCP clients](docs/setup.md#connect-an-mcp-client-intentionally) can
 use the same read-only server when their configuration supports local stdio.
+
+### Cloud personal agents
+
+These agents run in the cloud. Select one to see how its connection model applies to a local receiver.
+
+<table width="100%">
+<tr>
+<td width="50%" align="center"><a href="docs/clients.md#grok-bot"><img src="assets/clients/grok-bot.png" alt="" width="24" height="24"><br>Grok Bot</a></td>
+<td width="50%" align="center"><a href="docs/clients.md#openai-dots"><img src="assets/clients/openai-dot.svg" alt="" width="24" height="24"><br>OpenAI dots</a></td>
+</tr>
+<tr>
+<td width="50%" align="center"><a href="docs/clients.md#muse"><img src="assets/clients/muse.svg" alt="" width="24" height="24"><br>Muse</a></td>
+<td width="50%" align="center"><a href="docs/clients.md#tasks-in-gemini"><img src="assets/clients/gemini.svg" alt="" width="24" height="24"><br>Tasks in Gemini</a></td>
+</tr>
+</table>
 
 ## Supported data
 

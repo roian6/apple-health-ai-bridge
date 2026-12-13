@@ -14,7 +14,17 @@ final class NutritionReceiver: @unchecked Sendable {
     private var recordsValue: [String: HealthBridgeSample] = [:]
     private var workoutsValue: [String: HealthBridgeWorkout] = [:]
     private var credentialsValue: [String] = []
-    private var httpRequestsValue = 0
+    private var routesValue: [String] = []
+    private var healthResponseValue = (200, Data(#"{"status":"ok"}"#.utf8))
+    private var redeemStatusValue = 200
+    var healthResponse: (Int, Data) {
+        get { lock.withLock { healthResponseValue } }
+        set { lock.withLock { healthResponseValue = newValue } }
+    }
+    var redeemStatus: Int {
+        get { lock.withLock { redeemStatusValue } }
+        set { lock.withLock { redeemStatusValue = newValue } }
+    }
     private var responseProbeValue: NutritionCodecProbe?
     var responseProbe: NutritionCodecProbe? {
         get { lock.withLock { responseProbeValue } }
@@ -37,21 +47,31 @@ final class NutritionReceiver: @unchecked Sendable {
     var records: [HealthBridgeSample] { lock.withLock { Array(recordsValue.values) } }
     var workouts: [HealthBridgeWorkout] { lock.withLock { Array(workoutsValue.values) } }
     var credentials: [String] { lock.withLock { credentialsValue } }
-    var httpRequests: Int { lock.withLock { httpRequestsValue } }
-
-    func recordHTTPRequest() { lock.withLock { httpRequestsValue += 1 } }
+    var routes: [String] { lock.withLock { routesValue } }
+    var httpRequests: Int { lock.withLock { routesValue.count } }
 
     func respond(_ request: URLRequest, body: Data?) throws -> (Int, Data) {
         try lock.withLock {
+            let url = try XCTUnwrap(request.url)
+            let path = url.path(percentEncoded: true)
+            routesValue.append("\(request.httpMethod ?? "") \(path)")
             if capabilityValue == .offline { throw URLError(.notConnectedToInternet) }
-            if request.url?.path == "/v1/pairing/redeem" {
+            if path.hasSuffix("/health") {
+                XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+                XCTAssertTrue(body?.isEmpty ?? true)
+                return healthResponseValue
+            }
+            if path.hasSuffix("/v1/pairing/redeem") {
+                XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+                guard redeemStatusValue == 200 else { return (redeemStatusValue, Data()) }
+                let prefix = path.dropLast("/v1/pairing/redeem".count)
                 return (200, Data("""
                 {"schema_id":"health_bridge.receiver_pairing_completion.v1",
                  "schema_version":"1.0.0","label":"Synthetic receiver",
-                 "receiver_url":"http://127.0.0.1:8766/v1/batches"}
+                 "receiver_url":"http://127.0.0.1:8766\(prefix)/v1/batches"}
                 """.utf8))
             }
-            if request.url?.path == "/v1/capabilities" {
+            if path.hasSuffix("/v1/capabilities") {
                 credentialsValue.append(request.value(forHTTPHeaderField: "Authorization") ?? "")
                 switch capabilityValue {
                 case .legacy: return (404, Data())
@@ -94,7 +114,6 @@ final class NutritionURLProtocol: URLProtocol, @unchecked Sendable {
     override func startLoading() {
         do {
             let receiver = try XCTUnwrap(Self.receiver)
-            receiver.recordHTTPRequest()
             var body = request.httpBody
             if let stream = request.httpBodyStream {
                 stream.open()
@@ -133,6 +152,10 @@ final class NutritionFixture {
     let outbox: FileOutbox
     let cursors: FileSyncCursorStore
     let receiver = NutritionReceiver()
+    let pairing = ReceiverPairingStateStore(
+        pendingStore: NutritionTokenStore(), installationIDStore: NutritionTokenStore(),
+        cancellationStore: NutritionTokenStore()
+    )
     let session: URLSession
     let client: ReceiverClient
     let anchor: String
@@ -200,10 +223,7 @@ final class NutritionFixture {
         let backgroundSyncStore = backgroundSyncStore ?? BackgroundSyncSettingsStore(userDefaults: defaults)
         let vm = HealthBridgeCompanionViewModel(
             receiverClient: client, settingsStore: settings,
-            pairingStateStore: ReceiverPairingStateStore(
-                pendingStore: NutritionTokenStore(), installationIDStore: NutritionTokenStore(),
-                cancellationStore: NutritionTokenStore()
-            ),
+            pairingStateStore: pairing,
             backgroundSyncStore: backgroundSyncStore,
             automaticSyncDiagnosticStore: AutomaticSyncDiagnosticStore(fileURL: root.appendingPathComponent("diagnostics.json")),
             healthPermissionRequestStore: CompanionHealthPermissionRequestStore(userDefaults: defaults),

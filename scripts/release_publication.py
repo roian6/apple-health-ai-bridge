@@ -7,31 +7,22 @@ from release_packet import verify_candidate_artifact_receipt, verify_source_rece
 from release_provenance import FINAL_PROVENANCE, verify_execution
 from release_publication_inputs import PublicationRequest, prepare_proof, qualify_packet
 from release_reconciliation import (
-    ExpectedRelease,
     RecoveryPlan,
+    RemoteRelease,
+    publication_preflight,
     publish,
     reconcile,
-    snapshot,
     synchronize,
     verify_remote_bytes,
 )
 from release_source_policy import SourceRequest
-from release_tools import release_title
 from release_versions import ReleaseError, parse_receiver_release_tag
 
 
 def fetch_staged_assets(
-    request: PublicationRequest, record: CandidateRecord
+    request: PublicationRequest, record: CandidateRecord, release: RemoteRelease
 ) -> RecoveryPlan:
     identity = record.identity
-    releases = snapshot(request.repo, identity.tag)
-    if len(releases) != 1:
-        msg = "HOLD: expected one staged release"
-        raise ReleaseError(msg)
-    release = releases[0]
-    if request.release_id is not None and release.id != request.release_id:
-        message = "HOLD: staged release ID differs from continuation input"
-        raise ReleaseError(message)
     version = str(parse_receiver_release_tag(identity.tag).version)
     helper = f"HealthBridgeMailboxAckPublisher-{version}"
     allowed = {item.name for item in record.artifacts} | {
@@ -41,11 +32,7 @@ def fetch_staged_assets(
         FINAL_PROVENANCE,
     }
     names = {item.name for item in release.assets}
-    if (
-        len(names) != len(release.assets)
-        or not names <= allowed
-        or release.target_commitish != identity.commit
-    ):
+    if len(names) != len(release.assets) or not names <= allowed:
         msg = "HOLD: staged release identity or asset set mismatch"
         raise ReleaseError(msg)
     for asset in release.assets:
@@ -86,41 +73,30 @@ def continue_publication(request: PublicationRequest) -> RecoveryPlan:
     identity = record.identity
     if request.phase == "fetch":
         verify_execution(identity.tag, identity.commit, "publish-release.yml")
+    expected, release = publication_preflight(
+        request.repo, identity.tag, identity.commit, request.release_id
+    )
+    if request.phase == "fetch":
+        if release is None:
+            message = "HOLD: expected one staged release"
+            raise ReleaseError(message)
         verify_candidate_artifact_receipt(
             request.repo, record, request.candidate_artifact
         )
-        return fetch_staged_assets(request, record)
-    releases = snapshot(request.repo, identity.tag)
-    if len(releases) > 1:
-        msg = "HOLD: duplicate release identities"
-        raise ReleaseError(msg)
-    if request.release_id is not None and (
-        not releases or releases[0].id != request.release_id
-    ):
-        message = "HOLD: pinned release is missing or changed"
-        raise ReleaseError(message)
-    published = bool(releases and not releases[0].draft)
-    packet = qualify_packet(request, record, published)
+        return fetch_staged_assets(request, record, release)
+    packet = qualify_packet(request, record, release is not None and not release.draft)
+    releases = [release] if release is not None else []
     expected_names = prepare_proof(request, packet, releases)
-    expected = ExpectedRelease(
-        release_id=request.release_id
-        if request.release_id is not None
-        else releases[0].id
-        if releases
-        else None,
-        tag=identity.tag,
-        commit=identity.commit,
-        title=release_title(identity.tag),
-        notes=(
-            request.repo / ".github/release" / f"notes-{identity.tag}.md"
-        ).read_text(),
-        assets=[
-            artifact_record(request.dist / name) for name in sorted(expected_names)
-        ],
+    expected = expected.model_copy(
+        update={
+            "assets": [
+                artifact_record(request.dist / name) for name in sorted(expected_names)
+            ]
+        }
     )
     plan = reconcile(expected, releases)
-    if releases:
-        verify_remote_bytes(request.repo, releases[0], request.dist)
+    if release is not None:
+        verify_remote_bytes(request.repo, release, request.dist)
     if request.phase == "prepare-final" or plan.action == "verify-only":
         return plan
     if request.phase == "stage":

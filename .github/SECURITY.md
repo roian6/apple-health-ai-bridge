@@ -1,6 +1,6 @@
 # Security Policy
 
-The current stable source release is `receiver-v1.2.0` for Receiver/CLI `1.2.0`, compatible with iOS Companion `1.2.0 (51)` on the App Store and public TestFlight and the unchanged Batch Protocol `health_bridge.batch.v1 (1.0.0)`. The default deployment model remains local-first and user-owned.
+The current stable source release is `receiver-v1.2.1` for Receiver/CLI `1.2.1`, compatible with iOS Companion `1.2.1 (56)` on the App Store and the unchanged Batch Protocol `health_bridge.batch.v1 (1.0.0)`. TestFlight is a separate beta channel; verify its installed version and build before pairing. The default deployment model remains local-first and user-owned.
 
 ## Sensitive Data
 

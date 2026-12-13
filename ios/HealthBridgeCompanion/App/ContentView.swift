@@ -246,8 +246,12 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Server address")
                 .font(.subheadline.weight(.medium))
-            TextField("https://receiver.example", text: $viewModel.manualPairingServer)
+            Text("Paste the full server URL from setup, including any path ending in /v1/batches.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            TextField("https://receiver.example/v1/batches", text: $viewModel.manualPairingServer)
                 .accessibilityLabel("Server address")
+                .privacySensitive()
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .keyboardType(.URL)
@@ -492,8 +496,8 @@ private struct AppDetailsView: View {
     }
 
     private var appVersion: String {
-        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.2.1"
-        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "56"
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.2.2"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "57"
         return "\(version) (\(build))"
     }
 }

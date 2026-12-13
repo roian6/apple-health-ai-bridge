@@ -3,12 +3,13 @@ import re
 import sqlite3
 from contextlib import closing
 from pathlib import Path
-from subprocess import run
 from typing import ClassVar, Final
 
 import pytest
 from pydantic import BaseModel, ConfigDict, TypeAdapter
+from typer.testing import CliRunner, Result
 
+from health_bridge.cli import app
 from health_bridge.contract import HealthBridgeBatchV1
 from health_bridge.storage.sqlite_rows import fetch_one_int
 
@@ -27,6 +28,13 @@ LEGACY_DEV_COMMANDS: Final = (
     "dev-watch-sync-runs",
 )
 ANSI_SGR_PATTERN: Final = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def invoke(*args: str, check: bool = False) -> Result:
+    result = CliRunner().invoke(app, list(args), catch_exceptions=False)
+    if check:
+        assert result.exit_code == 0, result.stderr
+    return result
 
 
 class CliModel(BaseModel):
@@ -50,15 +58,10 @@ class ReceiverStatusOutput(CliModel):
 
 def test_top_level_help_groups_developer_helpers_without_legacy_dev_commands() -> None:
     # Given / When
-    result = run(
-        ["uv", "run", "health-bridge", "--help"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    result = invoke("--help")
 
     # Then
-    assert result.returncode == 0, result.stderr
+    assert result.exit_code == 0, result.stderr
     plain_stdout = ANSI_SGR_PATTERN.sub("", result.stdout)
     assert " dev " in plain_stdout
     for command in LEGACY_DEV_COMMANDS:
@@ -66,14 +69,9 @@ def test_top_level_help_groups_developer_helpers_without_legacy_dev_commands() -
 
 
 def test_public_dev_help_hides_app_review_release_helper() -> None:
-    result = run(
-        ["uv", "run", "health-bridge", "dev", "--help"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    result = invoke("dev", "--help")
 
-    assert result.returncode == 0, result.stderr
+    assert result.exit_code == 0, result.stderr
     plain_stdout = ANSI_SGR_PATTERN.sub("", result.stdout)
     assert "app-review-demo" not in plain_stdout
 
@@ -105,54 +103,20 @@ def test_cli_init_ingest_and_status_report_counts_when_fixture_is_valid(
     db_path = tmp_path / "test.sqlite"
 
     # When
-    init_result = run(
-        ["uv", "run", "health-bridge", "init", "--db", str(db_path)],
-        capture_output=True,
-        text=True,
-        check=False,
+    init_result = invoke("init", "--db", str(db_path))
+    ingest_result = invoke(
+        "ingest-fixture", "--db", str(db_path), "--input", str(FIXTURE_PATH)
     )
-    ingest_result = run(
-        [
-            "uv",
-            "run",
-            "health-bridge",
-            "ingest-fixture",
-            "--db",
-            str(db_path),
-            "--input",
-            str(FIXTURE_PATH),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
+    duplicate_result = invoke(
+        "ingest-fixture", "--db", str(db_path), "--input", str(FIXTURE_PATH)
     )
-    duplicate_result = run(
-        [
-            "uv",
-            "run",
-            "health-bridge",
-            "ingest-fixture",
-            "--db",
-            str(db_path),
-            "--input",
-            str(FIXTURE_PATH),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    status_result = run(
-        ["uv", "run", "health-bridge", "status", "--db", str(db_path)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    status_result = invoke("status", "--db", str(db_path))
 
     # Then
-    assert init_result.returncode == 0, init_result.stderr
-    assert ingest_result.returncode == 0, ingest_result.stderr
-    assert duplicate_result.returncode == 0, duplicate_result.stderr
-    assert status_result.returncode == 0, status_result.stderr
+    assert init_result.exit_code == 0, init_result.stderr
+    assert ingest_result.exit_code == 0, ingest_result.stderr
+    assert duplicate_result.exit_code == 0, duplicate_result.stderr
+    assert status_result.exit_code == 0, status_result.stderr
     assert "samples: 3" in status_result.stdout
     assert "sync_runs: 2" in status_result.stdout
     assert "last_sync_status: succeeded" in status_result.stdout
@@ -172,15 +136,10 @@ def test_cli_init_reports_unsafe_parent_without_traceback(tmp_path: Path) -> Non
     unsafe_parent.chmod(0o775)
     db_path = unsafe_parent / "missing-private" / "test.sqlite"
 
-    result = run(
-        ["uv", "run", "health-bridge", "init", "--db", str(db_path)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    result = invoke("init", "--db", str(db_path))
 
     output = f"{result.stdout}\n{result.stderr}"
-    assert result.returncode == 1
+    assert result.exit_code == 1
     assert "owner-only directory" in output
     assert "chmod 700" in output
     assert "Traceback" not in output
@@ -191,42 +150,18 @@ def test_cli_status_json_reports_structured_redacted_agent_snapshot(
 ) -> None:
     # Given
     db_path = tmp_path / "status-json.sqlite"
-    _ = run(
-        ["uv", "run", "health-bridge", "init", "--db", str(db_path)],
-        capture_output=True,
-        text=True,
-        check=True,
+    _ = invoke("init", "--db", str(db_path), check=True)
+    _ = invoke(
+        "ingest-fixture", "--db", str(db_path), "--input", str(FIXTURE_PATH), check=True
     )
-    _ = run(
-        [
-            "uv",
-            "run",
-            "health-bridge",
-            "ingest-fixture",
-            "--db",
-            str(db_path),
-            "--input",
-            str(FIXTURE_PATH),
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    token_result = run(
-        [
-            "uv",
-            "run",
-            "health-bridge",
-            "receiver",
-            "create-token",
-            "--db",
-            str(db_path),
-            "--label",
-            "ios-companion",
-            "--print-secret",
-        ],
-        capture_output=True,
-        text=True,
+    token_result = invoke(
+        "receiver",
+        "create-token",
+        "--db",
+        str(db_path),
+        "--label",
+        "ios-companion",
+        "--print-secret",
         check=True,
     )
     issued_token = IssuedTokenOutput.model_validate_json(token_result.stdout)
@@ -251,17 +186,12 @@ def test_cli_status_json_reports_structured_redacted_agent_snapshot(
         )
 
     # When
-    status_result = run(
-        ["uv", "run", "health-bridge", "status", "--db", str(db_path), "--json"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    status_result = invoke("status", "--db", str(db_path), "--json")
     payload = BridgeStatusOutput.model_validate_json(status_result.stdout)
     output_text = status_result.stdout
 
     # Then
-    assert status_result.returncode == 0, status_result.stderr
+    assert status_result.exit_code == 0, status_result.stderr
     assert payload.schema_id == "health_bridge.status.v1"
     assert payload.counts["samples"] == 3
     assert payload.latest_sync.status == "succeeded"
@@ -286,12 +216,7 @@ def test_cli_status_json_notes_optional_only_sync_without_core_daily_lanes(
 ) -> None:
     # Given
     db_path = tmp_path / "optional-only-status.sqlite"
-    _ = run(
-        ["uv", "run", "health-bridge", "init", "--db", str(db_path)],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    _ = invoke("init", "--db", str(db_path), check=True)
     insert_source_sql = """
         insert into sources (source_key, name, kind)
         values (?, ?, ?)
@@ -373,16 +298,11 @@ def test_cli_status_json_notes_optional_only_sync_without_core_daily_lanes(
         )
 
     # When
-    status_result = run(
-        ["uv", "run", "health-bridge", "status", "--db", str(db_path), "--json"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    status_result = invoke("status", "--db", str(db_path), "--json")
     payload = BridgeStatusOutput.model_validate_json(status_result.stdout)
 
     # Then
-    assert status_result.returncode == 0, status_result.stderr
+    assert status_result.exit_code == 0, status_result.stderr
     assert payload.latest_sync.status == "succeeded"
     assert payload.metrics["physical_effort"].record_count == 1
     assert payload.metrics["steps"].record_count == 0
@@ -400,64 +320,27 @@ def test_cli_status_json_notes_optional_only_sync_without_core_daily_lanes(
 def test_cli_status_markdown_reports_redacted_agent_context(tmp_path: Path) -> None:
     # Given
     db_path = tmp_path / "status-markdown.sqlite"
-    _ = run(
-        ["uv", "run", "health-bridge", "init", "--db", str(db_path)],
-        capture_output=True,
-        text=True,
-        check=True,
+    _ = invoke("init", "--db", str(db_path), check=True)
+    _ = invoke(
+        "ingest-fixture", "--db", str(db_path), "--input", str(FIXTURE_PATH), check=True
     )
-    _ = run(
-        [
-            "uv",
-            "run",
-            "health-bridge",
-            "ingest-fixture",
-            "--db",
-            str(db_path),
-            "--input",
-            str(FIXTURE_PATH),
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    token_result = run(
-        [
-            "uv",
-            "run",
-            "health-bridge",
-            "receiver",
-            "create-token",
-            "--db",
-            str(db_path),
-            "--label",
-            "ios-companion",
-            "--print-secret",
-        ],
-        capture_output=True,
-        text=True,
+    token_result = invoke(
+        "receiver",
+        "create-token",
+        "--db",
+        str(db_path),
+        "--label",
+        "ios-companion",
+        "--print-secret",
         check=True,
     )
     issued_token = IssuedTokenOutput.model_validate_json(token_result.stdout)
 
     # When
-    result = run(
-        [
-            "uv",
-            "run",
-            "health-bridge",
-            "status",
-            "--db",
-            str(db_path),
-            "--markdown",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    result = invoke("status", "--db", str(db_path), "--markdown")
 
     # Then
-    assert result.returncode == 0, result.stderr
+    assert result.exit_code == 0, result.stderr
     assert "# Health Bridge Context" in result.stdout
     assert "## Store Counts" in result.stdout
     assert "samples: 3" in result.stdout
@@ -483,31 +366,13 @@ def test_cli_status_markdown_reports_redacted_agent_context(tmp_path: Path) -> N
 def test_cli_status_markdown_reports_empty_store_notes(tmp_path: Path) -> None:
     # Given
     db_path = tmp_path / "empty-status-markdown.sqlite"
-    _ = run(
-        ["uv", "run", "health-bridge", "init", "--db", str(db_path)],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    _ = invoke("init", "--db", str(db_path), check=True)
 
     # When
-    result = run(
-        [
-            "uv",
-            "run",
-            "health-bridge",
-            "status",
-            "--db",
-            str(db_path),
-            "--markdown",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    result = invoke("status", "--db", str(db_path), "--markdown")
 
     # Then
-    assert result.returncode == 0, result.stderr
+    assert result.exit_code == 0, result.stderr
     assert "# Health Bridge Context" in result.stdout
     assert "- status: none" in result.stdout
     assert "- none" in result.stdout
@@ -523,49 +388,19 @@ def test_cli_status_markdown_writes_redacted_context_output_file(
     # Given
     db_path = tmp_path / "status-output.sqlite"
     output_path = tmp_path / "exports" / "bridge-context.md"
-    _ = run(
-        ["uv", "run", "health-bridge", "init", "--db", str(db_path)],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    _ = run(
-        [
-            "uv",
-            "run",
-            "health-bridge",
-            "ingest-fixture",
-            "--db",
-            str(db_path),
-            "--input",
-            str(FIXTURE_PATH),
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
+    _ = invoke("init", "--db", str(db_path), check=True)
+    _ = invoke(
+        "ingest-fixture", "--db", str(db_path), "--input", str(FIXTURE_PATH), check=True
     )
 
     # When
-    result = run(
-        [
-            "uv",
-            "run",
-            "health-bridge",
-            "status",
-            "--db",
-            str(db_path),
-            "--markdown",
-            "--output",
-            str(output_path),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
+    result = invoke(
+        "status", "--db", str(db_path), "--markdown", "--output", str(output_path)
     )
     output_text = output_path.read_text(encoding="utf-8")
 
     # Then
-    assert result.returncode == 0, result.stderr
+    assert result.exit_code == 0, result.stderr
     assert result.stdout == f"wrote: {output_path}\n"
     assert "# Health Bridge Context" in output_text
     assert "heart_rate" in output_text
@@ -578,33 +413,15 @@ def test_cli_status_output_rejects_directory_without_traceback(tmp_path: Path) -
     db_path = tmp_path / "status-output-directory.sqlite"
     output_path = tmp_path / "exports"
     output_path.mkdir()
-    _ = run(
-        ["uv", "run", "health-bridge", "init", "--db", str(db_path)],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    _ = invoke("init", "--db", str(db_path), check=True)
 
     # When
-    result = run(
-        [
-            "uv",
-            "run",
-            "health-bridge",
-            "status",
-            "--db",
-            str(db_path),
-            "--markdown",
-            "--output",
-            str(output_path),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
+    result = invoke(
+        "status", "--db", str(db_path), "--markdown", "--output", str(output_path)
     )
 
     # Then
-    assert result.returncode == 1
+    assert result.exit_code == 1
     assert result.stdout == ""
     assert f"Cannot write status output to directory: {output_path}" in result.stderr
     assert "Traceback" not in result.stderr
@@ -620,33 +437,15 @@ def test_cli_status_output_rejects_file_parent_without_traceback(
     parent_file = tmp_path / "not-a-directory"
     _ = parent_file.write_text("not a directory", encoding="utf-8")
     output_path = parent_file / "bridge-context.md"
-    _ = run(
-        ["uv", "run", "health-bridge", "init", "--db", str(db_path)],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    _ = invoke("init", "--db", str(db_path), check=True)
 
     # When
-    result = run(
-        [
-            "uv",
-            "run",
-            "health-bridge",
-            "status",
-            "--db",
-            str(db_path),
-            "--markdown",
-            "--output",
-            str(output_path),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
+    result = invoke(
+        "status", "--db", str(db_path), "--markdown", "--output", str(output_path)
     )
 
     # Then
-    assert result.returncode == 1
+    assert result.exit_code == 1
     assert result.stdout == ""
     assert f"Cannot create status output directory: {parent_file}" in result.stderr
     assert "Traceback" not in result.stderr
@@ -666,24 +465,12 @@ def test_cli_ingest_fixture_fails_cleanly_when_fixture_is_malformed(
     )
 
     # When
-    result = run(
-        [
-            "uv",
-            "run",
-            "health-bridge",
-            "ingest-fixture",
-            "--db",
-            str(db_path),
-            "--input",
-            str(malformed_path),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
+    result = invoke(
+        "ingest-fixture", "--db", str(db_path), "--input", str(malformed_path)
     )
 
     # Then
-    assert result.returncode == 1
+    assert result.exit_code == 1
     assert "Fixture ingest failed: malformed JSON fixture." in result.stderr
     assert "do-not-print" not in result.stderr
 
@@ -715,24 +502,12 @@ def test_cli_ingest_fixture_fails_cleanly_when_storage_write_fails(
     )
 
     # When
-    result = run(
-        [
-            "uv",
-            "run",
-            "health-bridge",
-            "ingest-fixture",
-            "--db",
-            str(db_path),
-            "--input",
-            str(invalid_storage_path),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
+    result = invoke(
+        "ingest-fixture", "--db", str(db_path), "--input", str(invalid_storage_path)
     )
 
     # Then
-    assert result.returncode == 1
+    assert result.exit_code == 1
     assert "Fixture ingest failed: records could not be stored." in result.stderr
     assert "synthetic.missing.source" not in result.stderr
 

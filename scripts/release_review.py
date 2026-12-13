@@ -25,7 +25,8 @@ if TYPE_CHECKING:
 
 GITHUB_ACTIONS_APP: Final = 15368
 MERGE_PARENTS: Final = 2
-TRUSTED_REVIEW_BOTS: Final = frozenset({"coderabbitai[bot]", "greptile-apps[bot]"})
+REQUIRED_REVIEW_BOT: Final = "coderabbitai[bot]"
+TRUSTED_REVIEW_BOTS: Final = frozenset({REQUIRED_REVIEW_BOT, "greptile-apps[bot]"})
 
 
 def protected_release(repo: Path, policy: ReleasePolicy) -> tuple[str, int]:
@@ -85,7 +86,7 @@ def protected_release(repo: Path, policy: ReleasePolicy) -> tuple[str, int]:
     )
 
 
-def reviewed_merge(repo: Path, commit: str, approvals: int) -> tuple[int, str]:
+def verified_merge_commit(repo: Path, commit: str) -> None:
     metadata = repository_api(repo, f"/commits/{commit}")
     commit_data = object_value(metadata.get("commit"))
     verified(commit_data.get("verification"))
@@ -101,6 +102,10 @@ def reviewed_merge(repo: Path, commit: str, approvals: int) -> tuple[int, str]:
     ):
         msg = "source must be a GitHub verified maintainer PR merge"
         raise ReleaseError(msg)
+
+
+def reviewed_merge(repo: Path, commit: str, approvals: int) -> tuple[int, str]:
+    verified_merge_commit(repo, commit)
     matches = [
         pr
         for pr in pages(repo, f"/commits/{commit}/pulls")
@@ -137,18 +142,30 @@ def reviewed_merge(repo: Path, commit: str, approvals: int) -> tuple[int, str]:
     latest: dict[str, tuple[str, str, bool]] = {}
     for review in pages(repo, f"/pulls/{number}/reviews"):
         state = string(review.get("state"))
-        if state in {"APPROVED", "CHANGES_REQUESTED", "DISMISSED"}:
-            login = string(object_value(review.get("user")).get("login"))
-            eligible = review.get("author_association") in {
-                "OWNER",
-                "MEMBER",
-                "COLLABORATOR",
-            } or (
-                login in TRUSTED_REVIEW_BOTS
-                and object_value(review.get("user")).get("type") == "Bot"
+        user = object_value(review.get("user"))
+        login = string(user.get("login"))
+        if login == REQUIRED_REVIEW_BOT or state in {
+            "APPROVED",
+            "CHANGES_REQUESTED",
+            "DISMISSED",
+        }:
+            eligible = (
+                user.get("type") == "Bot"
+                if login in TRUSTED_REVIEW_BOTS
+                else review.get("author_association")
+                in {"OWNER", "MEMBER", "COLLABORATOR"}
             )
             latest[login] = (state, string(review.get("commit_id")), eligible)
     author = string(object_value(pr.get("user")).get("login"))
+    if author == REQUIRED_REVIEW_BOT or latest.get(REQUIRED_REVIEW_BOT) != (
+        "APPROVED",
+        head_sha,
+        True,
+    ):
+        msg = (
+            "PR requires current-head CodeRabbit bot approval; skipped is not approval"
+        )
+        raise ReleaseError(msg)
     if (
         any(state == "CHANGES_REQUESTED" for state, _, _ in latest.values())
         or sum(

@@ -7,13 +7,15 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import ClassVar, Final, TypeAlias
-from urllib.parse import urlparse, urlunparse
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from health_bridge.ingest import ingest_fixture
 from health_bridge.private_files import write_private_text_file
-from health_bridge.receiver.invitations import revoke_pairing_invitation
+from health_bridge.receiver.invitations import (
+    receiver_endpoint_url,
+    revoke_pairing_invitation,
+)
 from health_bridge.receiver.pairing import (
     create_receiver_pairing_bundle,
     create_receiver_pairing_invitation_bundle,
@@ -585,8 +587,7 @@ def _has_whitespace(value: Path | str) -> bool:
 
 
 def receiver_health_url(receiver_url: str) -> str:
-    parsed = urlparse(receiver_url)
-    return urlunparse((parsed.scheme, parsed.netloc, "/health", "", "", ""))
+    return receiver_endpoint_url(receiver_url, "/health")
 
 
 def max_sync_run_id(db_path: Path) -> int:

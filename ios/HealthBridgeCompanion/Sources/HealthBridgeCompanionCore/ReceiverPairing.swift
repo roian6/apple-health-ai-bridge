@@ -307,7 +307,10 @@ public struct ReceiverManualPairing: Equatable, Sendable {
             throw ReceiverPairingBundleError.invalidReceiverURL
         }
         var redeemComponents = receiverComponents
-        redeemComponents.path = "/v1/pairing/redeem"
+        redeemComponents.percentEncodedPath = receiverEndpointPath(
+            "/v1/pairing/redeem",
+            besideBatchPath: receiverComponents.percentEncodedPath
+        )
         redeemComponents.query = nil
         redeemComponents.fragment = nil
         guard let redeemURL = redeemComponents.url else {
@@ -425,6 +428,16 @@ private struct URLOrigin: Equatable {
     let scheme: String
     let host: String
     let port: Int?
+}
+
+/// Places a receiver endpoint beside the batch endpoint. A batch path ending in
+/// `/v1/batches` keeps whatever path precedes it, so a receiver mounted below a
+/// path prefix is asked for its other endpoints under that prefix. Any other
+/// batch path resolves the endpoint at the origin root.
+func receiverEndpointPath(_ endpoint: String, besideBatchPath batchPath: String) -> String {
+    let batchSuffix = "/v1/batches"
+    guard batchPath.hasSuffix(batchSuffix) else { return endpoint }
+    return String(batchPath.dropLast(batchSuffix.count)) + endpoint
 }
 
 private func validatedHTTPURL(_ string: String) throws -> URL {
