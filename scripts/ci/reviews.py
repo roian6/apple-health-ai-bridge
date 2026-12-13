@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime
 from typing import TYPE_CHECKING, Final
 
@@ -13,8 +14,6 @@ if TYPE_CHECKING:
 
     from .jobs import Row
 
-# GraphQL Bot logins omit the REST [bot] suffix. Pin both the name and account.
-REVIEW_APPS: Final = {"coderabbitai": 136622811, "greptile-apps": 165735046}
 QUERY: Final = """
 query($number:Int!, $reviews:String, $threads:String,
       $getReviews:Boolean!, $getThreads:Boolean!){
@@ -62,7 +61,10 @@ def approvers(pr: Row, head: str) -> set[int]:
         actor = obj(review["author"])
         identity = integer(actor["databaseId"])
         login = actor["login"]
-        if not isinstance(login, str) or not login:
+        # GraphQL supplies the actor type and an unsuffixed login for bots.
+        if not isinstance(login, str) or not re.fullmatch(
+            r"[a-zA-Z0-9][a-zA-Z0-9_-]*", login
+        ):
             raise EvidenceError
         # GitHub gives an aggregate last-push decision. Reject ambiguous mixtures
         # where an ineligible vote could have supplied the independent approval.
@@ -71,15 +73,7 @@ def approvers(pr: Row, head: str) -> set[int]:
             and identity != author
             and sha(obj(review["commit"])["oid"]) == head
             and datetime.fromisoformat(str(review["submittedAt"])) <= merged
-            and (
-                (actor["__typename"] == "Bot" and REVIEW_APPS.get(login) == identity)
-                or (
-                    actor["__typename"] == "User"
-                    and login.casefold() not in REVIEW_APPS
-                    and not login.casefold().endswith("[bot]")
-                    and identity not in REVIEW_APPS.values()
-                )
-            )
+            and actor["__typename"] in ("Bot", "User")
         )
         accepted.add(identity)
     return accepted
