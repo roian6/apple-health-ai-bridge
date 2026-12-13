@@ -83,24 +83,25 @@ def test_review_configuration_keeps_independent_approval_and_shared_label_names(
         required_object(item)["label"]
         for item in required_list(issues["labeling_instructions"])
     ]
-    # Then: automatic approval is enabled without author overrides or skipped reviews.
-    approvals = required_object(reviews["auto_approvals"])
-    assert approvals["enabled"] is True
-    assert approvals["allow_author_approval"] is False
-    assert approvals["approve_on_skipped_review"] is False
-    # Both surfaces share the label taxonomy.
+    # Then: release retains its original approval workflow and label taxonomy.
+    assert reviews["request_changes_workflow"] is True
+    assert reviews["allow_author_approval"] is False
     assert reviews["auto_apply_labels"] is True
     assert issues["auto_apply_labels"] is True
     assert pr_labels
     assert pr_labels == issue_labels
 
 
-def test_code_rabbit_keeps_lower_severity_feedback_advisory() -> None:
+def test_quiet_feedback_preserves_release_approval_settings() -> None:
     config = _document(".coderabbit.yaml", YAML(typ="safe"))
     reviews = required_object(config["reviews"])
-    assert reviews.get("profile") == "quiet"
-    approvals = required_object(reviews["auto_approvals"])
-    assert approvals["min_blocking_severity"] == "major"
+    assert reviews["profile"] == "quiet"
+    assert reviews["high_level_summary_in_walkthrough"] is True
+    # Retain the target's two legacy keys. A nested approval block could
+    # change the blocking threshold or allow approval of a skipped review.
+    assert "auto_approvals" not in reviews
+    assert "min_blocking_severity" not in reviews
+    assert "approve_on_skipped_review" not in reviews
 
 
 def test_code_rabbit_limits_automatic_reviews_to_merge_targets() -> None:

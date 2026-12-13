@@ -1,11 +1,8 @@
 language: en-US
 reviews:
+  request_changes_workflow: true
+  allow_author_approval: false
   profile: quiet
-  auto_approvals:
-    enabled: true
-    min_blocking_severity: major
-    allow_author_approval: false
-    approve_on_skipped_review: false
   high_level_summary_in_walkthrough: true
   auto_review:
     enabled: true

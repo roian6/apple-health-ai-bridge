@@ -15,6 +15,15 @@ The `github-release` environment must retain required reviewers and allow only `
 Batch stabilization fixes on a pull request against main. Open a promotion PR
 to release when there is a component candidate to qualify.
 
+For a Receiver promotion, start from the current `release` branch and integrate
+the reviewed changes from `main` on a promotion branch. Preserve the target’s
+`.coderabbit.yaml`, the approval assertions in
+`tests/guardrails/test_repository_automation.py` and the corresponding
+[maintainer guidance](maintainer-guide.md#current-repository-ruleset). Both
+branches use quiet feedback. Only `main` sets a Major blocking threshold.
+Check the promotion diff against `release` before opening the PR. Changing
+approval settings in the same PR can prevent automatic approval.
+
 Before merging any release, run `uv run python scripts/release_tools.py version-summary --repo .` and check the component versions. For `receiver` and `coordinated` releases, include that table in the new versioned Receiver notes, explain channel availability separately, and review the rendered notes. For an `ios` release, leave the published Receiver notes unchanged. Validate the exact tag in every case. A local version check alone cannot establish a published baseline.
 
 For a Receiver-only release or a coordinated protocol update that reuses an app, check these entries in the candidate source receipt.
