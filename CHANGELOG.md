@@ -2,9 +2,26 @@
 
 ## Unreleased
 
-No user-facing release entries have been recorded since the `1.2.1` coordinated
-installation default. Source version labels may still match the published
-components; they do not make later commits part of the shipped artifacts.
+Changes on `main` may be ahead of the published versions listed below.
+
+## iOS Companion 1.2.2 (57) and Receiver/CLI 1.3.0
+
+[iOS Companion 1.2.2 (build 57)](https://github.com/roian6/apple-health-ai-bridge/tree/ios-v1.2.2-build.57)
+was released on the [App Store](https://apps.apple.com/us/app/health-bridge-for-ai/id6786152806)
+on December 14, 2026 (KST). [Receiver/CLI 1.3.0](https://github.com/roian6/apple-health-ai-bridge/releases/tag/receiver-v1.3.0)
+was published on December 13, 2026 (KST). Both use Batch Protocol
+`health_bridge.batch.v1` (`1.0.0`).
+
+- Direct connections now support a private HTTPS path prefix such as
+  `/team/bridge`. Health checks, pairing, capability checks and uploads
+  all use the configured path. Upgrade both components before using a prefix.
+- The iPhone app rejects HTML login pages returned by a proxy during a
+  Receiver health check.
+
+If your Receiver already uses the root path, keep your URL and pairing.
+Follow the [1.3.0 upgrade guide](https://github.com/roian6/apple-health-ai-bridge/blob/receiver-v1.3.0/docs/receiver-v1.3.0.md)
+to back up the database and verify the release. The optional macOS Mailbox
+Beta requires the matching 1.3.0 helper.
 
 ## Receiver/CLI 1.2.1 and iOS Companion 1.2.1 (56)
 
