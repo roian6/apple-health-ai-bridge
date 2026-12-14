@@ -4,15 +4,15 @@ Apple Health AI Bridge contains independently released components. Always includ
 
 ## Current installation default
 
-| Surface | Version | Identifier or distribution |
-| --- | --- | --- |
-| Receiver/CLI | `1.2.1` | Published as `receiver-v1.2.1` |
-| iOS Companion | `1.2.1` (build `56`) | [App Store](https://apps.apple.com/us/app/health-bridge-for-ai/id6786152806); [TestFlight](https://testflight.apple.com/join/GF4dbSEV) is a separate beta whose installed build must be checked |
-| Batch Protocol | `1.0.0` | `health_bridge.batch.v1` |
+| Component | Where to check |
+| --- | --- |
+| Receiver/CLI | Open the [latest stable release](https://github.com/roian6/apple-health-ai-bridge/releases/latest). Use the exact signed tag, assets and compatibility notes from that release throughout installation. |
+| iOS Companion | Check the installed version and build from the [App Store](https://apps.apple.com/us/app/health-bridge-for-ai/id6786152806) or the separate [TestFlight beta](https://testflight.apple.com/join/GF4dbSEV). A compatible build listed in Receiver notes may still be awaiting review. |
+| Batch Protocol | `health_bridge.batch.v1` (`1.0.0`) |
 
-Use the maintained [setup guide](setup.md) for installation and existing-user upgrades, and check the installed app version and build before pairing. Encrypted iCloud Mailbox remains an explicit opt-in, Mac-only Beta with the separately verified `1.2.1` helper from the same release; Direct remains the default transport.
+Follow the [setup guide](setup.md) for installation and upgrades. Direct is the default. The optional Mac-only Encrypted iCloud Mailbox Beta requires the separately verified helper from the same Receiver release.
 
-The authoritative machine-readable source mapping is [`component-versions.json`](../component-versions.json). It declares `release_scope` explicitly. Validation compares the index with the Python package, Xcode settings and canonical Batch fixture. Matching source version labels do not mean every later commit on `main` shipped in build `56`; only the signed iOS checkpoint and App Store Connect distribution record identify that build's exact source. Published tags, signed source notes, and release assets retain their frozen identities.
+[`component-versions.json`](../component-versions.json) describes the checked-out source and declares `release_scope`. Validation compares it with the Python package, Xcode settings and canonical Batch fixture. The index on `main` can differ from published releases. A signed iOS checkpoint identifies source. Only distribution records establish availability on the App Store or TestFlight.
 
 ### One stable release branch
 
@@ -40,7 +40,7 @@ See [release operations](release-operations.md) for local tag transport, native 
 
 The Python package, receiver service, CLI, and MCP server share one semantic version from `pyproject.toml`. Receiver-only fixes may advance this version without changing the iOS app.
 
-The signed macOS mailbox ACK helper is a Receiver/CLI release asset. Its public manifest binds the helper component version/build, signed zip digest, exact Receiver/CLI tag object/commit/tree, canonical helper source tree, Developer ID publisher and Team ID, non-device-limited provisioning profile, secure timestamp, hardened runtime, notarization, stapled ticket, and Gatekeeper assessment. It is required only for the explicit Mac-only mailbox Beta; Direct installations do not download, install, or validate it.
+The signed macOS mailbox ACK helper is a Receiver/CLI release asset. Its public manifest binds the helper component version/build, signed zip digest, exact Receiver/CLI tag object/commit/tree, canonical helper source tree, Developer ID publisher and Team ID, non-device-limited provisioning profile, secure timestamp, hardened runtime, notarization, stapled ticket, and Gatekeeper assessment. It is required only for the explicit Mac-only mailbox Beta; Direct installations verify the release packet but do not install or run the helper.
 
 Starting with the release after `1.0.1`, receiver release tags use the component-scoped form:
 

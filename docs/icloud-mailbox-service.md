@@ -14,7 +14,7 @@ as an optional per-user macOS LaunchAgent. The receiver remains the only owner
 of mailbox discovery, import, database writes, and acknowledgements.
 
 This service and its signed ACK helper are optional. Direct and Tailscale setups
-do not download, install, validate, or enable either component, and
+do not install or enable either component, and
 `health-bridge setup` never installs them implicitly.
 
 The iCloud container and receiver are owned and operated by the user. The
@@ -24,32 +24,36 @@ that developer-no-access boundary remains true.
 
 ## Release availability
 
-The published [Receiver/CLI 1.2.1 release](https://github.com/roian6/apple-health-ai-bridge/releases/tag/receiver-v1.2.1)
+The [latest Receiver/CLI release](https://github.com/roian6/apple-health-ai-bridge/releases/latest)
 contains the IPC publication boundary and its matching signed, notarized helper.
-Use the exact eight-asset packet from that release. Its checksums, attestations,
-helper manifest, signature, notarization, stapled ticket, and Gatekeeper result
-must all verify before installation.
+Use the exact eight-asset packet from that release. All installations require
+the [portable proof checks](#verify-published-release-provenance). Mailbox
+also requires [helper verification on macOS](#verify-the-helper-on-macos)
+before installing the wheel or stopping an existing service.
 
 Receiver/CLI `1.2.0` and its helper use the legacy file handoff and are not an
-IPC-qualified pair. Do not combine a `1.2.0` wheel or helper with `1.2.1`,
+IPC-qualified pair. Do not mix wheels and helpers from different releases,
 substitute code from `main`, or treat a version number or helper `ready` status
 as release qualification.
 
 ## Install and verify the signed helper
-For the published `1.2.1` release, download the release's files with a browser
-into one private local directory; Health Bridge does not silently download them:
 
-- `apple_health_ai_bridge-1.2.1-py3-none-any.whl`;
-- `apple_health_ai_bridge-1.2.1.tar.gz`;
-- `HealthBridgeMailboxAckPublisher-1.2.1.zip`;
-- `HealthBridgeMailboxAckPublisher-1.2.1.manifest.json`;
+Choose one signed `receiver-v<VERSION>` tag. Replace `<VERSION>` below with
+the numeric part of that tag. Follow the release's verification instructions
+and keep all eight files together in a private local directory. Health Bridge
+does not silently download them:
+
+- `apple_health_ai_bridge-<VERSION>-py3-none-any.whl`;
+- `apple_health_ai_bridge-<VERSION>.tar.gz`;
+- `HealthBridgeMailboxAckPublisher-<VERSION>.zip`;
+- `HealthBridgeMailboxAckPublisher-<VERSION>.manifest.json`;
 - `release-metadata.json`;
 - `receiver-build-provenance.intoto.jsonl`;
 - `SHA256SUMS`;
 - `receiver-final-provenance.intoto.jsonl`.
 
-Do not extract the helper zip yourself. Verify the exact release asset set and
-native proofs below before installing the wheel or helper.
+Do not extract the helper zip yourself. For Mailbox, verify the exact release
+asset set and native proofs below before installing the wheel or helper.
 
 The expected final result is `{"code": "ready"}`. Structural `verify` is
 available on non-macOS hosts for synthetic or downloaded packets. Installation
@@ -78,6 +82,10 @@ Helper status uses fixed, path-free codes:
 
 ## Verify published release provenance
 
+These checks work on Linux and macOS. Direct users
+return to [Select the verified wheel](setup.md#select-the-verified-wheel) after
+checking the proofs and checksums. Only Mailbox requires macOS helper checks.
+
 For Receiver/CLI `1.1.3` and later, verify the two required provenance assets:
 `receiver-build-provenance.intoto.jsonl` and
 `receiver-final-provenance.intoto.jsonl`. This policy does not change the six
@@ -100,10 +108,9 @@ Stop on any mismatch. These commands verify published artifact proofs; they do
 not replace source eligibility, native helper qualification, or candidate
 receipt checks. See [release operations](release-operations.md).
 
-Keep all eight downloaded assets in a new directory. Obtain the expected commit
-by independently verifying the signed
-annotated tag, and check its tree against the source-bound release metadata and
-helper manifest. Do not choose the expected commit solely from the downloaded
+Follow [Verify the signed tag](setup.md#verify-the-signed-tag) to obtain the
+expected commit and compare its tree with the metadata and helper manifest.
+Do not choose the expected commit solely from the downloaded
 metadata. From the asset directory, set `tag` to the verified `receiver-v<version>` and
 `commit` to its verified 40-character target SHA, then run:
 
@@ -164,24 +171,65 @@ supporting these verification flags. Native proof failure is a release blocker.
 These attestations identify the workflow and source; they do not replace the
 helper's macOS signing, notarization, and Gatekeeper checks.
 
-## Install the verified wheel and helper
+## Verify the helper on macOS
 
-After every proof and checksum check succeeds, install the wheel, structurally
-validate the helper, and explicitly install it:
+Run this check for both first-time Mailbox installations and upgrades. Direct
+users can skip it. Complete the [eight-asset verification](#verify-published-release-provenance)
+first. On a Mac with Xcode and `xcrun stapler`, stay in the verified `assets`
+directory in the same Bash session. Use the `tag` and `commit` from
+[Verify the signed tag](setup.md#verify-the-signed-tag).
+
+The verifier comes from that exact commit in `../source`. It runs with the
+matching wheel in an isolated Python environment and installs the new helper
+in a temporary home for signature, provisioning, notarization and Gatekeeper
+checks. It leaves the installed CLI, helper and service in place.
 
 ```bash
-: "${version:?Set the verified matching release version}"
-uv tool install "./apple_health_ai_bridge-${version}-py3-none-any.whl"
-health-bridge mailbox helper verify \
-  --archive "./HealthBridgeMailboxAckPublisher-${version}.zip" \
-  --manifest "./HealthBridgeMailboxAckPublisher-${version}.manifest.json" \
-  --json
-health-bridge mailbox helper install \
-  --archive "./HealthBridgeMailboxAckPublisher-${version}.zip" \
-  --manifest "./HealthBridgeMailboxAckPublisher-${version}.manifest.json" \
-  --json
-health-bridge mailbox helper status --json
+: "${tag:?Set the verified receiver tag}"
+version="${tag#receiver-v}"
+(
+  set -euo pipefail
+  : "${commit:?Set the verified tag target commit}"
+  wheel="./apple_health_ai_bridge-${version}-py3-none-any.whl"
+  helper="./HealthBridgeMailboxAckPublisher-${version}"
+  test -f "$wheel"
+  test -f "$helper.zip"
+  test -f "$helper.manifest.json"
+  git -C ../source cat-file blob "${commit}:scripts/verify_helper_distribution.py" |
+    uv run --no-project --isolated --python 3.11 --with "$wheel" python -I - \
+      --archive "$helper.zip" --manifest "$helper.manifest.json"
+)
 ```
+
+**Stop unless the command succeeds and prints `helper distribution verified`.**
+On failure, leave the CLI, helper and service unchanged. On success, keep the
+files unchanged and continue in the same shell with the appropriate steps.
+
+- For a new installation, [install the wheel and helper](#install-the-verified-wheel-and-helper).
+- For an existing installation, skip the first-time steps and
+  [replace the installed helper](#replace-the-installed-helper).
+
+## Install the verified wheel and helper
+
+For a first installation only, require `helper distribution verified` from the
+[macOS helper check](#verify-the-helper-on-macos) before installing the wheel.
+Use the same `version` set by that check. Stop if any command fails.
+
+```bash
+: "${version:?Run the macOS helper check first}"
+uv tool install "./apple_health_ai_bridge-${version}-py3-none-any.whl" &&
+  health-bridge mailbox helper verify \
+    --archive "./HealthBridgeMailboxAckPublisher-${version}.zip" \
+    --manifest "./HealthBridgeMailboxAckPublisher-${version}.manifest.json" \
+    --json &&
+  health-bridge mailbox helper install \
+    --archive "./HealthBridgeMailboxAckPublisher-${version}.zip" \
+    --manifest "./HealthBridgeMailboxAckPublisher-${version}.manifest.json" \
+    --json &&
+  health-bridge mailbox helper status --json
+```
+
+Require `{"code": "ready"}` before pairing.
 
 Native URL-free pairing requires a qualified compatible Companion and matching
 Receiver/CLI and helper artifacts. Check the release's compatibility and native
@@ -434,10 +482,11 @@ already-owned release is idempotent.
 
 ## Replace the installed helper
 
-First complete the eight-asset provenance and checksum procedure above, and
-confirm the new helper archive and manifest are from the intended release.
-Helper verification and installation require that release version to match the
-installed Receiver/CLI version. Have the exact service executable, database,
+Keep the existing service or foreground Receiver running until the
+[macOS helper check](#verify-the-helper-on-macos) succeeds and prints
+`helper distribution verified`. Continue in the same shell and asset directory.
+
+Have the exact service executable, database,
 mailbox, and container values ready before removing the service configuration.
 Use the existing paths and identity unless you intend to reconfigure them.
 
@@ -456,8 +505,8 @@ copy a live database. If you cannot verify the backup, stop here and leave the
 Receiver stopped. Keep the verified pre-upgrade backup for rollback; a copy
 made after schema migration is not a pre-upgrade backup.
 
-Update the Receiver/CLI from the verified matching wheel before the first
-helper verification command:
+Update the Receiver/CLI from the verified matching wheel before checking
+the helper with the installed CLI:
 
 ```bash
 : "${version:?Set the verified matching release version}"
@@ -490,7 +539,7 @@ health-bridge mailbox helper status --json
 ```
 
 No helper `upgrade` command exists. Wait for helper status to report
-`{"code": "ready"}`. For the [Receiver/CLI 1.2.1 upgrade](setup.md#existing-users-receivercli-121-upgrade),
+`{"code": "ready"}`. For the [Receiver/CLI upgrade](setup.md#upgrade-the-receiver),
 keep the Receiver stopped and initialize the **existing** database with the
 updated CLI. Use the same `HEALTH_BRIDGE_DB` path you backed up before upgrading:
 

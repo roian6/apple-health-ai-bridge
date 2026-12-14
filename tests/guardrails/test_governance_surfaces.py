@@ -41,7 +41,9 @@ def test_security_support_and_ownership_routes_are_current() -> None:
     codeowners = Path(".github/CODEOWNERS").read_text(encoding="utf-8")
 
     assert "developer-preview" not in security
-    assert "stable source release is `receiver-v1.2.1`" in security
+    assert (
+        "https://github.com/roian6/apple-health-ai-bridge/releases/latest" in security
+    )
     assert "TestFlight is a separate beta channel" in security
     assert "security/advisories/new" in security
     assert "healthbridge@chanhyo.dev" in security

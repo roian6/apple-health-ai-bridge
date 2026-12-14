@@ -114,7 +114,7 @@ gh workflow run publish-release.yml --ref "$tag" \
 
 The tag selects the executing workflow, not merely an input value. The workflow checks the same source SHA, uses `github-release`, verifies the staged helper on a clean macOS runner, then reconciles checksums and final proof under the repository publication mutex. Candidate core provenance describes `release.yml@refs/heads/release`; final provenance describes `publish-release.yml@refs/tags/<tag>`. Both retain exact source/signer digests and exact subject sets. Metadata v4 explicitly selects the new core provenance role; historical v3 packets remain verifiable under their original tag role.
 
-After publication, download and verify public bytes and run isolated installed-package/native installation checks. Only then update moving install pins. An iOS source checkpoint never publishes Receiver artifacts or proves App Store/TestFlight distribution.
+After publication, download and verify public bytes and run isolated installed-package/native installation checks. Confirm that [the latest release](https://github.com/roian6/apple-health-ai-bridge/releases/latest) points to that verified Receiver packet. Keep exact pins in signed release notes and versioned guides. General setup links stay stable across releases. An iOS source checkpoint never publishes Receiver artifacts or proves App Store/TestFlight distribution.
 
 ## Resume from observed state
 
