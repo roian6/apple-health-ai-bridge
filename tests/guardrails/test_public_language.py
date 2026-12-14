@@ -242,10 +242,10 @@ def test_readme_makes_app_store_primary_without_exposing_maintainer_operations()
     assert "Public source preview" not in readme
     assert "may lag behind the latest GitHub release" not in readme
     assert "macOS or Linux computer" in readme
-    install_source = r"git\+https://github\.com/roian6/apple-health-ai-bridge\.git"
-    assert re.search(
-        rf'uv tool install "{install_source}@receiver-v\d+\.\d+\.\d+"',
-        setup_guide,
+    assert "SHA256SUMS" in setup_guide
+    assert (
+        "Keep using the root path until both installed components support a prefix"
+        in setup_guide
     )
     assert "native Windows is not currently supported" in setup_guide
     assert "Numeric LAN IPs are supported" in setup_guide
@@ -395,10 +395,15 @@ def test_current_component_identities_are_explicit() -> None:
     assert f'version = "{__version__}"' in pyproject
     assert f'__version__: Final = "{__version__}"' in package_init
     assert f'"version": "{__version__}"' in server_manifest
-    assert xcode_project.count("MARKETING_VERSION = 1.2.1;") == 2
-    assert xcode_project.count("CURRENT_PROJECT_VERSION = 56;") == 2
-    assert '?? "1.2.1"' in content_view
-    assert '?? "56"' in content_view
+    versions = cast(
+        "dict[str, dict[str, str]]",
+        json.loads(Path("component-versions.json").read_text()),
+    )
+    ios = versions["ios_companion"]
+    assert xcode_project.count(f"MARKETING_VERSION = {ios['marketing_version']};") == 2
+    assert xcode_project.count(f"CURRENT_PROJECT_VERSION = {ios['build']};") == 2
+    for value in (ios["marketing_version"], ios["build"]):
+        assert f'?? "{value}"' in content_view
     assert "pre-1.0" not in security
 
 

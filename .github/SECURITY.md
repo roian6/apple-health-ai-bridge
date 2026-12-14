@@ -1,6 +1,6 @@
 # Security Policy
 
-The current stable source release is `receiver-v1.2.1` for Receiver/CLI `1.2.1`, compatible with iOS Companion `1.2.1 (56)` on the App Store and the unchanged Batch Protocol `health_bridge.batch.v1 (1.0.0)`. TestFlight is a separate beta channel; verify its installed version and build before pairing. The default deployment model remains local-first and user-owned.
+Use the [latest stable Receiver/CLI release](https://github.com/roian6/apple-health-ai-bridge/releases/latest) and verify the signed tag and release assets before installation. Check the release notes for compatibility with your installed iOS Companion and Batch Protocol `health_bridge.batch.v1 (1.0.0)`. TestFlight is a separate beta channel. Confirm your app version and build before pairing. The default deployment model remains local-first and user-owned.
 
 ## Sensitive Data
 

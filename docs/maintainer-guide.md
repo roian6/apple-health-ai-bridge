@@ -103,7 +103,7 @@ analyses ran for historical immutable releases.
 4. run the full public, Python, and iOS gates;
 5. freeze the reviewed release source and create a genuine signed annotated tag locally;
 6. run the release-branch candidate workflow and qualify the same package/helper on the owner Mac before pushing the exact tag object;
-7. use the protected tag-based publication workflow, then verify downloaded public bytes and isolated installation before moving install pins.
+7. use the protected tag-based publication workflow, then verify downloaded public bytes and isolated installation and confirm that the latest release link resolves to the verified packet.
 
 Follow [release operations](release-operations.md) for exact candidate IDs, artifact transport, native staging and recovery commands. Source-release status and TestFlight/App Store distribution status are separate facts.
 
@@ -111,7 +111,7 @@ Follow [release operations](release-operations.md) for exact candidate IDs, arti
 
 Maintain one protected `release` branch. Enable repository merge commits for reviewed main-to-release promotions while preserving main's existing squash-only and linear-history requirements. Release requires the same reviews, latest-push approval, resolved conversations, strict required checks and deletion/force-push protection, without bypass actors. The source policy verifies effective hosted rules; checked-in configuration alone does not provision them.
 
-Use short fix branches from release, squash reviewed fixes when appropriate, and forward-port needed runtime fixes to main. Prepare candidate versions only on the stable line. Release-control changes on main do not require changing main's runtime version or moving published install pins.
+Use short fix branches from release, squash reviewed fixes when appropriate, and forward-port needed runtime fixes to main. Prepare candidate versions only on the stable line. Release-control changes on main do not require changing main's runtime version or changing installation links.
 
 Source eligibility is an exact PR merge plus successful checks, signed tag binding and trusted-main policy. No per-patch main JSON grant is required. Policy can revoke a commit or tag object explicitly. A candidate cannot authorize itself by editing its own policy copy.
 

@@ -1,6 +1,6 @@
 # Pairing and receiver setup
 
-For released iOS Companion `1.2.1` (build `56`) with Receiver/CLI `1.2.1`, start with the maintained [setup guide](setup.md). Earlier build `51` predates the explicit lost-key recovery, authenticated cancellation retry, and retained-delivery corrections included in the current coordinated installation default.
+Start with the [setup guide](setup.md). Check the version and build installed on your iPhone against the Receiver release notes before pairing. Keep the root path unless both installed components support a private HTTPS path prefix.
 
 Pairing connects the iOS companion to a receiver that you run. The default flow is **QR-first secure invitation pairing**: setup material contains a short-lived, single-use invitation, not the receiver bearer credential used for later health uploads.
 
