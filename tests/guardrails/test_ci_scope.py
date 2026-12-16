@@ -355,6 +355,72 @@ def test_route_checks_the_checked_out_merge_candidate(
     assert wrong_checkout.returncode != 0
 
 
+def test_advanced_merge_base_requires_full_checks_and_exact_pr_head(
+    history: tuple[Path, str],
+) -> None:
+    repo, base = history
+    _ = _git(repo, "switch", "-qc", "topic")
+    _ = (repo / "README.md").write_text("synthetic docs change")
+    head = _commit(repo)
+    _ = _git(repo, "switch", "-q", "main")
+    _ = (repo / "docs/clients.md").write_text("synthetic base advance")
+    _ = _commit(repo)
+    _ = _git(repo, "merge", "--no-ff", "-m", "regenerated candidate", head)
+    merge = _git(repo, "rev-parse", "HEAD")
+    event = repo.parent / "event.json"
+    output = repo.parent / "outputs"
+
+    def route(
+        *options: str,
+        event_base: str = base,
+        event_head: str = head,
+        checkout: str = merge,
+        draft: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        _ = output.write_text("")
+        _ = event.write_text(
+            json.dumps(
+                {
+                    "number": 3,
+                    "action": "synchronize",
+                    "pull_request": {
+                        "base": {"sha": event_base, "ref": "main"},
+                        "head": {"sha": event_head},
+                        "draft": draft,
+                    },
+                }
+            )
+        )
+        return subprocess.run(
+            ["bash", str(SCRIPT), "route", *options],
+            cwd=repo,
+            env={
+                **os.environ,
+                "GITHUB_EVENT_NAME": "pull_request",
+                "GITHUB_REF": "refs/pull/3/merge",
+                "GITHUB_SHA": checkout,
+                "GITHUB_EVENT_PATH": str(event),
+                "GITHUB_OUTPUT": str(output),
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+
+    for args in [[], ["native"]]:
+        result = route(*args)
+        assert result.returncode == 0, result.stderr
+        assert "base advanced" in result.stderr
+        assert "mode=full" in output.read_text().splitlines()
+    assert route(draft=True).returncode == 0
+    assert "mode=draft" in output.read_text().splitlines()
+    assert "draft_scope=full" in output.read_text().splitlines()
+    assert route(event_base=head).returncode != 0
+    assert route(event_head=base).returncode != 0
+    assert route(checkout=head).returncode != 0
+
+
 def test_all_checkout_qa_target_sources_select_qa_compilation(tmp_path: Path) -> None:
     package = ROOT / "ios/HealthBridgeCompanion"
     project = (package / "HealthBridgeCompanion.xcodeproj/project.pbxproj").read_text()
@@ -433,6 +499,14 @@ def test_non_pr_events_always_run_full_checks(
         (["README.md", "docs/new guide.md"], False),
         ([".coderabbit.yaml"], False),
         (["src/health_bridge/status.py", "tests/new.py", "pyproject.toml"], False),
+        (["src/health_bridge/storage/sqlite_rows.py"], False),
+        (["src/health_bridge/storage/_database_lock_files.py"], True),
+        (["src/health_bridge/storage/_database_locks.py"], True),
+        (["src/health_bridge/storage/_database_descriptors.py"], True),
+        (["tests/storage/test_sqlite_schema.py"], True),
+        (["tests/mailbox/test_importer_darwin.py"], True),
+        (["tests/mailbox/importer_support.py"], True),
+        (["README.md", "tests/mailbox/test_importer_darwin.py"], True),
         (["docs/maintainer-guide.md", "scripts/run-checks.sh"], True),
         (["scripts/ci/jobs.py"], True),
         (["tests/guardrails/test_check_runner.py"], True),

@@ -116,6 +116,11 @@ native_required() {
   while IFS= read -r -d '' path; do
     seen=1
     case "$path" in
+      # Ubuntu skips the Darwin importer and database alias tests in ios.yml.
+      src/health_bridge/storage/_database_lock_files.py|src/health_bridge/storage/_database_locks.py|\
+      src/health_bridge/storage/_database_descriptors.py|tests/storage/test_sqlite_schema.py|\
+      tests/mailbox/test_importer_darwin.py|tests/mailbox/importer_support.py)
+        return 0 ;;
       *.swift|*.xcodeproj/*|*.xcworkspace/*|ios/*|macos/*|\
       docs/reference/batch*|docs/reference/delivery*|docs/receiver-capabilities.md|\
       src/health_bridge/contract/*|src/health_bridge/mcp/types.py|\
@@ -159,9 +164,25 @@ case "${1:-}" in
           *) usage ;;
         esac
         [[ "$base" =~ ^[0-9a-f]{40}$ && "$head" =~ ^[0-9a-f]{40}$ ]]
-        [[ "$(git show -s --format=%P HEAD)" == "$base $head" && "$actual" == "$GITHUB_SHA" ]]
+        parents="$(git show -s --format=%P HEAD)"
+        first_parent="${parents%% *}"
+        if [[ "$actual" != "$GITHUB_SHA" || "$parents" != "$first_parent $head" ]]; then
+          printf 'Expected the exact two-parent PR merge with the event head as second parent.\n' >&2
+          exit 1
+        fi
         policy=unavailable
-        if [[ "$draft" == true && "${2:-}" != native ]]; then
+        if [[ "$first_parent" != "$base" ]]; then
+          if ! git merge-base --is-ancestor "$base" "$first_parent"; then
+            printf 'PR merge first parent does not descend from the event base.\n' >&2
+            exit 1
+          fi
+          # A regenerated merge can include newer base changes. Never skip by path here.
+          printf 'PR merge base advanced after the event. Selecting full checks.\n' >&2
+          if [[ "$draft" == true && "${2:-}" != native ]]; then
+            printf 'draft_scope=full\n' >> "$GITHUB_OUTPUT"
+            mode=draft
+          fi
+        elif [[ "$draft" == true && "${2:-}" != native ]]; then
           draft_scope="$(bash "$0" classify pull_request "$base" "$actual")"
           printf 'draft_scope=%s\n' "$draft_scope" >> "$GITHUB_OUTPUT"
           mode=draft

@@ -255,6 +255,19 @@ def test_selection_keeps_full_events_and_uses_the_same_local_runner() -> None:
     assert selected["run"] == 'bash scripts/run-checks.sh python "$MODE"'
     assert required_object(selected["env"])["MODE"] == "${{ needs.scope.outputs.mode }}"
     native_steps = [required_object(step) for step in required_list(worker["steps"])]
+    darwin = next(
+        step
+        for step in native_steps
+        if step.get("name") == "Run Darwin storage and importer tests"
+    )
+    assert "if" not in darwin
+    assert "continue-on-error" not in darwin
+    command = str(darwin["run"])
+    assert "uv run pytest -q tests/mailbox/test_importer_darwin.py" in command
+    assert (
+        "tests/storage/test_sqlite_schema.py::test_case_and_unicode_aliases_cannot_bypass_darwin_stable_lock"
+        in command
+    )
     selected_native = next(
         step
         for step in native_steps
