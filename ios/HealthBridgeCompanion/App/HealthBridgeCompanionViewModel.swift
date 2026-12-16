@@ -1701,7 +1701,20 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             let processing: Result<Bool, Error>
             do {
                 try self.requireCurrentPayloadDeliveryTarget(target)
-                processing = .success(try await processPendingTypes())
+                let processed = try await processPendingTypes()
+                if handedOff, reentryTypes == nil {
+                    // URLSession owns delivery and cannot resume HealthKit collection.
+                    // Check receiver support once independent reads are safely queued.
+                    // Same-lane progress still has to wait for its FIFO acknowledgment.
+                    let independent = self.automaticDirectDeferredTypes
+                        .subtracting(pendingTypes).filter(NutritionCompatibility.isNutrition)
+                    if !independent.isEmpty {
+                        try self.requireCurrentPayloadDeliveryTarget(target)
+                        self.automaticDirectReentryTypes = independent
+                        _ = try await processPendingTypes()
+                    }
+                }
+                processing = .success(processed)
             } catch {
                 processing = .failure(error)
             }

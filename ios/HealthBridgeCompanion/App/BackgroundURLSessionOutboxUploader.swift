@@ -88,7 +88,25 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
         }
     }
 
-    @MainActor private var collecting: [Int: CollectionBarrier] = [:]
+    @MainActor
+    final class CollectionBarriers {
+        var active: [Int: CollectionBarrier] = [:]
+
+        func finalize(
+            taskID: Int, completionMetadataPersisted: Bool,
+            operation: @MainActor () async -> DirectUploadFinalizationOutcome?
+        ) async -> DirectUploadFinalizationOutcome? {
+            // Another wake can take the FIFO snapshot while this waiter is suspended.
+            while let barrier = active[taskID] {
+                await barrier.wait()
+                if active[taskID] === barrier { active[taskID] = nil }
+            }
+            guard completionMetadataPersisted else { return nil }
+            return await operation()
+        }
+    }
+
+    @MainActor private lazy var collecting = CollectionBarriers()
 
     // A second wake can append behind our sole live upload without cancelling
     // it. Any ambiguous, inherited or completed task still requires the normal drain.
@@ -103,13 +121,13 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
               pendingLegacyCancellationFinalizationTaskIDs.isEmpty,
               legacyEventFinalizationCoordinator.stateSnapshot().isIdle,
               currentOutboxDirectory() == outbox.directoryURL,
-              collecting.count == 1, let taskID = collecting.keys.first,
+              collecting.active.count == 1, let taskID = collecting.active.keys.first,
               eventFinalizationCoordinator.pendingIDsSnapshot() == [taskID],
               let records = try? taskOwnershipStore?.records(), records.count == 1,
               let owner = records.first, owner.taskID == taskID, owner.completion == nil,
               owner.receiverGeneration == receiverGeneration, owner.receiverBindingID == receiverBindingID,
               let head = try? outbox.pendingItems().first, owner.itemID == head.id else { return false }
-        collecting[taskID] = barrier
+        collecting.active[taskID] = barrier
         return true
     }
 
@@ -316,7 +334,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
                 task.cancel()
                 throw error
             }
-            self.collecting[task.taskIdentifier] = collectionBarrier
+            self.collecting.active[task.taskIdentifier] = collectionBarrier
             self.eventFinalizationCoordinator.begin(task.taskIdentifier)
             task.resume()
         }
@@ -921,7 +939,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
             return
         }
         for record in records {
-            guard collecting[record.taskID] == nil, let completion = record.completion else { continue }
+            guard collecting.active[record.taskID] == nil, let completion = record.completion else { continue }
             let descriptor = DirectUploadCompletionDescriptor(
                 itemID: record.itemID,
                 receiverGeneration: record.receiverGeneration,
@@ -1061,15 +1079,12 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
         }
         Task { @MainActor [weak self] in
             guard let self else { return }
-            if let barrier = self.collecting[taskID] {
-                await barrier.wait()
-                self.collecting[taskID] = nil
+            let finalizationOutcome = await self.collecting.finalize(
+                taskID: taskID, completionMetadataPersisted: completionMetadataPersisted
+            ) {
+                await self.finishCompletedUpload(descriptor: descriptor, completion: completion)
             }
-            let finalizationOutcome = await self.finishCompletedUpload(
-                descriptor: descriptor,
-                completion: completion
-            )
-            guard let finalizationOutcome, completionMetadataPersisted else { return }
+            guard let finalizationOutcome else { return }
             await completionBarrier.complete(taskID)
             var ownershipFinalized = ownershipRecord == nil
             if ownershipRecord != nil,

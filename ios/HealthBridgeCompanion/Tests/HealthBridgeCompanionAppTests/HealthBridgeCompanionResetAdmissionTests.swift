@@ -1635,6 +1635,38 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         #endif
     }
 
+    func testBackgroundEngineUnlockRetriesBlockedBootstrapWithEmptyJournal() async throws {
+        let fixture = try AutomaticStepsFaultFixture()
+        defer { fixture.cleanUp() }
+        let retried = expectation(description: "Unlock retried bootstrap")
+        let runtime = try await makeStepsFaultRuntime(
+            fixture, eligibleTypeCodes: [],
+            automaticSyncPlatform: AutomaticSyncRuntime.Platform(
+                scheduleRefresh: { _ in }, cancelRefresh: {}, consumeRefresh: {},
+                setUploadAdmission: { _ in }, beginBackgroundOwner: { _ in {} },
+                healthDataAvailable: { false }
+            ),
+            platformBackgroundPayloadDrain: {
+                fixture.platformDrains += 1
+                if fixture.platformDrains == 2 { retried.fulfill() }
+                return fixture.platformDrains > 1
+            }
+        )
+        XCTAssertFalse(runtime.viewModel.automaticSyncRuntimeIsReady)
+        XCTAssertTrue(try fixture.pending().isEmpty)
+        runtime.automaticSyncRuntime.protectedDataDidBecomeAvailable()
+        await fulfillment(of: [retried], timeout: 2)
+        await runtime.viewModel.waitForBootstrapAndForegroundWork()
+        await runtime.automaticSyncRuntime.waitForForegroundCatchUp()
+        XCTAssertTrue(runtime.viewModel.automaticSyncRuntimeIsReady)
+        XCTAssertTrue(try fixture.pending().isEmpty)
+        let drains = fixture.platformDrains
+        runtime.noteSceneLeftActive()
+        runtime.automaticSyncRuntime.protectedDataDidBecomeAvailable()
+        await runtime.automaticSyncRuntime.waitForForegroundCatchUp()
+        XCTAssertEqual(fixture.platformDrains, drains)
+    }
+
     func testBackgroundEngineUnlockAndForegroundCoalesceAfterLockedRead() async throws {
         let fixture = try AutomaticStepsFaultFixture()
         defer { fixture.cleanUp() }
@@ -1750,6 +1782,41 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         XCTAssertEqual(try outbox.pendingItems().first?.id, try XCTUnwrap(published))
         XCTAssertTrue(fixture.recorder.payloads.isEmpty)
         XCTAssertFalse(runtime.viewModel.automaticSyncOwnerIsActive)
+    }
+
+    func testBackgroundEngineCompletionFollowsReplacementBarrierAndRequiresDurability() async {
+        for persisted in [false, true] {
+            let barriers = BackgroundURLSessionOutboxUploader.CollectionBarriers()
+            let first = BackgroundURLSessionOutboxUploader.CollectionBarrier()
+            let next = BackgroundURLSessionOutboxUploader.CollectionBarrier()
+            barriers.active[1] = first
+            let entered = expectation(description: "Completion reached the first collector")
+            let premature = expectation(description: "Completion escaped the second collector")
+            premature.isInverted = true
+            var released = false
+            var finalizations = 0
+            let waiter = Task { @MainActor in
+                entered.fulfill()
+                let outcome = await barriers.finalize(taskID: 1, completionMetadataPersisted: persisted) {
+                    finalizations += 1
+                    return .retired
+                }
+                if !released { premature.fulfill() }
+                return outcome
+            }
+            await fulfillment(of: [entered], timeout: 1)
+            first.release()
+            barriers.active[1] = next
+            await fulfillment(of: [premature], timeout: 0.1)
+            XCTAssertTrue(barriers.active[1] === next)
+            XCTAssertEqual(finalizations, 0)
+            released = true
+            next.release()
+            let outcome = await waiter.value
+            XCTAssertEqual(outcome, persisted ? .retired : nil)
+            XCTAssertEqual(finalizations, persisted ? 1 : 0)
+            XCTAssertNil(barriers.active[1])
+        }
     }
 
     func testBackgroundEngineFastCompletionWaitsForCollectionRelease() async {
@@ -4137,6 +4204,12 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         try await exerciseNutritionCapabilityCollection(support: nil, independentType: "heart_rate")
     }
 
+    func testBackgroundEngineEarlyDirectHandoffCollectsIndependentNutritionBehindHead() async throws {
+        try await exerciseNutritionCapabilityCollection(
+            support: true, independentType: "heart_rate", earlyHandoff: true
+        )
+    }
+
     func testNutritionOnlyCollectionStillRequiresFreshSupportedCapabilities() async throws {
         try await exerciseNutritionCapabilityCollection(support: true, independentType: nil)
     }
@@ -4152,7 +4225,8 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
     }
 
     private func exerciseNutritionCapabilityCollection(
-        support: Bool?, independentType: String?, scheduledCapabilityRead: Bool = false
+        support: Bool?, independentType: String?, scheduledCapabilityRead: Bool = false,
+        earlyHandoff: Bool = false
     ) async throws {
         let fixture = try DirectSleepPreparationFixture()
         defer { fixture.cleanUp() }
@@ -4193,6 +4267,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         PayloadFenceURLProtocol.networkRecorder = recorder
         var nutritionReads = 0
         var independentQuantityReads = 0
+        var handedOffIDs: [String] = []
         let selected = ["dietary_protein"] + (independentType.map { [$0] } ?? [])
         let client = ReceiverClient(session: fixture.session)
         let receiverURL = try XCTUnwrap(URL(string: fixture.settings.receiverURLString))
@@ -4221,6 +4296,11 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
             },
             automaticSyncEligibleTypeCodesForTesting: selected,
             scheduleDirectBackgroundUploads: {
+                if earlyHandoff, let head = try fixture.outbox.pendingItems().first {
+                    XCTAssertEqual(nutritionReads, 0)
+                    handedOffIDs.append(head.id)
+                    return 1
+                }
                 if scheduledCapabilityRead {
                     _ = await client.receiverCapabilities(forBatchURL: receiverURL, bearerToken: bearer)
                     if Task.isCancelled { fixture.cancelledSchedulingCount += 1 }
@@ -4251,6 +4331,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
             }
         )
         await viewModel.bootstrap()
+        viewModel.prefersBackgroundHandoff = { earlyHandoff }
         if let schedulingStarted {
             viewModel.schedulePendingBackgroundOutboxUploadsIfAllowed()
             await fulfillment(of: [schedulingStarted], timeout: 10)
@@ -4279,6 +4360,22 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         await viewModel.waitForBootstrapAndForegroundWork()
         XCTAssertGreaterThan(recorder.capabilityRequestCount, 0)
         let remaining = try fixture.background.loadPendingObserverTypeCodeGenerations()
+        if earlyHandoff {
+            XCTAssertEqual(independentQuantityReads, 1)
+            XCTAssertEqual(nutritionReads, 1)
+            XCTAssertTrue(recorder.acceptedPayloads.isEmpty)
+            XCTAssertEqual(remaining, generations)
+            let items = try fixture.outbox.pendingItems()
+            XCTAssertEqual(handedOffIDs, [try XCTUnwrap(items.first).id])
+            let batches = try items.map {
+                try JSONDecoder().decode(HealthBridgeBatchV1.self, from: Data(contentsOf: $0.fileURL))
+            }
+            XCTAssertEqual(batches.flatMap(\.samples).map(\.typeCode), ["heart_rate", "dietary_protein"])
+            for (type, generation) in generations {
+                XCTAssertTrue(try fixture.outbox.hasPendingGenerationRetirement(typeCode: type, generation: generation))
+            }
+            return
+        }
         if let retainedNutritionPayload {
             XCTAssertEqual(fixture.cancelledSchedulingCount, 1)
             XCTAssertEqual(independentQuantityReads, 1)

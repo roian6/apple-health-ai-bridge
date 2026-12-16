@@ -145,14 +145,14 @@ final class AutomaticSyncRuntime {
     }
 
     func protectedDataDidBecomeAvailable() {
-        guard viewModel.automaticSyncLaunchPreparationIsAllowed,
-              !viewModel.automaticSyncSettingsStore.pendingObserverTypeCodes.isEmpty else { return }
+        guard viewModel.automaticSyncLaunchPreparationIsAllowed else { return }
         guard viewModel.automaticSyncRuntimeIsReady else {
             // Protected storage may have prevented launch bootstrap. Rejoin its
             // single flight and let normal activation check all prerequisites.
             Task { @MainActor [weak viewModel] in await viewModel?.bootstrap() }
             return
         }
+        guard !viewModel.automaticSyncSettingsStore.pendingObserverTypeCodes.isEmpty else { return }
         let wasLocked = viewModel.automaticReadWasLocked
         viewModel.resumeAutomaticReadsAfterUnlock()
         if wasLocked {
