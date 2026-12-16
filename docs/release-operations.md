@@ -20,7 +20,9 @@ the reviewed changes from `main` on a promotion branch. Preserve the target’s
 `.coderabbit.yaml`, the approval assertions in
 `tests/guardrails/test_repository_automation.py` and the corresponding
 [maintainer guidance](maintainer-guide.md#current-repository-ruleset). Both
-branches use quiet feedback. Only `main` sets a Major blocking threshold.
+branches use quiet feedback and a Major blocking threshold for automatic
+approval. CodeRabbit reviews a PR automatically only when it first becomes
+ready for review. After pushing changes, request a fresh review if needed.
 Check the promotion diff against `release` before opening the PR. Changing
 approval settings in the same PR can prevent automatic approval.
 
