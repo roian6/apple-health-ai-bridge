@@ -101,7 +101,7 @@ private struct MailboxDeliveryDiagnosticLine {
     }
 }
 
-private struct ReceiverSyncProgressScope {
+private struct ReceiverSyncProgressScope: Equatable {
     let receiverBindingID: String
     let connectionGeneration: String
 }
@@ -163,6 +163,18 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     private final class ManualSyncProcessor {
         private unowned let viewModel: HealthBridgeCompanionViewModel
 
+        // A foreground pass can take several Sync Now taps. Remember only where to
+        // resume collection in this process. The outbox still owns delivery and ACKs.
+        private var paused: (scope: ReceiverSyncProgressScope, lanes: ArraySlice<ManualSyncLane>)?
+
+        private var mailboxScope: ReceiverSyncProgressScope? {
+            let settings = viewModel.settingsStore
+            guard settings.activeTransport == .mailbox, let binding = settings.receiverBindingID else { return nil }
+            return ReceiverSyncProgressScope(
+                receiverBindingID: binding, connectionGeneration: settings.receiverSettingsGenerationToken
+            )
+        }
+
         init(viewModel: HealthBridgeCompanionViewModel) { self.viewModel = viewModel }
 
         func run(
@@ -178,12 +190,17 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                     }
                 }
                 guard preflightSucceeded else { return }
-                if viewModel.automaticSyncRuntimeIsReady {
+                let scope = mailboxScope
+                if paused?.scope != scope { paused = nil }
+                // Run the observer pre-pass once per manual pass. New observations
+                // stay pending rather than repeatedly taking the next FIFO slot.
+                if viewModel.automaticSyncRuntimeIsReady, paused == nil {
                     _ = try? await processPendingTypes()
                 }
                 guard !Task.isCancelled else { return }
                 try await viewModel.runWithExclusiveDirectOutboxTransfer {
-                    await self.performManualSync()
+                    guard self.mailboxScope == scope else { return }
+                    await self.performManualSync(scope: scope)
                 }
             } catch is CancellationError { return } catch {
                 viewModel.statusIsError = true
@@ -223,27 +240,33 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             }
         }
 
-        private func performManualSync() async {
+        private func performManualSync(scope: ReceiverSyncProgressScope?) async {
+            var remaining = paused?.lanes ?? ManualSyncLane.allCases[...]
             if viewModel.pendingOutboxCount > 0 || viewModel.hasPendingManualMailboxRetry {
                 guard await viewModel.flushPendingOutbox(executionMode: .foreground) else {
                     viewModel.statusMessage = "Sync stopped: \(viewModel.statusMessage)"
                     return
                 }
                 if await viewModel.shouldStopManualSyncForPendingMailboxAcknowledgment() {
+                    if let scope, scope == mailboxScope, !viewModel.statusIsError {
+                        paused = (scope, remaining)
+                    }
                     viewModel.statusIsError = false
                     viewModel.statusMessage = "Sync paused while the encrypted iCloud mailbox waits for authenticated receiver confirmation. Queued uploads: \(viewModel.pendingOutboxCount)."
                     return
                 }
             }
 
-            for lane in ManualSyncLane.allCases {
+            paused = nil
+            while let lane = remaining.popFirst() {
+                guard scope == mailboxScope else { return }
                 guard !viewModel.hasPendingPairing, !Task.isCancelled else {
                     viewModel.statusIsError = true
                     viewModel.statusMessage =
                         "Sync stopped because pairing recovery is in progress."
                     return
                 }
-                guard await runManualLane(lane) else { return }
+                guard await runManualLane(lane, scope: scope, remaining: remaining) else { return }
             }
 
             if viewModel.acceptedFinalizationHold?.reason == .proofMissing,
@@ -259,22 +282,31 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             viewModel.statusMessage = completion.message
         }
 
-        private func runManualLane(_ lane: ManualSyncLane) async -> Bool {
+        private func runManualLane(
+            _ lane: ManualSyncLane,
+            scope: ReceiverSyncProgressScope?,
+            remaining: ArraySlice<ManualSyncLane>
+        ) async -> Bool {
             guard await execute(lane), !viewModel.statusIsError else {
                 viewModel.statusMessage = "Sync stopped: \(viewModel.statusMessage)"
                 return false
             }
+            var published = false
             if viewModel.pendingOutboxCount > 0,
                viewModel.settingsStore.activeTransport == .mailbox {
                 let mailboxResult = await viewModel.reconcileMailboxDeliveryIfNeeded(
                     at: .afterDurableEnqueue
                 )
+                published = mailboxResult.lifecycleSucceeded
                 if mailboxResult.isTerminalHold {
                     viewModel.statusMessage = "Sync stopped: \(viewModel.statusMessage)"
                     return false
                 }
             }
             if await viewModel.shouldStopManualSyncForPendingMailboxAcknowledgment() {
+                if published, let scope, scope == mailboxScope, !remaining.isEmpty, !Task.isCancelled {
+                    paused = (scope, remaining)
+                }
                 viewModel.statusIsError = false
                 viewModel.statusMessage = "Sync paused after durably publishing one FIFO head to the encrypted iCloud mailbox. Receiver confirmation remains pending: \(viewModel.pendingOutboxCount)."
                 return false

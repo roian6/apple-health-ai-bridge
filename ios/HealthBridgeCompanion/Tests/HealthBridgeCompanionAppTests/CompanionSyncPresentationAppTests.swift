@@ -95,6 +95,80 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
         XCTAssertEqual(Set(fixture.receiver.records.map(\.typeCode)), ["weight", "dietary_protein"])
     }
 
+    func testManualMailboxResumesAtWorkoutsAfterDailyActivityACK() async throws {
+        try await checkManualMailboxProgress(withSteps: false)
+        try await checkManualMailboxProgress(withSteps: true)
+    }
+
+    private func checkManualMailboxProgress(withSteps: Bool) async throws {
+        let mailbox = try NutritionMailboxFixture(nativePairing: true)
+        let fixture = mailbox.base
+        defer { fixture.cleanup() }
+        try mailbox.writeCapabilities()
+        var reads: [String] = []
+        let vm = try await fixture.makeViewModel(
+            mailbox: mailbox, eligibleTypeCodes: [],
+            readDailyActivityAggregates: { _, _, end, calendar in
+                reads.append("daily")
+                let today = calendar.startOfDay(for: end)
+                let yesterday = try XCTUnwrap(calendar.date(byAdding: .day, value: -1, to: today))
+                return [HealthKitDailyActivityAggregate(
+                    typeCode: "basal_energy", dayStart: yesterday, dayEnd: today, value: 1,
+                    timeZoneIdentifier: calendar.timeZone.identifier
+                )]
+            },
+            readAnchoredStepChanges: { _, start, now in
+                reads.append("steps")
+                let samples = withSteps ? [HealthKitStepSampleSummary(
+                    uuid: UUID(), start: now.addingTimeInterval(-60), end: now, count: 1
+                )] : []
+                return HealthKitAnchoredStepChanges(
+                    stepSamples: samples, deletedStepSamples: [], anchorCursorValue: fixture.anchor,
+                    windowStart: start ?? now, windowEnd: now
+                )
+            },
+            readAnchoredWorkoutChanges: { _, start, now in
+                reads.append("workouts")
+                let swim = HealthKitWorkoutSummary(
+                    uuid: UUID(), workoutType: "swimming", start: now.addingTimeInterval(-600),
+                    end: now, durationSeconds: 600, activeEnergyKcal: nil, distanceMeters: nil
+                )
+                return HealthKitAnchoredWorkoutChanges(
+                    workouts: [swim], deletedWorkouts: [], anchorCursorValue: fixture.anchor,
+                    windowStart: start ?? swim.start, windowEnd: now
+                )
+            },
+            readWorkoutHistory: { _, _ in [] },
+            readAnchoredSleepChanges: { _, _, _ in
+                XCTFail("Sleep must wait for the workout acknowledgment")
+                throw CancellationError()
+            }
+        )
+
+        await vm.performManualSyncOpportunity { false }
+        if withSteps {
+            let steps = try XCTUnwrap(fixture.outbox.pendingItems().first)
+            XCTAssertEqual(reads, ["steps"])
+            let batch = try mailbox.receiveAndAcknowledge(steps)
+            XCTAssertTrue(batch.samples.contains { $0.typeCode == "steps" })
+            await vm.performManualSyncOpportunity { false }
+        }
+        let daily = try XCTUnwrap(fixture.outbox.pendingItems().first)
+        XCTAssertEqual(reads, ["steps", "daily"])
+        await vm.performManualSyncOpportunity { false }
+        XCTAssertEqual(try fixture.outbox.pendingItems().map(\.id), [daily.id])
+        XCTAssertEqual(reads, ["steps", "daily"])
+
+        let first = try mailbox.receiveAndAcknowledge(daily)
+        XCTAssertTrue(first.samples.contains { $0.typeCode == "basal_energy" })
+        await vm.performManualSyncOpportunity { false }
+        XCTAssertEqual(reads, ["steps", "daily", "workouts"])
+        let next = try fixture.outbox.pendingItems()
+        XCTAssertEqual(next.count, 1)
+        let second = try mailbox.receiveAndAcknowledge(XCTUnwrap(next.first))
+        XCTAssertEqual(second.workouts.map(\.workoutType), ["swimming"])
+    }
+
     func testMailboxSeparatesUnpublishedQueueFromPublishedFIFOHead() async throws {
         let fixture = try NutritionMailboxFixture(nativePairing: true)
         defer { fixture.base.cleanup() }
