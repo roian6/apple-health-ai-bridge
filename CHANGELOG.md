@@ -4,6 +4,30 @@
 
 Changes on `main` may be ahead of the published versions listed below.
 
+### iOS Companion 1.2.3 (58)
+
+- With Encrypted iCloud Mailbox, tap **Sync Now** again after the Receiver
+  confirms a transfer. In the same app session, sync can continue to Workouts
+  and later categories without restarting at Steps or Daily Activity.
+  Contributed by [@ericcaiwx-star](https://github.com/ericcaiwx-star) in
+  [#235](https://github.com/roian6/apple-health-ai-bridge/pull/235).
+- Automatic Sync can work through the oldest pending changes even when a
+  different HealthKit type wakes the app. It combines overlapping catch-up
+  requests when you unlock your iPhone and limits how often it rechecks
+  types that have gone quiet. Direct can start the first queued upload
+  while collection continues, preserving upload order. Local diagnostics
+  count sync events without recording health values
+  ([#236](https://github.com/roian6/apple-health-ai-bridge/pull/236)).
+- Find the **Setup Guide** under **Connect your receiver**. The app explains pairing
+  and sync status in plain language and warns about queued uploads before
+  you disconnect. It shows where to review Apple Health permissions, adds
+  a **Missing Sleep?** checklist and explains what to do when Background
+  App Refresh is off or restricted
+  ([#238](https://github.com/roian6/apple-health-ai-bridge/pull/238)).
+
+Keep your existing Receiver/CLI `1.3.0` installation and pairing. Batch
+Protocol remains `health_bridge.batch.v1` (`1.0.0`).
+
 ## iOS Companion 1.2.2 (57) and Receiver/CLI 1.3.0
 
 [iOS Companion 1.2.2 (build 57)](https://github.com/roian6/apple-health-ai-bridge/tree/ios-v1.2.2-build.57)
