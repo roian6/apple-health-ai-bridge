@@ -1,6 +1,8 @@
 # Set up Apple Health AI Bridge
 
-The normal path is: install the iPhone companion, prepare a receiver on the computer that will store your data, establish a private route that the iPhone can reach away from home, pair once, connect your AI client, and ask about the records that arrive.
+Choose **Direct** on Mac or Linux for Tailscale Serve or private HTTPS. The network and setup steps below cover Direct.
+
+On a Mac without a phone-facing route, use **encrypted iCloud Mailbox Beta**. Enable iCloud Drive with the same Apple Account on both devices, verify the matching signed helper and follow [native URL-free pairing](icloud-mailbox-service.md#native-url-free-pairing-with-matched-builds). Skip Direct setup and return at [Verify the first sync](#verify-the-first-sync).
 
 Open the [latest Receiver/CLI release](https://github.com/roian6/apple-health-ai-bridge/releases/latest). Check the release notes against the version and build installed on your iPhone and Batch Protocol `health_bridge.batch.v1` (`1.0.0`). A compatible iOS checkpoint can precede App Store availability. Keep using the root path until both installed components support a prefix. For the optional Mac-only Mailbox Beta, follow the [mailbox installation guide](icloud-mailbox-service.md) for helper verification and replacement.
 
@@ -12,7 +14,7 @@ You need:
 - the iOS Companion from the [App Store](https://apps.apple.com/us/app/health-bridge-for-ai/id6786152806), listed as Health Bridge for AI. [TestFlight](https://testflight.apple.com/join/GF4dbSEV) is a separate beta channel, so verify its installed version and build before pairing. Advanced users can instead follow the [self-build guide](self-build.md);
 - a macOS or Linux computer for the receiver and private database; native Windows is not currently supported;
 - [`uv`](https://docs.astral.sh/uv/);
-- for continuous sync away from home, either an existing Tailscale connection or an agent-assisted private HTTPS ingress; for an explicit local-only evaluation, a same-LAN route with the limitations below;
+- for continuous Direct sync away from home, either an existing Tailscale connection or an agent-assisted private HTTPS ingress; for an explicit local-only evaluation, a same-LAN route with the limitations below;
 - optionally, direct terminal access or a same-host stdio MCP client.
 
 ## What the receiver URL means
@@ -136,7 +138,7 @@ export HEALTH_BRIDGE_RECEIVER_URL="http://${HEALTH_BRIDGE_LAN_HOST}:8765/v1/batc
 
 Continue with the common setup sequence below. Route C must use its explicit `0.0.0.0:8765` bind; Routes A and B keep the loopback default.
 
-After setup, use the printed receiver command with the same bind and port. Keep the iPhone on that LAN, grant the app's iOS Local Network permission, derive the health URL as `${HEALTH_BRIDGE_RECEIVER_URL%/v1/batches}/health`, and open that exact URL on the physical iPhone before pairing. The Local Network permission alert may fail to resolve the first attempt if access is denied or the route does not recover in time. If an exit node is active, enable **Allow LAN access** or use Route A or Route B instead.
+After setup, use the JSON receiver command with the same bind and port. Keep the iPhone on that LAN, grant the app's iOS Local Network permission, derive the health URL as `${HEALTH_BRIDGE_RECEIVER_URL%/v1/batches}/health`, and open that exact URL on the physical iPhone before pairing. The Local Network permission alert may fail to resolve the first attempt if access is denied or the route does not recover in time. If an exit node is active, enable **Allow LAN access** or use Route A or Route B instead.
 
 ## Verify the Receiver release
 
@@ -228,20 +230,20 @@ uv tool install "./apple_health_ai_bridge-${version:?Set version}-py3-none-any.w
 
 After the selected route has set `HEALTH_BRIDGE_RECEIVER_URL` to its real, configured `/v1/batches` URL, run exactly one setup command.
 
-This core setup uses Direct, the default transport. Encrypted iCloud Mailbox is a separate explicit opt-in, Mac-only Beta and is never selected automatically when Direct is unavailable; see the [mailbox service guide](icloud-mailbox-service.md) only if you intentionally choose that transport.
+Direct never switches to Mailbox automatically. Your client may send query results to a cloud model provider. Review its data settings before granting access.
 
-The mailbox guide uses the existing `health-bridge setup --transport icloud-mailbox` command with an explicit mailbox root and iCloud container identifier. It also requires the separately downloaded, verified, signed ACK helper before service installation. Direct setup commands in this guide never require that helper and never fall back to mailbox delivery.
+For a **new installation**, the built-in adapters can configure Hermes or OpenClaw during the initial setup: append `--configure-client hermes` or `--configure-client openclaw` to the Route A/B or Route C setup command. Route C keeps its explicit `--receiver-host` and `--receiver-port` flags. The option is repeatable; each selected client gains read access. Setup's `access_descriptors` also provide the executable, arguments, working directory, and environment references for a client-neutral handoff.
 
 For Route A or Route B, keep the safe loopback bind:
 
 ```bash
-health-bridge setup --receiver-url "$HEALTH_BRIDGE_RECEIVER_URL"
+health-bridge setup --json --receiver-url "$HEALTH_BRIDGE_RECEIVER_URL"
 ```
 
 For Route C, explicitly bind to the LAN interface and matching port:
 
 ```bash
-health-bridge setup \
+health-bridge setup --json \
   --receiver-url "$HEALTH_BRIDGE_RECEIVER_URL" \
   --receiver-host 0.0.0.0 \
   --receiver-port 8765
@@ -257,7 +259,7 @@ Core setup:
 
 It does **not** configure any AI or MCP client by default. Adding a client creates a new process that can read the private health database, so that action requires an explicit choice.
 
-For automation or review, append `--json` to the exact Route A/B or Route C setup command above. The result is a secret-redacted onboarding schema.
+Plain setup hides the database path and launch arguments. Keep the secret-redacted onboarding JSON private.
 
 The JSON contains `access_descriptors`, not a supposedly universal client config. A local descriptor identifies the MCP protocol, stdio transport, executable, arguments, optional working directory, and environment references.
 
@@ -265,26 +267,32 @@ The command creates owner-only files under `~/.local/share/health-bridge/`. The 
 
 ## Start and verify the receiver
 
-Run the `receiver_start_command` printed by setup as a supervised process. For Route A or Route B, keep the loopback bind behind the private HTTPS route. Route C deliberately uses the printed `0.0.0.0:8765` LAN bind and must never be port-forwarded to the public internet.
+Read `receiver_start_command` in the JSON. The first element is the executable. Pass each remaining element as one argument, preserving spaces. For an existing installation, inspect the saved service command instead of rerunning setup or creating an invitation.
 
-The current setup command prepares the exact launch command but does not install an operating-system service. The installer must use the host's existing service manager, run as the receiver owner, start at boot, restart on failure, keep health values and credentials out of logs, and provide exact stop/disable/remove rollback commands. Until supervision passes, sync works only while the foreground receiver process remains running.
+For a foreground check, run **only** the equivalent for your route. Use the returned `db` path if you chose a custom location.
 
-The printed `receiver_health_url` should return:
+Routes A and B keep loopback behind private HTTPS.
 
-```json
-{"status":"ok"}
+```bash
+health-bridge receiver start --db "$HOME/.local/share/health-bridge/health.sqlite" --host 127.0.0.1 --port 8765
 ```
 
-Verify in this order:
+Route C listens on all interfaces. Use only a trusted isolated LAN and never forward this port publicly.
 
-1. Check the printed local health URL from the receiver host to prove local readiness.
+```bash
+health-bridge receiver start --db "$HOME/.local/share/health-bridge/health.sqlite" --host 0.0.0.0 --port 8765
+```
+
+Stop the foreground process before starting the same command under supervision. The current setup command prepares the exact launch command but does not install an operating-system service. The installer must use the host's existing service manager, run as the receiver owner, start at boot, restart on failure, keep health values and credentials out of logs, and provide exact stop/disable/remove rollback commands. Until supervision passes, sync works only while the foreground receiver process remains running.
+
+1. On the receiver host, run `curl -i http://127.0.0.1:8765/health` in another terminal.
 2. Confirm the phone-facing `receiver_health_url` matches `${HEALTH_BRIDGE_RECEIVER_URL%/v1/batches}/health`.
-3. Open that exact URL on the physical iPhone. Routes A and B require their private HTTPS connection; Route C requires the same trusted LAN and iOS Local Network permission.
-4. Require `{"status":"ok"}` before opening any pairing page.
+3. Open that exact URL on the physical iPhone. Routes A and B require their private HTTPS connection. Route C requires the same trusted LAN and iOS Local Network permission.
+4. Require HTTP 200 and a JSON `status` of `"ok"` on both before pairing. The response also includes `service` and `local_first_default` metadata.
 
 The local MCP smoke proves neither receiver readiness nor phone reachability. If the physical-iPhone check fails, keep the pairing page private and fix the selected route, service, and access policy first.
 
-If the original invitation expires during service or route verification, create a fresh same-label invitation only after both health checks pass. This rotates the previous active same-label invitation:
+If the unused Direct QR expires after 20 minutes, create a fresh same-label invitation only after both health checks pass. This rotates the previous active same-label invitation:
 
 ```bash
 health-bridge receiver create-pairing \
@@ -306,23 +314,24 @@ Pair only after the receiver and phone route are ready:
 3. Confirm the receiver connection in the iPhone app.
 4. Tap **Allow Health Access**.
 5. Review Apple’s native HealthKit authorization sheet.
-6. Enable **Automatic Sync**.
+6. Tap **Sync Now** and enable **Automatic Sync**.
 
 The app asks for all runtime-supported read types in one authorization flow. Apple’s sheet lets you allow or deny individual types.
 
 ## Verify the first sync
 
-Keep the receiver running. In another terminal on the same computer, check the status and the metric catalog using the database path from setup:
+A confirmed transfer means some data arrived. Check whether it included Sleep. Verify your intended records locally and keep the output private. Substitute your actual database path if different.
 
 ```bash
-health-bridge status \
-  --db ~/.local/share/health-bridge/health.sqlite \
-  --json
-health-bridge query synced-metrics \
-  --db ~/.local/share/health-bridge/health.sqlite
+db="$HOME/.local/share/health-bridge/health.sqlite"
+health-bridge status --db "$db" --json &&
+  health-bridge query synced-metrics --db "$db" &&
+  health-bridge mcp smoke --db "$db"
 ```
 
-Confirm that an upload has been accepted and that the catalog contains the type you want to ask about. Then connect your client below. If expected records are absent, use [the missing-data checks](#health-types-are-missing).
+If Sleep is missing, confirm the record in Health and review Sleep access under Health → profile → Privacy → Apps. Unlock your iPhone, open Health Bridge, tap **Sync Now** and compare the latest Sleep date in the local catalog. Missing records are unknown, never zero. For Mailbox, keep the Mac running and tap **Sync Now** again after confirmation to resume remaining types.
+
+Your client may send query results to a cloud model provider. Review its data settings before granting access. [Choose your client](clients.md#choose-your-ai-client) and reload it, then [ask your first question](#ask-your-first-question).
 
 ## Connect an MCP client intentionally
 
@@ -347,11 +356,11 @@ This is the server entry; place it under the root key documented by your client,
 
 Use the client's connection test and start a session that loads the new tools. For a running agent service, follow that client's documented configuration-reload procedure.
 
-For a **new installation**, the built-in adapters can configure Hermes or OpenClaw during the initial setup: append `--configure-client hermes` or `--configure-client openclaw` to the Route A/B or Route C setup command. Route C keeps its explicit `--receiver-host` and `--receiver-port` flags. The option is repeatable; each selected client gains read access. Setup's `access_descriptors` also provide the executable, arguments, working directory, and environment references for a client-neutral handoff.
-
 ## Ask your first question
 
-In the connected assistant, ask it to call `get_bridge_status` and `list_synced_metrics`. Check that the records match what you saw in the terminal and that the metric and period you want to discuss are available.
+Compare the answer with the local catalog.
+
+> Call `get_bridge_status` and `list_synced_metrics`. What is the latest Sleep record date, and what is still unknown?
 
 Then start with a question grounded in your own history:
 
@@ -385,6 +394,12 @@ Review the listed SQLite database and sidecars, then repeat with `--confirm` to 
 If the command returns `recovery-required`, do not restart the receiver. Review the structured source, quarantine, and truncated path lists; the command preserves the private quarantine rather than reporting a false rollback after an irreversible partial purge.
 
 ## Troubleshooting
+
+### After a network change
+
+Check receiver reachability and queued uploads first. Disconnect or reset can discard unsent outbox data. Restore the existing route and retry sync before changing the connection.
+
+If Mac Mailbox registration is pending, keep the helper and worker running, fix any helper errors and retry the existing attempt. Native Mailbox has no manual-code fallback.
 
 ### The iPhone cannot reach the receiver
 
