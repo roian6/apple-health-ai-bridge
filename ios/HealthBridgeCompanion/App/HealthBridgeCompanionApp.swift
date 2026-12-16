@@ -80,7 +80,7 @@ struct HealthBridgeCompanionApp: App {
                     guard !Task.isCancelled, scenePhase == .active else { return }
                     applicationRuntime.runForegroundCatchUpIfNeeded()
                 }
-                .onChange(of: scenePhase) { _, newPhase in
+                .onChange(of: scenePhase) { previousPhase, newPhase in
                     if newPhase == .active {
                         Task { @MainActor in
                             await applicationRuntime.bootstrap()
@@ -88,7 +88,9 @@ struct HealthBridgeCompanionApp: App {
                             applicationRuntime.runForegroundCatchUpIfNeeded()
                         }
                     } else {
-                        applicationRuntime.noteSceneLeftActive()
+                        // Unlock can start a catch-up before background → inactive.
+                        // Only leaving an active scene opens a new foreground turn.
+                        if previousPhase == .active { applicationRuntime.noteSceneLeftActive() }
                         if newPhase == .background {
                             viewModel.schedulePendingBackgroundOutboxUploadsIfAllowed()
                         }

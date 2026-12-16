@@ -107,6 +107,31 @@ final class AutomaticSyncDiagnosticsTests: XCTestCase {
         )
     }
 
+    func testLocalEventCountersPersistOnlyOperationBuckets() throws {
+        let url = temporaryFileURL()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let store = AutomaticSyncDiagnosticStore(fileURL: url)
+        let events: [AutomaticSyncDiagnosticStore.Event] = [
+            .trigger, .lockedRead, .read, .enqueue, .expiration, .acknowledgment,
+        ]
+        for event in events {
+            store.noteEvent(event, now: Date(timeIntervalSince1970: 1799))
+            store.noteEvent(event, now: Date(timeIntervalSince1970: 1801))
+        }
+        let reopened = AutomaticSyncDiagnosticStore(fileURL: url)
+        for event in events {
+            XCTAssertEqual(reopened.counter(for: event)?.count, 2)
+            XCTAssertEqual(reopened.counter(for: event)?.latestQuarterHour, 2)
+        }
+        let data = try Data(contentsOf: url)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let counters = try XCTUnwrap(object["events"] as? [Any])
+        XCTAssertEqual(counters.count, events.count * 2)
+        for counter in counters.compactMap({ $0 as? [String: Int] }) {
+            XCTAssertEqual(counter, ["count": 2, "latestQuarterHour": 2])
+        }
+    }
+
     func testHistoryEvictsOldestRecordsAtBound() {
         let fileURL = temporaryFileURL()
         defer { try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent()) }

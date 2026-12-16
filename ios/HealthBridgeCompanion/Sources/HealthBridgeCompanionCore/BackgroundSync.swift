@@ -66,11 +66,11 @@ public enum AutomaticSyncTriggerPolicy {
     ) -> [String] {
         let pendingTypeCodes = Array(pendingGenerations.keys)
         switch reason {
-        case .scheduledRefresh, .launchCatchUp:
+        case .scheduledRefresh, .launchCatchUp, .observer, .observerBatch:
             return GenericQuantityCoveragePolicy.canonicalTypeCodes(
                 for: pendingTypeCodes + selectedEligibleTypeCodes
             )
-        case .observer, .observerBatch, .manualSync:
+        case .manualSync:
             return GenericQuantityCoveragePolicy.canonicalTypeCodes(
                 for: pendingTypeCodes
             )
@@ -429,26 +429,21 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
 
     @MainActor
     private func processStableSnapshot(reason: AutomaticSyncReason) async throws -> Bool {
-        let snapshot = try pendingStore.loadPendingObserverTypeCodeGenerations()
-        let typeCodes: [String]
-        switch reason {
-        case .observer, .observerBatch:
-            typeCodes = GenericQuantityCoveragePolicy.canonicalTypeCodes(
-                for: reason.observerTypeCodes
-            ).filter { snapshot[$0] != nil }
-        case .scheduledRefresh, .launchCatchUp:
-            typeCodes = pendingStore.automaticSyncTypeCodesInContinuationOrder(
-                snapshot.keys.sorted()
-            )
-        case .manualSync:
-            typeCodes = snapshot.keys.sorted()
-        }
+        let pending = try pendingStore.loadPendingObserverTypeCodeGenerations()
+        // Scheduled refresh is already spaced by the system. Give each such
+        // opportunity a turn even if an observer failed just before it.
+        let snapshot = reason == .manualSync || reason == .scheduledRefresh
+            ? pending
+            : pendingStore.readyGenerations(pending)
+        let typeCodes = reason == .manualSync
+            ? snapshot.keys.sorted()
+            : pendingStore.automaticSyncTypeCodesInContinuationOrder(Array(snapshot.keys))
         var handled: Set<String> = []
         var allAvailable = true
         for typeCode in typeCodes where !handled.contains(typeCode) {
             try Task.checkCancellation()
             guard let generation = snapshot[typeCode] else { continue }
-            if reason == .scheduledRefresh || reason == .launchCatchUp {
+            if reason != .manualSync {
                 // Retain this generation, but let the next opportunity reach
                 // other types if processing consumes the remaining lifetime.
                 try pendingStore.advanceAutomaticSyncContinuation(
@@ -460,6 +455,16 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
             let coveredGenerations = (result.coveredGenerations ?? [typeCode: generation])
                 .filter { snapshot[$0.key] == $0.value }
             handled.formUnion(coveredGenerations.keys)
+            if reason != .manualSync {
+                switch result.disposition {
+                case .retryableReadFailure, .unknownAvailability:
+                    pendingStore.noteReadFailure(for: Array(coveredGenerations.keys))
+                case .noPayload, .payloadEnqueued:
+                    pendingStore.clearReadFailures(for: Array(coveredGenerations.keys))
+                case .deferred, .blocked:
+                    break
+                }
+            }
             let clearedGenerations = (
                 result.clearedGenerations
                     ?? (result.disposition == .noPayload ? coveredGenerations : [:])
@@ -970,16 +975,20 @@ public final class FileBackgroundObserverDirtinessStore:
             try fileManager.removeItem(at: fileURL)
             return
         }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = try encoder.encode(
+            Snapshot(version: 1, generations: generations, retiredGenerations: retired.isEmpty ? nil : retired)
+        )
+        try writePrivateData(data, to: fileURL)
+    }
+
+    fileprivate func writePrivateData(_ data: Data, to fileURL: URL) throws {
         let directory = fileURL.deletingLastPathComponent()
         try fileManager.createDirectory(
             at: directory,
             withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700]
-        )
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        let data = try encoder.encode(
-            Snapshot(version: 1, generations: generations, retiredGenerations: retired.isEmpty ? nil : retired)
         )
         try data.write(to: fileURL, options: .atomic)
         try fileManager.setAttributes(
@@ -1086,6 +1095,7 @@ public final class BackgroundSyncSettingsStore {
         static let pendingObserverTypeCodeGenerations =
             "healthBridge.backgroundSync.pendingObserverTypeCodeGenerations"
         static let retiredObserverGenerations = "healthBridge.backgroundSync.retiredObserverGenerations"
+        static let automaticSchedule = "healthBridge.backgroundSync.schedule"
         static let automaticSyncContinuationTypeCode =
             "healthBridge.backgroundSync.nextScheduledWorkLaneID"
         static let mailboxAckScanCheckpoint =
@@ -1286,12 +1296,16 @@ public final class BackgroundSyncSettingsStore {
 
     public func markPendingObserverTypeCodes(_ typeCodes: [String]) throws {
         var state = try observerGenerationState()
+        let previous = Set(state.pending.keys)
         for typeCode in GenericQuantityCoveragePolicy.canonicalTypeCodes(for: typeCodes) {
             let current = max(state.pending[typeCode] ?? 0, state.retired[typeCode] ?? 0)
             guard current < Int.max else { throw BackgroundSyncSettingsStoreError.persistenceFailed }
             state.pending[typeCode] = current + 1
         }
         try saveObserverGenerationState(state.pending, retired: state.retired)
+        var schedule = loadSchedule()
+        schedule.order = schedule.ordered(previous) + Set(state.pending.keys).subtracting(previous).sorted()
+        saveSchedule(schedule)
     }
 
     public func clearPendingObserverTypeCodes(
@@ -1312,32 +1326,150 @@ public final class BackgroundSyncSettingsStore {
         if changed { try saveObserverGenerationState(state.pending, retired: state.retired) }
     }
 
-    func automaticSyncTypeCodesInContinuationOrder(
-        _ typeCodes: [String]
-    ) -> [String] {
-        let ordered = GenericQuantityCoveragePolicy.canonicalTypeCodes(for: typeCodes)
-        guard let continuation = userDefaults.string(
-            forKey: Key.automaticSyncContinuationTypeCode
-        ), let index = ordered.firstIndex(where: { $0 >= continuation }) else {
-            return ordered
+    // Scheduling hints are disposable. A damaged hint must never invalidate
+    // the durable observer generations or their retirement floors.
+    private struct Schedule: Codable {
+        static let cooldown: TimeInterval = 5 * 60
+        static let staleInterval: TimeInterval = 60 * 60
+        static let maximumProbes = 2
+
+        var order: [String] = []
+        var lastCheck: [String: Date] = [:]
+        var lastFailure: [String: Date] = [:]
+        var retryAfter: [String: Date] = [:]
+        var firstWake: Date?
+        var lastSweep: Date?
+        var lastProbe: String?
+
+        func ordered(_ pending: Set<String>) -> [String] {
+            var remaining = pending
+            return order.filter { remaining.remove($0) != nil } + remaining.sorted()
         }
-        return Array(ordered[index...] + ordered[..<index])
     }
 
-    func advanceAutomaticSyncContinuation(
-        after typeCode: String,
-        in typeCodes: [String]
-    ) throws {
-        let ordered = GenericQuantityCoveragePolicy.canonicalTypeCodes(for: typeCodes)
-        guard let index = ordered.firstIndex(of: typeCode), !ordered.isEmpty else { return }
-        let successorIndex = ordered.index(after: index)
-        let successor = successorIndex == ordered.endIndex
-            ? ordered[ordered.startIndex]
-            : ordered[successorIndex]
-        userDefaults.set(successor, forKey: Key.automaticSyncContinuationTypeCode)
-        guard userDefaults.synchronize() else {
-            throw BackgroundSyncSettingsStoreError.persistenceFailed
+    private var scheduleURL: URL? {
+        (observerDirtinessStore as? FileBackgroundObserverDirtinessStore)?
+            .fileURL.appendingPathExtension("schedule")
+    }
+
+    private func loadSchedule() -> Schedule {
+        let data: Data?
+        if let scheduleURL {
+            data = try? Data(contentsOf: scheduleURL)
+        } else {
+            data = userDefaults.data(forKey: Key.automaticSchedule)
         }
+        guard let data, let decoded = try? JSONDecoder().decode(Schedule.self, from: data) else {
+            return Schedule()
+        }
+        return decoded
+    }
+
+    private func saveSchedule(_ schedule: Schedule) {
+        guard let data = try? JSONEncoder().encode(schedule) else { return }
+        if let file = observerDirtinessStore as? FileBackgroundObserverDirtinessStore, let scheduleURL {
+            try? file.writePrivateData(data, to: scheduleURL)
+        } else {
+            userDefaults.set(data, forKey: Key.automaticSchedule)
+        }
+    }
+
+    func automaticSyncTypeCodesInContinuationOrder(_ typeCodes: [String]) -> [String] {
+        loadSchedule().ordered(Set(GenericQuantityCoveragePolicy.canonicalTypeCodes(for: typeCodes)))
+    }
+
+    func advanceAutomaticSyncContinuation(after typeCode: String, in typeCodes: [String]) throws {
+        var schedule = loadSchedule()
+        var order = schedule.ordered(Set(typeCodes).union(schedule.order))
+        guard let index = order.firstIndex(of: typeCode) else { return }
+        order.remove(at: index)
+        schedule.order = order + [typeCode]
+        saveSchedule(schedule)
+    }
+
+    func readyGenerations(_ pending: [String: Int], now: Date = Date()) -> [String: Int] {
+        let schedule = loadSchedule()
+        return pending.filter { type, _ in
+            guard let until = schedule.retryAfter[type] else { return true }
+            return until <= now || until.timeIntervalSince(now) > Schedule.cooldown
+        }
+    }
+
+    func noteReadFailure(for types: [String], now: Date = Date()) {
+        var schedule = loadSchedule()
+        for type in types {
+            // Allow one immediate retry on another wake, then at most one per five minutes.
+            if let previous = schedule.lastFailure[type], previous <= now,
+               now.timeIntervalSince(previous) < 3 * Schedule.cooldown {
+                schedule.retryAfter[type] = now.addingTimeInterval(Schedule.cooldown)
+            }
+            schedule.lastFailure[type] = now
+        }
+        saveSchedule(schedule)
+    }
+
+    func clearReadFailures(for types: [String]) {
+        var schedule = loadSchedule()
+        guard types.contains(where: { schedule.lastFailure[$0] != nil }) else { return }
+        for type in types {
+            schedule.lastFailure[type] = nil
+            schedule.retryAfter[type] = nil
+        }
+        saveSchedule(schedule)
+    }
+
+    func resumeDeferredReads() {
+        var schedule = loadSchedule()
+        schedule.retryAfter.removeAll()
+        saveSchedule(schedule)
+    }
+
+    func noteSuccessfulCheck(for types: [String], now: Date = Date()) {
+        var schedule = loadSchedule()
+        for type in types {
+            schedule.lastCheck[type] = now
+        }
+        saveSchedule(schedule)
+    }
+
+    // Reserve before reading. Interrupted probes stay in the ordinary pending
+    // journal and cannot be admitted a second time by the sweep.
+    func admitStaleTypes(
+        for reason: AutomaticSyncReason, eligible: [String], pending: [String: Int], now: Date = Date()
+    ) throws {
+        guard reason != .manualSync else { return }
+        var schedule = loadSchedule()
+        if (schedule.firstWake ?? .distantFuture) > now {
+            schedule.firstWake = now
+            saveSchedule(schedule)
+        }
+        if let last = schedule.lastSweep, last <= now, now.timeIntervalSince(last) < Schedule.cooldown { return }
+        let candidates = AutomaticSyncTriggerPolicy.selectedTypeCodes(
+            for: reason, selectedEligibleTypeCodes: eligible, pendingGenerations: pending
+        ).filter {
+            guard pending[$0] == nil else { return false }
+            guard let checked = schedule.lastCheck[$0] else {
+                // A new installation can reconcile immediately on launch or refresh.
+                // Avoid turning the first observer burst into an exhaustive sweep.
+                return reason.observerTypeCodes.isEmpty || now.timeIntervalSince(schedule.firstWake ?? now) >= Schedule.staleInterval
+            }
+            return checked > now || now.timeIntervalSince(checked) >= Schedule.staleInterval
+        }
+        let ordered = candidates.sorted { lhs, rhs in
+            let left = schedule.lastCheck[lhs] ?? .distantPast
+            let right = schedule.lastCheck[rhs] ?? .distantPast
+            if left != right { return left < right }
+            if let last = schedule.lastProbe, (lhs > last) != (rhs > last) { return lhs > last }
+            return lhs < rhs
+        }
+        let probes = Array(ordered.prefix(Schedule.maximumProbes))
+        guard let last = probes.last else { return }
+        try markPendingObserverTypeCodes(probes)
+        schedule = loadSchedule()
+        schedule.order = schedule.ordered(Set(pending.keys)) + probes
+        schedule.lastSweep = now
+        schedule.lastProbe = last
+        saveSchedule(schedule)
     }
 
     private func saveObserverGenerationState(_ pending: [String: Int], retired: [String: Int]) throws {
@@ -1359,6 +1491,10 @@ public final class BackgroundSyncSettingsStore {
     public func resetPendingObserverDirtiness() throws {
         try saveObserverGenerationState([:], retired: [:])
         userDefaults.removeObject(forKey: Key.retiredObserverGenerations)
+        if let scheduleURL, FileManager.default.fileExists(atPath: scheduleURL.path) {
+            try FileManager.default.removeItem(at: scheduleURL)
+        }
+        userDefaults.removeObject(forKey: Key.automaticSchedule)
         userDefaults.removeObject(forKey: Key.automaticSyncContinuationTypeCode)
         guard userDefaults.synchronize() else { throw BackgroundSyncSettingsStoreError.persistenceFailed }
     }

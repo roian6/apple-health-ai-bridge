@@ -140,6 +140,33 @@ final class AutomaticSyncRuntime {
         return { await task.value }
     }
 
+    func protectedDataWillBecomeUnavailable() {
+        foregroundOpportunityConsumed = false
+    }
+
+    func protectedDataDidBecomeAvailable() {
+        guard viewModel.automaticSyncLaunchPreparationIsAllowed,
+              !viewModel.automaticSyncSettingsStore.pendingObserverTypeCodes.isEmpty else { return }
+        guard viewModel.automaticSyncRuntimeIsReady else {
+            // Protected storage may have prevented launch bootstrap. Rejoin its
+            // single flight and let normal activation check all prerequisites.
+            Task { @MainActor [weak viewModel] in await viewModel?.bootstrap() }
+            return
+        }
+        let wasLocked = viewModel.automaticReadWasLocked
+        viewModel.resumeAutomaticReadsAfterUnlock()
+        if wasLocked {
+            // A read may have failed during the active catch-up itself. Join
+            // its owner with a single trailing pass in that case.
+            if foregroundCatchUpTask != nil {
+                engine.requestRunWithoutWaiting(reason: .launchCatchUp, diagnosticRunID: UUID())
+                return
+            }
+            foregroundOpportunityConsumed = false
+        }
+        runForegroundCatchUpIfNeeded()
+    }
+
     func runForegroundCatchUpIfNeeded() {
         let opportunityWasConsumed = foregroundOpportunityConsumed
         guard !opportunityWasConsumed else { return }
@@ -172,6 +199,7 @@ final class AutomaticSyncRuntime {
             bootstrapBeforeRun: true
         )
         platform.scheduleRefresh(viewModel)
+        if Task.isCancelled { viewModel.noteAutomaticSyncExpiration() }
     }
 
     func runAutomaticSync(
@@ -194,7 +222,10 @@ final class AutomaticSyncRuntime {
         cancelOwner: @escaping AutomaticSyncEngine.CancelOwner
     ) -> AutomaticSyncEngine.FinishOwner {
         viewModel.setAutomaticSyncOwnerActive(true)
-        let finishBackgroundOwner = platform.beginBackgroundOwner(cancelOwner)
+        let finishBackgroundOwner = platform.beginBackgroundOwner { [weak viewModel] in
+            cancelOwner()
+            Task { @MainActor in viewModel?.noteAutomaticSyncExpiration() }
+        }
         return { @MainActor [weak self] in
             self?.viewModel.setAutomaticSyncOwnerActive(false)
             finishBackgroundOwner()
@@ -202,6 +233,11 @@ final class AutomaticSyncRuntime {
     }
 
     private func reconcileRegistrations() {
+        #if os(iOS)
+        if viewModel.automaticReadWasLocked, UIApplication.shared.isProtectedDataAvailable {
+            viewModel.resumeAutomaticReadsAfterUnlock()
+        }
+        #endif
         guard isActivated else { return }
         #if canImport(HealthKit)
         viewModel.prepareAutomaticSyncRegistrationReconciliation(

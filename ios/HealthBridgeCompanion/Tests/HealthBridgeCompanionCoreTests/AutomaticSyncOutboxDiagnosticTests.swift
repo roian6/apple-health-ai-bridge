@@ -24,6 +24,8 @@ final class AutomaticSyncOutboxDiagnosticTests: XCTestCase {
             XCTAssertEqual(bytes, payload)
         }
         XCTAssertEqual(result.uploadedCount, 2)
+        XCTAssertEqual(store.counter(for: .enqueue)?.count, 1)
+        XCTAssertEqual(store.counter(for: .acknowledgment)?.count, 2)
         XCTAssertEqual(store.latestRecord?.runID, draft.runID)
         XCTAssertEqual(store.latestRecord?.causalChain?.lanes.first?.delivery, .accepted)
         let json = String(decoding: try Data(contentsOf: store.fileURL), as: UTF8.self)
