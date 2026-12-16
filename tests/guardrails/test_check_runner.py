@@ -13,6 +13,22 @@ if TYPE_CHECKING:
 
 ROOT: Final = Path(__file__).resolve().parents[2]
 RUNNER: Final = ROOT / "scripts/run-checks.sh"
+APP_CASES: Final = {
+    "BackgroundAcceptedTransferObservationAppTests": 15,
+    "CompanionConnectionPresentationAppTests": 11,
+    "CompanionPairingInputAppTests": 16,
+    "CompanionSyncPresentationAppTests": 57,
+    "HealthBridgeCompanionResetAdmissionTests": 133,
+    "MailboxForegroundLaunchCatchUpTests": 49,
+    "MailboxReceiverCapabilitiesTests": 9,
+    "NutritionCompatibilityAppTests": 27,
+    "NutritionCompatibilityTests": 15,
+    "NutritionMailboxBackgroundStoreAppTests": 1,
+    "NutritionOrderingTests": 7,
+    "ReceiverCapabilitiesTests": 3,
+    "ReceiverCapabilityResolverTests": 5,
+}
+PHONE: Final = "11111111-1111-1111-1111-111111111111"
 RECORDER: Final = """#!/bin/bash
 set -eu
 program="${0##*/}"
@@ -29,27 +45,43 @@ if [[ "$program" == xcrun && "$*" == "simctl list devices available -j" ]]; then
   if [[ "${FAIL_ON:-}" == no-phone ]]; then printf '{"devices":{}}'; exit 0; fi
   printf '%s' '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-18-2":[
     {"name":"iPad Pro","udid":"tablet","isAvailable":true},
-    {"name":"iPhone 16","udid":"phone","isAvailable":true}]}}'
+    {"name":"iPhone 16","udid":"phone","deviceTypeIdentifier":"type",
+     "isAvailable":true}]}}'
+fi
+if [[ "$program" == xcrun && "$1" == simctl ]]; then
+  if [[ "$2" == create ]]; then echo "$PHONE"; fi
+  if [[ "$2" == "$FAIL_ON" ]]; then exit 28; fi
+fi
+if [[ "$program" == swift && "$1" == test && "$FAIL_ON" != swift-missing ]]; then
+  echo "Test Suite 'ReceiverCapabilitiesTests' passed at 2026-01-01"
+  echo 'Executed 3 tests, with 0 failures'
 fi
 if [[ "$program" == xcodebuild && " $* " == *" test "* ]]; then
-  for suite in CompanionConnectionPresentationAppTests CompanionPairingInputAppTests \\
-    BackgroundAcceptedTransferObservationAppTests CompanionSyncPresentationAppTests \\
-    HealthBridgeCompanionResetAdmissionTests MailboxForegroundLaunchCatchUpTests \\
-    NutritionCompatibilityAppTests NutritionMailboxBackgroundStoreAppTests \\
-    NutritionCompatibilityTests NutritionOrderingTests ReceiverCapabilitiesTests \\
-    MailboxReceiverCapabilitiesTests ReceiverCapabilityResolverTests; do
+  total=0
+  for entry in $APP_CASES; do
+    suite="${entry%:*}"
+    count="${entry#*:}"
+    id="HealthBridgeCompanionAppTests/$suite"
+    if [[ " $* " == *" -only-testing:HealthBridgeCompanionAppTests/"* &&
+          " $* " != *" -only-testing:$id "* ]]; then continue; fi
+    if [[ " $* " == *" -skip-testing:$id "* ]]; then continue; fi
     printf "Test Suite '%s' passed at 2026-01-01\\n" "$suite"
-    if [[ "${FAIL_ON:-}" == app-missing-count &&
+    if [[ "$FAIL_ON" == app-missing-count &&
           "$suite" == CompanionConnectionPresentationAppTests ]]; then
       continue
     fi
-    case "${FAIL_ON:-}" in
-      app-zero) printf 'Executed 0 tests, with 0 failures\\n' ;;
-      app-skip) printf 'Executed 1 test, with 1 test skipped and 0 failures\\n' ;;
-      *) printf 'Executed 2 tests, with 0 failures (0 unexpected)\\n' ;;
+    case "$FAIL_ON" in
+      app-zero) count=0 ;;
+      app-partial) count=1 ;;
+      app-skip) echo 'Executed 1 test, with 1 test skipped and 0 failures'; continue ;;
     esac
-    if [[ "${FAIL_ON:-}" == app-missing ]]; then break; fi
+    echo "Executed $count tests, with 0 failures (0 unexpected)"
+    total=$((total + count))
+    if [[ "$FAIL_ON" == app-missing ]]; then break; fi
   done
+  if [[ "$FAIL_ON" == app-extra ]]; then total=$((total + 1)); fi
+  echo "Test Suite 'HealthBridgeCompanionAppTests.xctest' passed at 2026-01-01"
+  echo "Executed $total tests, with 0 failures"
   if [[ "${FAIL_ON:-}" == app-failure ]]; then exit 27; fi
 fi
 if [[ "$program" == uv && "${1:-}" == run && "${2:-}" == "${FAIL_ON:-}" ]]; then
@@ -106,6 +138,9 @@ def tools(tmp_path: Path) -> tuple[Mapping[str, str], Path]:
         **os.environ,
         "PATH": f"{directory}{os.pathsep}{os.environ['PATH']}",
         "CHECK_CALLS": str(calls),
+        "PHONE": PHONE,
+        "APP_CASES": " ".join(f"{name}:{count}" for name, count in APP_CASES.items()),
+        "FAIL_ON": "",
         "CHECK_ENVS": str(tmp_path / "environments"),
         "CHECKS_OUTPUT_DIR": str(tmp_path / "output"),
     }, calls
@@ -251,6 +286,128 @@ def test_native_runner_preserves_both_targets_and_unsigned_sdks(
             assert "CODE_SIGNING_ALLOWED=NO" in call
             assert "CODE_SIGNING_REQUIRED=NO" in call
     assert all(call[1] == str(ROOT / "ios/HealthBridgeCompanion") for call in builds)
+
+
+def test_hosted_shards_cover_every_suite_once_on_disposable_devices(
+    tools: tuple[Mapping[str, str], Path],
+) -> None:
+    environment, calls = tools
+    covered: set[str] = set()
+    for shard, count in ((1, 212), (2, 133)):
+        _ = subprocess.run(
+            ["/bin/bash", str(RUNNER), "native-builds", "full", f"shard-{shard}"],
+            env=environment,
+            check=True,
+            timeout=10,
+        )
+        _, listing, create, boot, app, delete = _calls(calls)
+        calls.unlink()
+        assert listing[2:] == ["simctl", "list", "devices", "available", "-j"]
+        assert create[2:4] == ["simctl", "create"]
+        assert create[-2:] == ["type", "com.apple.CoreSimulator.SimRuntime.iOS-18-2"]
+        assert boot[2:] == ["simctl", "boot", PHONE]
+        assert delete[2:] == ["simctl", "delete", PHONE]
+        assert app[0] == "xcodebuild"
+        assert app[-1] == "test"
+        assert (
+            app[app.index("-destination") + 1] == f"platform=iOS Simulator,id={PHONE}"
+        )
+        assert app[app.index("-parallel-testing-enabled") + 1] == "NO"
+        assert (
+            "OTHER_SWIFT_FLAGS=$(inherited) -D HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST"
+            in app
+        )
+        selected = {
+            arg.split("/")[-1] for arg in app if arg.startswith("-only-testing:")
+        }
+        excluded = {
+            arg.split("/")[-1] for arg in app if arg.startswith("-skip-testing:")
+        }
+        suites = (selected or set(APP_CASES)) - excluded
+        assert sum(APP_CASES[name] for name in suites) == count
+        assert suites.isdisjoint(covered)
+        covered.update(suites)
+    assert covered == set(APP_CASES) - {"ReceiverCapabilitiesTests"}
+
+
+@pytest.mark.parametrize("lane", ["shard-1", "shard-2"])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "boot",
+        "app-zero",
+        "app-partial",
+        "app-skip",
+        "app-extra",
+        "app-missing",
+        "app-failure",
+    ],
+)
+def test_shard_failure_is_fatal_and_only_deletes_its_own_device(
+    tools: tuple[Mapping[str, str], Path],
+    lane: str,
+    failure: str,
+) -> None:
+    environment, calls = tools
+    result = subprocess.run(
+        ["/bin/bash", str(RUNNER), "native-builds", "native", lane],
+        env={**environment, "FAIL_ON": failure},
+        check=False,
+        timeout=10,
+    )
+    assert result.returncode == {"boot": 28, "app-failure": 27}.get(failure, 1)
+    recorded = _calls(calls)
+    assert recorded[-1][2:] == ["simctl", "delete", PHONE]
+    assert any(call[0] == "xcodebuild" for call in recorded) is (failure != "boot")
+
+
+@pytest.mark.parametrize("lane", ["shard-3", "swift"])
+def test_unknown_shard_or_missing_swiftpm_only_cases_fail(
+    tools: tuple[Mapping[str, str], Path],
+    lane: str,
+) -> None:
+    environment, _ = tools
+    result = subprocess.run(
+        ["/bin/bash", str(RUNNER), "native-builds", "full", lane],
+        env={**environment, "FAIL_ON": "swift-missing"},
+        check=False,
+        timeout=10,
+    )
+    assert result.returncode == (1 if lane == "swift" else 2)
+
+
+@pytest.mark.parametrize("flavor", ["shipping", "qa"])
+@pytest.mark.parametrize("platform", ["simulator", "device"])
+def test_hosted_app_build_runs_one_unsigned_configuration(
+    tools: tuple[Mapping[str, str], Path],
+    flavor: str,
+    platform: str,
+) -> None:
+    environment, calls = tools
+    _ = subprocess.run(
+        ["/bin/bash", str(RUNNER), "native-builds", "native", f"{flavor}-{platform}"],
+        env=environment,
+        check=True,
+        timeout=10,
+    )
+    _, build = _calls(calls)
+    assert build[0] == "xcodebuild"
+    assert build[-1] == "build"
+    assert build[build.index("-target") + 1] == (
+        "HealthBridgeCompanion"
+        if flavor == "shipping"
+        else "HealthBridgeCompanionPublicDocumentsQA"
+    )
+    assert build[build.index("-sdk") + 1] == (
+        "iphonesimulator" if platform == "simulator" else "iphoneos"
+    )
+    assert build[build.index("-configuration") + 1] == "Debug"
+    assert "CODE_SIGNING_ALLOWED=NO" in build
+    assert "CODE_SIGNING_REQUIRED=NO" in build
+    if flavor == "shipping":
+        assert (
+            "ARCHS=arm64 x86_64" if platform == "simulator" else "ARCHS=arm64"
+        ) in build
 
 
 def test_ordinary_ios_builds_only_the_shipping_device_app(

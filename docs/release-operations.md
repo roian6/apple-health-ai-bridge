@@ -31,9 +31,11 @@ Candidate download, staging and publication repeat qualification. Stop if the re
 
 Merge the release PR, then wait for the required push checks on its exact merge SHA. Use an independent, clean checkout at that SHA. Follow-up source commits need their own review/check receipts; an already prepared component version need not change simply because its Git parent changed.
 
-During Receiver candidate qualification the native job can reuse the exact
-main push's successful full simulator app target, Swift package tests and both unsigned shipping SDK builds. It records the source tree and run attempt in the workflow summary.
-Missing or expired evidence runs the full native profile on macOS.
+On main and component tag pushes, **Select native checks** selects the full profile. The **Swift tests and unsigned app builds** gate requires both simulator shards, the SwiftPM, helper, Darwin and SwiftLint job, and the unsigned Shipping and PublicDocumentsQA builds for both SDKs. All four jobs use fresh runners and must finish their required steps in the same attempt. Rerun the entire workflow after a failure. A partial rerun cannot qualify the source.
+
+Each simulator shard boots its own disposable iPhone. The second shard runs the remaining suites after excluding the first shard and the three HTTP decoding cases in `ReceiverCapabilitiesTests`. SwiftPM verifies those cases. The runner checks each simulator suite count and the bundle total. Update the counts in [the check runner](../scripts/run-checks.sh) when the test inventory changes.
+
+During Receiver candidate qualification, the native job can reuse the exact main push only after verifying the source commit and tree, workflow attempt, four worker jobs and aggregate gate. It records the tree and run attempt in the workflow summary. Missing or expired evidence runs the full native profile on macOS, including the unfiltered simulator target.
 
 Create a genuine annotated SSH-signed tag locally using the registered maintainer identity. Do not push it yet:
 
