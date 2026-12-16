@@ -171,10 +171,11 @@ def test_actual_runner_selects_component_tests_and_preserves_coverage(
         assert "tests/receiver/test_mailbox_keys_reopened.py" not in args
         assert ("tests/contract" in args) is (profile == "native")
     if profile != "full":
-        assert (
-            "tests/guardrails/test_release_management.py::"
-            "test_install_commands_are_pinned_to_their_receiver_release"
-        ) in args
+        for name in (
+            "test_install_commands_require_one_verified_local_wheel",
+            "test_installation_guides_point_to_stable_releases",
+        ):
+            assert f"tests/guardrails/test_release_management.py::{name}" in args
 
 
 @pytest.mark.parametrize("failure", ["pytest", "ruff"])
