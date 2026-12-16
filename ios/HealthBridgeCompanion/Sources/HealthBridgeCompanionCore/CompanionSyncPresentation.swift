@@ -21,6 +21,9 @@ public struct CompanionSyncPresentation: Equatable, Sendable {
         case error
     }
 
+    public static let transferScope = "This confirms one transfer. Other data types may still need to sync."
+    public static let mailboxResume = "Keep your Mac running. After confirmation, tap Sync Now to continue with remaining data types."
+
     public let phase: Phase
     public let title: String
     public let detail: String
@@ -77,7 +80,7 @@ public struct CompanionSyncPresentation: Equatable, Sendable {
         case .pendingPairing:
             (title, detail, symbol, tone) = (
                 "Pairing needs attention",
-                "Retry or cancel the pending pairing attempt in Settings.",
+                "Check your receiver, then retry the saved pairing attempt.",
                 "link.badge.plus", .attention
             )
         case .connectionRequired:
@@ -115,13 +118,13 @@ public struct CompanionSyncPresentation: Equatable, Sendable {
         case .mailboxQueued:
             (title, detail, symbol, tone) = (
                 "Queued for secure delivery",
-                "\(snapshot.pendingOutboxCount) upload(s) are queued on this iPhone for secure delivery.",
+                "\(snapshot.pendingOutboxCount) queued on this iPhone. Tap Sync Now to retry delivery.",
                 "clock.arrow.circlepath", .attention
             )
         case .mailboxConfirmationWaiting:
             (title, detail, symbol, tone) = (
                 "Waiting for receiver confirmation",
-                "A published upload is waiting for Health Bridge to confirm delivery.",
+                "A published upload is waiting for your Mac to confirm delivery. \(Self.mailboxResume)",
                 "clock.arrow.circlepath", .attention
             )
         case .needsAttention:

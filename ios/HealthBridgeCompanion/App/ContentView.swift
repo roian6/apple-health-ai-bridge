@@ -115,6 +115,14 @@ struct ContentView: View {
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true)
+                Text(CompanionSyncPresentation.transferScope)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                if viewModel.usesMailboxTransport && viewModel.syncPresentation.phase == .ready {
+                    Text("Keep your Mac running and tap Sync Now to check for remaining data types.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
             }
         }
         .cardStyle()
@@ -124,9 +132,14 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 16) {
             SectionHeader(
                 title: "Connect your receiver",
-                subtitle: usesManualPairing
-                    ? "Enter the address and code shown by your receiver."
-                    : "Open the private setup link from your receiver, or paste it below."
+                subtitle: "Direct needs a reachable Mac or Linux receiver. iCloud Mailbox (Beta) needs a Mac and iCloud Drive on both devices with the same Apple Account."
+            )
+            Link("Setup Guide", destination: AppDetailsView.setupGuideURL)
+                .frame(minHeight: 44)
+            Text(
+                usesManualPairing
+                    ? "Direct only: enter the address and code shown by your receiver."
+                    : "Scan the setup QR code with iPhone Camera and tap the link, or paste your private setup link below."
             )
 
             if usesManualPairing {
@@ -181,6 +194,7 @@ struct ContentView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Direct connects to a Mac or Linux receiver, including over Tailscale or HTTPS.")
                     Text("Encrypted iCloud Mailbox (Beta) connects to a Mac without a VPN. Delivery is eventual, not immediate.")
+                    Text("Invitations usually expire after 20 minutes. If yours expires unused, create a new one with the same device label.")
                     Text("The setup invitation selects the route. Same-network-only Direct setups have limited reach.")
                 }
                 .font(.footnote)
@@ -201,7 +215,7 @@ struct ContentView: View {
             Text(
                 viewModel.mailboxKeyDiagnosticState == .lost
                     ? "Automatic sync is paused because the mailbox connection key is lost. Clear this pending pairing before using the dedicated key recovery action."
-                    : "Automatic sync is paused. Retry the saved attempt after fixing the route, or clear it before opening a different setup link."
+                    : "Automatic sync is paused. Check the receiver. For Mailbox, keep the Mac helper running and resolve any errors there. Tap Retry Pairing to continue this attempt."
             )
                 .font(.footnote)
                 .foregroundStyle(.secondary)
@@ -322,6 +336,8 @@ struct ContentView: View {
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
 
+            HealthAccessReviewPath()
+
             DisclosureGroup {
                 Text(viewModel.healthPermissionScopeSummary)
                     .font(.subheadline)
@@ -349,6 +365,7 @@ struct ContentView: View {
                         ? "exclamationmark.circle.fill" : "info.circle.fill",
                     tint: viewModel.healthPermissionNoticeIsError ? .orange : .blue
                 )
+                HealthAccessReviewPath()
             }
 
             PrimaryButton(
@@ -401,6 +418,9 @@ struct ContentView: View {
                 .contentShape(Rectangle())
                 .accessibilityHint(viewModel.automaticSyncScopeSummary)
                 .disabled(!viewModel.canChangeAutomaticSyncSetting)
+            }
+            if viewModel.automaticSyncToggleIsOn {
+                BackgroundRefreshNotice()
             }
         }
         .cardStyle()
@@ -462,7 +482,7 @@ private struct AppDetailsView: View {
 
     private static let privacyPolicyURL = URL(string: "https://healthbridge.chanhyo.dev/privacy/")!
     private static let supportURL = URL(string: "https://healthbridge.chanhyo.dev/support/")!
-    private static let setupGuideURL = URL(string: "https://healthbridge.chanhyo.dev/install/")!
+    static let setupGuideURL = URL(string: "https://healthbridge.chanhyo.dev/install/")!
 
     var body: some View {
         List {

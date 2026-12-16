@@ -13,6 +13,7 @@ struct ActivityDiagnosticsView: View {
                     Text(viewModel.activityStatusDetail)
                         .foregroundStyle(.secondary)
                 }
+                BackgroundRefreshNotice()
                 nextAction
             }
 
@@ -115,6 +116,41 @@ struct ActivityDiagnosticsView: View {
                 }
                 .disabled(!viewModel.canRunPrimaryAction || viewModel.syncPresentationIsActive)
             }
+        }
+    }
+}
+
+struct BackgroundRefreshNotice: View {
+    @State private var refresh = UIApplication.shared.backgroundRefreshStatus
+    @State private var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+
+    static func messages(refresh: UIBackgroundRefreshStatus, lowPower: Bool) -> [String] {
+        var notices: [String] = []
+        switch refresh {
+        case .denied:
+            notices.append("Background App Refresh is off. Check Settings → General → Background App Refresh.")
+        case .restricted:
+            notices.append("iOS restricts Background App Refresh. Use Sync Now with the app open.")
+        case .available:
+            break
+        @unknown default:
+            break
+        }
+        if lowPower {
+            notices.append("Low Power Mode is on. Background updates may be delayed. Tap Sync Now to update manually.")
+        }
+        return notices
+    }
+
+    var body: some View {
+        ForEach(Self.messages(refresh: refresh, lowPower: lowPower), id: \.self) { message in
+            InlineNotice(message: message, systemImage: "info.circle.fill", tint: .orange)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.backgroundRefreshStatusDidChangeNotification)) { _ in
+            refresh = UIApplication.shared.backgroundRefreshStatus
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)) { _ in
+            lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
         }
     }
 }
