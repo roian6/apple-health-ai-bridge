@@ -10,6 +10,24 @@ if TYPE_CHECKING:
 
 REPO: Final = "roian6/apple-health-ai-bridge"
 LIMIT: Final = 20
+NATIVE_WORKERS: Final = {
+    "Simulator App Tests — Shard 1": {"Run simulator app tests shard 1"},
+    "Simulator App Tests — Shard 2": {"Run simulator app tests shard 2"},
+    "SwiftPM Core + macOS Helper + Darwin Python + SwiftLint": {
+        "Analyze production Swift with pinned SwiftLint",
+        "Set up uv for Darwin tests",
+        "Run Darwin storage and importer tests",
+        "Test and build unsigned macOS helper",
+        "Run Swift package tests",
+    },
+    "Unsigned Shipping & QA App Builds": {
+        "Build unsigned iPhone simulator app",
+        "Build unsigned generic iPhone app",
+        "Build unsigned QA simulator app",
+        "Build unsigned QA generic iPhone app",
+    },
+}
+
 Row: TypeAlias = dict[str, object]
 Reader: TypeAlias = "Callable[[str], object]"
 
@@ -162,23 +180,13 @@ class Attempt:
         mode = declared
         worker_source = f"Source-v1 {candidate} {self.run['run_attempt']}"
         if native:
+            if self.run["event"] == "push":
+                require(mode == "full" and candidate == self.run["head_sha"])
             skip = mode in {"catalog", "maintenance", "python"}
-            steps = self.steps("Run Swift tests and unsigned app builds", skipped=skip)
-            if not skip:
-                expected = {
-                    worker_source,
-                    "Analyze production Swift with pinned SwiftLint",
-                    "Run all simulator app tests and selected native checks",
-                }
-                if self.run["event"] == "push":
-                    expected.update(
-                        (
-                            "Run Swift package tests",
-                            "Build unsigned iPhone simulator app",
-                            "Build unsigned generic iPhone app",
-                        )
-                    )
-                require(expected <= set(steps))
+            for name, required in NATIVE_WORKERS.items():
+                steps = self.steps(name, skipped=skip)
+                if not skip:
+                    require({worker_source, *required} <= set(steps))
         else:
             require("Verify fuzz result" in verdict)
             require(

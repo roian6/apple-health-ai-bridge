@@ -8,7 +8,8 @@ usage() {
   printf '%s\n' \
     'Usage: run-checks.sh local [BASE_REF]' \
     '       run-checks.sh full' \
-    '       run-checks.sh python|native|native-builds|tests maintenance|catalog|python|native|combined|helper|qa|draft|full' >&2
+    '       run-checks.sh native-builds PROFILE [shard-1|shard-2|helper|swift|shipping-simulator|shipping-device|qa-simulator|qa-device]' \
+    '       run-checks.sh python|native|tests maintenance|catalog|python|native|combined|helper|qa|draft|full' >&2
   exit 2
 }
 
@@ -21,7 +22,11 @@ case "${1:-}" in
     [[ "$#" -eq 1 ]] || usage
     mode=full
     ;;
-  python|native|native-builds|tests)
+  native-builds)
+    [[ "$#" -eq 2 || "$#" -eq 3 ]] || usage
+    mode="$2"
+    ;;
+  python|native|tests)
     [[ "$#" -eq 2 ]] || usage
     mode="$2"
     ;;
@@ -200,91 +205,157 @@ run_helper() {
     'signed-distribution qualification: NOT RUN' > "$helper/qualification.txt"
 }
 
-run_app_tests() {
-  local simulator suite
-  # Run the entire target, then require a clean, nonempty result for each suite.
-  local suites=(
-    CompanionConnectionPresentationAppTests CompanionPairingInputAppTests
-    BackgroundAcceptedTransferObservationAppTests CompanionSyncPresentationAppTests
-    HealthBridgeCompanionResetAdmissionTests MailboxForegroundLaunchCatchUpTests
-    NutritionCompatibilityAppTests NutritionMailboxBackgroundStoreAppTests
-    NutritionCompatibilityTests NutritionOrderingTests ReceiverCapabilitiesTests
-    MailboxReceiverCapabilitiesTests ReceiverCapabilityResolverTests
+# XCTest's suite summary must immediately account for all expected cases.
+check_suite() {
+  local suite="${1%:*}" count="${1#*:}"
+  awk -v suite="$suite" -v count="$count" '
+    /Test Suite / {
+      summary = index($0, "Test Suite \047" suite "\047 passed")
+      if (summary) found++
+    }
+    summary && /Executed/ {
+      passed = $0 ~ ("Executed " count " tests?, with 0 failures") && !/skipped/
+      summary = 0
+    }
+    END { exit !(found == 1 && passed) }
+  ' "$2" || { printf 'Missing or incomplete %s\n' "$suite" >&2; exit 1; }
+}
+
+run_app_tests() (
+  local lane="$1" suite simulator selection device runtime total=0
+  # Balance by XCTest duration. Keep storage, actor and provider tests on iOS.
+  local first=(
+    HealthBridgeCompanionResetAdmissionTests:133
+    BackgroundAcceptedTransferObservationAppTests:15
+    CompanionConnectionPresentationAppTests:11 CompanionPairingInputAppTests:16
+    NutritionMailboxBackgroundStoreAppTests:1 MailboxReceiverCapabilitiesTests:9
+    NutritionCompatibilityTests:15 NutritionOrderingTests:7 ReceiverCapabilityResolverTests:5
   )
-  simulator="$(xcrun simctl list devices available -j | python3 -c '
+  local second=(
+    CompanionSyncPresentationAppTests:57 NutritionCompatibilityAppTests:27
+    MailboxForegroundLaunchCatchUpTests:49
+  )
+  local suites=() filters=()
+  selection="$(xcrun simctl list devices available -j | python3 -c '
 import json, sys
 phones = [
-    (tuple(map(int, runtime.split("iOS-")[1].split("-"))), device["udid"])
+    (tuple(map(int, runtime.split("iOS-")[1].split("-"))), device["udid"],
+     device["deviceTypeIdentifier"], runtime)
     for runtime, devices in json.load(sys.stdin)["devices"].items()
     if ".iOS-" in runtime
     for device in devices if device["isAvailable"] and device["name"].startswith("iPhone")
 ]
 if not phones or max(phones)[0] < (18,):
     sys.exit("App tests require an available iPhone simulator with iOS 18 or later")
-print(max(phones)[1])
+print(*max(phones)[1:])
 ')"
+  read -r simulator device runtime < <(printf '%s\n' "$selection")
+  case "$lane" in
+    shard-1)
+      suites=("${first[@]}")
+      for suite in "${first[@]}"; do
+        filters+=("-only-testing:HealthBridgeCompanionAppTests/${suite%:*}")
+      done ;;
+    shard-2)
+      # Run the complement so a newly added suite cannot silently disappear.
+      suites=("${second[@]}")
+      for suite in "${first[@]}" ReceiverCapabilitiesTests; do
+        filters+=("-skip-testing:HealthBridgeCompanionAppTests/${suite%:*}")
+      done ;;
+    all)
+      # Local and release fallback runs exercise the unfiltered target.
+      suites=("${first[@]}" "${second[@]}" ReceiverCapabilitiesTests:3)
+      filters=(-only-testing:HealthBridgeCompanionAppTests test) ;;
+    *) usage ;;
+  esac
+  if [[ "$lane" != all ]]; then
+    # Boot returns before the OS is ready. Xcode compiles while it starts.
+    # Only ever boot or delete the disposable device created by this shard.
+    simulator="$(xcrun simctl create "HealthBridge-$lane-$$" "$device" "$runtime")"
+    [[ "$simulator" =~ ^[0-9A-Fa-f-]{36}$ ]] || exit 1
+    trap 'xcrun simctl delete "$simulator"' EXIT
+    xcrun simctl boot "$simulator"
+    filters+=(test)
+  fi
   xcodebuild -project HealthBridgeCompanion.xcodeproj -scheme HealthBridgeCompanion \
-    -destination "platform=iOS Simulator,id=$simulator" -derivedDataPath "$output/app-tests" \
+    -destination "platform=iOS Simulator,id=$simulator" -derivedDataPath "$output/$lane" \
     -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
     OTHER_SWIFT_FLAGS='$(inherited) -D HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST' \
-    -only-testing:HealthBridgeCompanionAppTests test | tee "$output/app-tests.log"
+    "${filters[@]}" | tee "$output/$lane.log"
   for suite in "${suites[@]}"; do
-    awk -v suite="$suite" '
-      summary && /Test Suite / { exit }
-      index($0, "Test Suite \047" suite "\047 passed") { summary = 1; next }
-      summary && /Executed/ {
-        passed = /Executed [1-9][0-9]* tests?, with 0 failures/ && !/skipped/; exit
-      }
-      END { exit !passed }
-    ' "$output/app-tests.log" || { printf 'Missing or incomplete %s\n' "$suite" >&2; exit 1; }
+    check_suite "$suite" "$output/$lane.log"
+    total=$((total + ${suite#*:}))
   done
-}
+  check_suite "HealthBridgeCompanionAppTests.xctest:$total" "$output/$lane.log"
+)
+
+run_native_lane() (
+  local lane="$1"
+  if [[ "$lane" == helper ]]; then
+    run_helper
+    shasum -a 256 "${helper_sources[@]}" > "$helper/sources-after.sha256"
+    cmp "$helper/sources-before.sha256" "$helper/sources-after.sha256"
+    exit 0
+  fi
+  cd ios/HealthBridgeCompanion
+  build_paths=(
+    "SYMROOT=$output/xcode"
+    "OBJROOT=$output/xcode-objects"
+    "CLANG_MODULE_CACHE_PATH=$output/module-cache"
+  )
+  case "$lane" in
+    all|shard-1|shard-2) run_app_tests "$lane" ;;
+    swift)
+      swift test --scratch-path "$output/swift" --cache-path "$output/swift-cache" | tee "$output/swift.log"
+      # These pure HTTP decoding cases are SwiftPM-only on hosted CI.
+      check_suite ReceiverCapabilitiesTests:3 "$output/swift.log" ;;
+    shipping-simulator)
+      xcodebuild -project HealthBridgeCompanion.xcodeproj \
+        -target HealthBridgeCompanion -sdk iphonesimulator -configuration Debug \
+        CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO "ARCHS=arm64 x86_64" ONLY_ACTIVE_ARCH=NO \
+        "${build_paths[@]}" build ;;
+    shipping-device)
+      xcodebuild -project HealthBridgeCompanion.xcodeproj \
+        -target HealthBridgeCompanion -sdk iphoneos -configuration Debug \
+        CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO ARCHS=arm64 "${build_paths[@]}" build ;;
+    qa-simulator)
+      xcodebuild -project HealthBridgeCompanion.xcodeproj \
+        -target HealthBridgeCompanionPublicDocumentsQA -sdk iphonesimulator -configuration Debug \
+        CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO "${build_paths[@]}" build ;;
+    qa-device)
+      xcodebuild -project HealthBridgeCompanion.xcodeproj \
+        -target HealthBridgeCompanionPublicDocumentsQA -sdk iphoneos -configuration Debug \
+        CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO "${build_paths[@]}" build ;;
+    *) usage ;;
+  esac
+)
 
 run_native() {
-  case "$mode" in maintenance|catalog|python|draft) return 0 ;; esac
-  if [[ "${CI_SEPARATE_SHIPPING:-0}" == 1 ]]; then
-    [[ "${1:-all}:$mode:${GITHUB_EVENT_NAME:-}:${GITHUB_REF:-}" == builds:full:push:refs/heads/main ]] || usage
-  fi
+  case "$mode" in
+    maintenance|catalog|python|draft)
+      [[ "$#" -eq 1 ]] || usage
+      return 0 ;;
+  esac
   if [[ "$(uname -s)" != Darwin ]]; then
     printf 'Selected native checks require macOS with Xcode\n' >&2
     exit 1
   fi
-  if [[ "${1:-all}" == all ]]; then
-    bash scripts/swift-analysis.sh
+  if [[ "$mode" == full ]]; then export HEALTH_BRIDGE_FIFO_STRESS=1; fi
+  if [[ "$#" -eq 2 ]]; then
+    [[ "$2" != all ]] || usage
+    run_native_lane "$2"
+    return
   fi
-  if [[ "$mode" == full || "$mode" == helper ]]; then
-    run_helper
-    shasum -a 256 "${helper_sources[@]}" > "$helper/sources-after.sha256"
-    cmp "$helper/sources-before.sha256" "$helper/sources-after.sha256"
+  if [[ "$1" == all ]]; then bash scripts/swift-analysis.sh; fi
+  if [[ "$mode" == full || "$mode" == helper ]]; then run_native_lane helper; fi
+  run_native_lane all
+  run_native_lane swift
+  if [[ "$mode" == full ]]; then run_native_lane shipping-simulator; fi
+  run_native_lane shipping-device
+  if [[ "$mode" == full || "$mode" == qa ]]; then
+    run_native_lane qa-simulator
+    run_native_lane qa-device
   fi
-  (
-    cd ios/HealthBridgeCompanion
-    build_paths=(
-      "SYMROOT=$output/xcode"
-      "OBJROOT=$output/xcode-objects"
-      "CLANG_MODULE_CACHE_PATH=$output/module-cache"
-    )
-    if [[ "$mode" == full ]]; then export HEALTH_BRIDGE_FIFO_STRESS=1; fi
-    run_app_tests
-    if [[ "${CI_SEPARATE_SHIPPING:-0}" != 1 ]]; then
-      swift test --scratch-path "$output/swift" --cache-path "$output/swift-cache"
-      if [[ "$mode" == full ]]; then
-        xcodebuild -project HealthBridgeCompanion.xcodeproj \
-          -target HealthBridgeCompanion -sdk iphonesimulator -configuration Debug \
-          CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO "${build_paths[@]}" build
-      fi
-      xcodebuild -project HealthBridgeCompanion.xcodeproj \
-        -target HealthBridgeCompanion -sdk iphoneos -configuration Debug \
-        CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO "${build_paths[@]}" build
-    fi
-    [[ "$mode" == full || "$mode" == qa ]] || exit 0
-    xcodebuild -project HealthBridgeCompanion.xcodeproj \
-      -target HealthBridgeCompanionPublicDocumentsQA -sdk iphonesimulator -configuration Debug \
-      CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO "${build_paths[@]}" build
-    xcodebuild -project HealthBridgeCompanion.xcodeproj \
-      -target HealthBridgeCompanionPublicDocumentsQA -sdk iphoneos -configuration Debug \
-      CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO "${build_paths[@]}" build
-  )
 }
 
 case "$1" in
@@ -302,12 +373,12 @@ case "$1" in
       export HOME="$scratch/home"
       run_python
     )
-    run_native
+    run_native all
     printf 'Selected local checks passed; hosted CodeQL and native fuzzing remain CI checks.\n'
     ;;
   python) run_python ;;
-  native) run_native ;;
-  native-builds) run_native builds ;;
+  native) run_native all ;;
+  native-builds) run_native builds "${@:3}" ;;
   tests)
     uv run python scripts/public-release-audit.py --strict
     run_tests ;;

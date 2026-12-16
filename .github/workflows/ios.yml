@@ -30,6 +30,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
+      attempt: ${{ github.run_attempt }}
       mode: ${{ steps.scope.outputs.mode }}
       policy: ${{ steps.scope.outputs.policy }}
     steps:
@@ -44,70 +45,182 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/ci-scope.sh route native
 
-  native-checks:
-    name: Run Swift tests and unsigned app builds
+  simulator-1:
+    name: Simulator App Tests — Shard 1
     needs: scope
     if: contains(fromJSON('["full","native","combined","qa","helper"]'), needs.scope.outputs.mode)
     runs-on: macos-26
-    timeout-minutes: 45
+    timeout-minutes: 30
+    env:
+      MODE: ${{ needs.scope.outputs.mode }}
+    outputs:
+      attempt: >-
+        ${{ steps.source.outcome == 'success' &&
+        steps.tests.outcome == 'success' &&
+        github.run_attempt || '' }}
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
           persist-credentials: false
 
       - name: Source-v1 ${{ github.sha }} ${{ github.run_attempt }}
+        id: source
+        run: test "$(git rev-parse HEAD)" = "$(git rev-parse "${GITHUB_SHA}^{commit}")"
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Run simulator app tests shard 1
+        id: tests
+        run: bash scripts/run-checks.sh native-builds "$MODE" shard-1
+
+  simulator-2:
+    name: Simulator App Tests — Shard 2
+    needs: scope
+    if: contains(fromJSON('["full","native","combined","qa","helper"]'), needs.scope.outputs.mode)
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      MODE: ${{ needs.scope.outputs.mode }}
+    outputs:
+      attempt: >-
+        ${{ steps.source.outcome == 'success' &&
+        steps.tests.outcome == 'success' &&
+        github.run_attempt || '' }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Source-v1 ${{ github.sha }} ${{ github.run_attempt }}
+        id: source
+        run: test "$(git rev-parse HEAD)" = "$(git rev-parse "${GITHUB_SHA}^{commit}")"
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Run simulator app tests shard 2
+        id: tests
+        run: bash scripts/run-checks.sh native-builds "$MODE" shard-2
+
+  core:
+    name: SwiftPM Core + macOS Helper + Darwin Python + SwiftLint
+    needs: scope
+    if: contains(fromJSON('["full","native","combined","qa","helper"]'), needs.scope.outputs.mode)
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      MODE: ${{ needs.scope.outputs.mode }}
+    outputs:
+      attempt: >-
+        ${{ steps.source.outcome == 'success' &&
+        steps.lint.outcome == 'success' &&
+        steps.setup.outcome == 'success' &&
+        steps.darwin.outcome == 'success' &&
+        steps.helper.outcome == 'success' &&
+        steps.swift.outcome == 'success' &&
+        github.run_attempt || '' }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Source-v1 ${{ github.sha }} ${{ github.run_attempt }}
+        id: source
         run: test "$(git rev-parse HEAD)" = "$(git rev-parse "${GITHUB_SHA}^{commit}")"
 
       - name: Show Xcode version
         run: xcodebuild -version
 
       - name: Analyze production Swift with pinned SwiftLint
+        id: lint
         working-directory: ${{ github.workspace }}
         timeout-minutes: 10
         run: bash scripts/swift-analysis.sh
 
       - name: Set up uv for Darwin tests
+        id: setup
         uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
         with:
           version: "0.11.14"
           enable-cache: false
 
       - name: Run Darwin storage and importer tests
+        id: darwin
         run: |
           uv sync --all-extras --dev --locked
           uv run pytest -q tests/mailbox/test_importer_darwin.py \
-            tests/storage/test_sqlite_schema.py::test_case_and_unicode_aliases_cannot_bypass_darwin_stable_lock
+            tests/storage/test_sqlite_schema.py::test_case_and_unicode_aliases_cannot_bypass_darwin_stable_lock \
+            --junitxml="$RUNNER_TEMP/darwin.xml"
+          uv run python -c '
+          import sys, xml.etree.ElementTree as ET
+          cases = ET.parse(sys.argv[1]).findall(".//testcase")
+          if len(cases) < 7 or any(case.find("skipped") is not None for case in cases):
+              sys.exit("Missing or skipped Darwin tests")
+          ' "$RUNNER_TEMP/darwin.xml"
 
-      - name: Run all simulator app tests and selected native checks
-        env:
-          MODE: ${{ needs.scope.outputs.mode }}
-          CI_SEPARATE_SHIPPING: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && '1' || '0' }}
-          CHECKS_OUTPUT_DIR: ${{ runner.temp }}/health-bridge-checks
-        run: bash scripts/run-checks.sh native-builds "$MODE"
+      - name: Test and build unsigned macOS helper
+        id: helper
+        run: bash scripts/run-checks.sh native-builds "$MODE" helper
 
       - name: Run Swift package tests
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        working-directory: ios/HealthBridgeCompanion
+        id: swift
         env:
           HEALTH_BRIDGE_FIFO_STRESS: "1"
-        run: swift test
+        run: bash scripts/run-checks.sh native-builds "$MODE" swift
+
+  apps:
+    name: Unsigned Shipping & QA App Builds
+    needs: scope
+    if: contains(fromJSON('["full","native","combined","qa","helper"]'), needs.scope.outputs.mode)
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      MODE: ${{ needs.scope.outputs.mode }}
+    outputs:
+      attempt: >-
+        ${{ steps.source.outcome == 'success' &&
+        steps.simulator.outcome == 'success' &&
+        steps.device.outcome == 'success' &&
+        steps.qa_simulator.outcome == 'success' &&
+        steps.qa_device.outcome == 'success' &&
+        github.run_attempt || '' }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Source-v1 ${{ github.sha }} ${{ github.run_attempt }}
+        id: source
+        run: test "$(git rev-parse HEAD)" = "$(git rev-parse "${GITHUB_SHA}^{commit}")"
+
+      - name: Show Xcode version
+        run: xcodebuild -version
 
       - name: Build unsigned iPhone simulator app
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        working-directory: ios/HealthBridgeCompanion
-        run: xcodebuild -project HealthBridgeCompanion.xcodeproj -target HealthBridgeCompanion -sdk iphonesimulator -configuration Debug CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+        id: simulator
+        run: bash scripts/run-checks.sh native-builds "$MODE" shipping-simulator
 
       - name: Build unsigned generic iPhone app
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        working-directory: ios/HealthBridgeCompanion
-        run: xcodebuild -project HealthBridgeCompanion.xcodeproj -target HealthBridgeCompanion -sdk iphoneos -configuration Debug CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+        id: device
+        run: bash scripts/run-checks.sh native-builds "$MODE" shipping-device
+
+      - name: Build unsigned QA simulator app
+        id: qa_simulator
+        run: bash scripts/run-checks.sh native-builds "$MODE" qa-simulator
+
+      - name: Build unsigned QA generic iPhone app
+        id: qa_device
+        run: bash scripts/run-checks.sh native-builds "$MODE" qa-device
 
   build-and-test:
     name: Swift tests and unsigned app builds
     if: always()
-    needs: [scope, native-checks]
+    needs: [scope, simulator-1, simulator-2, core, apps]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -125,6 +238,22 @@ jobs:
       - name: Verify required result
         env:
           SCOPE_RESULT: ${{ needs.scope.result }}
+          SCOPE_ATTEMPT: ${{ needs.scope.outputs.attempt }}
           MODE: ${{ needs.scope.outputs.mode }}
-          WORKER_RESULT: ${{ needs.native-checks.result }}
-        run: bash scripts/ci-scope.sh check native "$SCOPE_RESULT" "$MODE" "$WORKER_RESULT"
+          SHARD_1: ${{ needs.simulator-1.result }}
+          SHARD_2: ${{ needs.simulator-2.result }}
+          CORE: ${{ needs.core.result }}
+          APPS: ${{ needs.apps.result }}
+          ATTEMPTS: ${{ needs.simulator-1.outputs.attempt }}:${{ needs.simulator-2.outputs.attempt }}:${{ needs.core.outputs.attempt }}:${{ needs.apps.outputs.attempt }}
+        run: |
+          set -eu
+          [[ "$SCOPE_ATTEMPT" == "$GITHUB_RUN_ATTEMPT" ]]
+          [[ "$GITHUB_EVENT_NAME" == pull_request || "$MODE" == full ]]
+          for result in "$SHARD_1" "$SHARD_2" "$CORE" "$APPS"; do
+            bash scripts/ci-scope.sh check native "$SCOPE_RESULT" "$MODE" "$result"
+          done
+          # A green job alone cannot prove every step ran in this attempt.
+          if [[ "$CORE" == success ]]; then
+            n="$GITHUB_RUN_ATTEMPT"
+            [[ "$ATTEMPTS" == "$n:$n:$n:$n" ]]
+          fi

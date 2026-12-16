@@ -8,6 +8,7 @@ import pytest
 from coverage import Coverage
 from pydantic import JsonValue, TypeAdapter
 from ruamel.yaml import YAML
+from scripts.ci.jobs import NATIVE_WORKERS
 
 from health_bridge.mcp.types import JsonObject, required_list, required_object
 
@@ -83,14 +84,76 @@ def test_python_coverage_measures_all_source_and_child_process_branches() -> Non
     assert not coverage.get_option("report:omit")
 
 
-def test_ios_ci_runs_swift_tests_and_unsigned_simulator_build() -> None:
-    text = IOS_WORKFLOW.read_text() + CHECK_RUNNER.read_text()
-    assert "runs-on: macos-26" in text
-    assert "swift test" in text
-    assert "xcodebuild -project HealthBridgeCompanion.xcodeproj" in text
-    assert "-sdk iphonesimulator" in text
-    assert "-sdk iphoneos" in text
-    assert "CODE_SIGNING_ALLOWED=NO" in text
+NATIVE_RESULTS = {
+    "SHARD_1": "simulator-1",
+    "SHARD_2": "simulator-2",
+    "CORE": "core",
+    "APPS": "apps",
+}
+
+
+def test_ios_workers_are_independent_and_match_release_proof() -> None:
+    workflow = _workflow(IOS_WORKFLOW, YAML(typ="safe"))
+    jobs = required_object(workflow["jobs"])
+    assert set(jobs) == {"scope", "build-and-test", *NATIVE_RESULTS.values()}
+    assert required_object(jobs["scope"])["name"] == "Select native checks"
+    assert (
+        required_object(required_object(jobs["scope"])["outputs"])["attempt"]
+        == "${{ github.run_attempt }}"
+    )
+    assert workflow["permissions"] == {"contents": "read"}
+    prefix = 'bash scripts/run-checks.sh native-builds "$MODE" '
+    lanes = {
+        "simulator-1": ["shard-1"],
+        "simulator-2": ["shard-2"],
+        "core": ["helper", "swift"],
+        "apps": ["shipping-simulator", "shipping-device", "qa-simulator", "qa-device"],
+    }
+    assert {str(required_object(jobs[key])["name"]) for key in lanes} == set(
+        NATIVE_WORKERS
+    )
+    for key, expected in lanes.items():
+        worker = required_object(jobs[key])
+        assert worker["runs-on"] == "macos-26"
+        assert worker["needs"] == "scope"
+        assert worker["if"] == (
+            """contains(fromJSON('["full","native","combined","qa","helper"]'), """
+            "needs.scope.outputs.mode)"
+        )
+        assert "permissions" not in worker
+        assert "continue-on-error" not in worker
+        assert (
+            required_object(worker["env"])["MODE"] == "${{ needs.scope.outputs.mode }}"
+        )
+        steps = [required_object(step) for step in required_list(worker["steps"])]
+        assert all(
+            "if" not in step and "continue-on-error" not in step for step in steps
+        )
+        assert required_object(steps[0]["with"])["persist-credentials"] is False
+        assert (
+            steps[1]["name"] == "Source-v1 ${{ github.sha }} ${{ github.run_attempt }}"
+        )
+        assert "GITHUB_SHA" in str(steps[1]["run"])
+        assert [
+            str(step["run"]).removeprefix(prefix)
+            for step in steps
+            if str(step.get("run")).startswith(prefix)
+        ] == expected
+        required = NATIVE_WORKERS[str(worker["name"])]
+        assert {str(step["name"]) for step in steps if "id" in step} == required | {
+            str(steps[1]["name"])
+        }
+        outcomes = [
+            f"steps.{step['id']}.outcome == 'success'" for step in steps if "id" in step
+        ]
+        assert required_object(worker["outputs"])["attempt"] == (
+            "${{ " + " && ".join(outcomes) + " && github.run_attempt || '' }}"
+        )
+    text = IOS_WORKFLOW.read_text()
+    assert "actions/cache" not in text
+    assert "enable-cache: false" in text
+    assert "upload-artifact" not in text
+    assert "download-artifact" not in text
 
 
 def test_dependabot_keeps_security_updates_without_version_prs() -> None:
@@ -117,7 +180,7 @@ def test_dependabot_keeps_security_updates_without_version_prs() -> None:
         (
             IOS_WORKFLOW,
             "build-and-test",
-            "native-checks",
+            "simulator-1",
             "Swift tests and unsigned app builds",
         ),
     ],
@@ -160,7 +223,8 @@ def test_required_gate_executes_actual_dependency_result_contract(
     gate = required_object(jobs[gate_id])
     assert gate["name"] == context
     assert gate["if"] == "always()"
-    dependencies = ["scope", worker_id]
+    workers = NATIVE_RESULTS if path == IOS_WORKFLOW else {"WORKER_RESULT": worker_id}
+    dependencies = ["scope", *workers.values()]
     if path == PYTHON_WORKFLOW:
         dependencies.append("fuzz")
     assert gate["needs"] == dependencies
@@ -168,11 +232,17 @@ def test_required_gate_executes_actual_dependency_result_contract(
     cancelled = next(step for step in steps if step.get("if") == "cancelled()")
     assert cancelled["run"] == "exit 1"
     step = steps[-1]
-    assert step["env"] == {
+    expected_env = {
         "SCOPE_RESULT": "${{ needs.scope.result }}",
         "MODE": "${{ needs.scope.outputs.mode }}",
-        "WORKER_RESULT": f"${{{{ needs.{worker_id}.result }}}}",
+        **{key: f"${{{{ needs.{job}.result }}}}" for key, job in workers.items()},
     }
+    if path == IOS_WORKFLOW:
+        expected_env["SCOPE_ATTEMPT"] = "${{ needs.scope.outputs.attempt }}"
+        expected_env["ATTEMPTS"] = ":".join(
+            f"${{{{ needs.{job}.outputs.attempt }}}}" for job in workers.values()
+        )
+    assert step["env"] == expected_env
     command = step["run"]
     assert isinstance(command, str)
     # When: the real workflow command consumes those results.
@@ -182,7 +252,11 @@ def test_required_gate_executes_actual_dependency_result_contract(
             **os.environ,
             "SCOPE_RESULT": scope_result,
             "MODE": mode,
-            "WORKER_RESULT": worker_result,
+            **dict.fromkeys(workers, worker_result),
+            "GITHUB_EVENT_NAME": "pull_request",
+            "GITHUB_RUN_ATTEMPT": "2",
+            "SCOPE_ATTEMPT": "2",
+            "ATTEMPTS": "2:2:2:2" if worker_result == "success" else ":::",
         },
         check=False,
         capture_output=True,
@@ -212,6 +286,42 @@ def test_required_gate_executes_actual_dependency_result_contract(
     assert (result.returncode == 0) is expected, result.stdout + result.stderr
 
 
+def test_native_push_gate_rejects_one_bad_worker_or_incomplete_attempt() -> None:
+    jobs = required_object(_workflow(IOS_WORKFLOW, YAML(typ="safe"))["jobs"])
+    gate = required_object(jobs["build-and-test"])
+    step = required_object(required_list(gate["steps"])[-1])
+    assert step["name"] == "Verify required result"
+    command = str(step["run"])
+
+    def passed(**changes: str) -> bool:
+        env = {
+            **os.environ,
+            **dict.fromkeys(NATIVE_RESULTS, "success"),
+            "SCOPE_RESULT": "success",
+            "MODE": "full",
+            "GITHUB_EVENT_NAME": "push",
+            "GITHUB_RUN_ATTEMPT": "2",
+            "SCOPE_ATTEMPT": "2",
+            "ATTEMPTS": "2:2:2:2",
+            **changes,
+        }
+        result = subprocess.run(
+            ["bash", "-c", command], env=env, check=False, timeout=10
+        )
+        return result.returncode == 0
+
+    assert passed()
+    assert not passed(SCOPE_ATTEMPT="1")
+    for index, key in enumerate(NATIVE_RESULTS):
+        for bad in ("failure", "cancelled", "skipped", ""):
+            assert not passed(**{key: bad})
+        for stale in ("1", ""):
+            attempts = ["2"] * 4
+            attempts[index] = stale
+            assert not passed(ATTEMPTS=":".join(attempts))
+    assert not passed(MODE="maintenance", **dict.fromkeys(NATIVE_RESULTS, "skipped"))
+
+
 def test_selection_keeps_full_events_and_uses_the_same_local_runner() -> None:
     # Given: both workflows still receive every PR and all original full events.
     python = _workflow(PYTHON_WORKFLOW, YAML(typ="safe"))
@@ -237,12 +347,7 @@ def test_selection_keeps_full_events_and_uses_the_same_local_runner() -> None:
         required_object(scope_steps[-1])["run"]
         == "bash scripts/ci-scope.sh route native"
     )
-    worker = required_object(native_jobs["native-checks"])
-    assert worker["needs"] == "scope"
-    assert worker["if"] == (
-        """contains(fromJSON('["full","native","combined","qa","helper"]'), """
-        "needs.scope.outputs.mode)"
-    )
+    worker = required_object(native_jobs["core"])
     python_jobs = required_object(python["jobs"])
     checks = required_object(python_jobs["python-checks"])
     assert checks["needs"] == "scope"
@@ -268,15 +373,51 @@ def test_selection_keeps_full_events_and_uses_the_same_local_runner() -> None:
         "tests/storage/test_sqlite_schema.py::test_case_and_unicode_aliases_cannot_bypass_darwin_stable_lock"
         in command
     )
-    selected_native = next(
-        step
-        for step in native_steps
-        if step.get("name") == "Run all simulator app tests and selected native checks"
+    swift = next(step for step in native_steps if step.get("id") == "swift")
+    assert required_object(swift["env"])["HEALTH_BRIDGE_FIFO_STRESS"] == "1"
+
+
+@pytest.mark.parametrize(("passed", "skipped"), [(6, 0), (6, 1), (7, 0)])
+def test_darwin_step_rejects_incomplete_pytest_success(
+    tmp_path: Path, passed: int, skipped: int
+) -> None:
+    jobs = required_object(_workflow(IOS_WORKFLOW, YAML(typ="safe"))["jobs"])
+    steps = [
+        required_object(step)
+        for step in required_list(required_object(jobs["core"])["steps"])
+    ]
+    step = next(step for step in steps if step.get("id") == "darwin")
+    uv = tmp_path / "uv"
+    _ = uv.write_text(
+        """#!/bin/bash
+case "$1 $2" in
+  "sync --all-extras") exit 0 ;;
+  "run pytest")
+    output="${!#}"
+    cp "$RUNNER_TEMP/fixture.xml" "${output#--junitxml=}" ;;
+  "run python") shift; exec "$@" ;;
+  *) exit 2 ;;
+esac
+"""
     )
-    assert selected_native["run"] == 'bash scripts/run-checks.sh native-builds "$MODE"'
-    assert required_object(selected_native["env"])["MODE"] == (
-        "${{ needs.scope.outputs.mode }}"
+    uv.chmod(0o755)
+    _ = (tmp_path / "fixture.xml").write_text(
+        "<testsuite>"
+        + "<testcase/>" * passed
+        + "<testcase><skipped/></testcase>" * skipped
+        + "</testsuite>"
     )
+    result = subprocess.run(
+        ["bash", "-ec", str(step["run"])],
+        env={
+            **os.environ,
+            "PATH": f"{tmp_path}:{os.environ['PATH']}",
+            "RUNNER_TEMP": str(tmp_path),
+        },
+        check=False,
+        timeout=10,
+    )
+    assert (result.returncode == 0) is (passed >= 7 and not skipped)
 
 
 @pytest.mark.parametrize("available", [False, True])

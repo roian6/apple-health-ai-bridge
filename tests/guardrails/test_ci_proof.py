@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Final, Literal, cast
 
 import pytest
 from scripts.ci import proof as ci_proof
-from scripts.ci.jobs import EvidenceError, Row, obj, rows
+from scripts.ci.jobs import Attempt, EvidenceError, Row, obj, rows
 from scripts.ci.reviews import verify_reviews
 
 if TYPE_CHECKING:
@@ -39,40 +39,7 @@ def test_exact_release_requires_current_attempt_and_all_shipping_steps() -> None
         "head_repository": repo,
         "created_at": datetime.now(UTC).isoformat(),
     }
-    step = {"status": "completed", "conclusion": "success"}
-    job = {**step, "run_id": 16, "head_sha": SOURCE}
-    jobs: list[Row] = [
-        {
-            **job,
-            "name": "Select native checks",
-            "steps": [
-                {**step, "name": "Classify changed files"},
-            ],
-        },
-        {
-            **job,
-            "name": "Swift tests and unsigned app builds",
-            "steps": [
-                {**step, "name": "Verify required result"},
-                {**step, "name": f"CI-v1 refs/heads/main {SOURCE} full 2 release"},
-            ],
-        },
-        {
-            **job,
-            "name": "Run Swift tests and unsigned app builds",
-            "steps": [
-                {**step, "name": name}
-                for name in (
-                    "Analyze production Swift with pinned SwiftLint",
-                    "Run all simulator app tests and selected native checks",
-                    "Run Swift package tests",
-                    "Build unsigned iPhone simulator app",
-                    "Build unsigned generic iPhone app",
-                    f"Source-v1 {SOURCE} 2",
-                )
-            ],
-        },
-    ]
+    jobs = main_jobs(16, "ios", "full", "release", ref="refs/heads/main")
     data: dict[str, object] = {
         "/git/commits/" + SOURCE: {"sha": SOURCE, "tree": {"sha": TREE}},
         "/actions/workflows/ios.yml": {"id": 23, "path": path, "state": "active"},
@@ -82,7 +49,7 @@ def test_exact_release_requires_current_attempt_and_all_shipping_steps() -> None
         },
         "/actions/runs/16": run,
         "/actions/runs/16/attempts/2/jobs?per_page=20": {
-            "total_count": 3,
+            "total_count": len(jobs),
             "jobs": jobs,
         },
     }
@@ -102,23 +69,32 @@ def test_exact_release_requires_current_attempt_and_all_shipping_steps() -> None
         changed = {**data, "/actions/runs/16": {**run, field: value}}
         with pytest.raises((ValueError, KeyError)):
             _ = ci_proof.release(changed.__getitem__, SOURCE, TREE)
-    for index in range(6):
-        broken = copy.deepcopy(jobs)
-        rows(broken[2]["steps"])[index]["conclusion"] = "skipped"
-        changed = {
-            **data,
-            "/actions/runs/16/attempts/2/jobs?per_page=20": {
-                "total_count": 3,
-                "jobs": broken,
-            },
-        }
-        with pytest.raises(EvidenceError):
-            _ = ci_proof.release(changed.__getitem__, SOURCE, TREE)
+    for index, job in enumerate(jobs):
+        for step_index in range(len(rows(job["steps"]))):
+            broken = copy.deepcopy(jobs)
+            rows(broken[index]["steps"])[step_index]["conclusion"] = "skipped"
+            changed = {
+                **data,
+                "/actions/runs/16/attempts/2/jobs?per_page=20": {
+                    "total_count": len(broken),
+                    "jobs": broken,
+                },
+            }
+            with pytest.raises(EvidenceError):
+                _ = ci_proof.release(changed.__getitem__, SOURCE, TREE)
     with pytest.raises(EvidenceError):
         _ = ci_proof.release(data.__getitem__, SOURCE, HEAD)
 
 
-def main_jobs(run_id: int, workflow: str, mode: str, policy: str) -> list[Row]:
+def main_jobs(
+    run_id: int,
+    workflow: str,
+    mode: str,
+    policy: str,
+    *,
+    ref: str = "refs/pull/7/merge",
+) -> list[Row]:
+    source = MERGE if ref.startswith("refs/pull/") else SOURCE
     native = workflow == "ios"
     jobs: list[Row] = []
 
@@ -126,7 +102,7 @@ def main_jobs(run_id: int, workflow: str, mode: str, policy: str) -> list[Row]:
         jobs.append(
             {
                 "name": name,
-                "head_sha": HEAD,
+                "head_sha": HEAD if ref.startswith("refs/pull/") else source,
                 "run_id": run_id,
                 "status": "completed",
                 "conclusion": "skipped" if skipped else "success",
@@ -147,16 +123,37 @@ def main_jobs(run_id: int, workflow: str, mode: str, policy: str) -> list[Row]:
         if native
         else "Python quality and package checks",
         "Verify required result",
-        f"CI-v1 refs/pull/7/merge {MERGE} {mode} 2 {policy}",
+        f"CI-v1 {ref} {source} {mode} 2 {policy}",
         *(() if native else ("Verify fuzz result",)),
     )
     if native:
+        skip = mode in {"catalog", "maintenance", "python"}
+        marker = f"Source-v1 {source} 2"
+        for shard in (1, 2):
+            job(
+                f"Simulator App Tests — Shard {shard}",
+                f"Run simulator app tests shard {shard}",
+                marker,
+                skipped=skip,
+            )
         job(
-            "Run Swift tests and unsigned app builds",
+            "SwiftPM Core + macOS Helper + Darwin Python + SwiftLint",
             "Analyze production Swift with pinned SwiftLint",
-            "Run all simulator app tests and selected native checks",
-            f"Source-v1 {MERGE} 2",
-            skipped=mode in {"catalog", "maintenance", "python"},
+            "Set up uv for Darwin tests",
+            "Run Darwin storage and importer tests",
+            "Test and build unsigned macOS helper",
+            "Run Swift package tests",
+            marker,
+            skipped=skip,
+        )
+        job(
+            "Unsigned Shipping & QA App Builds",
+            "Build unsigned iPhone simulator app",
+            "Build unsigned generic iPhone app",
+            "Build unsigned QA simulator app",
+            "Build unsigned QA generic iPhone app",
+            marker,
+            skipped=skip,
         )
     else:
         job(
@@ -172,6 +169,44 @@ def main_jobs(run_id: int, workflow: str, mode: str, policy: str) -> list[Row]:
             skipped=mode not in {"python", "full", "combined"},
         )
     return jobs
+
+
+@pytest.mark.parametrize(
+    "ref",
+    ["refs/heads/main", "refs/tags/ios-v1.2.3-build.58", "refs/tags/receiver-v1.3.0"],
+)
+def test_native_push_requires_each_job_on_the_same_source_and_attempt(ref: str) -> None:
+    run: Row = {
+        "run_attempt": 2,
+        "head_sha": SOURCE,
+        "path": ".github/workflows/ios.yml",
+        "event": "push",
+    }
+    jobs = main_jobs(16, "ios", "full", "release", ref=ref)
+
+    def verify(items: list[Row], mode: str = "full") -> str:
+        return Attempt(run, items).candidate(ref, mode, "release")
+
+    assert verify(jobs) == SOURCE
+    for index, job in enumerate(jobs):
+        for replacement in (
+            [],
+            [job, job],
+            [{**job, "conclusion": "skipped"}],
+            [{**job, "conclusion": "cancelled"}],
+            [{**job, "conclusion": "failure"}],
+        ):
+            with pytest.raises(EvidenceError):
+                _ = verify(jobs[:index] + replacement + jobs[index + 1 :])
+        if index >= 2:
+            for marker in (f"Source-v1 {SOURCE} 1", f"Source-v1 {HEAD} 2"):
+                stale = copy.deepcopy(jobs)
+                rows(stale[index]["steps"])[-1]["name"] = marker
+                with pytest.raises(EvidenceError):
+                    _ = verify(stale)
+    for mode in ("maintenance", "native"):
+        with pytest.raises(EvidenceError):
+            _ = verify(main_jobs(16, "ios", mode, "release", ref=ref), mode)
 
 
 def reader(data: Row) -> Callable[[str | bytes], object]:
