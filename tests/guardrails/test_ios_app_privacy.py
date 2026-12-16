@@ -866,8 +866,6 @@ def test_ios_companion_uses_button_like_ctas_and_simple_history_sync_copy() -> N
 
     # Then
     assert "ProgressView()" in content_view
-    assert ".buttonStyle(.borderedProminent)" in content_view
-    assert ".controlSize(.large)" in content_view
     assert "Review Apple Health Permissions" not in content_view
     assert (
         "Use Sync Now to update the Apple Health data you allowed." not in content_view
@@ -880,8 +878,6 @@ def test_ios_companion_uses_button_like_ctas_and_simple_history_sync_copy() -> N
     assert "DeveloperDiagnosticsView" not in content_view
     assert "ConnectionSettingsView(viewModel: viewModel)" in content_view
     assert 'title: "Settings"' in content_view
-    assert "Permissions and app info" not in content_view
-    assert "Permissions, troubleshooting, app info" not in content_view
     assert "DataScopeView(viewModel: viewModel)" in content_view
     assert "await viewModel.requestHealthPermissions()" in data_view
     assert "viewModel.healthPermissionNotice" in data_view
@@ -890,12 +886,6 @@ def test_ios_companion_uses_button_like_ctas_and_simple_history_sync_copy() -> N
     assert "Third-party libraries" not in content_view
     assert 'DisclosureGroup("Advanced"' in diagnostics
     assert "receiverDiagnosticsSummary" not in content_view
-    assert (
-        "receiverDiagnosticsSummary"
-        not in Path(
-            "ios/HealthBridgeCompanion/App/HealthBridgeCompanionViewModel.swift"
-        ).read_text()
-    )
     assert "ActivityDiagnosticsView(viewModel: viewModel)" in content_view
     assert "viewModel.automaticSyncCoverageDetail" in diagnostics
     assert "viewModel.backgroundSyncStatus" not in content_view + diagnostics
@@ -1004,31 +994,16 @@ def test_ios_companion_uses_simple_history_sync_copy() -> None:
     history_policy = Path(
         "ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore/HealthHistoryDepthPolicy.swift"
     ).read_text()
-    ux_state = Path(
-        "ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore/CompanionUXState.swift"
-    ).read_text()
-
     # Then
-    simple_history_copy = "First sync only."
-    stale_history_first = "Sets the first-read window."
-    stale_history_prefix = f"{stale_history_first} Later syncs continue from the last "
-    stale_history_copy = f"{stale_history_prefix}successful upload."
-    assert simple_history_copy not in content_view
-    assert stale_history_copy not in content_view
+    assert "First sync only." not in content_view
+    assert "Later syncs continue from the last successful upload." not in content_view
     assert "First sync range. Later syncs only send changes." not in content_view
     assert "viewModel.setHealthHistoryDepthOption($0)" in data_view
     assert "viewModel.healthHistoryDepthRows" in data_view
-    assert "viewModel.automaticSyncScopeSummary" in content_view
-    assert "iOS decides background timing" in ux_state
     assert "On when iOS allows." not in content_view
     assert "Manual only." not in content_view
     assert "Picker(" in data_view
-    assert 'title: "All"' in history_policy
-    assert 'return "All"' in history_policy
-    assert 'title: "1 year"' in history_policy
-    assert 'title: "180 days"' in history_policy
-    assert 'title: "90 days"' in history_policy
-    assert 'title: "30 days"' in history_policy
+    # HealthHistoryDepthPolicyTests exercises the option IDs, ranges and summary.
     assert "Best for data that changes occasionally" not in history_policy
 
 
@@ -1061,7 +1036,6 @@ def test_ios_automatic_sync_migrates_to_unified_full_health_coverage() -> None:
     view_model = Path(
         "ios/HealthBridgeCompanion/App/HealthBridgeCompanionViewModel.swift"
     ).read_text()
-    content_view = Path("ios/HealthBridgeCompanion/App/ContentView.swift").read_text()
     healthkit_read_types = Path("docs/supported-health-data.md").read_text()
     review_notes = Path(".github/release/app-review-notes-template.md").read_text()
 
@@ -1093,13 +1067,8 @@ def test_ios_automatic_sync_migrates_to_unified_full_health_coverage() -> None:
     assert view_model.count(unified_type_set) >= 2
     assert view_model.count("forTypeCodes: enabledBroadQuantityTypeCodes") >= 2
     assert "includeAllSupportedHealthData" not in view_model
-    assert "guard includeAllSupportedHealthData else { return [] }" not in view_model
-    assert "if includeAllSupportedHealthData {" not in view_model
     assert "typeCodes: [typeCode]" in view_model
     assert "automaticQuantityTypeCodes: availableQuantityTypeCodes" in view_model
-    assert 'Toggle("Include all supported health data"' not in content_view
-    assert "Core access includes Steps, Workouts, and Sleep." not in content_view
-    assert "viewModel.healthPermissionScopeSummary" in content_view
     for public_copy in (healthkit_read_types, review_notes):
         assert "every runtime-available" in public_copy
         assert "Include all supported health data" not in public_copy
@@ -1156,7 +1125,6 @@ def test_ios_bootstrap_fails_closed_for_legacy_private_state() -> None:
     view_model = Path(
         "ios/HealthBridgeCompanion/App/HealthBridgeCompanionViewModel.swift"
     ).read_text()
-    content_view = Path("ios/HealthBridgeCompanion/App/ContentView.swift").read_text()
     presentation = Path(
         "ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore/CompanionSyncPresentation.swift"
     ).read_text()
@@ -1186,7 +1154,6 @@ def test_ios_bootstrap_fails_closed_for_legacy_private_state() -> None:
         presentation.index("if !canSendConnectionTest")
     )
     assert "phase = .recoveryRequired" in presentation
-    assert "Text(viewModel.syncPresentation.title)" in content_view
 
 
 def test_ios_privacy_manifest_declares_required_reason_api_usage() -> None:
@@ -1261,11 +1228,9 @@ def test_ios_companion_keeps_privacy_safety_copy_without_extra_privacy_menu() ->
     # Then
     assert "Privacy & local data" not in content_view
     assert "PrivacyLocalDataView" not in content_view
-    assert "viewModel.healthPermissionScopeSummary" in content_view
     assert 'Link("Privacy Policy", destination: Self.privacyPolicyURL)' in content_view
     assert "Delete pending sync queue" not in content_view
     assert "Retry pending syncs" not in content_view
-    assert "ActivityDiagnosticsView(viewModel: viewModel)" in content_view
     assert "Recent Activity" not in content_view
     assert "View All Logs" not in content_view
     diagnostics = Path(

@@ -35,6 +35,7 @@ dev = [
     "pip-audit>=2.10",
     "pytest>=8.4",
     "pytest-cov>=7.1",
+    "pytest-xdist>=3.8",
     "ruff>=0.12",
 ]
 

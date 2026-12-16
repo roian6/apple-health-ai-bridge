@@ -1,9 +1,12 @@
 import hashlib
 import re
+from collections import Counter
 from pathlib import Path
 
 from pydantic import TypeAdapter
 from typing_extensions import TypedDict
+
+from tests.guardrails.html_links import html_links
 
 ROOT = Path(__file__).resolve().parents[2]
 ASSETS = ROOT / "assets/clients"
@@ -37,26 +40,39 @@ def test_catalog_links_identify_products_and_resolve_to_client_sections() -> Non
     headings = re.finditer(r"^#{2,4} (.+)$", clients, re.MULTILINE)
     fragments = [m[1].lower().replace(" ", "-") for m in headings]
     products = {mark["file"]: mark["product"] for mark in catalog_marks()}
-    coding = readme.split("### Coding agents & developer tools\n")[1].split("\n### ")[0]
-    cloud = readme.split("### Cloud personal agents\n")[1].split("\n## ")[0]
-    links = r'<a href="docs/clients.md#([^"]+)">([^\n]*?)<br>([^<]+)</a>'
-    build = [m for m in re.finditer(links, coding) if m[3] == "Grok Build"]
-    cloud_entries = list(re.finditer(links, cloud))
-    assert len(build) == 1
-    assert "<br>Cursor</a>" not in readme
-    assert [m[3] for m in cloud_entries] == [
+    links = [
+        link for link in html_links(readme) if link.href.startswith("docs/clients.md#")
+    ]
+    # Some cards intentionally share a product-family mark.
+    aliases = {"ChatGPT Desktop": "Codex CLI", "GitHub Copilot CLI": "GitHub Copilot"}
+    approved = (set(products.values()) - {"Cursor", "GitHub Copilot"}) | aliases.keys()
+    labels = [" ".join(link.text.split()) for link in links]
+    assert {
+        "Grok Build",
         "Grok Bot",
         "OpenAI dots",
         "Muse",
         "Tasks in Gemini",
-    ]
-    for entry in [*build, *cloud_entries]:
-        fragment, artwork, label = entry[1], entry[2], entry[3]
+    } <= approved
+    assert Counter(labels) == Counter(approved)
+    assert len({link.href for link in links}) == len(links)
+    for label, link in zip(labels, links, strict=True):
+        fragment = link.href.split("#", 1)[1]
         assert fragments.count(fragment) == 1
-        assert readme.count(f'<a href="docs/clients.md#{fragment}">') == 1
-        sources = re.finditer(r'(?:src|srcset)="assets/clients/([^"]+)"', artwork)
-        files = [m[1] for m in sources]
-        assert files
-        assert all(products[name] == label for name in files)
-    build_recipe = clients.split("### Grok Build\n")[1].split("\n### ")[0]
-    assert '<a id="cursor"></a>' in build_recipe
+        assert link.images
+        for image in link.images:
+            sources = [image[key] for key in ("src", "srcset") if key in image]
+            assert sources
+            for source in sources:
+                assert source
+                assert source.startswith("assets/clients/")
+                assert products[source.removeprefix("assets/clients/")] == aliases.get(
+                    label, label
+                )
+
+    # Existing Cursor bookmarks must still land in the Grok Build recipe.
+    recipe = re.search(
+        r"^#{2,4} Grok Build\s*$(.*?)(?=^#{2,4} |\Z)", clients, re.MULTILINE | re.DOTALL
+    )
+    assert recipe
+    assert re.search(r"""<a\s+id=["']cursor["']""", recipe[1])

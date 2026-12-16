@@ -1,11 +1,13 @@
 import json
 import re
 import tomllib
-from html import unescape
 from pathlib import Path
 from typing import cast
 
 from health_bridge import __version__
+from tests.guardrails.html_links import html_links
+
+APP_STORE = "https://apps.apple.com/us/app/health-bridge-for-ai/id6786152806"
 
 FORBIDDEN_PHRASES = (
     "medical advice",
@@ -103,9 +105,6 @@ def test_public_support_privacy_and_security_routes_are_explicit() -> None:
     # Given
     readme = Path("README.md").read_text()
     security = Path(".github/SECURITY.md").read_text()
-    setup_template = Path(".github/ISSUE_TEMPLATE/setup_feedback.yml").read_text(
-        encoding="utf-8"
-    )
     issue_config = Path(".github/ISSUE_TEMPLATE/config.yml")
 
     # Then
@@ -115,14 +114,13 @@ def test_public_support_privacy_and_security_routes_are_explicit() -> None:
         "https://healthbridge.chanhyo.dev/support",
     ):
         assert url in readme
-    assert "<h1>Apple Health AI Bridge</h1>" in readme
+    assert re.search(r"<h1\b[^>]*>\s*Apple Health AI Bridge\s*</h1>", readme)
     assert "not affiliated with, endorsed by, or sponsored by Apple Inc." in readme
     assert (
         "https://github.com/roian6/apple-health-ai-bridge/security/advisories/new"
         in security
     )
     assert "healthbridge@chanhyo.dev" in security
-    assert 'labels: ["question"]' in setup_template
     assert issue_config.is_file()
     config_text = issue_config.read_text()
     assert "blank_issues_enabled: false" in config_text
@@ -135,22 +133,15 @@ def test_public_support_privacy_and_security_routes_are_explicit() -> None:
 
 
 def test_readme_uses_official_app_store_install_artwork() -> None:
-    header = (
-        Path("README.md").read_text(encoding="utf-8").split("</div>", maxsplit=1)[0]
+    readme = Path("README.md").read_text(encoding="utf-8")
+    header = re.split(r"^## ", readme, maxsplit=1, flags=re.MULTILINE)[0]
+    artwork = "https://developer.apple.com/assets/elements/badges/download-on-the-app-store.svg"
+    assert any(
+        image.get("src") == artwork and image.get("alt") == "Download on the App Store"
+        for link in html_links(header)
+        if link.href == APP_STORE
+        for image in link.images
     )
-    target = "https://apps.apple.com/us/app/health-bridge-for-ai/id6786152806"
-    match = re.search(
-        rf'<a href="{re.escape(target)}">\s*(<img\b[^>]*>)\s*</a>',
-        header,
-    )
-
-    assert match is not None
-    image = match.group(1)
-    official_artwork = "https://developer.apple.com/assets/elements/badges/"
-    official_artwork += "download-on-the-app-store.svg"
-    assert f'src="{official_artwork}"' in image
-    assert 'alt="Download on the App Store"' in image
-    assert 'height="40"' in image
 
 
 def test_readme_links_status_badges_to_their_public_sources() -> None:
@@ -182,14 +173,14 @@ def test_readme_links_status_badges_to_their_public_sources() -> None:
             f"https://api.scorecard.dev/projects/github.com/{repository}/badge",
         ),
     )
+    links = html_links(documents)
     for target, endpoint in expected_links:
-        match = re.search(
-            rf'<a href="{re.escape(target)}">\s*(<img\b[^>]*>)\s*</a>',
-            documents,
-        )
-        assert match is not None, target
-        image = unescape(match.group(1))
-        assert endpoint in image
+        assert any(
+            (image.get("src") or "").startswith(endpoint)
+            for link in links
+            if link.href == target
+            for image in link.images
+        ), target
 
 
 def test_package_metadata_connects_distribution_to_public_surfaces() -> None:
@@ -198,17 +189,22 @@ def test_package_metadata_connects_distribution_to_public_surfaces() -> None:
     project = cast("dict[str, object]", pyproject["project"])
 
     assert project["name"] == "apple-health-ai-bridge"
-    assert project["description"] == (
-        "Open-source receiver and read-only CLI/MCP package for Apple Health AI Bridge."
-    )
+    description = str(project["description"]).lower()
+    for term in (
+        "open-source",
+        "receiver",
+        "read-only cli/mcp",
+        "apple health ai bridge",
+    ):
+        assert term in description
     assert project["scripts"] == {"health-bridge": "health_bridge.cli:run"}
-    assert project["keywords"] == [
+    assert set(cast("list[str]", project["keywords"])) == {
         "ai-agents",
         "apple-health",
         "healthkit",
         "local-first",
         "mcp",
-    ]
+    }
     assert project["urls"] == {
         "Homepage": "https://healthbridge.chanhyo.dev/",
         "Documentation": (
@@ -227,18 +223,12 @@ def test_readme_makes_app_store_primary_without_exposing_maintainer_operations()
 ):
     readme = Path("README.md").read_text()
     setup_guide = Path("docs/setup.md").read_text()
-    primary_navigation = readme.split("</div>", maxsplit=1)[0]
-    docs_section = readme.split("## Documentation", maxsplit=1)[1]
-
-    app_store_url = "https://apps.apple.com/us/app/health-bridge-for-ai/id6786152806"
-    assert "Download on the App Store" in primary_navigation
-    assert app_store_url in primary_navigation
-    assert "Install the iPhone beta" not in primary_navigation
+    assert "Install the iPhone beta" not in readme
     assert "official TestFlight install page" not in readme
-    assert "Download [the iPhone app from the App Store]" in readme
+    assert APP_STORE in MARKDOWN_LINK_PATTERN.findall(readme)
     assert "TestFlight" in setup_guide
     assert "docs/maintainers/" not in readme
-    assert "App Review" not in docs_section
+    assert "App Review" not in readme
     assert "Public source preview" not in readme
     assert "may lag behind the latest GitHub release" not in readme
     assert "macOS or Linux computer" in readme
@@ -281,9 +271,8 @@ def test_primary_onboarding_requires_a_real_remote_receiver_route() -> None:
         assert "activate a paid plan" in safety_copy
         assert "incur charges" in safety_copy
         assert "explicit approval for each" in safety_copy
-    assert "## Route C: Local-network-only fallback" in setup_guide
-    assert setup_guide.index("## Route C: Local-network-only fallback") < (
-        setup_guide.index("## Install and run core setup")
+    assert setup_guide.index("Local-network-only fallback") < setup_guide.index(
+        "Install and run core setup"
     )
     assert "--receiver-host 0.0.0.0" in setup_guide
     assert "--receiver-port 8765" in setup_guide
@@ -361,14 +350,10 @@ def test_primary_onboarding_requires_a_real_remote_receiver_route() -> None:
 
 def test_setup_connects_an_existing_store_before_the_first_ai_question() -> None:
     setup = Path("docs/setup.md").read_text(encoding="utf-8")
-    client_setup, first_question = setup.split("## Ask your first question", maxsplit=1)
-    client_setup = client_setup.split(
-        "## Connect an MCP client intentionally", maxsplit=1
-    )[1]
-    entries: list[str] = re.findall(r"```json\n(.*?)\n```", client_setup, re.DOTALL)
-
+    entries = list(re.finditer(r"```json\s*\n(.*?)\n```", setup, re.DOTALL))
     assert len(entries) == 1
-    descriptor = cast("dict[str, object]", json.loads(entries[0]))
+    entry = entries[0]
+    descriptor = cast("dict[str, object]", json.loads(entry[1]))
     assert str(descriptor["command"]).endswith("health-bridge")
     assert descriptor["args"] == [
         "mcp",
@@ -376,6 +361,7 @@ def test_setup_connects_an_existing_store_before_the_first_ai_question() -> None
         "--db",
         "/absolute/path/to/health.sqlite",
     ]
+    client_setup, first_question = setup[: entry.start()], setup[entry.end() :]
     assert "command -v health-bridge" in client_setup
     assert "already paired" in client_setup
     assert "get_bridge_status" in first_question

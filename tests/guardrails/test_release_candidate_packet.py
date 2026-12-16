@@ -16,26 +16,38 @@ from tests.guardrails.release_policy_fixtures import (
     TAG,
     obj,
     policy_document,
+    release_graph,
 )
 from tests.guardrails.release_version_fixtures import ROOT, git_output
 from tests.guardrails.test_release_candidate import (
     SignedCandidate,
     download,
     download_release,
+    freeze_candidate,
     prepare,
-    signed,
+    sign_candidate,
 )
 from tests.guardrails.test_release_maintenance_policy import publish_policy
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-__all__ = ["signed"]
+    from tests.guardrails.test_release_candidate import CandidateFactory
+
+
+@pytest.fixture(scope="module")
+def packet_template(tmp_path_factory: pytest.TempPathFactory) -> CandidateFactory:
+    root = tmp_path_factory.mktemp("packet")
+    with pytest.MonkeyPatch.context() as patch:
+        signed = sign_candidate(release_graph(root, patch))
+        return freeze_candidate(build_packet(root, signed))
 
 
 @pytest.fixture
-def candidate_packet(tmp_path: Path, signed: SignedCandidate) -> SignedCandidate:
-    return build_packet(tmp_path, signed)
+def candidate_packet(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, packet_template: CandidateFactory
+) -> SignedCandidate:
+    return packet_template(tmp_path, monkeypatch)
 
 
 def build_packet(

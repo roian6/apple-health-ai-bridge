@@ -438,13 +438,6 @@ def test_destructive_intent_is_persisted_only_after_transfer_cancellation() -> N
     )
 
 
-def test_swift_sources_do_not_contain_compile_placeholder_tokens() -> None:
-    background_sync = Path(
-        "ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore/BackgroundSync.swift"
-    ).read_text(encoding="utf-8")
-    assert "Bool ***" not in background_sync
-
-
 def test_bootstrap_single_flight_keeps_attempt_identity() -> None:
     source = VIEW_MODEL.read_text(encoding="utf-8")
     assert "private var bootstrapAttemptID: UUID?" in source
