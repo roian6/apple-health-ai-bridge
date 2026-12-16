@@ -131,25 +131,25 @@ public enum CompanionPrimaryStatusMessage {
             return "Mailbox connection key lifecycle: not initialized. Pending and saved pairing state are clear."
         }
         let pairingCommitBarrierMessages = [
-            "pairing_commit_cancelled": "Pairing commit was cancelled before contacting Health Bridge. Retry pairing.",
-            "pairing_commit_generation_failed": "Saved connection generation could not be advanced. Pairing stopped before contacting Health Bridge.",
+            "pairing_commit_cancelled": "Pairing was canceled before contacting the receiver. Try pairing again.",
+            "pairing_commit_generation_failed": "This iPhone couldn’t update the saved connection. Check Connection in Settings before trying again.",
             "pairing_commit_background_cleanup_pending": "Background upload cleanup is incomplete. Pairing stopped before contacting Health Bridge; retry after cleanup finishes.",
             "pairing_commit_outbox_unavailable": "Queued-upload storage is unavailable. Pairing stopped before contacting Health Bridge.",
             "pairing_commit_outbox_unreadable": "Queued-upload storage could not be read. Pairing stopped before contacting Health Bridge.",
-            "pairing_commit_outbox_identity_not_ready": "Queued-upload identity admission is not ready. Pairing stopped before contacting Health Bridge.",
-            "pairing_commit_outbox_not_empty": "Queued uploads must be sent or cleared before pairing can contact Health Bridge.",
+            "pairing_commit_outbox_identity_not_ready": "This iPhone couldn’t verify the destination for queued uploads. Check the saved connection before retrying.",
+            "pairing_commit_outbox_not_empty": "Check that your current receiver is reachable, then tap Sync Now to send queued uploads before pairing.",
             "pairing_commit_outbox_clear_pending": "Queued-upload deletion is still pending. Pairing stopped before contacting Health Bridge.",
         ]
         for (code, copy) in pairingCommitBarrierMessages where message.contains(code) {
             return copy
         }
         if let statusCode = pairingRedeemHTTPStatus(from: message) {
-            return "Pairing server rejected the redemption request (HTTP \(statusCode))."
+            return "The receiver didn’t accept the invitation (HTTP \(statusCode)). Wait a moment, then retry pairing."
         }
         let pairingRedeemMessages = [
-            "pairing_redeem_non_http_response": "Pairing server returned a non-HTTP response before redemption completed.",
-            "pairing_redeem_invitation_invalid": "Pairing invitation is invalid, expired, or already used.",
-            "pairing_redeem_http_error": "Pairing server rejected the redemption request.",
+            "pairing_redeem_non_http_response": "The receiver didn’t respond as expected. Check the server address and try again.",
+            "pairing_redeem_invitation_invalid": "This invitation is invalid, expired or already used. If it expired unused, create a new one with the same device label.",
+            "pairing_redeem_http_error": "The receiver didn’t accept the invitation. Check the invitation and try again.",
             "pairing_redeem_invalid_response": "Pairing server returned an invalid credential response.",
             "pairing_redeem_receiver_url_mismatch": "Pairing server returned credentials for a different receiver.",
             "pairing_redeem_empty_device_credential": "Pairing completed without a usable device credential.",

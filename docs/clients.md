@@ -22,11 +22,26 @@ entry. Back up the file first; keep other servers and preferences. Replace the
 executable and database strings with your own absolute paths. Configuration
 values are not shell commands: `~` and `$HOME` are not expanded inside them.
 
+After the first confirmed sync, run these checks locally. Keep output private and substitute your custom database path if needed.
+
+```bash
+db="$HOME/.local/share/health-bridge/health.sqlite"
+health-bridge status --db "$db" --json &&
+  health-bridge query synced-metrics --db "$db" &&
+  health-bridge mcp smoke --db "$db"
+```
+
+If Sleep is missing, confirm the record in Health and review Sleep access under Health → profile → Privacy → Apps. Unlock your iPhone, open Health Bridge, tap **Sync Now** and compare the latest Sleep date in the local catalog. Missing records are unknown, never zero.
+
+Your client may send query results to a cloud model provider. Review its data settings before granting access. Once configured, reload the client and compare its answer with the local catalog.
+
+> Call `get_bridge_status` and `list_synced_metrics`. What is the latest Sleep record date, and what is still unknown?
+
 ### AI chat apps
 
 | Client | Configuration to open | Recipe |
 | --- | --- | --- |
-| ChatGPT Desktop | The selected Codex host's `config.toml` | [Desktop TOML](#chatgpt-desktop) |
+| ChatGPT Desktop | The selected Codex host’s `~/.codex/config.toml` | [Desktop TOML](#chatgpt-desktop) |
 | Claude Desktop | Settings > Developer > Edit Config | [Desktop JSON](#claude-desktop) |
 | LM Studio | Program > Install > Edit mcp.json | [JSON](#lm-studio) |
 | Cherry Studio | Settings > MCP > MCP Servers > Add | [Desktop fields](#cherry-studio) |
@@ -47,7 +62,7 @@ values are not shell commands: `~` and `$HOME` are not expanded inside them.
 | Claude Code | Project `.mcp.json` | [Project-scoped JSON](#claude-code) |
 | Codex CLI | `~/.codex/config.toml`, or your selected `CODEX_HOME` | [TOML](#codex-cli) |
 | GitHub Copilot CLI | `~/.copilot/mcp-config.json` | [CLI JSON](#github-copilot-cli) |
-| Grok Build | Desktop Agents Window or Terminal UI on the receiver computer | [Desktop or terminal](#grok-build) |
+| Grok Build (formerly Cursor) | Desktop Agents Window or Terminal UI on the receiver computer | [Desktop or terminal](#grok-build) |
 | Visual Studio Code | MCP: Open Workspace Folder MCP Configuration | [Local format](#vs-code-local-format) |
 | Warp | Settings > Agents > MCP servers > Add | [Local-agent JSON](#warp) |
 | Antigravity CLI | Workspace `.agents/mcp_config.json` | [CLI JSON](#antigravity-cli) |
@@ -260,7 +275,7 @@ Start Claude Code in that project, approve the MCP server when asked, and check
 
 ### Codex CLI
 
-Add this table to the selected TOML file:
+Open `~/.codex/config.toml` (or `$CODEX_HOME/config.toml` for a custom home) and add this table:
 
 ```toml
 [mcp_servers.health-bridge]

@@ -4,6 +4,30 @@ import XCTest
 
 @MainActor
 final class CompanionConnectionPresentationAppTests: XCTestCase {
+    func testPublishedMailboxUploadExplainsWhenToResume() {
+        let presentation = CompanionSyncPresentation(
+            snapshot: CompanionSetupSnapshot(
+                receiverURLString: "", hasBearerToken: false, healthPermissionsRequested: true,
+                isSyncing: false, statusIsError: false, pendingOutboxCount: 1, hasCommittedMailboxConnection: true
+            ),
+            canSendConnectionTest: true, isPairing: false, hasPendingPairing: false,
+            hasPendingPrivateStorageRecovery: false, usesMailboxTransport: true,
+            backgroundSyncEnabled: false, hasPublishedMailboxItem: true
+        )
+        XCTAssertEqual(presentation.phase, .mailboxConfirmationWaiting)
+        XCTAssertTrue(presentation.detail.contains(CompanionSyncPresentation.mailboxResume))
+    }
+
+    func testBackgroundRefreshWarningsAreIndependentOfUploadStatus() {
+        XCTAssertTrue(BackgroundRefreshNotice.messages(refresh: .available, lowPower: false).isEmpty)
+        let denied = BackgroundRefreshNotice.messages(refresh: .denied, lowPower: false)
+        XCTAssertTrue(denied.first?.contains("Settings → General") == true)
+        let restricted = BackgroundRefreshNotice.messages(refresh: .restricted, lowPower: true)
+        XCTAssertEqual(restricted.count, 2)
+        XCTAssertTrue(restricted.first?.contains("restricts Background App Refresh") == true)
+        XCTAssertTrue(restricted.last?.contains("Low Power Mode") == true)
+    }
+
     func testUnknownAndUnsupportedNutritionStillAllowOrdinarySync() async throws {
         for capability in [NutritionReceiver.Capability.unsupported, .malformed] {
             let fixture = try NutritionFixture()

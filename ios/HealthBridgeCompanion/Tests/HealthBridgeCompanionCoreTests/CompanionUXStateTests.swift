@@ -280,13 +280,13 @@ final class CompanionUXStateTests: XCTestCase {
 
     func testPairingCommitBarrierStatusPreservesExactSecretFreeFailureClass() {
         let cases = [
-            ("pairing_commit_cancelled", "Pairing commit was cancelled before contacting Health Bridge. Retry pairing."),
-            ("pairing_commit_generation_failed", "Saved connection generation could not be advanced. Pairing stopped before contacting Health Bridge."),
+            ("pairing_commit_cancelled", "Pairing was canceled before contacting the receiver. Try pairing again."),
+            ("pairing_commit_generation_failed", "This iPhone couldn’t update the saved connection. Check Connection in Settings before trying again."),
             ("pairing_commit_background_cleanup_pending", "Background upload cleanup is incomplete. Pairing stopped before contacting Health Bridge; retry after cleanup finishes."),
             ("pairing_commit_outbox_unavailable", "Queued-upload storage is unavailable. Pairing stopped before contacting Health Bridge."),
             ("pairing_commit_outbox_unreadable", "Queued-upload storage could not be read. Pairing stopped before contacting Health Bridge."),
-            ("pairing_commit_outbox_identity_not_ready", "Queued-upload identity admission is not ready. Pairing stopped before contacting Health Bridge."),
-            ("pairing_commit_outbox_not_empty", "Queued uploads must be sent or cleared before pairing can contact Health Bridge."),
+            ("pairing_commit_outbox_identity_not_ready", "This iPhone couldn’t verify the destination for queued uploads. Check the saved connection before retrying."),
+            ("pairing_commit_outbox_not_empty", "Check that your current receiver is reachable, then tap Sync Now to send queued uploads before pairing."),
             ("pairing_commit_outbox_clear_pending", "Queued-upload deletion is still pending. Pairing stopped before contacting Health Bridge."),
         ]
         for (code, expected) in cases {
@@ -325,7 +325,7 @@ final class CompanionUXStateTests: XCTestCase {
         XCTAssertEqual(genericStatus, "ReceiverClientError | code=0")
         XCTAssertEqual(
             pairingFailure.message,
-            "Queued uploads must be sent or cleared before pairing can contact Health Bridge."
+            "Check that your current receiver is reachable, then tap Sync Now to send queued uploads before pairing."
         )
         XCTAssertLessThan(pairingFailure.message.utf8.count, 256)
         XCTAssertFalse(pairingFailure.message.contains("https://"))
@@ -336,6 +336,15 @@ final class CompanionUXStateTests: XCTestCase {
         XCTAssertFalse(pairingFailure.message.contains(String(repeating: "x", count: 32)))
     }
 
+    func testExpiredInvitationAndMailboxResumeHaveDifferentNextSteps() {
+        let expired = CompanionPairingFailurePresentationState(rawFailure: "code=pairing_redeem_invitation_invalid")
+        XCTAssertTrue(expired.message.contains("expired unused"))
+        XCTAssertTrue(expired.message.contains("same device label"))
+        XCTAssertTrue(CompanionSyncPresentation.transferScope.contains("Other data types"))
+        XCTAssertTrue(CompanionSyncPresentation.mailboxResume.contains("Keep your Mac running"))
+        XCTAssertTrue(CompanionSyncPresentation.mailboxResume.contains("Tap Sync Now to check for confirmation and continue"))
+    }
+
     func testPairingRedeemNonHTTPDiagnosticIsNotMisclassifiedAsMissingConnectionKey() {
         let presentation = CompanionPairingFailurePresentationState(
             rawFailure: "Setup link failed: Pairing server returned a non-HTTP response. | domain=ReceiverPairingRedeem | code=pairing_redeem_non_http_response"
@@ -343,7 +352,7 @@ final class CompanionUXStateTests: XCTestCase {
 
         XCTAssertEqual(
             presentation.message,
-            "Pairing server returned a non-HTTP response before redemption completed."
+            "The receiver didn’t respond as expected. Check the server address and try again."
         )
         XCTAssertNotEqual(
             presentation.message,
@@ -358,7 +367,7 @@ final class CompanionUXStateTests: XCTestCase {
 
         XCTAssertEqual(
             presentation.message,
-            "Pairing server rejected the redemption request (HTTP 429)."
+            "The receiver didn’t accept the invitation (HTTP 429). Wait a moment, then retry pairing."
         )
         XCTAssertFalse(presentation.message.contains("https://"))
         XCTAssertFalse(presentation.message.contains("private"))

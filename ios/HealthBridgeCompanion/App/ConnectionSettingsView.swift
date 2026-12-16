@@ -96,7 +96,7 @@ struct ConnectionSettingsView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This removes the saved server connection from this iPhone. It does not delete Apple Health data.")
+            Text("Check that the receiver is reachable and send queued uploads first. Disconnecting removes the saved connection from this iPhone. It does not delete Apple Health data.")
         }
         .alert(disconnectAlertTitle, isPresented: $showDisconnectFailureAlert) {
             Button("OK", role: .cancel) {}
@@ -205,7 +205,7 @@ struct ConnectionSettingsView: View {
             Text(
                 viewModel.mailboxKeyDiagnosticState == .lost
                     ? "Automatic sync is paused because the mailbox connection key is lost. Clear this pending pairing before using the dedicated key recovery action."
-                    : "Automatic sync is paused. Retry the saved attempt after fixing the route, or clear it before opening a different setup link."
+                    : "Automatic sync is paused. Check the receiver. For Mailbox, keep the Mac helper running and resolve any errors there. Tap Retry Pairing to continue this attempt."
             )
             .foregroundStyle(.secondary)
 
@@ -296,6 +296,8 @@ struct ConnectionSettingsView: View {
             || viewModel.hasPendingPrivateStorageRecovery
             || viewModel.hasPendingPairing {
             Section("Recovery") {
+                Text("Reset permanently deletes unsent uploads. If possible, check that the receiver is reachable and tap Sync Now first. For Mailbox, wait for your Mac to confirm delivery.")
+                    .foregroundStyle(.secondary)
                 if let message = viewModel.acceptedFinalizationRecoveryMessage {
                     Text(message)
                 }
