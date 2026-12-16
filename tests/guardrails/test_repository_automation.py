@@ -107,7 +107,7 @@ def test_code_rabbit_limits_automatic_reviews_to_merge_targets() -> None:
     config = _document(".coderabbit.yaml", YAML(typ="safe"))
     auto_review = required_object(required_object(config["reviews"])["auto_review"])
     assert auto_review["enabled"] is True
-    assert auto_review["auto_incremental_review"] is True
+    assert auto_review["auto_incremental_review"] is False
     assert auto_review["drafts"] is False
     # CodeRabbit covers the default branch implicitly. Allow only release in addition.
     assert auto_review["base_branches"] == ["^release$"]
