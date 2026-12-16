@@ -30,11 +30,14 @@ Automatic sync brings new records into the same local history, without another e
 
 ## Get started
 
-You'll need an **iPhone running iOS 18 or later**, a **macOS or Linux computer** that can stay awake to receive records, and an AI assistant.
+You'll need an **iPhone running iOS 18 or later**, a **macOS or Linux computer** that can stay awake to receive records, and an AI assistant. Native Windows receivers are unsupported.
+
+- **Direct (Mac or Linux, default)** uses Tailscale Serve or another private HTTPS route.
+- **[Encrypted iCloud Mailbox Beta](docs/icloud-mailbox-service.md#native-url-free-pairing-with-matched-builds) (Mac only)** pairs without a receiver URL. Use the same Apple Account, iCloud Drive and the verified Mac helper.
 
 1. **Install the app.** Download [the iPhone app from the App Store](https://apps.apple.com/us/app/health-bridge-for-ai/id6786152806).
-2. **Set up the receiver.** Check the [latest Receiver/CLI release](https://github.com/roian6/apple-health-ai-bridge/releases/latest) for compatibility with your installed app, then follow the [setup guide](docs/setup.md), including a private HTTPS route for sync away from home.
-3. **Pair your iPhone.** [Scan the pairing QR](docs/setup.md#pair-the-iphone), review Apple's Health permissions, and enable **Automatic Sync**.
+2. **Set up the receiver.** Check the [latest Receiver/CLI release](https://github.com/roian6/apple-health-ai-bridge/releases/latest) for compatibility with your installed app, then follow the [Direct setup guide](docs/setup.md) or the [Mailbox guide](docs/icloud-mailbox-service.md#native-url-free-pairing-with-matched-builds).
+3. **Pair your iPhone.** Scan your route’s QR with iPhone Camera, review Apple's Health permissions, and enable **Automatic Sync**.
 4. **Connect your AI.** [Choose your client](#choose-your-ai), then [ask your first question](docs/setup.md#ask-your-first-question).
 
 The bridge uses Batch Protocol `health_bridge.batch.v1` (1.0.0). Already using the bridge? Follow the [upgrade steps](docs/setup.md#upgrade-the-receiver) to keep your database and pairing. For the optional Mac-only iCloud Mailbox Beta, use the [helper verification and installation guide](docs/icloud-mailbox-service.md), including its separate helper-replacement steps.
