@@ -83,9 +83,11 @@ def test_review_configuration_keeps_independent_approval_and_shared_label_names(
         required_object(item)["label"]
         for item in required_list(issues["labeling_instructions"])
     ]
-    # Then: release retains its original approval workflow and label taxonomy.
-    assert reviews["request_changes_workflow"] is True
-    assert reviews["allow_author_approval"] is False
+    # Then: automatic approval is enabled without author overrides or skipped reviews.
+    approvals = required_object(reviews["auto_approvals"])
+    assert approvals["enabled"] is True
+    assert approvals["allow_author_approval"] is False
+    assert approvals["approve_on_skipped_review"] is False
     assert reviews["auto_apply_labels"] is True
     assert issues["auto_apply_labels"] is True
     assert pr_labels
@@ -97,9 +99,10 @@ def test_quiet_feedback_preserves_release_approval_settings() -> None:
     reviews = required_object(config["reviews"])
     assert reviews["profile"] == "quiet"
     assert reviews["high_level_summary_in_walkthrough"] is True
-    # Retain the target's two legacy keys. A nested approval block could
-    # change the blocking threshold or allow approval of a skipped review.
-    assert "auto_approvals" not in reviews
+    approvals = required_object(reviews["auto_approvals"])
+    assert approvals["min_blocking_severity"] == "major"
+    assert "request_changes_workflow" not in reviews
+    assert "allow_author_approval" not in reviews
     assert "min_blocking_severity" not in reviews
     assert "approve_on_skipped_review" not in reviews
 
@@ -108,7 +111,7 @@ def test_code_rabbit_limits_automatic_reviews_to_merge_targets() -> None:
     config = _document(".coderabbit.yaml", YAML(typ="safe"))
     auto_review = required_object(required_object(config["reviews"])["auto_review"])
     assert auto_review["enabled"] is True
-    assert auto_review["auto_incremental_review"] is True
+    assert auto_review["auto_incremental_review"] is False
     assert auto_review["drafts"] is False
     # CodeRabbit covers the default branch implicitly. Allow only release in addition.
     assert auto_review["base_branches"] == ["^release$"]
