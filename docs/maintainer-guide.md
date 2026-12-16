@@ -6,11 +6,11 @@ This guide records the public triage, merge, and release process for Apple Healt
 
 The main ruleset requires one approving review and approval of the latest push. It dismisses stale reviews, requires review threads to be resolved, and allows squash merging only. It also protects required checks, linear history, branch deletion, and non-fast-forward updates.
 
-For [release qualification](release-operations.md#prerequisites) and reuse of PR checks on main, GitHub must report push access for each counted reviewer. An independent user or GitHub App bot can approve the exact PR head by merge time. Each account counts once by database ID, regardless of provider. Verify an App's identity, push access, reviewed commit and last-push eligibility on a real pull request before relying on it. A summary comment or successful check alone is not an eligible review. Do not enable required code-owner review before an eligible code owner exists.
+For [release qualification](release-operations.md#prerequisites), GitHub must report push access for each counted reviewer. An independent user or GitHub App bot can approve the exact PR head by merge time. Each account counts once by database ID, regardless of provider. Verify an App's identity, push access, reviewed commit and last-push eligibility on a real pull request before relying on it. A summary comment or successful check alone is not an eligible review. Do not enable required code-owner review before an eligible code owner exists.
 
-For PRs targeting `main` or `release`, CodeRabbit automatically reviews the PR once when it opens ready for review or moves from draft to ready. Later pushes do not trigger another review (`auto_incremental_review: false` in `.coderabbit.yaml`). Request a review manually if the latest commit needs one or if the PR targets another branch.
+For PRs targeting `main`, CodeRabbit automatically reviews the PR once when it opens ready for review or moves from draft to ready. Later pushes do not trigger another review (`auto_incremental_review: false` in `.coderabbit.yaml`). Request a review manually if the latest commit needs one or if the PR targets another branch.
 
-Walkthroughs are in English. The `quiet` profile focuses inline comments on Major and Critical findings. Lower-severity feedback remains in the review summary. On both branches, the minimum blocking severity for automatic approval is Major. Actionable findings without a severity and other approval requirements can still block approval. Author approval overrides and approval of skipped reviews remain disabled. GitHub's approval, CI, and conversation-resolution requirements are separate. The YAML alone does not prove that the hosted App is installed, that it used this configuration, or that its review satisfies the ruleset.
+Walkthroughs are in English. The `quiet` profile focuses inline comments on Major and Critical findings. Lower-severity feedback remains in the review summary. The minimum blocking severity for automatic approval is Major. Actionable findings without a severity and other approval requirements can still block approval. Author approval overrides and approval of skipped reviews remain disabled. GitHub's approval, CI, and conversation-resolution requirements are separate. The YAML alone does not prove that the hosted App is installed, that it used this configuration, or that its review satisfies the ruleset.
 
 Do not routinely disable the main ruleset or push directly to `main`. Emergency changes still use a narrowly scoped pull request and the same required checks.
 
@@ -104,20 +104,16 @@ analyses ran for historical immutable releases.
 3. state the exact compatible iOS Companion version/build and exact compatible Batch Protocol schema identifier/version in the release notes;
 4. run the full public, Python, and iOS gates;
 5. freeze the reviewed release source and create a genuine signed annotated tag locally;
-6. run the release-branch candidate workflow and qualify the same package/helper on the owner Mac before pushing the exact tag object;
+6. run the Receiver candidate workflow on protected main and qualify the same package/helper on the owner Mac before pushing the exact tag object;
 7. use the protected tag-based publication workflow, then verify downloaded public bytes and isolated installation and confirm that the latest release link resolves to the verified packet.
 
 Follow [release operations](release-operations.md) for exact candidate IDs, artifact transport, native staging and recovery commands. Source-release status and TestFlight/App Store distribution status are separate facts.
 
-### Protected stable source
+### Protected source
 
-Maintain one protected `release` branch. Enable repository merge commits for reviewed main-to-release promotions while preserving main's existing squash-only and linear-history requirements. Release requires the same reviews, latest-push approval, resolved conversations, strict required checks and deletion/force-push protection, without bypass actors. The source policy verifies effective hosted rules; checked-in configuration alone does not provision them.
+Merge release preparation and hotfix PRs into `main` with the same squash, review and strict check requirements as other changes. A short-lived `release/*` branch can collect fixes for review. Only the reviewed squash on `main` can supply a signed component tag. Keep force pushes, deletion and bypasses disabled.
 
-Use short fix branches from release, squash reviewed fixes when appropriate, and forward-port needed runtime fixes to main. Prepare candidate versions only on the stable line. Release-control changes on main do not require changing main's runtime version or changing installation links.
-
-Source eligibility is an exact PR merge plus successful checks, signed tag binding and trusted-main policy. No per-patch main JSON grant is required. Policy can revoke a commit or tag object explicitly. A candidate cannot authorize itself by editing its own policy copy.
-
-The old `receiver-v1.1.4` tag is retained as a retired unpublished, unsupported candidate. Its unconsumed grant is empty; its immutable identity is recorded in the static policy. Published `receiver-v1.1.5` completes the stable maintenance bootstrap from `receiver-v1.1.3`. Forward-port its workflow fixes, component metadata, and published installation references through a normal main PR. Preserve main's unreleased runtime features and migrations; advancing its source version does not publish those features.
+The source policy verifies effective hosted rules on every qualification. The signed tag binds the exact source, and the current protected policy can revoke a commit or tag object. Keep all historical tags immutable.
 
 ## Response targets
 

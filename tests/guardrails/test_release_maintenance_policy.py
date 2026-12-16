@@ -126,13 +126,13 @@ def test_exact_reviewed_source_resolves_published_baseline(graph: ReleaseGraph) 
     }
 
 
-def test_main_and_release_advancement_preserve_candidate(graph: ReleaseGraph) -> None:
-    _ = git_output(graph.repo, "checkout", "release")
+def test_main_advancement_preserves_candidate(graph: ReleaseGraph) -> None:
+    _ = git_output(graph.repo, "checkout", "main")
     _ = (graph.repo / "later.txt").write_text("synthetic later source")
     later = commit_release_tree(graph.repo, "later reviewed source")
     _ = git_output(graph.repo, "checkout", "--detach", graph.target)
     payload = graph.read()
-    obj(payload[PREFIX + "/branches/release"])["commit"] = {"sha": later}
+    obj(payload[PREFIX + "/branches/main"])["commit"] = {"sha": later}
     graph.write(payload)
     policy = policy_document()
     policy["revoked_commits"] = ["a" * 40]
@@ -147,8 +147,6 @@ def test_candidate_cannot_supply_missing_main_policy(
     graph: ReleaseGraph, raw: str
 ) -> None:
     graph = publish_policy(graph, raw)
-    _ = (graph.repo / POLICY).write_text(json.dumps(policy_document()))
-    graph = replace_target(graph, (graph.target,))
     result = run_source(graph)
     assert result.returncode == 1
     assert "checkout must be clean" not in result.stderr
@@ -185,9 +183,7 @@ def test_explicit_revocation_is_fresh(graph: ReleaseGraph, field: str) -> None:
     [
         ("/branches/main", ("protected",), False),
         ("/branches/main", ("name",), "release"),
-        ("/branches/release", ("protected",), False),
-        ("/branches/release", ("name",), "other"),
-        ("/branches/release", ("commit", "sha"), "b" * 40),
+        ("/branches/main", ("commit", "sha"), "b" * 40),
         ("", ("default_branch",), "other"),
         ("/rulesets/7", ("enforcement",), "evaluate"),
         ("/rulesets/7", ("bypass_actors",), [{"actor_id": 1}]),
@@ -203,7 +199,7 @@ def test_explicit_revocation_is_fresh(graph: ReleaseGraph, field: str) -> None:
         ("/git/tags/{tag_object}", ("tagger", "email"), "other"),
         ("/pulls/42", ("merged",), False),
         ("/pulls/42", ("merge_commit_sha",), "b" * 40),
-        ("/pulls/42", ("base", "ref"), "main"),
+        ("/pulls/42", ("base", "ref"), "release"),
         ("/pulls/42", ("head", "repo", "full_name"), "other/repository"),
     ],
 )
@@ -333,7 +329,7 @@ def test_aggregate_approval_requires_active_review_protection(
     graph: ReleaseGraph, flag: str
 ) -> None:
     payload = graph.read()
-    rules = payload[PREFIX + "/rules/branches/release?per_page=100&page=1"]
+    rules = payload[PREFIX + "/rules/branches/main?per_page=100&page=1"]
     assert isinstance(rules, list)
     review_rule = next(
         obj(rule) for rule in rules if obj(rule)["type"] == "pull_request"
@@ -345,12 +341,35 @@ def test_aggregate_approval_requires_active_review_protection(
     assert "release review protection is incomplete" in result.stderr
 
 
+@pytest.mark.parametrize("missing", ["linear", "squash", "actions"])
+def test_release_requires_strict_main_rules(graph: ReleaseGraph, missing: str) -> None:
+    payload = graph.read()
+    rules = payload[PREFIX + "/rules/branches/main?per_page=100&page=1"]
+    assert isinstance(rules, list)
+    by_type = {str(obj(rule)["type"]): obj(rule) for rule in rules}
+    if missing == "linear":
+        rules.remove(by_type["required_linear_history"])
+    elif missing == "squash":
+        obj(by_type["pull_request"]["parameters"])["allowed_merge_methods"] = [
+            "squash",
+            "merge",
+        ]
+    else:
+        checks = obj(by_type["required_status_checks"]["parameters"])[
+            "required_status_checks"
+        ]
+        assert isinstance(checks, list)
+        del obj(checks[0])["integration_id"]
+    graph.write(payload)
+    assert run_source(graph).returncode == 1
+
+
 @pytest.mark.parametrize("second", ["duplicate", "independent"])
 def test_count_distinct_reviewers_under_stricter_rules(
     graph: ReleaseGraph, second: str
 ) -> None:
     payload = graph.read()
-    rules = payload[PREFIX + "/rules/branches/release?per_page=100&page=1"]
+    rules = payload[PREFIX + "/rules/branches/main?per_page=100&page=1"]
     assert isinstance(rules, list)
     review_rule = next(
         obj(rule) for rule in rules if obj(rule)["type"] == "pull_request"
@@ -372,12 +391,12 @@ def test_count_distinct_reviewers_under_stricter_rules(
         ("conclusion", "skipped"),
         ("status", "in_progress"),
         ("head_sha", "b" * 40),
-        ("head_branch", "main"),
+        ("head_branch", "release"),
         ("path", ".github/workflows/other.yml"),
         ("event", "pull_request"),
     ],
 )
-def test_checks_bind_successful_release_push_execution(
+def test_checks_bind_successful_main_push_execution(
     graph: ReleaseGraph, field: str, value: str
 ) -> None:
     payload = graph.read()
@@ -444,7 +463,7 @@ def test_frozen_source_uses_published_baseline_across_reviewed_graphs(
     parents = (
         ()
         if shape == "unrelated"
-        else (previous, graph.main)
+        else (previous, graph.base)
         if "merge" in shape
         else (previous,)
     )
@@ -452,13 +471,13 @@ def test_frozen_source_uses_published_baseline_across_reviewed_graphs(
     if shape == "reviewed-merge":
         payload = graph.read()
         obj(obj(payload[PREFIX + "/pulls/42"])["head"]).update(
-            {"ref": "main", "sha": graph.main}
+            {"ref": "topic", "sha": graph.base}
         )
-        review_pr(payload)["headRefOid"] = graph.main
-        obj(review_nodes(payload)[0])["commit"] = {"oid": graph.main}
+        review_pr(payload)["headRefOid"] = graph.base
+        obj(review_nodes(payload)[0])["commit"] = {"oid": graph.base}
         graph.write(payload)
     result = run_source(graph)
-    accepted = shape in {"followup", "reviewed-merge"}
+    accepted = shape == "followup"
     assert (result.returncode == 0) is accepted, result.stderr
     if accepted:
         receipt = graph.transport.parent / "receipt.json"

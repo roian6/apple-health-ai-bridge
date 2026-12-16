@@ -32,7 +32,7 @@ class ProvenanceRequest:
     workflow: Workflow
     bundle: str
     subjects: frozenset[str]
-    candidate: bool = False
+    build_branch: Literal["main", "release"] | None = None
     invocation: str | None = None
 
 
@@ -92,12 +92,12 @@ def verify_provenance(request: ProvenanceRequest) -> None:
                 "sha256": hashlib.file_digest(handle, "sha256").hexdigest()
             }
     workflow = f"{REPOSITORY}/.github/workflows/{request.workflow}"
-    if request.candidate and request.workflow != "release.yml":
-        msg = "only candidate build provenance may use the release branch"
-        raise ProvenanceError(msg)
-    source_ref = (
-        "refs/heads/release" if request.candidate else f"refs/tags/{request.tag}"
-    )
+    source_ref = f"refs/tags/{request.tag}"
+    if request.build_branch is not None:
+        if request.workflow != "release.yml":
+            msg = "only candidate builds may use branch provenance"
+            raise ProvenanceError(msg)
+        source_ref = f"refs/heads/{request.build_branch}"
     for name in sorted(request.subjects):
         result = subprocess.run(  # noqa: S603
             [
@@ -167,11 +167,11 @@ def verify_dispatch(commit: str) -> None:
     expected = {
         "GITHUB_REPOSITORY": REPOSITORY,
         "GITHUB_EVENT_NAME": "workflow_dispatch",
-        "GITHUB_REF": "refs/heads/release",
+        "GITHUB_REF": "refs/heads/main",
         "GITHUB_SHA": commit,
         "GITHUB_WORKFLOW_SHA": commit,
         "GITHUB_WORKFLOW_REF": (
-            f"{REPOSITORY}/.github/workflows/release.yml@refs/heads/release"
+            f"{REPOSITORY}/.github/workflows/release.yml@refs/heads/main"
         ),
     }
     _ = TypeAdapter(GitSha).validate_python(commit)

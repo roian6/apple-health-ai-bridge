@@ -52,7 +52,7 @@ class RetiredTag(Document):
 
 class ReleasePolicy(Document):
     schema_id: Literal["health_bridge.release_policy.v1"]
-    source_ref: Literal["refs/heads/release"]
+    source_ref: Literal["refs/heads/main"]
     signer_login: Literal["roian6"]
     required_checks: dict[str, str]
     revoked_commits: list[GitSha]

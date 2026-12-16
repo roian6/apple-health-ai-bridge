@@ -514,10 +514,11 @@ def receiver_compatibility(
     published: bool,
 ) -> Baseline | None:
     previous = components_at(repo, receiver.commit)
+    checkpoints = checkpoint_refs(repo, policy)
     for checkpoint, app in verified_checkpoints(
         repo,
         policy,
-        checkpoint_refs(repo, policy),
+        checkpoints,
         after=previous.ios_tag,
         published_app=candidate.ios_tag if published else None,
     ):
@@ -538,8 +539,18 @@ def receiver_compatibility(
             break
     else:
         checkpoint, app = None, previous
-    if (
-        candidate.ios_tag != app.ios_tag
+    reuse = candidate.ios_tag == app.ios_tag
+    if candidate.release_scope == "coordinated" and not reuse:
+        if not published:
+            require_new_build(candidate.ios_build, checkpoints, policy)
+        if candidate.ios_build <= app.ios_build or ios_identity(
+            candidate.ios_tag
+        ) <= ios_identity(app.ios_tag):
+            message = "a new coordinated app must advance the verified iOS baseline"
+            raise ReleaseError(message)
+        return None
+    if candidate.release_scope == "receiver" and (
+        not reuse
         or candidate.batch_schema_id != previous.batch_schema_id
         or candidate.batch_version != previous.batch_version
     ):
@@ -553,9 +564,22 @@ def receiver_compatibility(
 
 def verify_ios_tree(repo: Path, reference: str) -> None:
     if git(repo, "rev-parse", f"{reference}:ios") != git(repo, "rev-parse", "HEAD:ios"):
-        message = "receiver scope must preserve verified iOS source tree"
+        message = (
+            "receiver scope and coordinated releases reusing an app build "
+            "must preserve the verified iOS source tree"
+        )
         raise ReleaseError(message)
 
 
 def baseline_ancestry(repo: Path, source: str, baseline: Baseline) -> None:
-    _ = git(repo, "merge-base", "--is-ancestor", baseline.commit, source)
+    # The last pre-trunk Receiver was a merge on a separate history. Pin its
+    # entire published identity and require descent from the reconciled main line.
+    ancestor = baseline.commit
+    if baseline == Baseline(
+        tag="receiver-v1.3.0",
+        tag_object="f1f7e42d7fcdf07de96d4870ab34c4daac7636c2",
+        commit="c19b725f30a85503c8ca04e7172756c03ed7a14a",
+        release_id=480513951,
+    ):
+        ancestor = "fe96f3bda2b3c0745e58816b8cb49425c9b4886a"
+    _ = git(repo, "merge-base", "--is-ancestor", ancestor, source)

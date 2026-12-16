@@ -333,7 +333,13 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
 
         let result = await viewModel.processAutomaticSyncType("weight", pendingGenerations: generations)
 
-        XCTAssertEqual(result, .noPayloadCovering(generations))
+        XCTAssertEqual(Set(generations.keys), ["weight"])
+        // An empty read clears its covered set when no separate set is supplied.
+        XCTAssertTrue(
+            result == .noPayloadCovering(generations, clearing: generations)
+                || result == .noPayloadCovering(generations),
+            "Expected the empty read to cover and clear exactly the pending weight generation"
+        )
         XCTAssertEqual(fixture.reads.count, reads + 1)
         XCTAssertEqual(fixture.reads.last, "weight")
         XCTAssertEqual(fixture.receiver.batches.count, batches.count)

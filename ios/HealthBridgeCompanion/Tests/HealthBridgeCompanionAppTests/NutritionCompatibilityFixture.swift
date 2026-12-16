@@ -239,7 +239,11 @@ final class NutritionFixture {
             sleepResetEpochStore: SleepResetEpochStore(tokenStore: NutritionTokenStore(), epochFloorProvider: { 1 }),
             mailboxKeyStore: mailbox?.keys ?? MailboxKeyStore(service: suite, keychain: NutritionKeychain()),
             readAnchoredSleepChanges: readAnchoredSleepChanges,
-            readAnchoredStepChanges: readAnchoredStepChanges,
+            // Manual sync can enter Steps after a Mailbox ACK. Keep fixtures
+            // without a supplied Steps reader off the simulator's HealthKit store.
+            readAnchoredStepChanges: readAnchoredStepChanges ?? { _, _, _ in
+                throw CocoaError(.featureUnsupported)
+            },
             readAnchoredWorkoutChanges: readAnchoredWorkoutChanges,
             readWorkoutHistory: readWorkoutHistory,
             automaticSyncEligibleTypeCodesForTesting: eligibleTypeCodes,

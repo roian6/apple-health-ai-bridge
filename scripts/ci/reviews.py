@@ -1,4 +1,4 @@
-"""Review evidence shared by release qualification and main CI reuse."""
+"""Review evidence shared by release qualification and PR evidence checks."""
 
 from __future__ import annotations
 

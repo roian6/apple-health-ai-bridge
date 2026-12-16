@@ -4,9 +4,9 @@ on:
   push:
     branches:
       - main
-      - release
     tags:
       - "ios-v*"
+      - "receiver-v*"
   pull_request:
     types: [opened, reopened, synchronize, edited, ready_for_review, converted_to_draft]
   schedule:
@@ -17,8 +17,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ios-${{ github.workflow }}-${{ github.event_name == 'schedule' && github.run_id || github.ref == 'refs/heads/release' && github.sha || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/release' }}
+  group: ios-${{ github.workflow }}-${{ github.event_name == 'schedule' && github.run_id || github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   scope:
@@ -42,7 +42,7 @@ jobs:
         id: scope
         env:
           GH_TOKEN: ${{ github.token }}
-        run: bash scripts/ci-scope.sh route
+        run: bash scripts/ci-scope.sh route native
 
   native-checks:
     name: Run Swift tests and unsigned app builds
@@ -68,27 +68,39 @@ jobs:
         timeout-minutes: 10
         run: bash scripts/swift-analysis.sh
 
-      - name: Run selected native checks
+      - name: Set up uv for Darwin tests
+        uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        with:
+          version: "0.11.14"
+          enable-cache: false
+
+      - name: Run Darwin storage and importer tests
+        run: |
+          uv sync --all-extras --dev --locked
+          uv run pytest -q tests/mailbox/test_importer_darwin.py \
+            tests/storage/test_sqlite_schema.py::test_case_and_unicode_aliases_cannot_bypass_darwin_stable_lock
+
+      - name: Run all simulator app tests and selected native checks
         env:
           MODE: ${{ needs.scope.outputs.mode }}
-          CI_SEPARATE_SHIPPING: ${{ github.event_name == 'push' && github.ref == 'refs/heads/release' && '1' || '0' }}
+          CI_SEPARATE_SHIPPING: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && '1' || '0' }}
           CHECKS_OUTPUT_DIR: ${{ runner.temp }}/health-bridge-checks
         run: bash scripts/run-checks.sh native-builds "$MODE"
 
       - name: Run Swift package tests
-        if: github.event_name == 'push' && github.ref == 'refs/heads/release'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         working-directory: ios/HealthBridgeCompanion
         env:
           HEALTH_BRIDGE_FIFO_STRESS: "1"
         run: swift test
 
       - name: Build unsigned iPhone simulator app
-        if: github.event_name == 'push' && github.ref == 'refs/heads/release'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         working-directory: ios/HealthBridgeCompanion
         run: xcodebuild -project HealthBridgeCompanion.xcodeproj -target HealthBridgeCompanion -sdk iphonesimulator -configuration Debug CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
 
       - name: Build unsigned generic iPhone app
-        if: github.event_name == 'push' && github.ref == 'refs/heads/release'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         working-directory: ios/HealthBridgeCompanion
         run: xcodebuild -project HealthBridgeCompanion.xcodeproj -target HealthBridgeCompanion -sdk iphoneos -configuration Debug CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
 

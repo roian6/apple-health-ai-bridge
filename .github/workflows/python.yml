@@ -4,9 +4,9 @@ on:
   push:
     branches:
       - main
-      - release
     tags:
       - "ios-v*"
+      - "receiver-v*"
   pull_request:
     types: [opened, reopened, synchronize, edited, ready_for_review, converted_to_draft]
   schedule:
@@ -19,8 +19,8 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: python-${{ github.workflow }}-${{ github.event_name == 'schedule' && github.run_id || github.ref == 'refs/heads/release' && github.sha || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/release' }}
+  group: python-${{ github.workflow }}-${{ github.event_name == 'schedule' && github.run_id || github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   scope:
@@ -147,7 +147,7 @@ jobs:
       - name: Run selected Python checks
         env:
           DRAFT_SCOPE: ${{ needs.scope.outputs.draft_scope }}
-          CI_COVERAGE: ${{ github.event_name == 'pull_request' && github.base_ref != 'release' && '0' || '1' }}
+          CI_COVERAGE: ${{ github.event_name == 'pull_request' && '0' || '1' }}
           MODE: ${{ needs.scope.outputs.mode }}
           CHECKS_OUTPUT_DIR: ${{ runner.temp }}/health-bridge-checks
         run: bash scripts/run-checks.sh python "$MODE"

@@ -32,8 +32,17 @@ if [[ "$program" == xcrun && "$*" == "simctl list devices available -j" ]]; then
     {"name":"iPhone 16","udid":"phone","isAvailable":true}]}}'
 fi
 if [[ "$program" == xcodebuild && " $* " == *" test "* ]]; then
-  for suite in CompanionConnectionPresentationAppTests CompanionPairingInputAppTests; do
+  for suite in CompanionConnectionPresentationAppTests CompanionPairingInputAppTests \\
+    BackgroundAcceptedTransferObservationAppTests CompanionSyncPresentationAppTests \\
+    HealthBridgeCompanionResetAdmissionTests MailboxForegroundLaunchCatchUpTests \\
+    NutritionCompatibilityAppTests NutritionMailboxBackgroundStoreAppTests \\
+    NutritionCompatibilityTests NutritionOrderingTests ReceiverCapabilitiesTests \\
+    MailboxReceiverCapabilitiesTests ReceiverCapabilityResolverTests; do
     printf "Test Suite '%s' passed at 2026-01-01\\n" "$suite"
+    if [[ "${FAIL_ON:-}" == app-missing-count &&
+          "$suite" == CompanionConnectionPresentationAppTests ]]; then
+      continue
+    fi
     case "${FAIL_ON:-}" in
       app-zero) printf 'Executed 0 tests, with 0 failures\\n' ;;
       app-skip) printf 'Executed 1 test, with 1 test skipped and 0 failures\\n' ;;
@@ -268,27 +277,42 @@ def test_ordinary_ios_builds_only_the_shipping_device_app(
     )
     assert "CODE_SIGNING_ALLOWED=NO" in app
     assert "CODE_SIGNING_REQUIRED=NO" in app
-    for suite in (
-        "CompanionConnectionPresentationAppTests",
-        "CompanionPairingInputAppTests",
-    ):
-        assert f"-only-testing:HealthBridgeCompanionAppTests/{suite}" in app
+    assert app[app.index("-parallel-testing-enabled") + 1] == "NO"
+    assert [arg for arg in app if arg.startswith("-only-testing:")] == [
+        "-only-testing:HealthBridgeCompanionAppTests"
+    ]
+    assert not any(arg.startswith("-skip-testing:") for arg in app)
 
 
 @pytest.mark.parametrize(
-    "failure", ["no-phone", "app-zero", "app-skip", "app-missing", "app-failure"]
+    "failure",
+    [
+        "no-phone",
+        "app-zero",
+        "app-skip",
+        "app-missing",
+        "app-missing-count",
+        "app-failure",
+    ],
 )
-def test_focused_app_checks_fail_closed(
+def test_all_app_checks_fail_closed(
     tools: tuple[Mapping[str, str], Path], failure: str
 ) -> None:
     environment, _ = tools
     result = subprocess.run(
         ["/bin/bash", str(RUNNER), "native-builds", "combined"],
         env={**environment, "FAIL_ON": failure},
+        capture_output=True,
+        text=True,
         check=False,
         timeout=10,
     )
     assert result.returncode == (27 if failure == "app-failure" else 1)
+    if failure == "app-missing-count":
+        assert (
+            "Missing or incomplete CompanionConnectionPresentationAppTests"
+            in result.stderr
+        )
 
 
 def test_native_build_failure_cannot_become_success(

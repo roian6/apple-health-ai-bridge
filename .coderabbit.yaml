@@ -11,8 +11,6 @@ reviews:
     enabled: true
     auto_incremental_review: false
     drafts: false
-    base_branches:
-      - "^release$"
   suggested_labels: true
   auto_apply_labels: true
   # Keep one classification policy for PRs and free-form issues.

@@ -141,7 +141,7 @@ def build_packet(
         "id": 1234,
         "run_attempt": 2,
         "head_sha": graph.target,
-        "head_branch": "release",
+        "head_branch": "main",
         "event": "workflow_dispatch",
         "path": ".github/workflows/release.yml",
         "status": "completed",

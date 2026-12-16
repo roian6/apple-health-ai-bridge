@@ -93,8 +93,9 @@ immutable assets of the historical `1.1.2` release.
 The new files contain the original GitHub Actions Sigstore bundles, including
 signed in-toto/SLSA statements. No separate signature format is needed.
 
-Metadata schema `health_bridge.release.v4` binds the
-build proof to `release.yml@refs/heads/release` and the final proof to
+Metadata schema `health_bridge.release.v5` binds the build proof to
+`release.yml@refs/heads/main`. Historical v4 packets bind it to
+`release.yml@refs/heads/release`. Both bind the final proof to
 `publish-release.yml@refs/tags/receiver-v<version>`. Both source and signer digests
 must equal the independently verified signed tag's exact commit, not a later
 branch HEAD.
@@ -102,7 +103,7 @@ branch HEAD.
 The publisher's candidate source receipt binds `source_commit`, `source_tree`,
 `source_tag`, and `tag_object` to that identity; candidate artifact verification
 also pins its original run and attempt. Before running the commands below,
-confirm that `release-metadata.json` declares schema v4 and that its `git` tag,
+confirm that `release-metadata.json` declares schema v4 or v5 and that its `git` tag,
 tag object, commit, and tree match the verified signed tag and helper manifest.
 Stop on any mismatch. These commands verify published artifact proofs; they do
 not replace source eligibility, native helper qualification, or candidate
@@ -134,6 +135,11 @@ metadata. From the asset directory, set `tag` to the verified `receiver-v<versio
   fi
   version="${tag#receiver-v}"
   repository="roian6/apple-health-ai-bridge"
+  case "$(jq -er '.schema_id' release-metadata.json)" in
+    health_bridge.release.v5) build_ref=refs/heads/main ;;
+    health_bridge.release.v4) build_ref=refs/heads/release ;;
+    *) exit 1 ;;
+  esac
   verify_subject() {
     gh attestation verify "$1" --repo "$repository" \
       --bundle "$2" \
@@ -147,7 +153,7 @@ metadata. From the asset directory, set `tag` to the verified `receiver-v<versio
     "apple_health_ai_bridge-${version}.tar.gz" \
     release-metadata.json; do
     verify_subject "$subject" receiver-build-provenance.intoto.jsonl release.yml \
-      refs/heads/release
+      "$build_ref"
   done
   for subject in \
     "HealthBridgeMailboxAckPublisher-${version}.zip" \

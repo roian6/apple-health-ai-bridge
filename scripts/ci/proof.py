@@ -172,8 +172,8 @@ def main_push(
 def release(read: Reader, source: str, tree: str) -> str:
     commit = obj(read(f"/git/commits/{source}"))
     require(commit["sha"] == source and obj(commit["tree"])["sha"] == tree)
-    attempt = Attempt.load(read, SourceRun("ios", "push", source, "release"))
-    require(attempt.candidate("refs/heads/release", "full", "release") == source)
+    attempt = Attempt.load(read, SourceRun("ios", "push", source, "main"))
+    require(attempt.candidate("refs/heads/main", "full", "release") == source)
     return attempt.link
 
 

@@ -1,28 +1,29 @@
 # Release operations
 
-Use one protected `release` branch for stable source. `main` remains the development line. A release is identified by its signed tag object, source commit/tree and immutable artifacts, rather than either branch's current tip. Component versions remain independent; see [versioning](versioning.md).
+Use protected `main` for all releases. Each signed annotated component tag identifies an exact source commit and tree. See [versioning](versioning.md) for the independent component baselines.
 
 ## Prerequisites
 
-Keep the existing required checks and review conditions on both branches. Main retains squash-only and linear history. Release permits reviewed two-parent merges from main and squash merges for short fixes, with no bypass actors, no force pushes and no deletions. Enable merge commits at repository level without relaxing main's rules. GitHub must report `APPROVED` under the rule requiring approval from someone other than the last pusher. Commit metadata alone cannot identify the pusher.
+Require linear history, squash-only PRs, resolved reviews, dismissal of stale approvals, and approval of the last push. Block bypasses, deletions and force pushes. Require the branch to be current and bind all three checks in [the source policy](../.github/release/release-policy.json) to GitHub Actions. GitHub must report `APPROVED` under the rule requiring approval from someone other than the last pusher.
 
 Qualification checks each reviewer’s latest decision on the merged PR. An independent GitHub user or App bot qualifies when GitHub reports `authorCanPushToRepository: true` and the reviewer approved the exact PR head no later than merge. Qualification counts distinct account IDs and excludes the PR author. A single eligible bot can meet a one-approval rule. Skipped reviews, comments, dismissed approvals and checks do not count. Resolve outstanding change requests and all review threads before merging. A stale approval from a reviewer with push access blocks qualification even alongside a current approval. GitHub reports the last-push decision for the PR as a whole.
 
-The `github-release` environment must retain required reviewers and allow only `receiver-v*` tags. Protect stable tag creation, updates and deletion, and enable immutable Releases. Source files do not provision these hosted settings. The policy resolver reads effective release rules and the current protected main policy on every qualification. GitHub hides ruleset bypass lists from read-only callers; an administrator must separately read back the no-bypass setting. Qualification independently checks exact PR approvals, resolved threads and successful source checks, and rejects a nonempty bypass list whenever the API exposes it.
+The `github-release` environment must retain required reviewers and allow only `receiver-v*` tags. Protect stable tag creation, updates and deletion, and enable immutable Releases. Source files do not provision these hosted settings. The policy resolver reads effective main rules and the current protected main policy on every qualification. GitHub hides ruleset bypass lists from read-only callers; an administrator must separately read back the no-bypass setting. Qualification independently checks exact PR approvals, resolved threads and successful source checks, and rejects a nonempty bypass list whenever the API exposes it.
 
 ## Freeze and build a candidate
 
-Batch stabilization fixes on a pull request against main. Open a promotion PR
-to release when there is a component candidate to qualify.
+The release maintainer opens a version preparation PR from this repository targeting `main`. GitHub must verify the resulting squash with the maintainer as author and GitHub as committer. Merge any short-lived `release/*` hotfix branch through the same review path. Use [iOS source checkpoints](#ios-source-checkpoints) for an app-only cut. The following candidate and publication steps apply to Receiver tags.
 
-Before merging, run `uv run python scripts/release_tools.py version-summary --repo .` and include the checked version table in the versioned Receiver notes. Explain channel availability separately. Review the rendered notes and validate the exact tag. A local version check alone cannot establish a published baseline.
+Before merging, run `uv run python scripts/release_tools.py version-summary --repo .` and check the component versions. For Receiver and coordinated cuts, include that table in the new versioned Receiver notes. Leave published Receiver notes unchanged for iOS-only releases. Explain channel availability separately. Review the rendered notes and validate the exact tag. A local version check alone cannot establish a published baseline.
 
-For a receiver-only release, check these entries in the candidate source receipt.
+For a Receiver-only release or coordinated protocol change that reuses an app, check these entries in the candidate source receipt.
 
 - `baseline` pins the latest published stable Receiver by release ID, tag, signed tag object and commit. `baseline_commit` stays on that Receiver. It supplies the version and Batch Protocol baseline.
 - `compatibility_baseline` pins the later signed iOS tag, tag object and commit with a null release ID. When no newer eligible checkpoint exists, the field is null and the previous Receiver supplies the app reference as well.
 
 Qualification checks the exact iOS tag push and successful Python and Swift jobs. In the split Python workflow, the worker must pass `Verify iOS checkpoint tag` and the required aggregate must pass `Verify required result` on the same run, attempt and commit. Older combined jobs carry the tag proof directly. The checkpoint must name the published Receiver and preserve its protocol. Compare the entire `ios/` tree, including tests, with the pinned source. For drift, restore the verified tree or qualify the changed app separately. Use a coordinated release when shipping a new app or protocol together with the Receiver.
+
+For a coordinated protocol change, select the latest compatible app against the published Receiver and its existing protocol before evaluating the new protocol. Keep the entire verified app tree unchanged when reusing a build.
 
 Failed iOS checkpoints cannot establish compatibility. Their build numbers remain reserved. For a new app in an iOS-only or coordinated release, exceed the highest reserved build across marketing versions and separately check App Store Connect before archiving.
 
@@ -31,9 +32,8 @@ Candidate download, staging and publication repeat qualification. Stop if the re
 Merge the release PR, then wait for the required push checks on its exact merge SHA. Use an independent, clean checkout at that SHA. Follow-up source commits need their own review/check receipts; an already prepared component version need not change simply because its Git parent changed.
 
 During Receiver candidate qualification the native job can reuse the exact
-release push's successful Swift package tests and both unsigned shipping SDK
-builds. It records the source tree and run attempt in the workflow summary.
-Missing or expired evidence runs all three commands on macOS.
+main push's successful full simulator app target, Swift package tests and both unsigned shipping SDK builds. It records the source tree and run attempt in the workflow summary.
+Missing or expired evidence runs the full native profile on macOS.
 
 Create a genuine annotated SSH-signed tag locally using the registered maintainer identity. Do not push it yet:
 
@@ -45,7 +45,7 @@ git verify-tag "$tag"
 tag_object="$(git rev-parse "refs/tags/$tag^{tag}")"
 test "$(git rev-parse "$tag^{commit}")" = "$source_commit"
 signed_tag_object="$(git cat-file tag "$tag_object" | python3 -c 'import base64, sys; print(base64.b64encode(sys.stdin.buffer.read()).decode())')"
-gh workflow run release.yml --ref release \
+gh workflow run release.yml --ref main \
   -f source_commit="$source_commit" -f tag="$tag" \
   -f tag_object="$tag_object" -f signed_tag_object="$signed_tag_object"
 ```
@@ -112,7 +112,7 @@ gh workflow run publish-release.yml --ref "$tag" \
   -f helper_manifest_sha256="$helper_manifest_sha256"
 ```
 
-The tag selects the executing workflow, not merely an input value. The workflow checks the same source SHA, uses `github-release`, verifies the staged helper on a clean macOS runner, then reconciles checksums and final proof under the repository publication mutex. Candidate core provenance describes `release.yml@refs/heads/release`; final provenance describes `publish-release.yml@refs/tags/<tag>`. Both retain exact source/signer digests and exact subject sets. Metadata v4 explicitly selects the new core provenance role; historical v3 packets remain verifiable under their original tag role.
+The tag selects the executing workflow, not merely an input value. The workflow checks the same source SHA, uses `github-release`, verifies the staged helper on a clean macOS runner, then reconciles checksums and final proof under the repository publication mutex. Candidate core provenance describes `release.yml@refs/heads/main`; final provenance describes `publish-release.yml@refs/tags/<tag>`. Both retain exact source/signer digests and exact subject sets. Metadata v5 requires main for the build proof. Historical v4 packets retain their original release-branch proof and v3 packets retain tag-based proof.
 
 After publication, download and verify public bytes and run isolated installed-package/native installation checks. Confirm that [the latest release](https://github.com/roian6/apple-health-ai-bridge/releases/latest) points to that verified Receiver packet. Keep exact pins in signed release notes and versioned guides. General setup links stay stable across releases. An iOS source checkpoint never publishes Receiver artifacts or proves App Store/TestFlight distribution.
 
@@ -144,9 +144,12 @@ The flag is opt-in and is not accepted by staging, draft verification or publica
 
 ## iOS source checkpoints
 
-An iOS checkpoint uses an exact reviewed release source and a local signed `ios-v<version>-build.<build>` tag. Before pushing that tag, qualify its source and component transition:
+Set `release_workspace` to a private directory outside the checkout. An iOS checkpoint uses an exact reviewed main commit and a local signed `ios-v<version>-build.<build>` tag. Before pushing that tag, qualify its source and component transition:
 
 ```bash
+ios_tag="$(jq -r '.ios_companion | "ios-v\(.marketing_version)-build.\(.build)"' component-versions.json)"
+git tag -s "$ios_tag" -m "iOS Companion $ios_tag"
+git verify-tag "$ios_tag"
 uv run python scripts/release_source_policy.py --local-tag --repo . \
   --tag "$ios_tag" --commit "$(git rev-parse HEAD)" \
   --tag-object "$(git rev-parse "refs/tags/$ios_tag^{tag}")" \
@@ -155,4 +158,4 @@ uv run python scripts/release_tools.py validate --repo . --tag "$ios_tag" \
   --source-receipt "$release_workspace/ios-source.json"
 ```
 
-The source receipt marks remote tag verification as pending. Both commands must succeed before the public ref is created. The iOS version/build baseline is the previous signed checkpoint whose exact-tag Python and Swift checks passed. Receiver compatibility is checked against the independently published Receiver tag declared by the candidate, so an unrelated Receiver release does not force an app version change. After the tag is pushed, the read-only Python and iOS workflows verify its public identity and rerun source gates. These operations create no Receiver Release and perform no App Store, TestFlight or device automation.
+The source receipt marks remote tag verification as pending. Both commands must succeed before the public ref is created. The iOS version/build baseline is the previous signed checkpoint whose exact-tag Python and Swift checks passed. Receiver compatibility is checked against the independently published Receiver tag declared by the candidate, so an unrelated Receiver release does not force an app version change. Push only the verified tag with `git push origin "refs/tags/$ios_tag"`. After the tag is pushed, the read-only Python and iOS workflows verify its public identity and rerun source gates. These operations create no Receiver Release and perform no App Store, TestFlight or device automation.

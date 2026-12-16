@@ -117,7 +117,7 @@ def replace_target(graph: ReleaseGraph, parents: tuple[str, ...]) -> ReleaseGrap
         "synthetic reviewed source",
     )
     _ = git_output(graph.repo, "checkout", "--detach", target)
-    _ = git_output(graph.repo, "update-ref", "refs/heads/release", target)
+    _ = git_output(graph.repo, "update-ref", "refs/heads/main", target)
     _ = git_output(
         graph.repo,
         "-c",
@@ -138,7 +138,7 @@ def replace_target(graph: ReleaseGraph, parents: tuple[str, ...]) -> ReleaseGrap
         .replace(graph.tag_object, tag_object)
     )
     graph.write(TypeAdapter(dict[str, JsonValue]).validate_json(payload))
-    return replace(graph, target=target, tag_object=tag_object)
+    return replace(graph, target=target, main=target, tag_object=tag_object)
 
 
 def install_transport(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -155,10 +155,11 @@ printf '%s\\n' "$2" >> "${SOURCE_TRANSPORT%.json}.calls"
 
 def release_graph(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ReleaseGraph:
     repo = tmp_path / "repo"
-    base = synthetic_release_base(repo, "release")
+    base = synthetic_release_base(repo, "main")
     write_release_tree(
         repo, ReleaseTree("1.1.4", TAG, "receiver", "1.1.1", "50", "1.0.0")
     )
+    _ = (repo / POLICY).write_text(json.dumps(policy_document()))
     target = commit_release_tree(repo, "synthetic reviewed patch")
     _ = git_output(
         repo,
@@ -174,9 +175,7 @@ def release_graph(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ReleaseGra
     )
     tag_object = git_output(repo, "rev-parse", TAG)
     base_object = git_output(repo, "rev-parse", BASE_TAG)
-    _ = git_output(repo, "checkout", "-b", "main", base)
-    _ = (repo / POLICY).write_text(json.dumps(policy_document()))
-    main = commit_release_tree(repo, "synthetic trusted policy")
+    main = target
     _ = git_output(repo, "checkout", "--detach", target)
     prefix = f"/repos/{REPOSITORY}"
     payload: dict[str, JsonValue] = {
@@ -219,20 +218,16 @@ def release_graph(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ReleaseGra
             "protected": True,
             "commit": {"sha": main},
         },
-        prefix + "/branches/release": {
-            "name": "release",
-            "protected": True,
-            "commit": {"sha": target},
-        },
         prefix + "/git/matching-refs/tags/ios-v?per_page=100&page=1": [],
         prefix + "/rulesets/7": {"enforcement": "active", "bypass_actors": []},
-        prefix + "/rules/branches/release?per_page=100&page=1": [
+        prefix + "/rules/branches/main?per_page=100&page=1": [
             {"type": "deletion", "ruleset_id": 7},
             {"type": "non_fast_forward", "ruleset_id": 7},
             {
                 "type": "pull_request",
                 "ruleset_id": 7,
                 "parameters": {
+                    "allowed_merge_methods": ["squash"],
                     "required_approving_review_count": 1,
                     "dismiss_stale_reviews_on_push": True,
                     "require_last_push_approval": True,
@@ -249,6 +244,7 @@ def release_graph(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ReleaseGra
                     ],
                 },
             },
+            {"type": "required_linear_history", "ruleset_id": 7},
         ],
         prefix + f"/commits/{target}": {
             "sha": target,
@@ -261,14 +257,14 @@ def release_graph(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ReleaseGra
             },
         },
         prefix + f"/commits/{target}/pulls?per_page=100&page=1": [
-            {"number": 42, "merge_commit_sha": target, "base": {"ref": "release"}}
+            {"number": 42, "merge_commit_sha": target, "base": {"ref": "main"}}
         ],
         prefix + "/pulls/42": {
             "merged": True,
             "state": "closed",
             "merge_commit_sha": target,
             "user": {"login": "synthetic-author"},
-            "base": {"ref": "release", "repo": {"full_name": REPOSITORY}},
+            "base": {"ref": "main", "repo": {"full_name": REPOSITORY}},
             "head": {
                 "ref": "fix/synthetic",
                 "sha": target,
@@ -310,7 +306,7 @@ def release_graph(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ReleaseGra
                     "id": run_id,
                     "run_attempt": 1,
                     "head_sha": target,
-                    "head_branch": "release",
+                    "head_branch": "main",
                     "path": f".github/workflows/{workflow}",
                     "event": "push",
                     "status": "completed",
