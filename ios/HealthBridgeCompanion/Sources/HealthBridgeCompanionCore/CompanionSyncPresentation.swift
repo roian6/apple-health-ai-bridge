@@ -22,7 +22,7 @@ public struct CompanionSyncPresentation: Equatable, Sendable {
     }
 
     public static let transferScope = "This confirms one transfer. Other data types may still need to sync."
-    public static let mailboxResume = "Keep your Mac running. After confirmation, tap Sync Now to continue with remaining data types."
+    public static let mailboxResume = "Keep your Mac running. Tap Sync Now to check for confirmation and continue with remaining data types."
 
     public let phase: Phase
     public let title: String

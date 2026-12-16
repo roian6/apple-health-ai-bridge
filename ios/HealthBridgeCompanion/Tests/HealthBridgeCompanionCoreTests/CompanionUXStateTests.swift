@@ -342,7 +342,7 @@ final class CompanionUXStateTests: XCTestCase {
         XCTAssertTrue(expired.message.contains("same device label"))
         XCTAssertTrue(CompanionSyncPresentation.transferScope.contains("Other data types"))
         XCTAssertTrue(CompanionSyncPresentation.mailboxResume.contains("Keep your Mac running"))
-        XCTAssertTrue(CompanionSyncPresentation.mailboxResume.contains("After confirmation, tap Sync Now"))
+        XCTAssertTrue(CompanionSyncPresentation.mailboxResume.contains("Tap Sync Now to check for confirmation and continue"))
     }
 
     func testPairingRedeemNonHTTPDiagnosticIsNotMisclassifiedAsMissingConnectionKey() {
