@@ -1,6 +1,6 @@
 {
   "schema_id": "health_bridge.release_policy.v1",
-  "source_ref": "refs/heads/release",
+  "source_ref": "refs/heads/main",
   "signer_login": "roian6",
   "required_checks": {
     "Python quality and package checks": "python.yml",

@@ -379,28 +379,40 @@ final class ReceiverClientTests: XCTestCase {
     func testHealthRejectsWebPagesButAllowsPlainOrEmptySuccess() async throws {
         let client = makeClient()
         let batch = try XCTUnwrap(URL(string: "https://synthetic.example/a%2Fb/c%20d/v1/batches"))
-        for (type, body, valid) in [
+        let cases: [(String?, String, Bool)] = [
             ("text/plain", "ok", true), ("application/json", "", true),
+            (nil, "ok", true), (nil, "", true),
             ("application/xhtml+xml", "", true),
             ("Application/XHTML+XML; charset=utf-8", "<?xml version=\"1.0\"?><html/>", false),
             ("application/xhtml+xml", "<div>private-page</div>", false),
             ("Text/HTML; charset=utf-8", "<div id='app'></div>", false),
             ("text/plain", " \n<!DOCTYPE html><html></html>", false),
             ("application/json", "\u{FEFF}<HTML lang='en'>", false),
-        ] {
+            (nil, "<!-- proxy fallback --><html><body>Unavailable</body></html>", false),
+            ("text/plain", "<!-- proxy fallback --><html><body>Unavailable</body></html>", false),
+            ("text/plain", "\u{FEFF} <!-- proxy -->\n<!-- cached --> <!DOCTYPE html><HTML>", false),
+            ("text/plain", "<!--" + String(repeating: " ", count: 600) + "--><html>", false),
+            ("text/plain", String(repeating: " ", count: 512) + "<!DOCTYPE html><html>Unavailable</html>", false),
+            (nil, String(repeating: "\u{FEFF}\t\n\u{2003}", count: 90) + "<HTmL>", false),
+            ("text/plain", String(repeating: " ", count: 511) + "<!-- fallback -->", false),
+            ("text/plain", String(repeating: "\u{FEFF} ", count: 300) + "ok", true),
+            (nil, String(repeating: " ", count: 513), true),
+            ("text/plain", "ok <!-- not a fallback page -->", true),
+        ]
+        for (type, body, valid) in cases {
             MockURLProtocol.requestHandler = { request in
                 XCTAssertEqual(request.url?.absoluteString, "https://synthetic.example/a%2Fb/c%20d/health")
                 XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
                 return MockURLProtocolResponse(
                     response: try XCTUnwrap(HTTPURLResponse(
                         url: try XCTUnwrap(request.url), statusCode: 200, httpVersion: nil,
-                        headerFields: ["Content-Type": type]
+                        headerFields: type.map { ["Content-Type": $0] }
                     )), body: Data(body.utf8)
                 )
             }
             do {
                 _ = try await client.healthCheck(forBatchURL: batch)
-                XCTAssertTrue(valid)
+                XCTAssertTrue(valid, "Unexpected health success: \(body.prefix(80))")
             } catch {
                 XCTAssertFalse(valid)
                 XCTAssertEqual((error as? URLError)?.code, .cannotParseResponse)

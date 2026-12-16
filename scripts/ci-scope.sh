@@ -5,7 +5,7 @@ usage() {
   printf '%s\n' \
     'Usage: ci-scope.sh classify EVENT BASE_SHA HEAD_SHA' \
     '       ci-scope.sh local BASE_REF' \
-    '       ci-scope.sh route' \
+    '       ci-scope.sh route [native]' \
     '       ci-scope.sh check python|native|fuzz SCOPE_RESULT MODE WORKER_RESULT' >&2
   exit 2
 }
@@ -32,7 +32,7 @@ classify_changes() {
       esac
     fi
     case "$path" in
-      README.md) ;;
+      README.md|.coderabbit.yaml) ;;
       docs/clients.md|assets/clients/provenance.json|assets/clients/*.svg|assets/clients/*.png|\
       assets/clients/README.md|scripts/public-release-audit.py|\
       tests/guardrails/test_public_release_audit.py|tests/guardrails/test_client_catalog.py)
@@ -109,9 +109,37 @@ classify_changes() {
   fi
 }
 
+# Python's full profile includes release and packaging guardrails. Keep it
+# independent of the decision to allocate a Mac, including adds and deletes.
+native_required() {
+  local path seen=0
+  while IFS= read -r -d '' path; do
+    seen=1
+    case "$path" in
+      *.swift|*.xcodeproj/*|*.xcworkspace/*|ios/*|macos/*|\
+      docs/reference/batch*|docs/reference/delivery*|docs/receiver-capabilities.md|\
+      src/health_bridge/contract/*|src/health_bridge/mcp/types.py|\
+      src/health_bridge/mailbox/*|src/health_bridge/receiver/*capabilit*|\
+      src/health_bridge/receiver/*delivery*|src/health_bridge/receiver/*pairing*|\
+      src/health_bridge/receiver/*acceptance*|src/health_bridge/receiver/transports.py|\
+      src/health_bridge/mailbox_qa/*contract*|tests/scripts/*delivery*|tests/contract/*|\
+      tests/guardrails/test_ios_*|tests/guardrails/test_swift_*|\
+      tests/guardrails/test_check_runner.py|tests/guardrails/test_ci_*|\
+      scripts/ci/*|scripts/*delivery*|scripts/*ios*|scripts/*swift*|scripts/generate_brand_assets.py)
+        return 0 ;;
+      *.md|.coderabbit.yaml|assets/clients/*.svg|assets/clients/*.png|assets/clients/provenance.json|\
+      assets/brand/*.svg|assets/brand/*.png|.github/ISSUE_TEMPLATE/*.yml|src/*.py|tests/*.py|scripts/*.py|\
+      pyproject.toml|uv.lock|.python-version)
+        continue ;;
+      *) return 0 ;;
+    esac
+  done < "$1"
+  (( seen == 0 ))
+}
+
 case "${1:-}" in
   route)
-    [[ "$#" -eq 1 ]] || usage
+    [[ "$#" -eq 1 || ( "$#" -eq 2 && "$2" == native ) ]] || usage
     mode=full
     policy=release
     actual="$(git rev-parse HEAD)"
@@ -133,7 +161,7 @@ case "${1:-}" in
         [[ "$base" =~ ^[0-9a-f]{40}$ && "$head" =~ ^[0-9a-f]{40}$ ]]
         [[ "$(git show -s --format=%P HEAD)" == "$base $head" && "$actual" == "$GITHUB_SHA" ]]
         policy=unavailable
-        if [[ "$draft" == true ]]; then
+        if [[ "$draft" == true && "${2:-}" != native ]]; then
           draft_scope="$(bash "$0" classify pull_request "$base" "$actual")"
           printf 'draft_scope=%s\n' "$draft_scope" >> "$GITHUB_OUTPUT"
           mode=draft
@@ -141,28 +169,21 @@ case "${1:-}" in
           if git merge-base --is-ancestor "$base" "$head"; then
             mode="$(bash "$0" classify pull_request "$base" "$actual")"
           fi
+          if [[ "${2:-}" == native ]]; then
+            paths="$(mktemp)"
+            trap 'rm -f "$paths"' EXIT
+            git diff --name-only --no-renames --no-ext-diff -z "$base" "$actual" -- > "$paths"
+            if ! native_required "$paths"; then
+              mode=maintenance
+            elif [[ "$mode" == python || "$mode" == maintenance || "$mode" == catalog ]]; then
+              mode=full
+            fi
+          fi
           policy="$(python3 -m scripts.ci.proof policy)" || policy=unavailable
         fi
         ;;
-      push)
-        if [[ "$GITHUB_REF" == refs/heads/main ]]; then
-          before="$(jq -er '.before' "$GITHUB_EVENT_PATH")"
-          after="$(jq -er '.after' "$GITHUB_EVENT_PATH")"
-          [[ "$after" == "$actual" && "$before" =~ ^[0-9a-f]{40}$ ]]
-          if [[ "$(git show -s --format=%P HEAD)" == "$before" ]] &&
-            git diff --quiet "$before" "$actual" -- .github/workflows .github/release .github/linters \
-              .github/CODEOWNERS .github/dependabot.yml .coderabbit.yaml .python-version pyproject.toml uv.lock \
-              ':(glob)**/Package.swift' ':(glob)**/Package.resolved' ':(glob)**/conftest.py' \
-              'scripts/ci*' scripts/run-checks.sh scripts/swift-analysis.sh scripts/package-smoke.py scripts/fuzz; then
-            selected="$(bash "$0" classify pull_request "$before" "$actual")"
-            tree="$(git rev-parse HEAD^{tree})"
-            if proof="$(python3 -m scripts.ci.proof main "$actual" "$tree" "$before" "$selected")"; then
-              mode=reused
-              printf 'Qualified merge tree %s from %s\n' "$tree" "$proof" >> "$GITHUB_STEP_SUMMARY"
-            fi
-          fi
-        fi
-        ;;
+      # Every main SHA is a potential signed release source.
+      push) ;;
       schedule|workflow_dispatch) ;;
       *) usage ;;
     esac
@@ -203,10 +224,10 @@ case "${1:-}" in
       exit 1
     fi
     case "$2:$4" in
-      python:catalog|python:full|python:maintenance|python:python|python:native|python:combined|python:helper|python:qa|python:reused|\
+      python:catalog|python:full|python:maintenance|python:python|python:native|python:combined|python:helper|python:qa|\
       native:full|native:native|native:combined|native:helper|native:qa) expected=success ;;
       fuzz:full|fuzz:combined|fuzz:python) expected=success ;;
-      native:catalog|fuzz:catalog|fuzz:maintenance|fuzz:native|fuzz:helper|fuzz:qa|fuzz:reused|native:maintenance|native:python|native:reused) expected=skipped ;;
+      native:catalog|fuzz:catalog|fuzz:maintenance|fuzz:native|fuzz:helper|fuzz:qa|native:maintenance|native:python) expected=skipped ;;
       *) usage ;;
     esac
     printf '%s gate: classification=%s mode=%s worker=%s\n' "$2" "$3" "$4" "$5"

@@ -44,6 +44,9 @@ def run_documented_proof(
     document = (ROOT / "docs/icloud-mailbox-service.md").read_text(encoding="utf-8")
     section = document.split("## Verify published release provenance\n", 1)[1]
     snippet = section.split("```bash\n", 1)[1].split("\n```", 1)[0]
+    metadata = tmp_path / "release-metadata.json"
+    if not metadata.exists():
+        _ = metadata.write_text(json.dumps({"schema_id": "health_bridge.release.v5"}))
     controls = tmp_path / "shell-controls"
     controls.mkdir()
     calls = tmp_path / "shell-calls.txt"
@@ -143,9 +146,21 @@ def test_documented_proof_preserves_parent_shell(
     assert marker.endswith(" yes"), marker
 
 
+@pytest.mark.parametrize(
+    ("schema", "ref"),
+    [
+        ("health_bridge.release.v4", "refs/heads/release"),
+        ("health_bridge.release.v5", "refs/heads/main"),
+    ],
+)
 def test_documented_proof_selects_build_and_publication_source_refs(
     tmp_path: Path,
+    schema: str,
+    ref: str,
 ) -> None:
+    _ = (tmp_path / "release-metadata.json").write_text(
+        json.dumps({"schema_id": schema})
+    )
     completed, _ = run_documented_proof(tmp_path)
     assert completed.returncode == 0, completed.stderr
     assert "VERIFICATION_PARENT 0 yes" in completed.stdout
@@ -158,9 +173,7 @@ def test_documented_proof_selects_build_and_publication_source_refs(
         FINAL
     ] * 3
     for index, call in enumerate(calls):
-        expected_ref = (
-            "refs/heads/release" if index < 3 else f"refs/tags/{DOCUMENTED_TAG}"
-        )
+        expected_ref = ref if index < 3 else f"refs/tags/{DOCUMENTED_TAG}"
         assert call[call.index("--source-ref") + 1] == expected_ref
         assert call[call.index("--source-digest") + 1] == "1" * 40
         assert call[call.index("--signer-digest") + 1] == "1" * 40
@@ -191,7 +204,7 @@ def test_documented_proof_reports_success(tmp_path: Path) -> None:
     for actual, subject in zip(arguments[:6], core + final, strict=True):
         is_core = subject in core
         workflow = "release.yml" if is_core else "publish-release.yml"
-        source_ref = "refs/heads/release" if is_core else f"refs/tags/{DOCUMENTED_TAG}"
+        source_ref = "refs/heads/main" if is_core else f"refs/tags/{DOCUMENTED_TAG}"
         assert actual == [
             "gh",
             "attestation",
@@ -1395,6 +1408,7 @@ def test_workflow_qualifies_notes_before_downloading_candidate(
         _ = commit_release_tree(future_repo, "synthetic release notes")
     published = state.startswith("published")
     commit = git_output(future_repo, "rev-parse", "HEAD")
+    _ = git_output(future_repo, "tag", TAG, commit)
     remote = controls / "release.json"
     _ = remote.write_text(
         json.dumps(
@@ -1735,6 +1749,7 @@ def test_checksum_output_cannot_overwrite_an_input(
     [
         ("health_bridge.release.v3", f"refs/tags/{TAG}"),
         ("health_bridge.release.v4", "refs/heads/release"),
+        ("health_bridge.release.v5", "refs/heads/main"),
     ],
 )
 def test_metadata_version_selects_strict_core_provenance_role(
@@ -1807,7 +1822,7 @@ names = frozenset([
 ])
 request = ProvenanceRequest(
     Path(sys.argv[1]), {TAG!r}, "1"*40, "release.yml", {BUILD!r}, names,
-    candidate=True,
+    build_branch="main",
     invocation="https://github.com/{REPOSITORY}/actions/runs/123/attempts/2",
 )
 verify_provenance(request)

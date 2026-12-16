@@ -22,17 +22,15 @@ from release_authority import (
 from release_baseline import (
     IOS_TAG,
     baseline_ancestry,
-    checkpoint_refs,
     components_at,
     ios_baseline,
     published_receiver,
     receiver_baseline,
     receiver_compatibility,
-    require_new_build,
 )
 from release_candidate_model import CandidateIdentity
 from release_local_tag import import_local_tag
-from release_review import exact_checks, protected_release, reviewed_merge
+from release_review import exact_checks, main_approvals, reviewed_merge
 from release_versions import ReleaseError, parse_receiver_release_tag
 
 
@@ -74,17 +72,9 @@ def component_baselines(
             repo, request.tag, policy, published=request.published
         )
         baseline_ancestry(repo, request.commit, baseline)
-        if candidate.release_scope == "receiver":
-            compatibility = receiver_compatibility(
-                repo, baseline, policy, candidate, published=request.published
-            )
-        elif (
-            not request.published
-            and candidate.ios_tag != components_at(repo, baseline.commit).ios_tag
-        ):
-            require_new_build(
-                candidate.ios_build, checkpoint_refs(repo, policy), policy
-            )
+        compatibility = receiver_compatibility(
+            repo, baseline, policy, candidate, published=request.published
+        )
     return baseline, compatibility
 
 
@@ -133,9 +123,8 @@ def resolve_release_source(request: SourceRequest) -> SourceReceipt:
     ):
         msg = "public signed tag object or source mismatch"
         raise ReleaseError(msg)
-    tip, approvals = protected_release(repo, policy)
-    _ = git(repo, "fetch", "--no-tags", "origin", tip)
-    _ = git(repo, "merge-base", "--is-ancestor", request.commit, tip)
+    approvals = main_approvals(repo, policy)
+    _ = git(repo, "merge-base", "--is-ancestor", request.commit, main)
     number, head = reviewed_merge(repo, request.commit, approvals)
     checks = exact_checks(repo, request.commit, policy)
     baseline, compatibility = component_baselines(request, policy)

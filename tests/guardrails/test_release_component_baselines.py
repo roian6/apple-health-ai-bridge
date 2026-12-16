@@ -832,12 +832,12 @@ def test_ios_checkpoint_uses_independent_verified_baseline_after_branch_advance(
             next(ref for ref in refs if obj(ref)["ref"] == f"refs/tags/{graph.tag}")
         )
         graph.write(payload)
-    _ = git_output(graph.repo, "checkout", "release")
+    _ = git_output(graph.repo, "checkout", "main")
     _ = (graph.repo / "later.txt").write_text("synthetic later development")
-    later = commit_release_tree(graph.repo, "later release branch source")
+    later = commit_release_tree(graph.repo, "later main source")
     _ = git_output(graph.repo, "checkout", "--detach", graph.target)
     payload = graph.read()
-    obj(payload[PREFIX + "/branches/release"])["commit"] = {"sha": later}
+    obj(payload[PREFIX + "/branches/main"])["commit"] = {"sha": later}
     graph.write(payload)
     policy = policy_document()
     policy["revoked_commits"] = ["a" * 40]

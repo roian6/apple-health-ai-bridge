@@ -87,11 +87,11 @@ def sign_candidate(graph: ReleaseGraph) -> SignedCandidate:
     environment = os.environ | {
         "GITHUB_REPOSITORY": REPOSITORY,
         "GITHUB_EVENT_NAME": "workflow_dispatch",
-        "GITHUB_REF": "refs/heads/release",
+        "GITHUB_REF": "refs/heads/main",
         "GITHUB_SHA": graph.target,
         "GITHUB_WORKFLOW_SHA": graph.target,
         "GITHUB_WORKFLOW_REF": (
-            f"{REPOSITORY}/.github/workflows/release.yml@refs/heads/release"
+            f"{REPOSITORY}/.github/workflows/release.yml@refs/heads/main"
         ),
         "GITHUB_RUN_ID": "1234",
         "GITHUB_RUN_ATTEMPT": "2",
@@ -146,11 +146,11 @@ def test_genuine_local_signed_tag_is_verified_without_public_ref(
     [
         ("GITHUB_SHA", "a" * 40),
         ("GITHUB_WORKFLOW_SHA", "b" * 40),
-        ("GITHUB_REF", "refs/heads/main"),
+        ("GITHUB_REF", "refs/heads/release"),
         ("GITHUB_EVENT_NAME", "push"),
         (
             "GITHUB_WORKFLOW_REF",
-            "other/repo/.github/workflows/release.yml@refs/heads/release",
+            "other/repo/.github/workflows/release.yml@refs/heads/main",
         ),
         ("SIGNED_TAG_OBJECT", "not base64"),
     ],
@@ -241,7 +241,7 @@ def test_download_rejects_stale_or_wrong_execution_evidence(
         "id": 1234,
         "run_attempt": 2,
         "head_sha": graph.target,
-        "head_branch": "release",
+        "head_branch": "main",
         "event": "workflow_dispatch",
         "path": ".github/workflows/release.yml",
         "status": "completed",
@@ -261,7 +261,7 @@ def test_download_rejects_stale_or_wrong_execution_evidence(
     elif mutation == "workflow":
         run["path"] = ".github/workflows/other.yml"
     elif mutation == "branch":
-        run["head_branch"] = "main"
+        run["head_branch"] = "release"
     elif mutation == "source":
         run["head_sha"] = "b" * 40
     elif mutation == "nonpassing":
@@ -406,7 +406,7 @@ def test_direct_download_holds_before_artifact_listing(
     payload[run_route] = {
         "id": 1234,
         "run_attempt": 2,
-        "head_branch": "release",
+        "head_branch": "main",
         "event": "workflow_dispatch",
         "head_sha": head,
         "path": ".github/workflows/release.yml",

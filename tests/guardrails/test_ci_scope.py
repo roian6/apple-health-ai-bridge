@@ -21,7 +21,7 @@ METADATA: Final = (
 SCOPED: Final = (
     ("README.md", "maintenance"),
     (".github/SUPPORT.md", "maintenance"),
-    (".coderabbit.yaml", "full"),
+    (".coderabbit.yaml", "maintenance"),
     (".github/labeler.yml", "full"),
     (".github/workflows/labels.yml", "full"),
     ("assets/brand/health-bridge-lockup.svg", "maintenance"),
@@ -392,78 +392,114 @@ def test_all_checkout_qa_target_sources_select_qa_compilation(tmp_path: Path) ->
 
 
 @pytest.mark.parametrize(
-    ("change", "parent_matches", "has_proof", "expected"),
+    ("event", "ref"),
     [
-        ("README.md", True, True, "reused"),
-        ("README.md", True, False, "full"),
-        ("README.md", False, True, "full"),
-        ("pyproject.toml", True, True, "full"),
-        ("ios/HealthBridgeCompanion/Package.swift", True, True, "full"),
-        (".github/workflows/python.yml", True, True, "full"),
-        (".coderabbit.yaml", True, True, "full"),
-        ("scripts/ci/jobs.py", True, True, "full"),
+        ("push", "refs/heads/main"),
+        ("push", "refs/tags/ios-v1.0.0-build.1"),
+        ("push", "refs/tags/receiver-v1.0.0"),
+        ("schedule", "refs/heads/main"),
+        ("workflow_dispatch", "refs/heads/main"),
     ],
 )
-def test_main_push_requires_unchanged_policy_exact_parent_and_proof(
+def test_non_pr_events_always_run_full_checks(
     history: tuple[Path, str],
-    change: str,
-    parent_matches: bool,
-    has_proof: bool,
-    expected: str,
+    event: str,
+    ref: str,
+) -> None:
+    repo, _ = history
+    _ = (repo / "README.md").write_text("synthetic edit")
+    after = _commit(repo)
+    output = repo.parent / "output"
+    for options in [[], ["native"]]:
+        _ = subprocess.run(
+            ["bash", str(SCRIPT), "route", *options],
+            cwd=repo,
+            env={
+                **os.environ,
+                "GITHUB_EVENT_NAME": event,
+                "GITHUB_REF": ref,
+                "GITHUB_SHA": after,
+                "GITHUB_OUTPUT": str(output),
+            },
+            check=True,
+        )
+    assert output.read_text().splitlines().count("mode=full") == 2
+
+
+@pytest.mark.parametrize(
+    ("paths", "expect_mac"),
+    [
+        (["docs/maintainer-guide.md"], False),
+        (["README.md", "docs/new guide.md"], False),
+        ([".coderabbit.yaml"], False),
+        (["src/health_bridge/status.py", "tests/new.py", "pyproject.toml"], False),
+        (["docs/maintainer-guide.md", "scripts/run-checks.sh"], True),
+        (["scripts/ci/jobs.py"], True),
+        (["tests/guardrails/test_check_runner.py"], True),
+        ([".github/workflows/ios.yml"], True),
+        (["ios/HealthBridgeCompanion/App/ContentView.swift"], True),
+        (["macos/HealthBridgeMailboxAckPublisher/main.swift"], True),
+        (["ios/Foo.xcodeproj/project.pbxproj"], True),
+        (["fixtures/new.json"], True),
+        (["src/health_bridge/contract/batch.py"], True),
+        (["docs/reference/batch-v1.md"], True),
+        (["docs/reference/delivery-v1.md"], True),
+        (["src/health_bridge/queries/test.swift"], True),
+    ],
+)
+def test_native_route_for_merge_candidate(
+    history: tuple[Path, str],
+    paths: list[str],
+    *,
+    expect_mac: bool,
 ) -> None:
     repo, base = history
-    path = repo / change
-    path.parent.mkdir(parents=True, exist_ok=True)
-    _ = path.write_text("synthetic squash")
-    after = _commit(repo)
-    tree = _git(repo, "rev-parse", "HEAD^{tree}")
-    directory = repo.parent
-    reader = directory / "python3"
-    _ = reader.write_text(
-        """#!/bin/sh
-printf "%s\\n" "$@" > "$PROOF_ARGS"
-test "$AVAILABLE" = yes || exit 1
-echo fixture-receipt
-"""
-    )
-    reader.chmod(0o755)
-    event = directory / "event.json"
+    _ = _git(repo, "switch", "-qc", "topic")
+    for name in paths:
+        path = repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _ = path.write_text("synthetic edit")
+    head = _commit(repo)
+    _ = _git(repo, "switch", "-q", "main")
+    _ = _git(repo, "merge", "--no-ff", "-m", "candidate", head)
+    event = repo.parent / "event.json"
+    output = repo.parent / "outputs"
     _ = event.write_text(
-        json.dumps({"before": base if parent_matches else after, "after": after})
+        json.dumps(
+            {
+                "number": 3,
+                "action": "opened",
+                "pull_request": {
+                    "draft": False,
+                    "base": {"sha": base, "ref": "main"},
+                    "head": {"sha": head},
+                },
+            }
+        )
     )
-    output = directory / "output"
-    args = directory / "args"
-    env = {
-        **os.environ,
-        "GITHUB_EVENT_NAME": "push",
-        "GITHUB_REF": "refs/heads/main",
-        "GITHUB_SHA": after,
-        "GITHUB_EVENT_PATH": str(event),
-        "GITHUB_OUTPUT": str(output),
-        "GITHUB_STEP_SUMMARY": str(directory / "summary"),
-        "PROOF_ARGS": str(args),
-        "AVAILABLE": "yes" if has_proof else "no",
-        "PATH": f"{directory}:{os.environ['PATH']}",
-    }
-    result = subprocess.run(
-        ["bash", str(SCRIPT), "route"],
+    _ = subprocess.run(
+        ["bash", str(SCRIPT), "route", "native"],
         cwd=repo,
-        env=env,
-        text=True,
-        capture_output=True,
-        check=False,
+        env={
+            **os.environ,
+            "GITHUB_EVENT_NAME": "pull_request",
+            "GITHUB_REF": "refs/pull/3/merge",
+            "GITHUB_SHA": _git(repo, "rev-parse", "HEAD"),
+            "GITHUB_EVENT_PATH": str(event),
+            "GITHUB_OUTPUT": str(output),
+        },
+        check=True,
     )
-    assert result.returncode == 0, result.stderr
-    assert f"mode={expected}" in output.read_text().splitlines()
-    if parent_matches and change == "README.md":
-        assert args.read_text().splitlines() == [
-            "-m",
-            "scripts.ci.proof",
-            "main",
-            after,
-            tree,
-            base,
-            "maintenance",
-        ]
-    else:
-        assert not args.exists()
+    mode = output.read_text().splitlines()[0].removeprefix("mode=")
+    assert (mode in {"full", "native", "combined", "qa", "helper"}) is expect_mac
+    assert (
+        _scope(
+            repo,
+            "check",
+            "native",
+            "success",
+            mode,
+            "success" if expect_mac else "skipped",
+        ).returncode
+        == 0
+    )

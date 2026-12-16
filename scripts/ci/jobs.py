@@ -168,7 +168,7 @@ class Attempt:
                 expected = {
                     worker_source,
                     "Analyze production Swift with pinned SwiftLint",
-                    "Run selected native checks",
+                    "Run all simulator app tests and selected native checks",
                 }
                 if self.run["event"] == "push":
                     expected.update(

@@ -50,10 +50,10 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$REQUESTED_SOURCE" =~ ^[0-9a-f]{40}$ ]]
-          test "$GITHUB_REF" = refs/heads/release
+          test "$GITHUB_REF" = refs/heads/main
           test "$GITHUB_SHA" = "$REQUESTED_SOURCE"
           test "$GITHUB_WORKFLOW_SHA" = "$REQUESTED_SOURCE"
-          test "$GITHUB_WORKFLOW_REF" = "${GITHUB_REPOSITORY}/.github/workflows/release.yml@refs/heads/release"
+          test "$GITHUB_WORKFLOW_REF" = "${GITHUB_REPOSITORY}/.github/workflows/release.yml@refs/heads/main"
 
       - name: Check out original execution snapshot
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -221,7 +221,7 @@ jobs:
     needs: verify
     name: Verify exact-tag iOS source
     runs-on: macos-26
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       PINNED_TARGET_COMMIT_SHA: ${{ needs.verify.outputs.target_commit_sha }}
     defaults:
@@ -239,7 +239,7 @@ jobs:
         working-directory: .
         run: test "$(git rev-parse HEAD)" = "$PINNED_TARGET_COMMIT_SHA"
 
-      - name: Check exact release push native evidence
+      - name: Check exact main push native evidence
         id: native
         working-directory: .
         env:
@@ -255,33 +255,10 @@ jobs:
             echo "qualified=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Run Swift package tests
+      - name: Run full native qualification including all simulator app tests
         if: steps.native.outputs.qualified != 'true'
-        env:
-          HEALTH_BRIDGE_FIFO_STRESS: "1"
-        run: swift test
-
-      - name: Build unsigned iPhone simulator app
-        if: steps.native.outputs.qualified != 'true'
-        run: |
-          xcodebuild -project HealthBridgeCompanion.xcodeproj \
-            -target HealthBridgeCompanion \
-            -sdk iphonesimulator \
-            -configuration Debug \
-            CODE_SIGNING_ALLOWED=NO \
-            build
-
-      - name: Build unsigned generic iPhone app
-        if: steps.native.outputs.qualified != 'true'
-        run: |
-          xcodebuild -project HealthBridgeCompanion.xcodeproj \
-            -target HealthBridgeCompanion \
-            -sdk iphoneos \
-            -configuration Debug \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            build
-
+        working-directory: .
+        run: bash scripts/run-checks.sh native full
 
   attest:
     name: Attest immutable candidate artifacts

@@ -105,7 +105,7 @@ def download_candidate(request: CandidateDownload) -> CandidateRecord:
     if (
         integer(run.get("id")) != request.run_id
         or integer(run.get("run_attempt")) != request.attempt
-        or run.get("head_branch") != "release"
+        or run.get("head_branch") != "main"
         or run.get("event") != "workflow_dispatch"
         or run.get("path") != ".github/workflows/release.yml"
         or run.get("status") != "completed"
@@ -266,9 +266,9 @@ def verify_candidate_core(repo: Path, record: CandidateRecord, dist: Path) -> No
             (dist / "release-metadata.json").read_bytes()
         )
     )
-    if metadata.get("schema_id") != "health_bridge.release.v4":
+    if metadata.get("schema_id") != "health_bridge.release.v5":
         message = (
-            "new candidates require v4 branch provenance without historical fallback"
+            "new candidates require v5 main provenance without historical fallback"
         )
         raise ReleaseError(message)
     identity = record.identity
@@ -295,7 +295,7 @@ def verify_candidate_artifact_receipt(
         run.get("id") != record.run_id
         or run.get("run_attempt") != record.run_attempt
         or run.get("head_sha") != record.identity.commit
-        or run.get("head_branch") != "release"
+        or run.get("head_branch") != "main"
         or run.get("event") != "workflow_dispatch"
         or run.get("path") != ".github/workflows/release.yml"
         or run.get("status") != "completed"

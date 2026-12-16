@@ -25,18 +25,20 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 GITHUB_ACTIONS_APP: Final = 15368
-MERGE_PARENTS: Final = 2
 
 
-def protected_release(repo: Path, policy: ReleasePolicy) -> tuple[str, int]:
-    branch = repository_api(repo, "/branches/release")
-    if branch.get("name") != "release" or branch.get("protected") is not True:
-        msg = "release branch must be protected"
-        raise ReleaseError(msg)
-    rules = pages(repo, "/rules/branches/release")
+def main_approvals(repo: Path, policy: ReleasePolicy) -> int:
+    # trusted_policy already verified and fetched the protected main tip.
+    rules = pages(repo, "/rules/branches/main")
     kinds = {string(rule.get("type")) for rule in rules}
     if (
-        not {"deletion", "non_fast_forward", "pull_request", "required_status_checks"}
+        not {
+            "deletion",
+            "non_fast_forward",
+            "required_linear_history",
+            "pull_request",
+            "required_status_checks",
+        }
         <= kinds
     ):
         msg = "release protection is incomplete"
@@ -59,6 +61,7 @@ def protected_release(repo: Path, policy: ReleasePolicy) -> tuple[str, int]:
         and review.get("dismiss_stale_reviews_on_push") is True
         and review.get("require_last_push_approval") is True
         and review.get("required_review_thread_resolution") is True
+        and review.get("allowed_merge_methods") == ["squash"]
         for review in reviews
     ):
         msg = "release review protection is incomplete"
@@ -80,7 +83,7 @@ def protected_release(repo: Path, policy: ReleasePolicy) -> tuple[str, int]:
     ):
         msg = "release required checks are not strict GitHub Actions checks"
         raise ReleaseError(msg)
-    return string(object_value(branch.get("commit")).get("sha")), max(
+    return max(
         integer(review.get("required_approving_review_count")) for review in reviews
     )
 
@@ -109,10 +112,10 @@ def reviewed_merge(repo: Path, commit: str, approvals: int) -> tuple[int, str]:
         pr
         for pr in pages(repo, f"/commits/{commit}/pulls")
         if pr.get("merge_commit_sha") == commit
-        and object_value(pr.get("base")).get("ref") == "release"
+        and object_value(pr.get("base")).get("ref") == "main"
     ]
     if len(matches) != 1:
-        msg = "source must identify exactly one release PR merge"
+        msg = "source must identify exactly one main PR merge"
         raise ReleaseError(msg)
     number = integer(matches[0].get("number"))
     pr = repository_api(repo, f"/pulls/{number}")
@@ -122,7 +125,7 @@ def reviewed_merge(repo: Path, commit: str, approvals: int) -> tuple[int, str]:
         pr.get("merged") is not True
         or pr.get("state") != "closed"
         or pr.get("merge_commit_sha") != commit
-        or base.get("ref") != "release"
+        or base.get("ref") != "main"
         or object_value(base.get("repo")).get("full_name") != REPOSITORY
         or object_value(head.get("repo")).get("full_name") != REPOSITORY
     ):
@@ -130,13 +133,8 @@ def reviewed_merge(repo: Path, commit: str, approvals: int) -> tuple[int, str]:
         raise ReleaseError(msg)
     head_sha = string(head.get("sha"))
     parents = git(repo, "show", "-s", "--format=%P", commit).split()
-    if len(parents) not in (1, MERGE_PARENTS) or (
-        len(parents) == MERGE_PARENTS and parents[1] != head_sha
-    ):
-        msg = "source must be a squash or reviewed two-parent merge"
-        raise ReleaseError(msg)
-    if head.get("ref") == "main" and len(parents) != MERGE_PARENTS:
-        msg = "main promotion must preserve reviewed merge ancestry"
+    if len(parents) != 1 or head.get("ref") == "main":
+        msg = "source must be a reviewed squash into main"
         raise ReleaseError(msg)
 
     def query(payload: bytes) -> JsonValue:
@@ -163,14 +161,14 @@ def exact_checks(repo: Path, commit: str, policy: ReleasePolicy) -> dict[str, in
             f"/actions/workflows/{workflow}/runs?head_sha={commit}&event=push",
             "workflow_runs",
         )
-        runs = [run for run in runs if run.get("head_branch") == "release"]
+        runs = [run for run in runs if run.get("head_branch") == "main"]
         if not runs:
             msg = f"missing exact-source push checks: {name}"
             raise ReleaseError(msg)
         run = max(runs, key=lambda item: integer(item.get("id")))
         if (
             run.get("head_sha") != commit
-            or run.get("head_branch") != "release"
+            or run.get("head_branch") != "main"
             or run.get("path") != f".github/workflows/{workflow}"
             or run.get("event") != "push"
             or run.get("status") != "completed"

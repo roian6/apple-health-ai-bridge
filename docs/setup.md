@@ -164,7 +164,8 @@ read -r -p 'Receiver tag (receiver-vX.Y.Z): ' tag &&
   tree=$(git -C source rev-parse --verify "$commit^{tree}") &&
   cd assets &&
   jq -es --arg tag "$tag" --arg tag_object "$tag_object" --arg commit "$commit" --arg tree "$tree" \
-    'length == 2 and .[0].schema_id == "health_bridge.release.v4" and
+    'length == 2 and (.[0].schema_id == "health_bridge.release.v4" or
+     .[0].schema_id == "health_bridge.release.v5") and
      .[0].git == {$tag, $tag_object, $commit, $tree} and .[1].release == .[0].git' \
     release-metadata.json "HealthBridgeMailboxAckPublisher-${tag#receiver-v}.manifest.json" &&
   echo "Verified tag target: $commit"

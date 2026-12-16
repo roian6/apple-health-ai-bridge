@@ -1,4 +1,7 @@
 from pathlib import Path
+from typing import Literal
+
+import pytest
 
 from tests.guardrails.release_version_fixtures import (
     ReleaseTree,
@@ -10,7 +13,12 @@ from tests.guardrails.release_version_fixtures import (
 )
 
 
-def test_local_receiver_transition_rejects_source_drift(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("scope", "batch"), [("receiver", "1.0.0"), ("coordinated", "1.0.1")]
+)
+def test_local_transition_rejects_source_drift_with_same_app(
+    tmp_path: Path, scope: Literal["receiver", "coordinated"], batch: str
+) -> None:
     repo = init_release_repo(tmp_path)
     write_release_tree(
         repo,
@@ -19,7 +27,7 @@ def test_local_receiver_transition_rejects_source_drift(tmp_path: Path) -> None:
     base = commit_release_tree(repo, "published receiver")
     write_release_tree(
         repo,
-        ReleaseTree("1.1.4", "receiver-v1.1.4", "receiver", "1.1.1", "50", "1.0.0"),
+        ReleaseTree("1.1.4", "receiver-v1.1.4", scope, "1.1.1", "50", batch),
     )
     _ = (repo / "ios/Changed.swift").write_text("// synthetic source drift\n")
     target = commit_release_tree(repo, "changed source with old version")
@@ -32,6 +40,37 @@ def test_local_receiver_transition_rejects_source_drift(tmp_path: Path) -> None:
     )
     assert result.returncode == 1
     assert "iOS source" in result.stderr
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_local_transition_rejects_uncommitted_build_bump(
+    tmp_path: Path, *, staged: bool
+) -> None:
+    repo = init_release_repo(tmp_path)
+    write_release_tree(
+        repo,
+        ReleaseTree("1.1.3", "receiver-v1.1.3", "receiver", "1.1.1", "50", "1.0.0"),
+    )
+    base = commit_release_tree(repo, "published receiver")
+    tag = "receiver-v1.1.4"
+    write_release_tree(
+        repo, ReleaseTree("1.1.4", tag, "coordinated", "1.1.1", "50", "1.0.1")
+    )
+    _ = (repo / "ios/Changed.swift").write_text("// synthetic source drift\n")
+    target = commit_release_tree(repo, "advance protocol but reuse build 50")
+
+    # All local version surfaces agree, but none can advance the tagged build.
+    write_release_tree(
+        repo, ReleaseTree("1.1.4", tag, "coordinated", "1.1.1", "51", "1.0.1")
+    )
+    if staged:
+        _ = git_output(repo, "add", ".")
+    result = validate_transition(
+        repo, tag=tag, tag_target=target, default_main=target, baseline=base
+    )
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert "component versions must match the tag target" in result.stderr
 
 
 def test_receiver_transition_advances_receiver_only(tmp_path: Path) -> None:

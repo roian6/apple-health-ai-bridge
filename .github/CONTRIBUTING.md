@@ -210,33 +210,25 @@ exits. Reports and build outputs go to `.tmp/checks`;
 | Catalog | Client catalog entries, provenance, public audit fixtures, documentation links and package smoke. |
 | Maintenance | Mapped docs, community, marketing assets and automation contracts, including public links, executable CLI/MCP examples and package smoke. |
 | Python | Query, ingest, storage, CLI, MCP, receiver and other runtime consumers, guardrails, package smoke and hosted fuzzing. |
-| Native | Swift analysis, package tests, one unsigned shipping-app device SDK build, and native source and contract guards. |
+| Native | Swift analysis, all simulator app tests, package tests, one unsigned shipping-app device SDK build, and native source and contract guards. |
 | Helper or QA | Native ACK host tests and helper build, or the affected QA app configurations and Python consumers. |
 | Full | The complete Python suite and native gates. Shared protocols, release inputs, dependencies, CI logic and uncertain impact keep this profile. |
 
 The normal Ready profiles retain formatting, lint, type, source/dependency
 security, workflow schema and public-release checks. The exact path policy is in
 [`scripts/ci-scope.sh`](../scripts/ci-scope.sh), and both local and CI execution
-use [`scripts/run-checks.sh`](../scripts/run-checks.sh). Draft PRs get a separate fast lint, privacy and regression result. The two
-required qualification verdicts fail on drafts. Marking a PR ready starts
-qualification of its checked-out merge candidate. Release PRs, release pushes,
-iOS checkpoint tags, manual runs and weekly runs use the full profile. Complete
-runs collect branch and subprocess coverage. Ordinary main PRs run their
-selected tests without coverage instrumentation.
+use [`scripts/run-checks.sh`](../scripts/run-checks.sh). Draft PRs get a separate fast Python result and require Ready qualification before merging.
 
-A main push retains the history scan, strict public audit and CodeQL. It can
-reuse completed Ready workers only when both workflows prove the pushed tree
-and base, the current review policy and the applicable workload. Missing or
-inconsistent evidence selects full checks. The full native profile exercises
-the 128-record FIFO replay. To run that case directly from the Swift package:
+For pull requests, the native workflow checks the merge diff separately. Documentation, review configuration and Python-only changes can pass the required Ubuntu verdict without a macOS runner. Changes to shared contracts, Swift, Xcode, native workflows or the check runner require macOS. All native profiles run the entire app test target serially with an isolated host. The real Keychain integration test requires an unlocked login Keychain on a provisioned Mac.
+
+Every push to `main`, component tag push, manual run and weekly run uses the full profile. Keep the exact push checks for each SHA available for release qualification. The full native profile exercises the 128-record FIFO replay. To run that case directly from the Swift package:
 
 ```bash
 HEALTH_BRIDGE_FIFO_STRESS=1 swift test --filter testAcknowledgedFIFOHeadFinalizesBeforeLargeLaterBacklogIsPublished
 ```
 
 SwiftPM runs the core package tests. The Xcode shipping builds compile
-unsigned apps. AppTests and physical-device qualification require their own
-test execution.
+unsigned apps. Physical-device qualification is a separate step.
 
 Use the full local profile when impact is uncertain or for release-facing work:
 

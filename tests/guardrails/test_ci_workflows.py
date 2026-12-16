@@ -192,7 +192,7 @@ def test_required_gate_executes_actual_dependency_result_contract(
     # Then: only the selected successful work, or justified native skip, passes.
     expected_worker = (
         "skipped"
-        if path == IOS_WORKFLOW and mode in {"maintenance", "python", "reused"}
+        if path == IOS_WORKFLOW and mode in {"maintenance", "python"}
         else "success"
     )
     expected = (
@@ -203,7 +203,6 @@ def test_required_gate_executes_actual_dependency_result_contract(
             "python",
             "native",
             "full",
-            "reused",
             "combined",
             "helper",
             "qa",
@@ -229,10 +228,15 @@ def test_selection_keeps_full_events_and_uses_the_same_local_runner() -> None:
         ]
         assert events["workflow_dispatch"] is None
         push = required_object(events["push"])
-        assert push["branches"] == ["main", "release"]
-        assert push["tags"] == ["ios-v*"]
+        assert push["branches"] == ["main"]
+        assert push["tags"] == ["ios-v*", "receiver-v*"]
     # When: inspect which runnable workers and test steps consume the classifier.
     native_jobs = required_object(native["jobs"])
+    scope_steps = required_list(required_object(native_jobs["scope"])["steps"])
+    assert (
+        required_object(scope_steps[-1])["run"]
+        == "bash scripts/ci-scope.sh route native"
+    )
     worker = required_object(native_jobs["native-checks"])
     assert worker["needs"] == "scope"
     assert worker["if"] == (
@@ -254,7 +258,7 @@ def test_selection_keeps_full_events_and_uses_the_same_local_runner() -> None:
     selected_native = next(
         step
         for step in native_steps
-        if step.get("name") == "Run selected native checks"
+        if step.get("name") == "Run all simulator app tests and selected native checks"
     )
     assert selected_native["run"] == 'bash scripts/run-checks.sh native-builds "$MODE"'
     assert required_object(selected_native["env"])["MODE"] == (
@@ -311,11 +315,9 @@ echo fixture-run/attempts/2
     if available:
         assert tree in summary.read_text()
         assert "fixture-run/attempts/2" in summary.read_text()
-    for name, invocation in (
-        ("Run Swift package tests", "swift test"),
-        ("Build unsigned iPhone simulator app", "-sdk iphonesimulator"),
-        ("Build unsigned generic iPhone app", "-sdk iphoneos"),
-    ):
-        step = next(s for s in steps if s.get("name") == name)
-        assert step["if"] == "steps.native.outputs.qualified != 'true'"
-        assert invocation in str(step["run"])
+    fallback = next(
+        step for step in steps if "all simulator app tests" in str(step.get("name"))
+    )
+    assert fallback["if"] == "steps.native.outputs.qualified != 'true'"
+    assert fallback["working-directory"] == "."
+    assert fallback["run"] == "bash scripts/run-checks.sh native full"

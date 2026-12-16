@@ -9,6 +9,7 @@ from tests.guardrails.release_cli import run_release_tool
 from tests.guardrails.release_policy_fixtures import (
     BASE_TAG,
     CHECKS,
+    POLICY,
     REPOSITORY,
     TAG,
     ReleaseGraph,
@@ -121,6 +122,7 @@ def with_checkpoint(
 ) -> ReleaseGraph:
     repo = graph.repo
     _ = git_output(repo, "checkout", "--detach", graph.base)
+    _ = git_output(repo, "restore", "--source", graph.target, "--", POLICY)
     write_release_tree(
         repo, ReleaseTree("1.1.3", BASE_TAG, "ios", version, build, "1.0.0")
     )
@@ -150,6 +152,7 @@ def validate(graph: ReleaseGraph, source: str) -> CompletedProcess[str]:
 def add_checkpoint(graph: ReleaseGraph, build: str, kind: str) -> None:
     repo = graph.repo
     _ = git_output(repo, "checkout", "--detach", graph.base)
+    _ = git_output(repo, "restore", "--source", graph.target, "--", POLICY)
     version = "1.1.2" if kind in {"receiver", "identity", "scope"} else "1.1.3"
     release = ReleaseTree(
         version,
@@ -277,6 +280,77 @@ def test_receiver_rechecks_changed_checkpoint_object(
     validation = validate(graph, result.stdout)
     assert validation.returncode == 1
     assert "stale" in validation.stderr
+
+
+@pytest.mark.parametrize("drift", [False, True])
+@pytest.mark.parametrize("independent", [False, True])
+def test_coordinated_protocol_update_preserves_verified_app_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, drift: bool, independent: bool
+) -> None:
+    graph = release_graph(tmp_path, monkeypatch)
+    version, build = "1.1.1", "50"
+    if independent:
+        graph = with_checkpoint(graph)
+        add_checkpoint(graph, "57", "protocol")
+        version, build = "1.1.2", "56"
+    write_release_tree(
+        graph.repo, ReleaseTree("1.1.4", TAG, "coordinated", version, build, "1.0.1")
+    )
+    if drift:
+        _ = (graph.repo / "ios/App.swift").write_text("// changed app\n")
+    graph = replace_target(graph, (graph.target,))
+    result = run_source(graph)
+    if drift:
+        assert result.returncode == 1
+        assert "iOS source tree" in result.stderr
+        return
+    assert result.returncode == 0, result.stderr
+    validated = validate(graph, result.stdout)
+    assert validated.returncode == 0, validated.stderr
+    source = TypeAdapter(dict[str, JsonValue]).validate_json(result.stdout)
+    assert source["baseline_commit"] == graph.base
+    if independent:
+        assert source["compatibility_baseline"] == {
+            "tag": APP,
+            "tag_object": git_output(graph.repo, "rev-parse", APP),
+            "commit": git_output(graph.repo, "rev-parse", APP + "^{commit}"),
+            "release_id": None,
+        }
+    else:
+        assert source["compatibility_baseline"] is None
+
+
+@pytest.mark.parametrize(
+    ("version", "build", "error"),
+    [
+        ("1.1.1", "50", "reserved build 57"),
+        ("1.1.2", "57", "reserved build 57"),
+        ("1.1.1", "58", "must advance"),
+        ("1.1.2", "58", None),
+    ],
+)
+def test_coordinated_app_change_must_advance_past_reserved_builds(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    version: str,
+    build: str,
+    error: str | None,
+) -> None:
+    graph = with_checkpoint(release_graph(tmp_path, monkeypatch))
+    add_checkpoint(graph, "57", "receiver")
+    write_release_tree(
+        graph.repo, ReleaseTree("1.1.4", TAG, "coordinated", version, build, "1.0.1")
+    )
+    if build == "50":
+        (graph.repo / "ios/App.swift").unlink()
+    graph = replace_target(graph, (graph.target,))
+    result = run_source(graph)
+    if error is None:
+        assert result.returncode == 0, result.stderr
+        assert validate(graph, result.stdout).returncode == 0
+    else:
+        assert result.returncode == 1
+        assert error in result.stderr
 
 
 @pytest.mark.parametrize("change", ["product", "tests", "downgrade", "new", "protocol"])

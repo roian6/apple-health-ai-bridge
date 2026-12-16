@@ -88,19 +88,23 @@ def test_review_configuration_keeps_independent_approval_and_shared_label_names(
     assert approvals["enabled"] is True
     assert approvals["allow_author_approval"] is False
     assert approvals["approve_on_skipped_review"] is False
-    # Both surfaces share the label taxonomy.
     assert reviews["auto_apply_labels"] is True
     assert issues["auto_apply_labels"] is True
     assert pr_labels
     assert pr_labels == issue_labels
 
 
-def test_code_rabbit_keeps_lower_severity_feedback_advisory() -> None:
+def test_quiet_feedback_preserves_release_approval_settings() -> None:
     config = _document(".coderabbit.yaml", YAML(typ="safe"))
     reviews = required_object(config["reviews"])
-    assert reviews.get("profile") == "quiet"
+    assert reviews["profile"] == "quiet"
+    assert reviews["high_level_summary_in_walkthrough"] is True
     approvals = required_object(reviews["auto_approvals"])
     assert approvals["min_blocking_severity"] == "major"
+    assert "request_changes_workflow" not in reviews
+    assert "allow_author_approval" not in reviews
+    assert "min_blocking_severity" not in reviews
+    assert "approve_on_skipped_review" not in reviews
 
 
 def test_code_rabbit_limits_automatic_reviews_to_merge_targets() -> None:
@@ -109,5 +113,4 @@ def test_code_rabbit_limits_automatic_reviews_to_merge_targets() -> None:
     assert auto_review["enabled"] is True
     assert auto_review["auto_incremental_review"] is False
     assert auto_review["drafts"] is False
-    # CodeRabbit covers the default branch implicitly. Allow only release in addition.
-    assert auto_review["base_branches"] == ["^release$"]
+    assert "base_branches" not in auto_review

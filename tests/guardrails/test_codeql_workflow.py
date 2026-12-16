@@ -35,7 +35,7 @@ def test_codeql_runs_on_main_push_and_pull_requests_with_bounded_resources(
     # Then: only native push/PR events reach a bounded Ubuntu analysis job.
     assert set(workflow) == {"name", "on", "permissions", "concurrency", "jobs"}
     assert workflow["on"] == {
-        "push": {"branches": ["main", "release"]},
+        "push": {"branches": ["main"]},
         "pull_request": {},
     }
     assert set(jobs) == {"analyze"}
@@ -45,9 +45,9 @@ def test_codeql_runs_on_main_push_and_pull_requests_with_bounded_resources(
     assert workflow["concurrency"] == {
         "group": (
             "${{ github.workflow }}-"
-            "${{ github.ref == 'refs/heads/release' && github.sha || github.ref }}"
+            "${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}"
         ),
-        "cancel-in-progress": "${{ github.ref != 'refs/heads/release' }}",
+        "cancel-in-progress": "${{ github.ref != 'refs/heads/main' }}",
     }
 
 

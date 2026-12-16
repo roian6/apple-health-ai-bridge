@@ -9302,12 +9302,20 @@ final class MailboxForegroundLaunchCatchUpTests: XCTestCase {
         XCTAssertTrue(runtime.viewModel.canSendConnectionTest,
             "A ready URL-free Mailbox connection must admit its connection check without HTTP editor credentials")
 
+        let syncMessage = runtime.viewModel.statusMessage
+        let syncIsError = runtime.viewModel.statusIsError
+        XCTAssertNil(runtime.viewModel.connectionCheckNotice)
+        // MailboxLaunchNoNetworkURLProtocol fails the test on any HTTP request.
         await runtime.viewModel.checkConnection()
 
         XCTAssertEqual(fixture.deliveryConstructions, deliveryConstructions + 1,
             "Connection check must construct the real fixture-local Mailbox delivery exactly once")
-        XCTAssertFalse(runtime.viewModel.statusIsError)
-        XCTAssertEqual(runtime.viewModel.statusMessage,
+        XCTAssertEqual(runtime.viewModel.statusIsError, syncIsError)
+        XCTAssertEqual(runtime.viewModel.statusMessage, syncMessage)
+        XCTAssertNil(runtime.viewModel.lastAcceptedTransferObservation)
+        let notice = try XCTUnwrap(runtime.viewModel.connectionCheckNotice)
+        XCTAssertFalse(notice.isError)
+        XCTAssertEqual(notice.message,
             "Mailbox folder is ready on this iPhone. Receiver delivery has not been verified.")
         XCTAssertTrue(runtime.viewModel.receiverSettingsSaved)
         XCTAssertEqual(runtime.viewModel.setupState, .ready)

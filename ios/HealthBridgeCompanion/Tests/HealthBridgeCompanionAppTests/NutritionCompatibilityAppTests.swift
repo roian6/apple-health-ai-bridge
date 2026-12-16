@@ -203,7 +203,15 @@ final class NutritionCompatibilityAppTests: XCTestCase {
         }
     }
 
+    func testNutritionRefreshDefersNewTailAfterAcceptedUpload() async throws {
+        try await checkNutritionRefresh(invalidateAdmittedItem: false)
+    }
+
     func testNutritionRefreshCancellationDoesNotReclassifyAcceptedUpload() async throws {
+        try await checkNutritionRefresh(invalidateAdmittedItem: true)
+    }
+
+    private func checkNutritionRefresh(invalidateAdmittedItem: Bool) async throws {
         let fixture = try NutritionFixture()
         defer { fixture.cleanup() }
         fixture.receiver.capability = .unsupported
@@ -217,12 +225,19 @@ final class NutritionCompatibilityAppTests: XCTestCase {
         let vm = try await fixture.makeViewModel(eligibleTypeCodes: ["dietary_protein"])
         let binding = try XCTUnwrap(fixture.settings.receiverBindingID)
         _ = try fixture.enqueueMixed()
-        let laterPayload = try JSONEncoder().encode(fixture.mixedBatch())
-        var newlyQueued: FileOutboxItem?
+        let laterPayload = try JSONEncoder().encode(NutritionCompatibility.nutritionRemainder(fixture.mixedBatch()))
+        let admitted = invalidateAdmittedItem
+            ? try fixture.outbox.enqueue(laterPayload, receiverIdentity: binding) : nil
+        var tail: FileOutboxItem?
         fixture.outbox.nutritionSplitFault = { boundary in
-            guard case .acceptancePersisted = boundary, newlyQueued == nil else { return }
-            // A new FIFO identity after acceptance has no prepared nutrition snapshot.
-            newlyQueued = try fixture.outbox.enqueue(laterPayload, receiverIdentity: binding)
+            guard case .acceptancePersisted = boundary, tail == nil else { return }
+            if let admitted {
+                // A changed revision invalidates the prepared snapshot during reselection.
+                try (laterPayload + Data(" ".utf8)).write(to: admitted.fileURL, options: .atomic)
+                tail = admitted
+            } else {
+                tail = try fixture.outbox.enqueue(laterPayload, receiverIdentity: binding)
+            }
         }
         var diagnostic: AutomaticSyncDiagnosticRecord?
         let engine = AutomaticSyncEngine(
@@ -249,12 +264,17 @@ final class NutritionCompatibilityAppTests: XCTestCase {
         ))
         XCTAssertEqual(fixture.receiver.records.map(\.typeCode), ["weight"])
         XCTAssertEqual(vm.lastAcceptedTransferObservation?.evidenceKind, .directResponse)
-        let pending = try XCTUnwrap(newlyQueued)
+        let pending = try XCTUnwrap(tail)
         XCTAssertNotNil(try fixture.outbox.pendingItem(id: pending.id))
-        let cancellation = CancellationError() as NSError
-        XCTAssertTrue(vm.statusIsError, "A normal empty refresh is not a failed retry")
-        XCTAssertTrue(vm.statusMessage.contains("domain=\(cancellation.domain) | code=\(cancellation.code)"),
-                      "The later retry must fail with CancellationError: \(vm.statusMessage)")
+        if invalidateAdmittedItem {
+            let cancellation = CancellationError() as NSError
+            XCTAssertTrue(vm.statusIsError)
+            XCTAssertTrue(vm.statusMessage.contains("domain=\(cancellation.domain) | code=\(cancellation.code)"),
+                          "The later retry must fail with CancellationError: \(vm.statusMessage)")
+        } else {
+            XCTAssertFalse(vm.statusIsError, vm.statusMessage)
+            XCTAssertEqual(try Data(contentsOf: pending.fileURL), laterPayload)
+        }
         let lane = try XCTUnwrap(diagnostic?.causalChain?.lanes.first { $0.typeCode == "dietary_protein" })
         XCTAssertTrue(lane.attempted)
         XCTAssertNotEqual(lane.delivery, .cancelled,

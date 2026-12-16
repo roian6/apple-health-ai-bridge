@@ -13,7 +13,7 @@ import tempfile
 import tomllib
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Final, assert_never, cast
+from typing import Any, Final, Literal, assert_never, cast
 
 from pydantic import ValidationError
 from release_authority import SourceReceipt
@@ -640,21 +640,22 @@ def validate_component_transition(
     versions: ReleaseVersions,
 ) -> None:
     baseline = _transition_baseline(request)
+    candidate = components_at(request.repo, request.tag_target_commit)
+    if candidate != versions.components:
+        message = "component versions must match the tag target"
+        raise ReleaseError(message)
     receiver_advanced, ios_changed, batch_changed = _component_change_flags(
-        versions.components,
+        candidate,
         baseline,
     )
     _validate_scope_transition(
-        versions.components,
+        candidate,
         baseline,
         receiver_advanced,
         ios_changed,
         batch_changed,
     )
-    if (
-        request.source_receipt is None
-        and versions.components.release_scope == "receiver"
-    ):
+    if request.source_receipt is None and not ios_changed:
         verify_ios_tree(request.repo, request.baseline_commit)
 
 
@@ -708,7 +709,7 @@ def create_manifest(request: ManifestRequest) -> None:
         },
         "release_scope": versions.components.release_scope,
         "release_version": versions.project_version,
-        "schema_id": "health_bridge.release.v4"
+        "schema_id": "health_bridge.release.v5"
         if request.candidate
         else "health_bridge.release.v3",
     }
@@ -808,7 +809,11 @@ def _validate_release_metadata(
         raise ReleaseError(message)
     if (
         payload.get("schema_id")
-        not in {"health_bridge.release.v3", "health_bridge.release.v4"}
+        not in {
+            "health_bridge.release.v3",
+            "health_bridge.release.v4",
+            "health_bridge.release.v5",
+        }
         or payload.get("release_scope") != versions.components.release_scope
         or payload.get("release_version") != versions.project_version
         or payload.get("batch_contract") != _batch_contract(repo)
@@ -978,6 +983,19 @@ def verify_packet(request: PacketVerificationRequest) -> None:
     _verify_packet_metadata(request, versions, expected_names)
 
 
+def _build_branch(schema: object) -> Literal["main", "release"] | None:
+    match schema:
+        case "health_bridge.release.v5":
+            return "main"
+        case "health_bridge.release.v4":
+            return "release"
+        case "health_bridge.release.v3":
+            return None
+        case _:
+            message = "unknown release metadata provenance role"
+            raise ReleaseError(message)
+
+
 def _validate_helper_packet(
     request: HelperVerificationRequest,
     *,
@@ -1062,7 +1080,7 @@ def _validate_helper_packet(
                 "release.yml",
                 BUILD_PROVENANCE,
                 frozenset(records) | {"release-metadata.json"},
-                candidate=payload["schema_id"] == "health_bridge.release.v4",
+                build_branch=_build_branch(payload["schema_id"]),
             )
         )
     return names, records
@@ -1202,7 +1220,7 @@ def verify_core_packet(request: PacketVerificationRequest) -> set[str]:
                 "release.yml",
                 BUILD_PROVENANCE,
                 frozenset(records) | {"release-metadata.json"},
-                candidate=metadata_payload["schema_id"] == "health_bridge.release.v4",
+                build_branch=_build_branch(metadata_payload["schema_id"]),
                 invocation=request.invocation,
             )
         )

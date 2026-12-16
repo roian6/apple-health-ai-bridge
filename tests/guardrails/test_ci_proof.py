@@ -29,7 +29,7 @@ def test_exact_release_requires_current_attempt_and_all_shipping_steps() -> None
         "run_number": 10,
         "run_attempt": 2,
         "head_sha": SOURCE,
-        "head_branch": "release",
+        "head_branch": "main",
         "status": "completed",
         "conclusion": "success",
         "path": path,
@@ -54,7 +54,7 @@ def test_exact_release_requires_current_attempt_and_all_shipping_steps() -> None
             "name": "Swift tests and unsigned app builds",
             "steps": [
                 {**step, "name": "Verify required result"},
-                {**step, "name": f"CI-v1 refs/heads/release {SOURCE} full 2 release"},
+                {**step, "name": f"CI-v1 refs/heads/main {SOURCE} full 2 release"},
             ],
         },
         {
@@ -64,7 +64,7 @@ def test_exact_release_requires_current_attempt_and_all_shipping_steps() -> None
                 {**step, "name": name}
                 for name in (
                     "Analyze production Swift with pinned SwiftLint",
-                    "Run selected native checks",
+                    "Run all simulator app tests and selected native checks",
                     "Run Swift package tests",
                     "Build unsigned iPhone simulator app",
                     "Build unsigned generic iPhone app",
@@ -94,7 +94,7 @@ def test_exact_release_requires_current_attempt_and_all_shipping_steps() -> None
         ("conclusion", "failure"),
         ("workflow_id", 99),
         ("head_sha", HEAD),
-        ("head_branch", "main"),
+        ("head_branch", "release"),
         ("event", "workflow_dispatch"),
         ("created_at", "2000-01-01T00:00:00Z"),
         ("repository", {"full_name": "elsewhere/repo"}),
@@ -154,7 +154,7 @@ def main_jobs(run_id: int, workflow: str, mode: str, policy: str) -> list[Row]:
         job(
             "Run Swift tests and unsigned app builds",
             "Analyze production Swift with pinned SwiftLint",
-            "Run selected native checks",
+            "Run all simulator app tests and selected native checks",
             f"Source-v1 {MERGE} 2",
             skipped=mode in {"catalog", "maintenance", "python"},
         )

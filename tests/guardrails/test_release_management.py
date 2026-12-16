@@ -25,7 +25,7 @@ XCODE_PROJECT = (
 )
 
 
-def test_candidate_notes_selection_uses_planned_tag_on_release_branch(
+def test_candidate_notes_selection_uses_planned_tag_on_main(
     tmp_path: Path,
 ) -> None:
     notes = b"# Synthetic Receiver release\n\nExact candidate notes.\n"
@@ -45,7 +45,7 @@ def test_candidate_notes_selection_uses_planned_tag_on_release_branch(
         cwd=tmp_path,
         env={
             **os.environ,
-            "GITHUB_REF_NAME": "release",
+            "GITHUB_REF_NAME": "main",
             "RELEASE_TAG": "receiver-v9.0.1",
         },
         capture_output=True,
@@ -59,11 +59,28 @@ def test_candidate_notes_selection_uses_planned_tag_on_release_branch(
 def _current_ios_setting(key: str) -> str:
     values: set[str] = set()
     for line in XCODE_PROJECT.read_text(encoding="utf-8").splitlines():
-        if f"{key} =" in line:
-            _, _, value = line.partition("=")
-            values.add(value.removesuffix(";").strip())
+        name, separator, value = line.partition("=")
+        if separator and name.strip() == key:
+            values.add(value.strip().removesuffix(";").strip())
     assert len(values) == 1
     return values.pop()
+
+
+def test_current_ios_setting_matches_only_exact_assignments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "project.pbxproj"
+    monkeypatch.setattr(sys.modules[__name__], "XCODE_PROJECT", project)
+    lines = (
+        "OLD_MARKETING_VERSION = 1.2.1;\n"
+        "\tMARKETING_VERSION = 1.2.2;\n"
+        "    MARKETING_VERSION\t= 1.2.2;  \n"
+    )
+    _ = project.write_text(lines, encoding="utf-8")
+    assert _current_ios_setting("MARKETING_VERSION") == "1.2.2"
+    _ = project.write_text(lines + "MARKETING_VERSION = 1.2.3;\n", encoding="utf-8")
+    with pytest.raises(AssertionError):
+        _ = _current_ios_setting("MARKETING_VERSION")
 
 
 class ValidateOutput(BaseModel):
@@ -277,17 +294,22 @@ def _mutate_release_metadata(payload: dict[str, object], mutation: str) -> None:
         payload["unexpected"] = True
 
 
-def test_release_validate_accepts_exact_component_scoped_project_version() -> None:
+def _current_release_target() -> tuple[str, str]:
     index = TypeAdapter(dict[str, JsonValue]).validate_json(
         COMPONENT_VERSIONS.read_bytes()
     )
-    version = _current_ios_setting("MARKETING_VERSION")
-    build = _current_ios_setting("CURRENT_PROJECT_VERSION")
-    tag = (
-        f"ios-v{version}-build.{build}"
-        if index["release_scope"] == "ios"
-        else f"receiver-v{__version__}"
-    )
+    scope = index["release_scope"]
+    assert isinstance(scope, str)
+    if scope == "ios":
+        version = _current_ios_setting("MARKETING_VERSION")
+        build = _current_ios_setting("CURRENT_PROJECT_VERSION")
+        return scope, f"ios-v{version}-build.{build}"
+    assert scope in ("receiver", "coordinated")
+    return scope, f"receiver-v{__version__}"
+
+
+def test_release_validate_accepts_exact_component_scoped_project_version() -> None:
+    scope, tag = _current_release_target()
     completed = _run_release_tool(
         "validate",
         "--repo",
@@ -301,10 +323,10 @@ def test_release_validate_accepts_exact_component_scoped_project_version() -> No
     assert output.model_dump() == {
         "batch_schema_id": "health_bridge.batch.v1",
         "batch_version": "1.0.0",
-        "ios_build": build,
-        "ios_marketing_version": version,
+        "ios_build": _current_ios_setting("CURRENT_PROJECT_VERSION"),
+        "ios_marketing_version": _current_ios_setting("MARKETING_VERSION"),
         "project_version": __version__,
-        "release_scope": index["release_scope"],
+        "release_scope": scope,
         "tag": tag,
     }
 
@@ -458,11 +480,12 @@ def test_release_validate_rejects_component_version_index_drift(
 
 @pytest.mark.parametrize("tag", ["1.1.0", "v1.0.0", "receiver-v1.1.1", "main"])
 def test_release_validate_rejects_noncanonical_or_mismatched_tag(tag: str) -> None:
+    _, expected_tag = _current_release_target()
     completed = _run_release_tool("validate", "--repo", str(ROOT), "--tag", tag)
 
     assert completed.returncode == 1
     assert completed.stdout == ""
-    assert f"receiver-v{__version__}" in completed.stderr
+    assert completed.stderr.rstrip().endswith(f" {expected_tag}")
 
 
 def test_receiver_and_ios_semver_order_does_not_define_compatibility(
@@ -1004,8 +1027,8 @@ def test_release_workflow_separates_candidate_and_publication_permissions() -> N
     assert "ref: ${{ github.sha }}" in workflow
     assert 'test "$GITHUB_SHA" = "$REQUESTED_SOURCE"' in workflow
     assert 'test "$GITHUB_WORKFLOW_SHA" = "$REQUESTED_SOURCE"' in workflow
-    assert 'test "$GITHUB_REF" = refs/heads/release' in workflow
-    assert "release.yml@refs/heads/release" in workflow
+    assert 'test "$GITHUB_REF" = refs/heads/main' in workflow
+    assert "release.yml@refs/heads/main" in workflow
     assert "release_candidate.py --repo ." in workflow
     assert "release_candidate.py --phase seal" in workflow
     assert "name: candidate-${{ github.run_id }}-${{ github.run_attempt }}" in workflow
@@ -1015,8 +1038,11 @@ def test_release_workflow_separates_candidate_and_publication_permissions() -> N
     assert "uv run pytest -q" in workflow
     assert "uv run basedpyright" in workflow
     assert "package-smoke.py --dist-dir dist" in workflow
-    assert "swift test" in workflow
-    assert "CODE_SIGNING_ALLOWED=NO" in workflow
+    assert "bash scripts/run-checks.sh native full" in workflow
+    runner = (ROOT / "scripts/run-checks.sh").read_text()
+    assert "swift test" in runner
+    assert "-only-testing:HealthBridgeCompanionAppTests test" in runner
+    assert "CODE_SIGNING_ALLOWED=NO" in runner
     assert "subject-path: |" in workflow
     assert "subject-path: dist/*" not in workflow
     assert "receiver-build-provenance.intoto.jsonl" in workflow
@@ -1213,3 +1239,124 @@ def test_versioned_guide_links_published_release_before_commands(guide: str) -> 
         assert document.index(release_link) < document.index(
             "HealthBridgeMailboxAckPublisher-<VERSION>.zip"
         )
+
+
+def test_receiver_130_notes_link_to_matching_install_and_verification_steps() -> None:
+    tag = "receiver-v1.3.0"
+    notes = (ROOT / f".github/release/notes-{tag}.md").read_text(encoding="utf-8")
+    repository = "https://github.com/roian6/apple-health-ai-bridge"
+    guide_path = f"docs/{tag}.md"
+    links: list[str] = re.findall(
+        r"\]\((https://github\.com/[^)]+/blob/[^)]+)\)", notes
+    )
+    assert set(links) == {
+        f"{repository}/blob/{tag}/{guide_path}#{anchor}"
+        for anchor in ("verify-the-release", "direct", "mailbox", "verify-the-helper")
+    }
+    guide = (ROOT / guide_path).read_text(encoding="utf-8")
+    headings: list[str] = re.findall(r"^#{2,3} (.+)$", guide, re.MULTILINE)
+    anchors = {heading.lower().replace(" ", "-") for heading in headings}
+    assert all(link.split("#")[1] in anchors for link in links)
+
+    assert f"({repository}/releases/tag/{tag})" in guide
+    assert set(re.findall(r"receiver-v[\d.]+", guide)) == {tag}
+    assets = {
+        "apple_health_ai_bridge-1.3.0-py3-none-any.whl",
+        "apple_health_ai_bridge-1.3.0.tar.gz",
+        "HealthBridgeMailboxAckPublisher-1.3.0.zip",
+        "HealthBridgeMailboxAckPublisher-1.3.0.manifest.json",
+        "release-metadata.json",
+        "receiver-build-provenance.intoto.jsonl",
+        "SHA256SUMS",
+        "receiver-final-provenance.intoto.jsonl",
+    }
+    for document in (notes, guide):
+        listed = re.findall(r"^- `([^`]+)`$", document, re.MULTILINE)
+        assert sorted(listed) == sorted(assets)
+    commands = "\n".join(re.findall(r"```bash\n(.*?)```", guide, re.DOTALL))
+    filenames = set(
+        re.findall(
+            r"(?:apple_health_ai_bridge|HealthBridgeMailboxAckPublisher)-[\w.-]+",
+            commands,
+        )
+    )
+    assert filenames == {
+        name for name in assets if name.endswith((".whl", ".zip", ".manifest.json"))
+    }
+    assert "release_tools.py verify-final" in commands
+    assert "verify_helper_distribution.py" in commands
+    assert "health-bridge receiver start" in commands
+    assert "health-bridge mailbox helper install" in commands
+
+
+def test_receiver_130_first_installations_reach_pairing_and_receipt() -> None:
+    guide = (ROOT / "docs/receiver-v1.3.0.md").read_text(encoding="utf-8")
+    for route in ("Direct", "Mailbox"):
+        first, upgrade = guide.split(f"### New {route} Receiver\n", 1)[1].split(
+            f"### Existing {route} Receiver\n", 1
+        )
+        upgrade = upgrade.split("\n## ", 1)[0]
+        start = first.index("health-bridge receiver start")
+        assert start < first.index("(#pair-the-iphone)")
+        assert "health-bridge setup" not in upgrade
+        assert "create-pairing" not in upgrade
+        if route == "Direct":
+            assert first.index("health-bridge setup") < first.index("--json") < start
+            assert "receiver_start_command" in first
+            assert "receiver_health_url" in first
+        else:
+            create = first.index("health-bridge receiver create-pairing")
+            assert first.index("health-bridge init") < create < start
+            assert "--transport icloud-mailbox" in first[create:start]
+            assert "--format setup-page" in first[create:start]
+            for option in ("--db", "--mailbox-root", "--icloud-container-identifier"):
+                assert option in first[create:start]
+                assert option in first[start:]
+
+    pairing, receipt = guide.split("## Pair the iPhone\n", 1)[1].split(
+        "## Confirm receipt\n", 1
+    )
+    assert "QR" in pairing
+    assert "Sync Now" in pairing
+    assert "health-bridge status" in receipt
+    assert "health-bridge query synced-metrics" in receipt
+
+
+def test_receiver_130_upgrades_require_a_new_successful_sync() -> None:
+    guide = (ROOT / "docs/receiver-v1.3.0.md").read_text(encoding="utf-8")
+    before, routes = guide.split("\n## Direct\n", 1)
+    assert "health-bridge status" in before
+    assert "latest_sync.sync_run_id" in before
+    for route in ("Direct", "Mailbox"):
+        upgrade = routes.split(f"### Existing {route} Receiver\n", 1)[1]
+        assert "(#confirm-receipt)" in upgrade.split("\n## ", 1)[0]
+    receipt = routes.split("## Confirm receipt\n", 1)[1]
+    assert receipt.index("Sync Now") < receipt.index("health-bridge status")
+    assert "latest_sync.sync_run_id" in receipt
+    assert "greater than" in receipt
+    assert "latest_sync.status" in receipt
+    assert "succeeded" in receipt
+
+
+def test_receiver_130_replaces_unused_invitations_by_route() -> None:
+    guide = (ROOT / "docs/receiver-v1.3.0.md").read_text(encoding="utf-8")
+    pairing = guide.split("## Pair the iPhone\n", 1)[1].split("## Confirm receipt", 1)[
+        0
+    ]
+    assert "Retry Pairing" in pairing
+    commands: list[str] = re.findall(
+        r"```bash\n(health-bridge receiver create-pairing.*?)```", pairing, re.DOTALL
+    )
+    direct, mailbox = commands
+    for command in commands:
+        assert '--db "$HEALTH_BRIDGE_DB"' in command
+        assert "--label iPhone" in command
+        assert '--format setup-page --setup-page "$HEALTH_BRIDGE_SETUP_PAGE"' in command
+    assert '--receiver-url "$HEALTH_BRIDGE_RECEIVER_URL"' in direct
+    assert "--receiver-url" not in mailbox
+    assert "--transport icloud-mailbox" in mailbox
+    assert '--mailbox-root "$HEALTH_BRIDGE_MAILBOX_ROOT"' in mailbox
+    assert (
+        '--icloud-container-identifier "$HEALTH_BRIDGE_ICLOUD_CONTAINER_IDENTIFIER"'
+        in mailbox
+    )
