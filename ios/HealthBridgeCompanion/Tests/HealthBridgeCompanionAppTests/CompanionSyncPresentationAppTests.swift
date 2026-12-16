@@ -96,6 +96,11 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
     }
 
     func testManualMailboxResumesAtWorkoutsAfterDailyActivityACK() async throws {
+        try await checkManualMailboxProgress(withSteps: false)
+        try await checkManualMailboxProgress(withSteps: true)
+    }
+
+    private func checkManualMailboxProgress(withSteps: Bool) async throws {
         let mailbox = try NutritionMailboxFixture(nativePairing: true)
         let fixture = mailbox.base
         defer { fixture.cleanup() }
@@ -114,8 +119,11 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
             },
             readAnchoredStepChanges: { _, start, now in
                 reads.append("steps")
+                let samples = withSteps ? [HealthKitStepSampleSummary(
+                    uuid: UUID(), start: now.addingTimeInterval(-60), end: now, count: 1
+                )] : []
                 return HealthKitAnchoredStepChanges(
-                    stepSamples: [], deletedStepSamples: [], anchorCursorValue: fixture.anchor,
+                    stepSamples: samples, deletedStepSamples: [], anchorCursorValue: fixture.anchor,
                     windowStart: start ?? now, windowEnd: now
                 )
             },
@@ -138,6 +146,13 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
         )
 
         await vm.performManualSyncOpportunity { false }
+        if withSteps {
+            let steps = try XCTUnwrap(fixture.outbox.pendingItems().first)
+            XCTAssertEqual(reads, ["steps"])
+            let batch = try mailbox.receiveAndAcknowledge(steps)
+            XCTAssertTrue(batch.samples.contains { $0.typeCode == "steps" })
+            await vm.performManualSyncOpportunity { false }
+        }
         let daily = try XCTUnwrap(fixture.outbox.pendingItems().first)
         XCTAssertEqual(reads, ["steps", "daily"])
         await vm.performManualSyncOpportunity { false }
