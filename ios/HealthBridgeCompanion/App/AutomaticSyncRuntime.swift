@@ -48,6 +48,7 @@ final class AutomaticSyncRuntime {
     private var hasActivatedReadyWork = false
     private var foregroundOpportunityConsumed = false
     private var foregroundCatchUpTask: Task<Void, Never>?
+    private var unlockGeneration: UInt64 = 0
     #if canImport(HealthKit)
     private var backgroundDeliveryCoordinator: HealthKitBackgroundDeliveryCoordinator {
         platform.backgroundDeliveryCoordinator
@@ -63,18 +64,27 @@ final class AutomaticSyncRuntime {
                 pendingGenerations: pendingGenerations
             )
         },
-        performOpportunity: { @MainActor [weak viewModel] opportunity, processPendingTypes in
-            guard let viewModel else { return }
+        performOpportunity: { @MainActor [weak self, weak viewModel] opportunity, processPendingTypes in
+            guard let self, let viewModel else { return }
             if opportunity.reason == .manualSync {
                 await viewModel.performManualSyncOpportunity(
                     processPendingTypes: processPendingTypes
                 )
                 return
             }
+            let startingUnlockGeneration = self.unlockGeneration
             _ = await viewModel.performAutomaticSyncOpportunity(
                 opportunity: opportunity,
                 processPendingTypes: processPendingTypes
             )
+            // A query that was already running at unlock can report a lock error
+            // afterwards. Clear its newly recorded backoff before the owner drains
+            // the coalesced trailing opportunity.
+            if self.unlockGeneration != startingUnlockGeneration, viewModel.automaticReadWasLocked,
+               !Task.isCancelled, viewModel.automaticSyncRuntimeIsReady {
+                viewModel.resumeAutomaticReadsAfterUnlock()
+                self.requestUnlockRetry()
+            }
         },
         startOwner: { @MainActor [weak self] cancelOwner in
             self?.beginOwner(cancelOwner: cancelOwner) ?? {}
@@ -146,6 +156,7 @@ final class AutomaticSyncRuntime {
 
     func protectedDataDidBecomeAvailable() {
         guard viewModel.automaticSyncLaunchPreparationIsAllowed else { return }
+        unlockGeneration &+= 1
         guard viewModel.automaticSyncRuntimeIsReady else {
             // Protected storage may have prevented launch bootstrap. Rejoin its
             // single flight and let normal activation check all prerequisites.
@@ -159,12 +170,16 @@ final class AutomaticSyncRuntime {
             // A read may have failed during the active catch-up itself. Join
             // its owner with a single trailing pass in that case.
             if foregroundCatchUpTask != nil {
-                engine.requestRunWithoutWaiting(reason: .launchCatchUp, diagnosticRunID: UUID())
+                requestUnlockRetry()
                 return
             }
             foregroundOpportunityConsumed = false
         }
         runForegroundCatchUpIfNeeded()
+    }
+
+    private func requestUnlockRetry() {
+        engine.requestRunWithoutWaiting(reason: .launchCatchUp, diagnosticRunID: UUID())
     }
 
     func runForegroundCatchUpIfNeeded() {

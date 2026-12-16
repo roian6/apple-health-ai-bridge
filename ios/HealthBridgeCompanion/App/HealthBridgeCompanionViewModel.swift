@@ -529,7 +529,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     var prefersBackgroundHandoff: @MainActor () -> Bool = {
         UIApplication.shared.applicationState == .background
     }
-    private var automaticDirectHandoff: (@MainActor () async -> Void)?
+    private var automaticDirectHandoff: (@MainActor () async -> Bool)?
     #endif
     private var automaticDirectPendingTypes: Set<String>?
     private var automaticDirectReentryTypes: Set<String>?
@@ -1689,14 +1689,16 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             }
             #if os(iOS)
             defer { self.automaticDirectHandoff = nil }
+            var attemptedHandoff = false
             self.automaticDirectHandoff = { [weak self] in
-                guard let self, !handedOff, self.prefersBackgroundHandoff(),
-                      (self.trustedPendingOutboxCount() ?? 0) > 0 else { return }
+                guard let self, !handedOff, !attemptedHandoff, self.prefersBackgroundHandoff(),
+                      (self.trustedPendingOutboxCount() ?? 0) > 0 else { return handedOff }
                 // One attempt per pass. Only a published task owns delivery.
-                self.automaticDirectHandoff = nil
+                attemptedHandoff = true
                 handedOff = await self.handoffAutomaticDirectHead(outbox, to: target, barrier: barrier)
+                return handedOff
             }
-            if !items.isEmpty { await self.automaticDirectHandoff?() }
+            if !items.isEmpty { _ = await self.automaticDirectHandoff?() }
             #endif
             let processing: Result<Bool, Error>
             do {
@@ -4318,7 +4320,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     ) async -> AutomaticSyncTypeResult {
         let result = await collectAutomaticSyncType(typeCode, pendingGenerations: pendingGenerations)
         #if os(iOS)
-        await automaticDirectHandoff?()
+        _ = await automaticDirectHandoff?()
         #endif
         return result
     }
@@ -4664,8 +4666,8 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             }
             try requireCurrentConnectionGeneration(expectedGeneration)
 
-            // The daily retirement follows the raw read. In the bounded Direct
-            // fallback, FIFO ensures the queued raw payload is accepted first.
+            // The daily retirement follows the raw read. For Direct fallback
+            // and background handoff, FIFO ensures the raw payload is accepted first.
             // A priority Mailbox turn repairs acknowledged work but has not read any
             // newly available raw changes, so it cannot retire the pending generation.
             let daily = await performDailyActivityAggregates(
@@ -5419,6 +5421,16 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                     cursorKind: MailboxStepsProjectionTurn.cursorKind
                 )
             }
+            var canProjectBehindRaw = usesAutomaticFallback && target.route != .mailbox
+            #if os(iOS)
+            // A handed-off upload has no inline ACK pass. Start it immediately,
+            // then journal daily coverage behind raw while the collector still
+            // owns the FIFO. Only the daily ACK can retire this generation.
+            if executionMode == .automatic, target.route != .mailbox,
+               deliveryResult.directUpload == nil, await automaticDirectHandoff?() == true {
+                canProjectBehindRaw = true
+            }
+            #endif
             try requireCurrentReceiverSyncProgressScope(
                 progressScope,
                 deliveryGeneration: deliveryResult.connectionGeneration
@@ -5438,7 +5450,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             return deliveryResult.directUpload == nil
                 ? .queued(
                     hasRecords: uploadedRecords,
-                    canProjectBehindRaw: usesAutomaticFallback && target.route != .mailbox
+                    canProjectBehindRaw: canProjectBehindRaw
                 )
                 : .accepted(hasRecords: uploadedRecords)
         } catch {
