@@ -88,8 +88,8 @@ run_tests() {
   if [[ "$mode" != full && "$mode" != draft ]]; then
     for name in \
       test_brand_readme_local_links_resolve_inside_repository \
-      test_install_commands_are_pinned_to_their_receiver_release \
-      test_roadmap_links_to_readme_default_receiver_release \
+      test_install_commands_require_one_verified_local_wheel \
+      test_installation_guides_point_to_stable_releases \
       test_versioned_setup_links_to_matching_mailbox_release_assets; do
       test_args+=("tests/guardrails/test_release_management.py::$name")
     done
