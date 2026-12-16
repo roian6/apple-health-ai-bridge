@@ -667,7 +667,13 @@ final class BackgroundAcceptedTransferObservationAppTests: XCTestCase {
             pendingItems: [item], receiverURL: origin, bearerToken: fixture.settings.loadBearerToken(),
             receiverGeneration: generation, receiverBindingID: binding, alreadyScheduledItemIDs: []
         ).first)
+        #if targetEnvironment(simulator)
+        // Simulator can lack nsurlsessiond. Exercise the real file upload and
+        // uploader delegate in process without requiring background scheduling.
+        let configuration = URLSessionConfiguration.ephemeral
+        #else
         let configuration = URLSessionConfiguration.background(withIdentifier: "callback-test-\(UUID())")
+        #endif
         let session = URLSession(configuration: configuration, delegate: uploader, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
         let task = session.uploadTask(with: plan.request, fromFile: plan.fileURL)
