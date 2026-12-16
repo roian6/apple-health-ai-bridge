@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import struct
+from operator import itemgetter
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 from xml.etree import ElementTree as ET
@@ -106,7 +107,10 @@ def test_ios_app_icon_catalog_is_complete_and_bundled() -> None:
         json.loads((APPICONSET / "Contents.json").read_text(encoding="utf-8")),
     )
     images = cast("list[dict[str, str]]", contents["images"])
-    assert len(images) == 18
+    expected = generate_brand_assets.app_icon_entries()
+    assert expected
+    slot = itemgetter("idiom", "size", "scale")
+    assert sorted(images, key=slot) == sorted(expected, key=slot)
 
     for image in images:
         filename = image["filename"]

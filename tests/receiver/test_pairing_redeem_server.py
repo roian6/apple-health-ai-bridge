@@ -71,7 +71,9 @@ def running_receiver(
         mailbox_key_store=mailbox_key_store,
         mailbox_connection_store=mailbox_connection_store,
     )
-    thread = Thread(target=server.serve_forever, daemon=True)
+    thread = Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+    )
     thread.start()
     try:
         yield f"http://127.0.0.1:{server_port(server)}"

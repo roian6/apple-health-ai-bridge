@@ -100,15 +100,12 @@ run_tests() {
     done
   fi
   if [[ "$mode" == full && "${CI_COVERAGE:-1}" == 1 ]]; then
-    uv run pytest -q "${test_args[@]}" \
-      --cov --cov-config=pyproject.toml --cov-report=term \
-      "--cov-report=xml:$output/coverage.xml" \
-      "--cov-report=json:$output/coverage.json" \
-      --durations=30 --durations-min=1.0 "--junitxml=$output/pytest-$mode.xml"
-  else
-    uv run pytest -q "${test_args[@]}" \
-      --durations=30 --durations-min=1.0 "--junitxml=$output/pytest-$mode.xml"
+    test_args+=(--cov --cov-config=pyproject.toml --cov-report=term
+      "--cov-report=xml:$output/coverage.xml" "--cov-report=json:$output/coverage.json")
   fi
+  # Keep module fixtures on one worker and bound concurrency on large hosts.
+  uv run pytest -q -n auto --maxprocesses=4 --dist loadscope "${test_args[@]}" \
+    --durations=30 --durations-min=1.0 "--junitxml=$output/pytest-$mode.xml"
 }
 
 run_python() {

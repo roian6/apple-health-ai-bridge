@@ -261,12 +261,31 @@ def test_synthetic_temp_root_requires_explicit_test_factory(tmp_path: Path) -> N
     ).load_or_create()
 
 
-def test_concurrent_callers_use_barrier_without_flaky_sleep(tmp_path: Path) -> None:
+def test_concurrent_callers_use_barrier_without_flaky_sleep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # Given
     barrier = threading.Barrier(2)
     state_dir = tmp_path / "private-store"
     anchor_dir = tmp_path / "external-anchor"
     returned: list[str] = []
+    mkdir = os.mkdir
+    collision = threading.Event()
+
+    def concurrent_mkdir(
+        path: str | Path, mode: int = 0o777, *, dir_fd: int | None = None
+    ) -> None:
+        # Both callers must observe the missing anchor before either creates it.
+        if path == anchor_dir.name and dir_fd is not None:
+            _ = barrier.wait(timeout=10)
+        try:
+            mkdir(path, mode, dir_fd=dir_fd)
+        except FileExistsError:
+            if path == anchor_dir.name:
+                collision.set()
+            raise
+
+    monkeypatch.setattr(os, "mkdir", concurrent_mkdir)
 
     def initialize() -> None:
         returned.append(
@@ -288,5 +307,6 @@ def test_concurrent_callers_use_barrier_without_flaky_sleep(tmp_path: Path) -> N
         thread.join(timeout=10)
 
     # Then
+    assert collision.is_set()
     assert len(returned) == 2
     assert returned[0] == returned[1]

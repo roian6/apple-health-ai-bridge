@@ -62,6 +62,14 @@ EXPECTED_TABLES = {
 }
 
 
+@pytest.fixture(autouse=True)
+def isolated_lock_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Darwin (also simulated on Linux) uses one stable lock per home directory.
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    monkeypatch.setenv("HOME", str(home))
+
+
 @POSIX_PERMISSION_TEST
 def test_database_lock_rejects_hard_link_without_changing_target_mode(
     tmp_path: Path,

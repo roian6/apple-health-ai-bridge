@@ -1082,7 +1082,21 @@ def test_brand_readme_local_links_resolve_inside_repository() -> None:
         r"\]\(([^)]+)\)", readme.read_text(encoding="utf-8")
     )
 
-    assert len(destinations) == 13
+    assert {
+        "health-bridge-mark.svg",
+        "health-bridge-mark-inverted.svg",
+        "health-bridge-mark-dark.svg",
+        "health-bridge-tile-charcoal.svg",
+        "health-bridge-tile-near-black.svg",
+        "favicon.svg",
+        "health-bridge-lockup.html",
+        "health-bridge-lockup.png",
+        "health-bridge-lockup.svg",
+        "health-bridge-social-card.html",
+        "health-bridge-social-card.png",
+        "../../ios/HealthBridgeCompanion/App/Assets.xcassets/AppIcon.appiconset",
+        "../../scripts/generate_brand_assets.py",
+    } <= set(destinations)
     for destination in destinations:
         target = (readme.parent / destination.split("#", 1)[0]).resolve()
         assert target.is_relative_to(ROOT.resolve())

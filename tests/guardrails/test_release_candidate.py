@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import base64
 import os
+import shutil
+import stat
 import subprocess
 import sys
 from dataclasses import dataclass, replace
@@ -14,6 +16,7 @@ from tests.guardrails.release_policy_fixtures import (
     REPOSITORY,
     TAG,
     ReleaseGraph,
+    install_transport,
     obj,
     release_graph,
     replace_target,
@@ -21,6 +24,7 @@ from tests.guardrails.release_policy_fixtures import (
 from tests.guardrails.release_version_fixtures import ROOT, git_output
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
 
@@ -31,9 +35,63 @@ class SignedCandidate:
     environment: dict[str, str]
 
 
+if TYPE_CHECKING:
+    CandidateFactory = Callable[[Path, pytest.MonkeyPatch], SignedCandidate]
+
+
+def freeze_candidate(candidate: SignedCandidate) -> CandidateFactory:
+    """Expose only private working copies of the synthetic repository and packet."""
+    root = candidate.graph.transport.parent
+    (root / "synthetic-signing-key").unlink()
+    modes: dict[Path, int] = {}
+    for path in root.rglob("*"):
+        if path.is_file():
+            mode = stat.S_IMODE(path.stat().st_mode)
+            modes[path.relative_to(root)] = mode
+            path.chmod(mode & ~0o222)
+
+    def copy_candidate(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> SignedCandidate:
+        _ = shutil.copytree(root, tmp_path, dirs_exist_ok=True)
+        for relative, mode in modes.items():
+            (tmp_path / relative).chmod(mode)
+
+        # Git configuration and synthetic gh responses embed absolute paths.
+        graph = replace(
+            candidate.graph,
+            repo=tmp_path / "repo",
+            transport=tmp_path / "transport.json",
+        )
+        _ = git_output(graph.repo, "remote", "set-url", "origin", str(graph.repo))
+        _ = git_output(
+            graph.repo, "config", "core.hooksPath", str(graph.repo / ".git/hooks")
+        )
+        graph.transport.with_suffix(".calls").unlink(missing_ok=True)
+        graph.write(graph.read())
+        install_transport(tmp_path, monkeypatch)
+        monkeypatch.setenv("SOURCE_TRANSPORT", str(graph.transport))
+        environment = candidate.environment | {
+            "PATH": os.environ["PATH"],
+            "SOURCE_TRANSPORT": str(graph.transport),
+        }
+        return replace(candidate, graph=graph, environment=environment)
+
+    return copy_candidate
+
+
+@pytest.fixture(scope="module")
+def signed_template(tmp_path_factory: pytest.TempPathFactory) -> CandidateFactory:
+    with pytest.MonkeyPatch.context() as patch:
+        graph = release_graph(tmp_path_factory.mktemp("signed"), patch)
+        return freeze_candidate(sign_candidate(graph))
+
+
 @pytest.fixture
-def signed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SignedCandidate:
-    return sign_candidate(release_graph(tmp_path, monkeypatch))
+def signed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, signed_template: CandidateFactory
+) -> SignedCandidate:
+    return signed_template(tmp_path, monkeypatch)
 
 
 def sign_candidate(graph: ReleaseGraph) -> SignedCandidate:

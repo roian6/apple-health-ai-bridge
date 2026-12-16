@@ -40,7 +40,9 @@ def canonical_source_key(installation_id: str) -> str:
 @contextmanager
 def running_receiver(db_path: Path) -> Generator[str, None, None]:
     server = build_receiver_server(db_path, host="127.0.0.1", port=0)
-    thread = Thread(target=server.serve_forever, daemon=True)
+    thread = Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+    )
     thread.start()
     try:
         yield f"http://127.0.0.1:{server_port(server)}/v1/batches"

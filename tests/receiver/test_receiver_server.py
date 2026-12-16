@@ -133,7 +133,9 @@ def test_receiver_returns_current_sleep_epoch_floor_for_stale_baseline(
         db_path, label="ios-companion", token="hb_receiver_secret"
     ).token
     server = build_receiver_server(db_path, host="127.0.0.1", port=0)
-    thread = Thread(target=server.serve_forever, daemon=True)
+    thread = Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+    )
     thread.start()
     try:
         url = f"http://127.0.0.1:{server_port(server)}/v1/batches"
@@ -179,7 +181,9 @@ def test_receiver_accepts_authorized_batch_and_ingests_records(
         token="hb_receiver_secret",
     ).token
     server = build_receiver_server(db_path, host="127.0.0.1", port=0)
-    thread = Thread(target=server.serve_forever, daemon=True)
+    thread = Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+    )
     thread.start()
 
     try:
@@ -266,7 +270,9 @@ def test_receiver_preserves_workout_types_and_updates_other_in_cli_and_mcp(
         db_path, label="issue113-synthetic", token="hb_receiver_secret"
     ).token
     server = build_receiver_server(db_path, host="127.0.0.1", port=0)
-    thread = Thread(target=server.serve_forever, daemon=True)
+    thread = Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+    )
     thread.start()
     row_ids: list[int] = []
     try:
@@ -369,7 +375,9 @@ def test_receiver_rejects_unauthorized_batches_without_ingest(tmp_path: Path) ->
         db_path, label="ios-companion", token="hb_receiver_secret"
     )
     server = build_receiver_server(db_path, host="127.0.0.1", port=0)
-    thread = Thread(target=server.serve_forever, daemon=True)
+    thread = Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+    )
     thread.start()
 
     try:
