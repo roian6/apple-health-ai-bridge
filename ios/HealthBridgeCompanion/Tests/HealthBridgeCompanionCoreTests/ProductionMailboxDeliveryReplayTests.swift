@@ -2871,7 +2871,7 @@ private final class ReplayEnvelopeIDs {
         return Data(repeating: value, count: 16)
     }
 }
-#endif
+
 @MainActor
 final class ProductionMailboxPerformanceTests: XCTestCase {
     func testMixedFIFOCallbackVisitsAndAuthenticatedProgress() async throws {
@@ -3122,3 +3122,4 @@ private final class ReplayValidationFileManager: FileManager {
         try super.setAttributes(attributes, ofItemAtPath: path)
     }
 }
+#endif

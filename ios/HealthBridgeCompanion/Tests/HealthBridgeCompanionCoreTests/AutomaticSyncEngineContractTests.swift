@@ -229,10 +229,12 @@ final class AutomaticSyncEngineContractTests: XCTestCase {
     }
 
     @MainActor
-    func testObserverOpportunityDoesNotSweepUnrelatedPendingTypes() async throws {
+    func testObserverDrainsOlderUnrelatedPendingTypeBeforeRepeatedTrigger() async throws {
         let fixture = try PendingGenerationFixture()
         defer { fixture.remove() }
-        try fixture.store.markPendingObserverTypeCodes(["heart_rate", "steps"])
+        try fixture.store.markPendingObserverTypeCodes(["workouts"])
+        try fixture.store.markPendingObserverTypeCodes(["steps"])
+        try fixture.store.markPendingObserverTypeCodes(["steps"])
         let observed = TypeCodeRecorder()
         let engine = AutomaticSyncEngine(
             pendingStore: fixture.store,
@@ -245,11 +247,79 @@ final class AutomaticSyncEngineContractTests: XCTestCase {
         try await engine.requestRun(reason: .observer(typeCode: "steps"))
         let processed = await observed.values
 
-        XCTAssertEqual(processed, ["steps"])
-        XCTAssertEqual(
-            try fixture.store.loadPendingObserverTypeCodeGenerations(),
-            ["heart_rate": 1]
-        )
+        XCTAssertEqual(processed, ["workouts", "steps"])
+        XCTAssertTrue(try fixture.store.loadPendingObserverTypeCodeGenerations().isEmpty)
+    }
+
+    @MainActor
+    func testObserverRotationSurvivesBlockedHeadAndRepeatedGeneration() async throws {
+        let fixture = try PendingGenerationFixture()
+        defer { fixture.remove() }
+        let store = fixture.store
+        try store.markPendingObserverTypeCodes(["workouts"])
+        try store.markPendingObserverTypeCodes(["weight"])
+        var attempts: [String] = []
+        let engine = AutomaticSyncEngine(pendingStore: store, processType: { type, _ in
+            attempts.append(type)
+            return .blocked
+        })
+        for _ in 0..<3 {
+            try store.markPendingObserverTypeCodes(["heart_rate"])
+            try await engine.requestRun(reason: .observer(typeCode: "heart_rate"))
+        }
+        XCTAssertEqual(attempts, ["workouts", "weight", "heart_rate"])
+        XCTAssertEqual(store.pendingObserverTypeCodeGenerations, ["workouts": 1, "weight": 1, "heart_rate": 3])
+    }
+
+    @MainActor
+    func testRepeatedReadFailureBacksOffWithoutDroppingGenerations() async throws {
+        let fixture = try PendingGenerationFixture()
+        defer { fixture.remove() }
+        let store = fixture.store
+        try store.markPendingObserverTypeCodes(["weight"])
+        var attempts = 0
+        let engine = AutomaticSyncEngine(pendingStore: store, processType: { _, _ in
+            attempts += 1
+            return .retryableReadFailure
+        })
+        for _ in 0..<6 { try await engine.requestRun(reason: .observer(typeCode: "steps")) }
+        XCTAssertEqual(attempts, 2)
+        XCTAssertEqual(store.pendingObserverTypeCodeGenerations, ["weight": 1])
+        XCTAssertEqual(store.readyGenerations(["weight": 1], now: Date().addingTimeInterval(301)), ["weight": 1])
+        store.resumeDeferredReads()
+        try await engine.requestRun(reason: .launchCatchUp)
+        XCTAssertEqual(attempts, 3)
+    }
+
+    @MainActor
+    func testSilentLanesAreProbedOldestFirstWithPersistedCooldownAndNoEmptyReadLoop() async throws {
+        let fixture = try PendingGenerationFixture()
+        defer { fixture.remove() }
+        let store = fixture.store
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let eligible = ["weight", "steps", "workouts", "heart_rate", "basal_energy"]
+        store.noteSuccessfulCheck(for: ["weight"], now: now.addingTimeInterval(-7200))
+        store.noteSuccessfulCheck(for: ["workouts", "heart_rate"], now: now.addingTimeInterval(-3601))
+        store.noteSuccessfulCheck(for: ["steps"], now: now)
+        try store.markPendingObserverTypeCodes(["basal_energy"])
+        var reads: [String] = []
+        let engine = AutomaticSyncEngine(pendingStore: store, processType: { type, _ in
+            reads.append(type)
+            store.noteSuccessfulCheck(for: [type], now: now)
+            return .noPayload
+        })
+        for offset in [0.0, 299, 300, 600] {
+            let reopened = fixture.reopen()
+            let reason = AutomaticSyncReason.observer(typeCode: "basal_energy")
+            try reopened.admitStaleTypes(
+                for: reason, eligible: eligible,
+                pending: reopened.pendingObserverTypeCodeGenerations, now: now.addingTimeInterval(offset)
+            )
+            try await engine.requestRun(reason: reason)
+            XCTAssertEqual(reads.count, offset < 300 ? 3 : 4)
+        }
+        XCTAssertEqual(reads, ["basal_energy", "weight", "heart_rate", "workouts"])
+        XCTAssertTrue(store.pendingObserverTypeCodes.isEmpty)
     }
 
     @MainActor
@@ -698,6 +768,11 @@ private final class PendingGenerationFixture {
                 fileURL: root.appendingPathComponent("pending.json")
             )
         )
+    }
+
+    func reopen() -> BackgroundSyncSettingsStore {
+        BackgroundSyncSettingsStore(userDefaults: defaults, observerDirtinessStore:
+            FileBackgroundObserverDirtinessStore(fileURL: root.appendingPathComponent("pending.json")))
     }
 
     func remove() {

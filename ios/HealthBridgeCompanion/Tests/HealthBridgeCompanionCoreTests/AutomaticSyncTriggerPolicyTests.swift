@@ -23,7 +23,7 @@ final class AutomaticSyncTriggerPolicyTests: XCTestCase {
         )
     }
 
-    func testObserverBatchAndManualRemainAffinedToDurablePendingTypes() {
+    func testObserverCandidatesIncludeEligibleTypesButManualRemainsPendingOnly() {
         let selectedEligibleTypeCodes = ["steps", "sleep_analysis", "heart_rate"]
 
         XCTAssertEqual(
@@ -32,7 +32,7 @@ final class AutomaticSyncTriggerPolicyTests: XCTestCase {
                 selectedEligibleTypeCodes: selectedEligibleTypeCodes,
                 pendingGenerations: ["heart_rate": 1]
             ),
-            ["heart_rate"]
+            ["heart_rate", "sleep_analysis", "steps"]
         )
         XCTAssertEqual(
             AutomaticSyncTriggerPolicy.selectedTypeCodes(
@@ -40,7 +40,7 @@ final class AutomaticSyncTriggerPolicyTests: XCTestCase {
                 selectedEligibleTypeCodes: selectedEligibleTypeCodes,
                 pendingGenerations: ["sleep_analysis": 2, "heart_rate": 1]
             ),
-            ["heart_rate", "sleep_analysis"]
+            ["heart_rate", "sleep_analysis", "steps"]
         )
         XCTAssertEqual(
             AutomaticSyncTriggerPolicy.selectedTypeCodes(

@@ -852,6 +852,7 @@ public final class FileOutbox {
 
     public func noteDiagnosticEnqueue(_ items: [FileOutboxItem], complete: Bool) {
         guard let draft = automaticSyncDiagnosticDraft else { return }
+        if complete, !items.isEmpty { automaticSyncDiagnosticStore.noteEvent(.enqueue) }
         draft.noteQueued(itemIDs: items.compactMap { UUID(uuidString: String($0.id.suffix(36))) }, complete: complete)
         draft.checkpoint(using: automaticSyncDiagnosticStore)
     }

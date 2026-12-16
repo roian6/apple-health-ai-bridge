@@ -36,7 +36,8 @@ final class AutomaticSyncContinuationTests: XCTestCase {
             XCTAssertEqual(afterFirstExpiry, ["basal_energy": 1, "heart_rate": 1, "sleep_analysis": 1, "workouts": 1])
 
             if retireSuccessor {
-                try await engine.requestRun(reason: .observer(typeCode: "heart_rate"))
+                // Retire the saved successor via ACK between opportunities.
+                try store.clearPendingObserverTypeCodes(matching: ["heart_rate": 1], typeCodes: ["heart_rate"])
                 XCTAssertEqual(try dirtiness.loadGenerations(), ["basal_energy": 1, "sleep_analysis": 1, "workouts": 1])
             }
             let laterOpportunities: [AutomaticSyncReason] = retireSuccessor

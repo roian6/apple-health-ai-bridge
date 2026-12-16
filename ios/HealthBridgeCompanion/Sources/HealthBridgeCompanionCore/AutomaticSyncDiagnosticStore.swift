@@ -4,7 +4,28 @@ import Glibc
 #endif
 
 public final class AutomaticSyncDiagnosticStore {
+    public enum Event: String, Codable, Sendable {
+        case trigger, lockedRead, read, enqueue, expiration, acknowledgment
+    }
+
+    public struct Counter: Codable, Equatable, Sendable {
+        public let count: Int
+        public let latestQuarterHour: Int
+    }
+
     private struct Snapshot: Codable {
+        var events: [Event: Counter]?
+
+        mutating func increment(_ event: Event, now: Date) {
+            guard let bucket = AutomaticSyncLaneEvidence.timeBucket(now) else { return }
+            let previous = events?[event]?.count ?? 0
+            if events == nil { events = [:] }
+            events?[event] = Counter(
+                count: previous == Int.max ? Int.max : max(0, previous) + 1,
+                latestQuarterHour: bucket
+            )
+        }
+
         let version: Int
         var records: [AutomaticSyncDiagnosticRecord]
         var pendingSinceBucketByLane: [String: Int]
@@ -57,6 +78,16 @@ public final class AutomaticSyncDiagnosticStore {
         self.fileManager = fileManager
     }
 
+    public func counter(for event: Event) -> Counter? {
+        recoveringSnapshot().events?[event]
+    }
+
+    public func noteEvent(_ event: Event, now: Date = Date()) {
+        var snapshot = recoveringSnapshot()
+        snapshot.increment(event, now: now)
+        _ = persistFailOpen(snapshot)
+    }
+
     @discardableResult
     public func noteDelivery(itemID: UUID, outcome: AutomaticSyncDeliveryOutcome, now: Date = Date()) -> Bool {
         var snapshot = recoveringSnapshot()
@@ -66,7 +97,9 @@ public final class AutomaticSyncDiagnosticStore {
                 matched = true
             }
         }
-        return matched && persistFailOpen(snapshot)
+        guard matched else { return false }
+        if outcome == .accepted { snapshot.increment(.acknowledgment, now: now) }
+        return persistFailOpen(snapshot)
     }
 
     public var history: [AutomaticSyncDiagnosticRecord] {
