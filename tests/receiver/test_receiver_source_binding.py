@@ -234,6 +234,37 @@ def test_unmapped_legacy_token_cannot_claim_private_phone_namespace(
     assert body == {"error": "source_principal_mismatch"}
 
 
+def test_capability_statuses_cannot_prove_database_continuity(tmp_path: Path) -> None:
+    first, second = tmp_path / "first.sqlite", tmp_path / "second.sqlite"
+    pair(first, installation_id=INSTALLATION_A, token=TOKEN_A, suffix="a")
+    server = build_receiver_server(first, host="127.0.0.1", port=0)
+    thread = Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{server_port(server)}/v1/capabilities"
+        old = Request(url, headers={"Authorization": f"Bearer {TOKEN_A}"})
+        new = Request(url, headers={"Authorization": f"Bearer {TOKEN_B}"})
+        with cast("HTTPResponse", urlopen(old, timeout=5)) as reply:
+            assert reply.status == 200
+            original = reply.read()
+        server.db_path = second
+        pair(second, installation_id=INSTALLATION_A, token=TOKEN_B, suffix="b")
+        with cast("HTTPResponse", urlopen(new, timeout=5)) as reply:
+            assert reply.status == 200
+            assert reply.read() == original
+        with pytest.raises(HTTPError) as denied:
+            _ = cast("HTTPResponse", urlopen(old, timeout=5))
+        with denied.value as rejection:
+            assert rejection.code == 401
+        server.db_path = first
+        with cast("HTTPResponse", urlopen(old, timeout=5)) as reply:
+            assert reply.status == 200
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
 def test_native_private_reset_preserves_tombstone_order(tmp_path: Path) -> None:
     replay = os.environ.get("HEALTH_BRIDGE_SYNTHETIC_REPLAY")
     if not replay:
@@ -260,7 +291,10 @@ def test_native_private_reset_preserves_tombstone_order(tmp_path: Path) -> None:
                         assert rejection.code == 401
                         assert rejection.headers["WWW-Authenticate"] == "Bearer"
                         assert json.loads(rejection.read()) == {"error": "unauthorized"}
-                body = (Path(replay) / f"{stream}-{index}.json").read_bytes()
+                # Only this test controls the database across both redemptions.
+                # The phone cannot infer that fact from HTTP responses.
+                source = "control" if stream == "renew" else stream
+                body = (Path(replay) / f"{source}-{index}.json").read_bytes()
                 assert post_bytes(url, token, body) == 202
                 assert connection.execute(
                     """select (select count(*) from samples),

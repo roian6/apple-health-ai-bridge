@@ -384,16 +384,6 @@ public final class ReceiverClient: @unchecked Sendable {
     }
 
     public func receiverCapabilities(forBatchURL batchURL: URL, bearerToken: String) async -> ReceiverCapabilities? {
-        guard case .accepted(let value) = await probeCredential(batchURL, bearerToken) else { return nil }
-        return value
-    }
-
-    fileprivate enum CredentialProbe: Sendable {
-        case accepted(ReceiverCapabilities)
-        case unauthorized
-    }
-
-    fileprivate func probeCredential(_ batchURL: URL, _ bearerToken: String) async -> CredentialProbe? {
         let token = bearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !token.isEmpty,
               var components = URLComponents(url: batchURL, resolvingAgainstBaseURL: false) else {
@@ -411,15 +401,11 @@ public final class ReceiverClient: @unchecked Sendable {
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         do {
             let (data, response) = try await session.data(for: request, delegate: RejectRedirects())
-            guard !Task.isCancelled, let http = response as? HTTPURLResponse, http.url == url,
-                  Self.isCapabilityJSON(http.value(forHTTPHeaderField: "Content-Type")) else { return nil }
-            if http.statusCode == 401, http.value(forHTTPHeaderField: "WWW-Authenticate") == "Bearer",
-               try JSONDecoder().decode([String: String].self, from: data) == ["error": "unauthorized"] {
-                return .unauthorized
-            }
-            guard http.statusCode == 200, Self.hasNoStore(http.value(forHTTPHeaderField: "Cache-Control")),
-                  let value = ReceiverCapabilities.decodeHTTP(data) else { return nil }
-            return .accepted(value)
+            guard !Task.isCancelled, let http = response as? HTTPURLResponse,
+                  http.statusCode == 200, http.url == url,
+                  Self.isCapabilityJSON(http.value(forHTTPHeaderField: "Content-Type")),
+                  Self.hasNoStore(http.value(forHTTPHeaderField: "Cache-Control")) else { return nil }
+            return ReceiverCapabilities.decodeHTTP(data)
         } catch {
             // A failed fresh probe must never inherit an earlier success.
             return nil
@@ -722,7 +708,7 @@ public struct NativeMailboxPairingIO {
 
 @MainActor
 public final class ReceiverPairingCoordinator {
-    private let observationOutbox: FileOutbox?
+    private let observationOutbox: @MainActor () -> FileOutbox?
     private let client: ReceiverClient
     private let stateStore: ReceiverPairingStateStore
     private let settingsStore: ReceiverSettingsStore
@@ -733,7 +719,7 @@ public final class ReceiverPairingCoordinator {
         client: ReceiverClient,
         stateStore: ReceiverPairingStateStore,
         settingsStore: ReceiverSettingsStore,
-        observationOutbox: FileOutbox? = nil,
+        observationOutbox: @escaping @MainActor () -> FileOutbox? = { nil },
         mailboxKeyStore: MailboxKeyStore = MailboxKeyStore(
             service: HealthBridgeAppIdentity.mailboxKeychainServiceName
         ),
@@ -752,6 +738,7 @@ public final class ReceiverPairingCoordinator {
         expectedGeneration: String? = nil
     ) async throws -> ReceiverPairingCredential {
         let expectedGeneration = expectedGeneration ?? settingsStore.receiverSettingsGenerationToken
+        try preflightNewPairing(expectedGeneration: expectedGeneration)
         return try await complete(
             stateStore.stage(invitation: invitation),
             expectedGeneration: expectedGeneration
@@ -763,6 +750,7 @@ public final class ReceiverPairingCoordinator {
         expectedGeneration: String? = nil
     ) async throws -> ReceiverPairingCredential {
         let expectedGeneration = expectedGeneration ?? settingsStore.receiverSettingsGenerationToken
+        try preflightNewPairing(expectedGeneration: expectedGeneration)
         return try await complete(
             stateStore.stage(manualPairing: manualPairing),
             expectedGeneration: expectedGeneration
@@ -927,13 +915,27 @@ public final class ReceiverPairingCoordinator {
     }
 
     private func complete(
-        _ pending: ReceiverPendingPairing,
+        _ staged: ReceiverPendingPairing,
         expectedGeneration: String
     ) async throws -> ReceiverPairingCredential {
-        let renewal = try await verifyPreviousCredentialIfNeeded(pending)
-        if pending.mailboxBootstrap != nil {
-            return try await completeNative(pending, expectedGeneration: expectedGeneration)
+        try Task.checkCancellation()
+        let queue = try currentOutbox()
+        guard try stateStore.loadPending() == staged,
+              try stateStore.existingInstallationID() == staged.installationID else {
+            throw ReceiverPairingStateError.pendingPairingConflict
         }
+        if staged.mailboxBootstrap != nil {
+            return try await completeNative(staged, expectedGeneration: expectedGeneration)
+        }
+        if let promoted = try promotedCredential(staged) {
+            guard settingsStore.receiverSettingsGenerationToken == expectedGeneration,
+                  settingsStore.terminalCancellationExpectedGeneration == nil,
+                  try !stateStore.hasPendingCancellation() else { throw ReceiverSettingsGenerationError.staleGeneration }
+            try stateStore.clearPending()
+            return promoted
+        }
+        let binding = try eligibleBinding(in: queue, expectedGeneration: expectedGeneration)
+        let pending = try stateStore.markRedemptionReady(staged, binding: binding)
         let credential: ReceiverPairingCredential
         do {
             let mailboxIdentity: MailboxPublicIdentity?
@@ -964,20 +966,12 @@ public final class ReceiverPairingCoordinator {
             throw error
         }
         try Task.checkCancellation()
-        if let renewal {
-            // Receiver 1.3 revokes the previous device credential in the
-            // same transaction that enrolls the new one for this installation.
-            // An outage, a redirect or another still-valid token proves nothing.
-            guard credential.mailboxIdentity == nil,
-                  case .accepted = await client.probeCredential(renewal.url, credential.bearerToken),
-                  case .unauthorized = await client.probeCredential(renewal.url, renewal.previous.bearerToken),
-                  try stateStore.existingInstallationID() == pending.installationID,
-                  try stateStore.loadPending() == pending else { throw ReceiverPairingRedeemError.invalidResponse }
-            try Task.checkCancellation()
-            try settingsStore.renewDirectCredential(
-                previous: renewal.previous, token: credential.bearerToken, expectedGeneration: expectedGeneration
-            )
-        } else if let mailboxIdentity = credential.mailboxIdentity {
+        guard try currentOutbox() === queue, try stateStore.loadPending() == pending,
+              try stateStore.existingInstallationID() == pending.installationID,
+              try eligibleBinding(in: queue, expectedGeneration: expectedGeneration) == binding else {
+            throw ReceiverPairingStateError.pendingPairingConflict
+        }
+        if let mailboxIdentity = credential.mailboxIdentity {
             try settingsStore.saveMailboxPairing(
                 receiverURLString: credential.receiverURLString,
                 bearerToken: credential.bearerToken,
@@ -996,23 +990,55 @@ public final class ReceiverPairingCoordinator {
         return credential
     }
 
-    private func verifyPreviousCredentialIfNeeded(
-        _ pending: ReceiverPendingPairing
-    ) async throws -> (url: URL, previous: DirectHTTPConnectionConfigurationV1)? {
-        guard try observationOutbox?.hasIssuedObservation() == true else { return nil }
-        // Only probe the already committed route. Never send the old credential
-        // to an address supplied by the replacement invitation.
+    private func currentOutbox() throws -> FileOutbox {
+        guard let queue = observationOutbox() else { throw ReceiverPairingStateError.outboxUnavailable }
+        try queue.requireUploadAdmission()
+        guard try queue.pendingItems().isEmpty, try queue.acceptedFinalizationHold() == nil else {
+            throw ReceiverOutboxIdentityError.receiverTransitionRequiresEmptyOutbox
+        }
+        return queue
+    }
+
+    private func preflightNewPairing(expectedGeneration: String) throws {
+        try Task.checkCancellation()
+        let queue = try currentOutbox()
+        guard try stateStore.loadPending() == nil else { return }
+        let binding = try eligibleBinding(in: queue, expectedGeneration: expectedGeneration)
+        if binding.isEmpty { try stateStore.prepareUnpairedEnrollment(settings: settingsStore) }
+    }
+
+    private func eligibleBinding(in queue: FileOutbox, expectedGeneration: String) throws -> String {
+        let binding = try settingsStore.ensureAtomicConnectionRecord()
+        guard settingsStore.receiverSettingsGenerationToken == expectedGeneration,
+              settingsStore.terminalCancellationExpectedGeneration == nil,
+              try !stateStore.hasPendingCancellation() else { throw ReceiverSettingsGenerationError.staleGeneration }
+        if let binding {
+            try stateStore.prepareObservationOrder(in: queue, binding: binding)
+            // Receiver 1.3 exposes no database identity. A new credential
+            // cannot inherit an issued order, even at the same endpoint.
+            guard try !queue.hasIssuedObservation() else { throw ReceiverPairingStateError.orderedSource }
+            return binding
+        }
+        guard try settingsStore.receiverSettingsAreCleared() else { throw ReceiverSettingsRecordError.invalidRecord }
+        return ""
+    }
+
+    public func pendingCredentialIsPromoted() throws -> Bool {
+        guard let pending = try stateStore.loadPending() else { return false }
+        return try promotedCredential(pending) != nil
+    }
+
+    private func promotedCredential(_ pending: ReceiverPendingPairing) throws -> ReceiverPairingCredential? {
         guard pending.transport == .direct,
-              try stateStore.existingInstallationID() == pending.installationID,
               let record = try settingsStore.currentConnectionRecordV2(),
               case .paired(.directHTTP) = record.activation,
-              case .directHTTP(.active, let previous) = record.transportConfigurations.first,
-              previous.receiverURLString == pending.receiverURLString,
-              previous.bearerToken != pending.deviceCredential,
-              let url = URL(string: previous.receiverURLString),
-              case .accepted = await client.probeCredential(url, previous.bearerToken)
-        else { throw ReceiverPairingRedeemError.invalidResponse }
-        return (url, previous)
+              case .directHTTP(.active, let active) = record.transportConfigurations.first,
+              active.receiverURLString == pending.receiverURLString,
+              active.bearerToken == pending.deviceCredential else { return nil }
+        return ReceiverPairingCredential(
+            label: pending.label, receiverURLString: active.receiverURLString, bearerToken: active.bearerToken,
+            tokenPrefix: String(active.bearerToken.prefix(11)), mailboxIdentity: nil
+        )
     }
 
     private func completeNative(_ initial: ReceiverPendingPairing, expectedGeneration: String) async throws -> ReceiverPairingCredential {

@@ -79,6 +79,7 @@ final class NativeMailboxPairingExchangeTests: XCTestCase {
             defer { f.close() }
             f.peer.tamper = tamper
             let keys = try f.keys.loadOrCreate()
+            _ = try f.state().loadOrCreateInstallationID()
             try f.settings.save(receiverURLString: "https://synthetic.example/v1/batches",
                 bearerToken: "synthetic-existing-direct")
             let outbox = try FileOutbox(directory: f.root.appendingPathComponent("existing-outbox"))
@@ -399,10 +400,11 @@ private final class ExchangeTokens: ReceiverTokenStoring {
 @MainActor
 private final class ExchangeFixture {
     let root: URL
+    let outbox: FileOutbox
     let suite = "NativeMailboxPairingExchangeTests.\(UUID().uuidString)"
     let defaults: UserDefaults
     let primary = ExchangeTokens(), backup = ExchangeTokens(), pending = ExchangeTokens()
-    let installation = ExchangeTokens(), cancellation = ExchangeTokens()
+    let installation = ExchangeTokens(), cancellation = ExchangeTokens(), enrollment = ExchangeTokens()
     let keys: MailboxKeyStore
     let settings: ReceiverSettingsStore
     let peer: ExchangePeer
@@ -420,6 +422,7 @@ private final class ExchangeFixture {
     init() throws {
         root = FileManager.default.temporaryDirectory.appendingPathComponent("NativeExchange-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        outbox = try FileOutbox(directory: root.appendingPathComponent("outbox"))
         defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         settings = ReceiverSettingsStore(userDefaults: defaults, tokenStore: primary, preCutoverBackupStore: backup)
         keys = MailboxKeyStore(service: "synthetic.exchange", keychain: ExchangeMemoryKeys())
@@ -431,13 +434,14 @@ private final class ExchangeFixture {
 
     func state() -> ReceiverPairingStateStore {
         ReceiverPairingStateStore(pendingStore: pending, installationIDStore: installation, cancellationStore: cancellation,
+            enrollmentStore: enrollment,
             installationIDGenerator: { "00000000-0000-4000-8000-000000000077" },
             deviceCredentialGenerator: { "hb_" + String(repeating: "a", count: 64) })
     }
 
     func coordinator() -> ReceiverPairingCoordinator {
         ReceiverPairingCoordinator(client: ReceiverClient(session: session), stateStore: state(), settingsStore: settings,
-            mailboxKeyStore: keys, nativeMailboxIO: io())
+            observationOutbox: { [self] in outbox }, mailboxKeyStore: keys, nativeMailboxIO: io())
     }
 
     func io() -> NativeMailboxPairingIO {

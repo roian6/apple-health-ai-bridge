@@ -204,13 +204,16 @@ HealthKit anchors. If the app cannot verify the ordering state, reset stays
 pending and uploads remain paused. A clean app container alone cannot start
 a new order for a previously enrolled installation.
 
-To renew a Direct credential after sending ordered observations, pair again
-while the current connection still works. The app checks the existing
-credential at the saved address before pairing. It keeps the order only when
-the replacement credential works and the receiver explicitly rejects the old
-one. Disconnecting first, pasting a replacement key, or reusing an address
-alone cannot establish continuity. The app blocks ambiguous reuse to protect
-the receiver's existing records.
+Receiver 1.3.0 does not identify the database behind a Direct connection.
+The same address can serve different databases. Once the phone has reserved
+an observation, it blocks credential replacement for that installation.
+Keep the saved connection to send corrections and deletions for its records.
+Reset Private Sync State preserves that connection and its ordering history.
+
+When the phone is unpaired, starting a new pairing creates a new installation
+identity if the old one may have been used. The receiver treats this as a
+separate source. It cannot correct records from the previous installation.
+Retrying a pending invitation reuses the original installation and credential.
 
 The app offers an explicit destructive cancel action backed by a generation-bound Keychain marker and a non-secret durable terminal intent. It first verifies that the caller still owns the expected connection generation, persists the intent and marker, clears the uncertain active connection, removes the pending attempt, and clears both markers last. A stale cancellation cannot delete newer credentials. A legacy marker with no generation remains fail-closed until the user explicitly confirms cancellation again; it is never applied to the current connection automatically. If the app exits or a Keychain operation fails midway, bootstrap finishes a bound cancellation instead of resuming pairing or automatic sync.
 

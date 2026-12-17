@@ -3,6 +3,20 @@ import XCTest
 @testable import HealthBridgeCompanionCore
 
 final class DailyProjectionRepairTests: XCTestCase {
+    func testPairedLegacyStepsTombstoneStaysOnWireWithoutWideningRepair() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+
+        let batch = try fixture.prepareAnchoredSteps()
+
+        XCTAssertEqual(batch.deletedRecords, [HealthBridgeDeletedRecord(
+            recordFamily: "sample", sourceKey: fixture.source.sourceKey, clientRecordID: "hk-steps-20240310",
+            deletedAt: HealthBridgeUTCFormatter.string(from: fixture.end)
+        )])
+        XCTAssertEqual(try fixture.repairStart(type: "steps"), fixture.b)
+        XCTAssertEqual(try fixture.stepRetirementsForLastCompletedDay(), ["steps": 1])
+    }
+
     func testPrivateResetPreservesObservationOrderForLaterTombstone() throws {
         let id = UUID()
         for stream in ["control", "reset"] {
@@ -78,7 +92,8 @@ final class DailyProjectionRepairTests: XCTestCase {
             let fixture = try Fixture()
             defer { fixture.remove() }
             let owner = try FileOutbox.ObservationOwner(installationID: "synthetic", receiverBindingID: fixture.receiver)
-            _ = try fixture.outbox.enqueue(Data("synthetic".utf8), receiverIdentity: fixture.receiver)
+            _ = try fixture.outbox.enqueue(HealthBridgeBatchEncoder().encode(ConnectionTestBatchFactory.make()),
+                                           receiverIdentity: fixture.receiver)
             if missingOrder {
                 _ = try fixture.outbox.reserveDailyProjectionObservation()
                 var damaged = try fixture.manifest()
@@ -96,6 +111,51 @@ final class DailyProjectionRepairTests: XCTestCase {
                 )
                 XCTAssertEqual(try reset.outbox.reserveDailyProjectionObservation(for: owner).sequence, 2)
             }
+        }
+    }
+
+    func testMissingLegacyNamespaceCannotHideQueuedStagedOrSplitObservations() throws {
+        for location in ["queued", "staged", "split"] {
+            let fixture = try Fixture()
+            defer { fixture.remove() }
+            let owner = try FileOutbox.ObservationOwner(installationID: "synthetic", receiverBindingID: fixture.receiver)
+            let plain = try fixture.batch([(fixture.a, 6)])
+            let observed = try DailyProjectionObservation(
+                order: .init(namespace: UUID().uuidString.lowercased(), sequence: 50),
+                typeCode: fixture.type, statisticsWindow: plain.exportWindow
+            ).appending(to: plain)
+            let encoder = HealthBridgeBatchEncoder()
+            let payload = try encoder.encode(observed)
+            let parent = try fixture.outbox.enqueue(encoder.encode(plain), receiverIdentity: fixture.receiver)
+            if location == "split" {
+                let children = try fixture.outbox.enqueueSequence(
+                    [encoder.encode(plain), encoder.encode(plain)], receiverIdentity: fixture.receiver
+                )
+                var manifest = try fixture.manifest()
+                let digest = String(repeating: "a", count: 64)
+                manifest["version"] = 5
+                manifest["nutritionSplits"] = [[
+                    "parentID": parent.id, "receiverIdentity": fixture.receiver,
+                    "supportedID": children[0].id, "remainderID": children[1].id,
+                    "parentSHA256": digest, "supportedSHA256": digest, "remainderSHA256": digest,
+                    "cursors": [], "supportedAccepted": false, "remainderAccepted": false, "retiringParent": false,
+                    "supportedPayload": payload.base64EncodedString(),
+                    "remainderPayload": try encoder.encode(plain).base64EncodedString()
+                ] as [String: Any]]
+                try fixture.writeManifest(manifest)
+            } else {
+                let destination = location == "queued" ? parent.fileURL
+                    : parent.fileURL.deletingPathExtension().appendingPathExtension("staged")
+                try payload.write(to: destination, options: .atomic)
+            }
+            if location != "split" {
+                XCTAssertThrowsError(try fixture.outbox.reserveDailyProjectionObservation(), location)
+            }
+            try FileOutbox.beginTerminalResetRequest(directory: fixture.directory)
+            XCTAssertNoThrow(try fixture.outbox.pendingItems(), location)
+            XCTAssertThrowsError(try fixture.outbox.prepareObservationReset(retaining: owner), location)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.outbox.observationURL.path))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: parent.fileURL.path))
         }
     }
 
@@ -255,20 +315,6 @@ final class DailyProjectionRepairTests: XCTestCase {
         XCTAssertThrowsError(try fixture.outbox.reserveDailyProjectionObservation(for: owner))
         let other = try fixture.outbox.reserveDailyProjectionObservation(for: replacement)
         XCTAssertNotEqual(other.namespace, first.namespace)
-    }
-
-    func testPairedLegacyStepsTombstoneStaysOnWireWithoutWideningRepair() throws {
-        let fixture = try Fixture()
-        defer { fixture.remove() }
-
-        let batch = try fixture.prepareAnchoredSteps()
-
-        XCTAssertEqual(batch.deletedRecords, [HealthBridgeDeletedRecord(
-            recordFamily: "sample", sourceKey: fixture.source.sourceKey, clientRecordID: "hk-steps-20240310",
-            deletedAt: HealthBridgeUTCFormatter.string(from: fixture.end)
-        )])
-        XCTAssertEqual(try fixture.repairStart(type: "steps"), fixture.b)
-        XCTAssertEqual(try fixture.stepRetirementsForLastCompletedDay(), ["steps": 1])
     }
 
     func testUnknownRawStepsDeletionStillWidensRepairWithPairedLegacyTombstone() throws {

@@ -4574,7 +4574,9 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         receiverBindingID: String
     ) throws {
         for sequence in 0..<count {
-            let payload = Data("{\"schema_id\":\"synthetic.reset-test\",\"sequence\":\(sequence)}".utf8)
+            let payload = try HealthBridgeBatchEncoder().encode(ConnectionTestBatchFactory.make(
+                now: Date(timeIntervalSince1970: 1_700_000_000 + Double(sequence))
+            ))
             _ = try outbox.enqueue(payload, receiverIdentity: receiverBindingID)
         }
     }
@@ -4594,7 +4596,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
             pendingStore: MemoryReceiverTokenStore(), installationIDStore: MemoryReceiverTokenStore(),
             cancellationStore: MemoryReceiverTokenStore()
         )
-        let pending = try state.stage(invitation: syntheticInvitation())
+        let pending = try state.markRedemptionReady(state.stage(invitation: syntheticInvitation()), binding: "")
         XCTAssertNil(pending.mailboxBootstrap)
         let recorder = PayloadFenceNetworkRecorder()
         PayloadFenceURLProtocol.networkRecorder = recorder

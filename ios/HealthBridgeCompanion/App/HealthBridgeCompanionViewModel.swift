@@ -634,7 +634,12 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     private let receiverClient: ReceiverClient
     private let settingsStore: ReceiverSettingsStore
     private let pairingStateStore: ReceiverPairingStateStore
-    private let pairingCoordinator: ReceiverPairingCoordinator
+    private let nativeMailboxIO: NativeMailboxPairingIO?
+    private lazy var pairingCoordinator = ReceiverPairingCoordinator(
+        client: receiverClient, stateStore: pairingStateStore, settingsStore: settingsStore,
+        observationOutbox: { [weak self] in self?.outbox },
+        mailboxKeyStore: mailboxKeyStore, nativeMailboxIO: nativeMailboxIO
+    )
     private let mailboxKeyStore: MailboxKeyStore
     private let backgroundSyncStore: BackgroundSyncSettingsStore
     private let automaticSyncDiagnosticStore: AutomaticSyncDiagnosticStore
@@ -785,14 +790,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         self.settingsStore = settingsStore
         self.pairingStateStore = pairingStateStore
         self.mailboxKeyStore = mailboxKeyStore
-        self.pairingCoordinator = ReceiverPairingCoordinator(
-            client: receiverClient,
-            stateStore: pairingStateStore,
-            settingsStore: settingsStore,
-            observationOutbox: outbox,
-            mailboxKeyStore: mailboxKeyStore,
-            nativeMailboxIO: nativeMailboxIO
-        )
+        self.nativeMailboxIO = nativeMailboxIO
         self.backgroundSyncStore = backgroundSyncStore
         self.automaticSyncDiagnosticStore = automaticSyncDiagnosticStore
         self.healthPermissionRequestStore = healthPermissionRequestStore
@@ -1365,10 +1363,13 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                     transition = try await performTerminalConnectionTransitionWhileHoldingRequestGate(
                         cancelPairingOperation: true
                     ) { expectedGeneration in
-                        if try self.outbox?.hasIssuedObservation() == true,
+                        guard let outbox = self.outbox else { throw ReceiverPairingStateError.outboxUnavailable }
+                        if try self.settingsStore.receiverSettingsAreCleared() {
+                            try self.pairingStateStore.prepareUnpairedEnrollment(settings: self.settingsStore)
+                        } else if try outbox.hasIssuedObservation(),
                            try self.settingsStore.loadBearerToken() != newBearerToken
                             || self.settingsStore.receiverURLString != newReceiverURLString {
-                            throw ReceiverPairingRedeemError.invalidResponse
+                            throw ReceiverPairingStateError.orderedSource
                         }
                         try self.settingsStore.save(
                             receiverURLString: newReceiverURLString,
@@ -2557,8 +2558,10 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             let previousGeneration = settingsStore.receiverSettingsGenerationToken
             let transition = try await performTerminalConnectionTransitionWhileHoldingRequestGate(
                 cancelPairingOperation: false,
-                // Native recovery must retain the authority of its persisted request.
-                advanceGeneration: try pairingStateStore.loadPending()?.mailboxBootstrap == nil,
+                // Preservation also covers a committed credential awaiting only
+                // local cleanup after the pending Keychain item failed to retire.
+                advanceGeneration: try pairingStateStore.loadPending()?.mailboxBootstrap == nil
+                    && !pairingCoordinator.pendingCredentialIsPromoted(),
                 diagnosePairingCommitBarriers: true
             ) { expectedGeneration in
                 try await self.pairingCoordinator.resumePendingPairing(
@@ -2993,8 +2996,11 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 // admission. Migrate a legacy FIFO under its original binding.
                 if !recoverCommittedReceiverRemoval {
                     let binding = try self.settingsStore.ensureAtomicConnectionRecord()
-                    if let outbox = self.outbox {
-                        try self.pairingStateStore.prepareObservationOrder(in: outbox, binding: binding)
+                    guard let outbox = self.outbox else { throw ReceiverPairingStateError.outboxUnavailable }
+                    try self.pairingStateStore.prepareObservationOrder(in: outbox, binding: binding)
+                    if diagnosePairingCommitBarriers, binding != nil, try outbox.hasIssuedObservation(),
+                       try !self.pairingCoordinator.pendingCredentialIsPromoted() {
+                        throw ReceiverPairingStateError.orderedSource
                     }
                 }
                 // With admission closed and drained, keep this check and any
@@ -3017,6 +3023,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 let result = try await commit(expectedGeneration)
                 let committedBindingID = self.settingsStore.receiverBindingID
                 if committedBindingID != previousBindingID {
+                    self.sleepSourceKey = nil
                     do {
                         try self.cursorStore?.resetAll()
                         self.cursorStateNeedsRecovery = false
@@ -3386,8 +3393,11 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                     cancelPairingOperation: false,
                     diagnosePairingCommitBarriers: true
                 ) { expectedGeneration in
-                    guard try self.outbox?.hasIssuedObservation() != true else {
-                        throw ReceiverPairingRedeemError.invalidResponse
+                    guard let outbox = self.outbox else { throw ReceiverPairingStateError.outboxUnavailable }
+                    if try self.settingsStore.receiverSettingsAreCleared() {
+                        try self.pairingStateStore.prepareUnpairedEnrollment(settings: self.settingsStore)
+                    } else if try outbox.hasIssuedObservation() {
+                        throw ReceiverPairingStateError.orderedSource
                     }
                     try self.settingsStore.save(
                         receiverURLString: bundle.receiverURLString,
@@ -3436,7 +3446,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             let previousGeneration = settingsStore.receiverSettingsGenerationToken
             let transition = try await performTerminalConnectionTransitionWhileHoldingRequestGate(
                 cancelPairingOperation: false,
-                advanceGeneration: !preservesPendingNativeAuthority,
+                advanceGeneration: try !preservesPendingNativeAuthority && !pairingCoordinator.pendingCredentialIsPromoted(),
                 diagnosePairingCommitBarriers: true
             ) { expectedGeneration in
                 try await self.pairingCoordinator.pair(
@@ -9036,6 +9046,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     }
 
     private func describe(_ error: Error) -> String {
+        if let pairing = error as? ReceiverPairingStateError { return pairing.localizedDescription }
         if let compatibility = error as? FileOutboxCompatibilityError { return compatibility.localizedDescription }
         if error is MailboxAckCheckpointWrite {
             return describe(BackgroundSyncSettingsStoreError.persistenceFailed)
