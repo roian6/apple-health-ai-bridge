@@ -37,6 +37,121 @@ final class AnchoredSleepSyncPreparationTests: XCTestCase {
         )
     }
 
+    func testOversizedSleepBaselineAndRevisionFailBeforeJournaling() async throws {
+        let fixture = try makeEstablishedHistory()
+        let start = fixture.changes.receivedAt
+        let children = (0..<60_000).map { index in
+            let time = start.addingTimeInterval(Double(index))
+            return HealthKitSleepChildSample(uuid: UUID(), stage: "core", start: time, end: time.addingTimeInterval(1))
+        }
+        let changes = HealthKitAnchoredSleepChanges(
+            addedSamples: children, deletedSamples: [], anchorCursorValue: "synthetic-next",
+            receivedAt: start.addingTimeInterval(60_001)
+        )
+        for baseline in [true, false] {
+            let plan = AnchoredSleepManifestPlan(
+                previousManifest: fixture.manifest, anchorCursorValue: baseline ? nil : fixture.manifest.anchorCursorValue,
+                historyStartDate: nil, forceRepublishAll: baseline
+            )
+            do {
+                let result = try await AnchoredSleepSyncPreparer().prepare(
+                    plan: plan, changes: changes, receiverSettingsGeneration: "synthetic-generation",
+                    historyDepth: .allAvailable, generatedAt: changes.receivedAt
+                )
+                XCTAssertGreaterThan(try XCTUnwrap(result).payload.count, 5_000_000)
+                XCTFail("Oversized Sleep must fail before the caller can journal a transition")
+            } catch let error as BatchSizeError {
+                XCTAssertEqual(error, .sleepTransitionTooLarge)
+                XCTAssertTrue(error.localizedDescription.contains("Sleep"))
+            }
+        }
+    }
+
+    func testSleepBaselineAndRevisionUseIdenticalBytesOnBothRoutes() async throws {
+        let fixture = try makeEstablishedHistory()
+        let generation = "synthetic-generation"
+        let date = fixture.changes.receivedAt
+        let reservation = SleepSyncBatchFactory.makeManifestReservation(
+            receiverSettingsGeneration: generation, historyDepth: .allAvailable, historyStartDate: nil,
+            sourceKey: "apple_health.phone.00000000-0000-4000-8000-000000000001", baselineResetEpoch: 7,
+            identityNamespace: UUID()
+        )
+        let removed = try XCTUnwrap(fixture.manifest.activeChildSamples.first)
+        var manifest = reservation
+        for (index, changes) in [
+            HealthKitAnchoredSleepChanges(addedSamples: fixture.manifest.activeChildSamples, deletedSamples: [],
+                                          anchorCursorValue: "synthetic-baseline", receivedAt: date),
+            HealthKitAnchoredSleepChanges(addedSamples: [removed], deletedSamples: [.init(uuid: removed.uuid, deletedAt: date)],
+                                          anchorCursorValue: "synthetic-revision", receivedAt: date)
+        ].enumerated() {
+            let plan = SleepSyncBatchFactory.manifestPlan(manifest, receiverSettingsGeneration: generation,
+                historyDepth: .allAvailable, requestedHistoryStartDate: nil)
+            func prepare(mailbox: Bool) async throws -> AnchoredSleepSyncPreparation {
+                let prepared = try await AnchoredSleepSyncPreparer().prepare(
+                    plan: plan, changes: changes, receiverSettingsGeneration: generation,
+                    historyDepth: .allAvailable, generatedAt: date, mailbox: mailbox
+                )
+                return try XCTUnwrap(prepared)
+            }
+            let direct = try await prepare(mailbox: false)
+            let mailbox = try await prepare(mailbox: true)
+            XCTAssertTrue(direct.payload == mailbox.payload)
+            try DeliveryProtocolV1.validatePayload(mailbox.payload)
+            manifest = direct.transition.manifest
+            XCTAssertEqual(manifest.baselineResetEpoch, 7)
+            XCTAssertTrue(manifest.anchorCursorValue == changes.anchorCursorValue)
+            XCTAssertEqual(direct.transition.batch.deletedRecords.count, index)
+            if let directory = ProcessInfo.processInfo.environment["HEALTH_BRIDGE_SYNTHETIC_REPLAY"] {
+                let url = URL(fileURLWithPath: directory).appendingPathComponent("sleep-\(index).json")
+                try direct.payload.write(to: url, options: .withoutOverwriting)
+            }
+        }
+    }
+
+    func testReceiverSizedSleepBaselineAndTwoDeletionPages() async throws {
+        let generation = "synthetic-generation"
+        let start = Date(timeIntervalSince1970: 1_300_000_000)
+        let now = start.addingTimeInterval(3_651 * 86_400)
+        var manifest = SleepSyncBatchFactory.makeManifestReservation(
+            receiverSettingsGeneration: generation, historyDepth: .allAvailable, historyStartDate: nil,
+            sourceKey: "apple_health.phone.00000000-0000-4000-8000-000000000001", baselineResetEpoch: 7
+        )
+        var children: [HealthKitSleepChildSample] = []
+        for night in 0..<3_650 {
+            for index in 0..<(night < 501 ? 1 : 13) {
+                let time = start.addingTimeInterval(Double(night * 86_400 + index * 1_200))
+                children.append(.init(uuid: UUID(), stage: "core", start: time, end: time.addingTimeInterval(1_200)))
+            }
+        }
+        let deleted = children.prefix(501).map { HealthKitDeletedSleepSample(uuid: $0.uuid, deletedAt: now) }
+        for (page, expected) in [3_650, 3_150, 3_149].enumerated() {
+            let plan = SleepSyncBatchFactory.manifestPlan(manifest, receiverSettingsGeneration: generation,
+                historyDepth: .allAvailable, requestedHistoryStartDate: nil)
+            let changes = HealthKitAnchoredSleepChanges(
+                addedSamples: page == 0 ? children : [],
+                deletedSamples: page == 0 ? [] : Array(page == 1 ? deleted.prefix(500) : deleted.suffix(1)),
+                anchorCursorValue: "synthetic-page-\(page)", receivedAt: now, mayHaveMoreChanges: page == 1
+            )
+            let prepared = try await AnchoredSleepSyncPreparer().prepare(
+                plan: plan, changes: changes, receiverSettingsGeneration: generation,
+                historyDepth: .allAvailable, generatedAt: now
+            )
+            let result = try XCTUnwrap(prepared)
+            if page == 0 {
+                XCTAssertGreaterThan(result.payload.count, 4_000_000)
+                XCTAssertLessThanOrEqual(result.payload.count, 5_000_000)
+            }
+            manifest = result.transition.manifest
+            XCTAssertEqual(manifest.publishedSessions.count, expected)
+            XCTAssertTrue(manifest.anchorCursorValue == changes.anchorCursorValue)
+            XCTAssertEqual(manifest.baselineResetEpoch, 7)
+            if let directory = ProcessInfo.processInfo.environment["HEALTH_BRIDGE_SYNTHETIC_REPLAY"] {
+                let url = URL(fileURLWithPath: directory).appendingPathComponent("sleep-page-\(page).json")
+                try result.payload.write(to: url, options: .withoutOverwriting)
+            }
+        }
+    }
+
     func testCancellationDuringPreparationDoesNotReturnAPreparedTransition() async throws {
         let fixture = try makeEstablishedHistory()
         let barrier = SleepPreparationResponsivenessBarrier()

@@ -672,12 +672,15 @@ public final class HealthKitSleepReader: @unchecked Sendable {
             )
         }
 
+        // A replacement must include the complete baseline. For an
+        // established history only HealthKit can supply a valid page anchor.
+        let limit = anchor == nil ? HKObjectQueryNoLimit : DirectBatchPacker.maximumRecords
         return try await executeCancellableHealthKitQuery(healthStore: healthStore) { completion in
             let query = HKAnchoredObjectQuery(
                 type: sleepType,
                 predicate: predicate,
                 anchor: anchor,
-                limit: HKObjectQueryNoLimit
+                limit: limit
             ) { _, samples, deletedObjects, newAnchor, error in
                 if let error {
                     completion(.failure(error))
@@ -702,7 +705,9 @@ public final class HealthKitSleepReader: @unchecked Sendable {
                         addedSamples: addedSamples,
                         deletedSamples: deletedSamples,
                         anchorCursorValue: cursorValue,
-                        receivedAt: receivedAt
+                        receivedAt: receivedAt,
+                        mayHaveMoreChanges: limit != HKObjectQueryNoLimit
+                            && (samples?.count ?? 0) + (deletedObjects?.count ?? 0) >= limit
                     )))
                 } catch {
                     completion(.failure(error))

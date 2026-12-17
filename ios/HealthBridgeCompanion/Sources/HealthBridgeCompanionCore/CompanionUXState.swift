@@ -113,6 +113,7 @@ extension FileOutbox.DirectHold {
         switch self {
         case .credentials: "Receiver authorization failed. Check the connection, then tap Sync Now."
         case .rejected: "The receiver rejected queued uploads. Correct the receiver issue, then tap Sync Now."
+        case .oversized: BatchSizeError.oversizedPendingUpload.localizedDescription
         case .legacyLedger: FileOutboxCompatibilityError.unverifiedDirectLedger.localizedDescription
         case .sleepGeneration: "A queued Sleep upload belongs to an earlier connection. Sync is paused to protect its saved progress."
         }

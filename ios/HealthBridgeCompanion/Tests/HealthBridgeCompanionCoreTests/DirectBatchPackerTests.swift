@@ -56,6 +56,173 @@ final class DirectBatchPackerTests: XCTestCase {
         return packer.files
     }
 
+    @MainActor
+    func testOversizedDirectHeadKeepsDependenciesBlockedAndReleasesWorkout() async throws {
+        for sealed in [true, false] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            var queue = try FileOutbox(directory: root)
+            let end = start.addingTimeInterval(86_400)
+            let kind = StepCountSyncBatchFactory.anchoredCursorKind
+            let checkpoint = FileOutboxCursorCheckpoint(receiverIdentity: binding, sourceKey: HealthBridgeAppleHealthSource.phone.sourceKey,
+                                                         cursorKind: kind, cursorValue: "synthetic-next")
+            let id = UUID()
+            func steps(_ padding: Int) -> HealthBridgeBatchV1 {
+                StepCountSyncBatchFactory.makeAnchoredStepBatch(
+                    stepSamples: [.init(uuid: id, start: start, end: end, count: 1,
+                                        provenance: .init(sourceName: String(repeating: "x", count: padding)))],
+                    deletedStepSamples: [], anchorCursorValue: checkpoint.cursorValue,
+                    windowStart: start, windowEnd: end, generatedAt: end
+                )
+            }
+            func add(_ batch: HealthBridgeBatchV1, cursor: FileOutboxCursorCheckpoint? = nil) throws -> FileOutboxItem {
+                let ledger = try DirectUploadLedger(batches: [batch], generation: generation, generations: [:],
+                                                    checkpoints: [cursor].compactMap { $0 })
+                return try XCTUnwrap(queue.enqueueSequence(
+                    [encoder.encode(batch)], receiverIdentity: binding, cursorCheckpoint: cursor,
+                    direct: cursor != nil && !sealed ? nil : ledger
+                ).first)
+            }
+            let head = try add(steps(1), cursor: checkpoint)
+            let daily = try add(StepCountSyncBatchFactory.makeDailyStepBatch(
+                counts: [.init(dayStart: start, dayEnd: end, count: 1)], windowStart: start, windowEnd: end
+            ))
+            let workout = try add(WorkoutSyncBatchFactory.makeWorkoutBatch(
+                workouts: [.init(uuid: UUID(), workoutType: "running", start: start, end: end,
+                                 durationSeconds: 60, activeEnergyKcal: nil, distanceMeters: nil)],
+                windowStart: start, windowEnd: end
+            ))
+            // Simulate an old publication; the lease must still reject these
+            // bytes even for an explicit manual retry.
+            try encoder.encode(steps(5_000_000)).write(to: head.fileURL, options: .atomic)
+            queue = try FileOutbox(directory: root)
+            try await queue.prepareNutritionCompatibility()
+            let items = try queue.pendingItems()
+            XCTAssertNil(try queue.directHold(items, generation: generation))
+            for limit in [1, 3] {
+                let window = try queue.directUploadWindow(items, generation: generation, owned: [], limit: limit)
+                XCTAssertEqual(window.map(\.id), [workout.id])
+            }
+            XCTAssertThrowsError(try queue.payloadForDirectLease(head, generation: generation))
+            let finalizer = OutboxDeliveryCursorFinalizer(
+                outbox: queue, cursorStore: try FileSyncCursorStore(fileURL: root.appendingPathComponent("cursors"))
+            )
+            XCTAssertTrue(try finalizer.recordDirectReceiverAcceptance(itemID: workout.id, receiverBindingID: binding))
+            queue = try FileOutbox(directory: root)
+            try await queue.prepareNutritionCompatibility()
+            let held = try queue.pendingItems()
+            XCTAssertEqual(held.map(\.id), [head.id, daily.id])
+            XCTAssertTrue(try queue.directUploadWindow(held, generation: generation, owned: [], limit: 3).isEmpty)
+            XCTAssertEqual(try queue.directHold(held, generation: generation), .oversized)
+            XCTAssertTrue(try queue.pendingCursorCheckpoints() == [checkpoint])
+        }
+    }
+
+    @MainActor
+    func testOversizedLegacyHeadAllowsColdRecoveryOfIndependentACK() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let queue = try FileOutbox(directory: root)
+        let kind = StepCountSyncBatchFactory.anchoredCursorKind
+        let checkpoint = FileOutboxCursorCheckpoint(receiverIdentity: binding, sourceKey: HealthBridgeAppleHealthSource.phone.sourceKey,
+                                                     cursorKind: kind, cursorValue: "synthetic-next")
+        let head = try XCTUnwrap(queue.enqueueSequence(
+            [Data([1])], receiverIdentity: binding, cursorCheckpoint: checkpoint
+        ).first)
+        let steps = StepCountSyncBatchFactory.makeAnchoredStepBatch(
+            stepSamples: [.init(uuid: UUID(), start: start, end: start, count: 1,
+                                provenance: .init(sourceName: String(repeating: "x", count: 5_000_000)))],
+            deletedStepSamples: [], anchorCursorValue: checkpoint.cursorValue,
+            windowStart: start, windowEnd: start
+        )
+        try encoder.encode(steps).write(to: head.fileURL, options: .atomic)
+        let weight = try fragment("weight", index: 1)
+        let ledger = try DirectUploadLedger(batches: [weight], generation: generation, generations: [:], checkpoints: [])
+        let other = try XCTUnwrap(queue.enqueueSequence([encoder.encode(weight)], receiverIdentity: binding, direct: ledger).first)
+        try await queue.prepareNutritionCompatibility()
+        XCTAssertNotNil(try queue.recordDirectUploadAcceptance(
+            itemID: other.id, receiverIdentity: binding, sleepChecked: true, onNewAcceptance: {}
+        ))
+        let reopened = try FileOutbox(directory: root)
+        let pending = try reopened.pendingItems()
+        XCTAssertEqual(pending.map(\.id), [head.id])
+        XCTAssertNil(try reopened.directHold(pending, generation: generation))
+        try await reopened.prepareNutritionCompatibility()
+        let finalizer = OutboxDeliveryCursorFinalizer(
+            outbox: reopened, cursorStore: try FileSyncCursorStore(fileURL: root.appendingPathComponent("cursors"))
+        )
+        XCTAssertTrue(try finalizer.finalizeDirectAcknowledgments(receiverBindingID: binding))
+        XCTAssertEqual(try reopened.directHold(pending, generation: generation), .oversized)
+        XCTAssertTrue(try reopened.pendingCursorCheckpoints() == [checkpoint])
+    }
+
+    @MainActor
+    func testOversizedMixedParentCannotReplayWorkoutAfterNewerRevision() async throws {
+        for mailbox in [false, true] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            var queue = try FileOutbox(directory: root)
+            let source = HealthBridgeAppleHealthSource.phone
+            let padding = String(repeating: "x", count: mailbox ? 550_000 : 2_600_000)
+            func payload(older: Bool) throws -> Data {
+                let original = try JSONDecoder().decode(HealthBridgeBatchV1.self, from: NutritionOrderingTests.workoutBatch(
+                    energy: older ? 10 : 20, includesNutrition: older, source: source
+                ))
+                let window = original.exportWindow
+                let extras: [HealthBridgeSample] = older ? ["weight", "dietary_protein"].map { type in
+                    .init(clientRecordID: type == "weight" ? "synthetic-weight" : "synthetic-protein",
+                          sourceKey: source.sourceKey, typeCode: type,
+                          startTime: window.startTime, endTime: window.endTime, value: 1, unit: type == "weight" ? "kg" : "g",
+                          metadata: ["synthetic": padding])
+                } : []
+                let cursor = HealthBridgeSyncCursor(sourceKey: source.sourceKey,
+                    cursorKind: older ? "anchored_quantity_sync:dietary_protein" : "anchored_workout_sync",
+                    cursorValue: "synthetic-next")
+                return try encoder.encode(.init(
+                    generatedAt: original.generatedAt, exportWindow: window, sources: [source],
+                    healthTypes: original.healthTypes + (older ? [.weight] : []), samples: extras,
+                    workouts: original.workouts, sleepSessions: [], deletedRecords: [],
+                    sync: .init(syncWindow: window, cursors: [cursor])
+                ))
+            }
+            let first = try queue.enqueue(encoder.encode(ConnectionTestBatchFactory.make()), receiverIdentity: binding)
+            let parent = try queue.enqueue(Data([0]), receiverIdentity: binding)
+            let newer = try queue.enqueue(payload(older: false), receiverIdentity: binding)
+            let oldBytes = try payload(older: true)
+            XCTAssertGreaterThan(oldBytes.count, BatchPayloadLimit.bytes(mailbox: mailbox))
+            try oldBytes.write(to: parent.fileURL, options: .atomic)
+            func select(_ support: NutritionSupport) throws -> [FileOutboxItem] {
+                try queue.nutritionCompatibleItems(for: binding, support: support, directGeneration: mailbox ? nil : generation)
+            }
+            try await queue.prepareNutritionCompatibility()
+            XCTAssertEqual(try select(.supported).map(\.id), [first.id])
+            XCTAssertEqual(try queue.preparedNutritionItems(
+                for: binding, support: .supported, admittedItemIDs: nil, mailbox: mailbox
+            ).map(\.id), [first.id])
+            try queue.markUploaded(first)
+            queue = try FileOutbox(directory: root)
+            try await queue.prepareNutritionCompatibility()
+            XCTAssertTrue(try select(.supported).isEmpty)
+            for (index, support) in [NutritionSupport.unknown, .unknown, .supported].enumerated() {
+                let next = try XCTUnwrap(select(support).first)
+                XCTAssertEqual(next.id == newer.id, index == 1)
+                let bytes = try Data(contentsOf: next.fileURL)
+                XCTAssertLessThanOrEqual(bytes.count, BatchPayloadLimit.bytes(mailbox: mailbox))
+                if mailbox {
+                    let envelope = try DeliveryProtocolV1.sealDelivery(bytes, context: DeliveryProtocolV1TestSupport.envelopeSeal("python"))
+                    let opened = try DeliveryProtocolV1.openDelivery(envelope, context: DeliveryProtocolV1TestSupport.envelopeOpen("python"))
+                    XCTAssertTrue(opened.plaintext == bytes)
+                }
+                if let directory = ProcessInfo.processInfo.environment["HEALTH_BRIDGE_SYNTHETIC_REPLAY"] {
+                    let name = "mixed-\(mailbox ? "mailbox" : "direct")-\(index).json"
+                    try bytes.write(to: URL(fileURLWithPath: directory).appendingPathComponent(name), options: .withoutOverwriting)
+                }
+                try queue.markUploaded(next)
+            }
+            XCTAssertTrue(try queue.pendingItems().isEmpty)
+        }
+    }
+
     func testNativeReceiverReplayStreamAndExactBudgets() throws {
         let batches = try (unknown + raw).enumerated().map { try fragment($1, index: $0) }
         let files = try pack(batches)

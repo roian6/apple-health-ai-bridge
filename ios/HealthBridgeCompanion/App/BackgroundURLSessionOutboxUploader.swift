@@ -451,6 +451,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
             guard !bearerToken.isEmpty else { return }
             let generation = settingsStore.receiverSettingsGenerationToken
             let outbox = try FileOutbox(directory: outboxDirectory)
+            outbox.recoverySettingsStore = settingsStore
             _ = try await schedulePendingUploads(
                 outbox: outbox,
                 receiverURL: receiverURL,
@@ -977,6 +978,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
             do {
                 if recordedIDs.contains(owner.taskID) {
                     let outbox = try FileOutbox(directory: directory)
+                    outbox.recoverySettingsStore = receiverSettingsStore
                     if !outbox.terminalResetRequestIsActive {
                         try outbox.preserveUnconfirmedParent(
                             itemID: owner.itemID, binding: owner.receiverBindingID, generation: owner.receiverGeneration
@@ -1252,6 +1254,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
         do {
             let outbox = try FileOutbox(directory: outboxDirectory)
             let settingsStore = receiverSettingsStore
+            outbox.recoverySettingsStore = settingsStore
             if outbox.terminalResetRequestIsActive, !completion.hadTransportError,
                completion.statusCode == 409, completion.sleepMinimumResetEpoch != nil {
                 // Confirm the rejection against its persisted owner. Reset may
