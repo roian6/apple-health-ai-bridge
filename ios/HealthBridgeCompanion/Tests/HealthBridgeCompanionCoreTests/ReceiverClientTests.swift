@@ -686,10 +686,26 @@ final class ReceiverClientTests: XCTestCase {
         let unbound = Data(String(decoding: receipt, as: UTF8.self)
             .replacingOccurrences(of: "source_count\":1", with: "source_count\":3").utf8)
         XCTAssertFalse(try BatchResponseFixture.completion(body: unbound, posted: payload).isAcceptedResponse)
+        var variants = [("mixed", payload)]
+        var noMetadata = batch
+        noMetadata["samples"] = try XCTUnwrap(batch["samples"] as? [[String: Any]]).map { row in
+            row.filter { $0.key != "metadata" }
+        }
+        variants.append(("mixed-no-metadata", try JSONSerialization.data(withJSONObject: noMetadata)))
+        for category in ["blood_respiratory", "environmental", "fitness", "other", "provider_specific"] {
+            var broader = batch
+            var types = try XCTUnwrap(batch["health_types"] as? [[String: Any]])
+            types[0]["category"] = category
+            broader["health_types"] = types
+            variants.append(("mixed-\(category)", try JSONSerialization.data(withJSONObject: broader)))
+        }
+        let expected = try ReceiverBatchExpectation(payload: payload).counts
         if let directory = ProcessInfo.processInfo.environment["HEALTH_BRIDGE_SYNTHETIC_REPLAY"] {
             let url = URL(fileURLWithPath: directory)
-            try payload.write(to: url.appendingPathComponent("mixed.json"), options: .withoutOverwriting)
-            try JSONEncoder().encode(ReceiverBatchExpectation(payload: payload).counts).write(
+            for (name, bytes) in variants {
+                try bytes.write(to: url.appendingPathComponent("\(name).json"), options: .withoutOverwriting)
+            }
+            try JSONEncoder().encode(expected).write(
                 to: url.appendingPathComponent("mixed.counts.json"), options: .withoutOverwriting
             )
         }
@@ -704,10 +720,17 @@ final class ReceiverClientTests: XCTestCase {
                 url: url, statusCode: 202, httpVersion: nil, headerFields: ["Content-Type": "application/json"]
             )), body: receipt)
         }
-        for _ in 0..<2 {
-            XCTAssertTrue(try BatchResponseFixture.completion(body: receipt, posted: payload).isAcceptedResponse)
-            let result = try await client.upload(payload, to: url, bearerToken: "synthetic")
-            XCTAssertEqual(result.statusCode, 202)
+        for (name, bytes) in variants {
+            XCTAssertEqual(try ReceiverBatchExpectation(payload: bytes).counts, expected, name)
+            for _ in 0..<2 {
+                XCTAssertTrue(try BatchResponseFixture.completion(body: receipt, posted: bytes).isAcceptedResponse, name)
+                do {
+                    let result = try await client.upload(bytes, to: url, bearerToken: "synthetic")
+                    XCTAssertEqual(result.statusCode, 202, name)
+                } catch {
+                    XCTFail("Rejected a valid Receiver receipt for \(name)")
+                }
+            }
         }
     }
 

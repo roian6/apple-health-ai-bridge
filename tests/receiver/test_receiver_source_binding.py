@@ -278,13 +278,13 @@ def test_paired_sleep_conflict_only_for_older_ordered_reset(tmp_path: Path) -> N
             }
         )
 
-    with running_receiver(db) as url:
-        for stored in (8, 2**64 - 1):
+    with running_receiver(db) as url, closing(sqlite3.connect(db)) as connection:
+        for stored in (8, 2**64 - 3, 2**64 - 1):
             assert post_batch(url, TOKEN_A, submission(stored)) == 202
             assert post_batch(url, TOKEN_A, submission(stored)) == 202
             assert post_batch(url, TOKEN_A, submission(None)) == 202
             with pytest.raises(HTTPError) as exc:
-                _ = post_batch(url, TOKEN_A, submission(stored - 1))
+                _ = post_batch(url, TOKEN_A, submission(7 if stored == 8 else 8))
             with closing(exc.value) as rejection:
                 assert rejection.code == 409
                 assert rejection.headers.get_content_type() == "application/json"
@@ -292,6 +292,10 @@ def test_paired_sleep_conflict_only_for_older_ordered_reset(tmp_path: Path) -> N
                     "error": "sleep_baseline_reset_epoch_conflict",
                     "minimum_reset_epoch": stored,
                 }
+            assert connection.execute(
+                """select cursor_value from sync_cursors
+                   where cursor_kind='anchored_sleep_baseline_reset'"""
+            ).fetchall() == [(f"v2:{stored}",)]
 
 
 def test_native_direct_packing_parity_and_retry(tmp_path: Path) -> None:
@@ -303,11 +307,32 @@ def test_native_direct_packing_parity_and_retry(tmp_path: Path) -> None:
     # Paired aliases collapse before the Receiver computes every distinct count.
     mixed_db = tmp_path / "mixed.sqlite"
     pair(mixed_db, installation_id=INSTALLATION_A, token=TOKEN_A, suffix="a")
-    mixed = (Path(replay) / "mixed.json").read_bytes()
     expected = Path(replay) / "mixed.counts.json"
-    with running_receiver(mixed_db) as url:
-        for _ in range(2):
-            assert post_bytes(url, TOKEN_A, mixed, expected_counts=expected) == 202
+    with (
+        running_receiver(mixed_db) as url,
+        closing(sqlite3.connect(mixed_db)) as mixed_db_connection,
+    ):
+        for name in (
+            "mixed",
+            "mixed-no-metadata",
+            "mixed-blood_respiratory",
+            "mixed-environmental",
+            "mixed-fitness",
+            "mixed-other",
+            "mixed-provider_specific",
+        ):
+            mixed = (Path(replay) / f"{name}.json").read_bytes()
+            for _ in range(2):
+                assert post_bytes(url, TOKEN_A, mixed, expected_counts=expected) == 202
+                assert mixed_db_connection.execute(
+                    """select (select count(*) from sources),
+                              (select count(*) from health_types),
+                              (select count(*) from samples),
+                              (select count(*) from workouts),
+                              (select count(*) from sleep_sessions),
+                              (select count(*) from deleted_records),
+                              (select count(*) from sync_cursors)"""
+                ).fetchone() == (1, 4, 3, 1, 1, 1, 1)
 
     # Exclude only surrogate row IDs and server ingestion timestamps.
     queries = (

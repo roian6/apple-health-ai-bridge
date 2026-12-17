@@ -702,6 +702,60 @@ final class SleepSyncBatchFactoryTests: XCTestCase {
     }
 
     @MainActor
+    func testInterruptedSleepConflictReusesReservationAtEpochCeiling() async throws {
+        let transition = try XCTUnwrap(makeAnchoredSleepTransition(
+            previousManifest: SleepSyncBatchFactory.makeManifestReservation(
+                receiverSettingsGeneration: "g-test", historyDepth: .allAvailable,
+                historyStartDate: nil, baselineResetEpoch: 8
+            ),
+            changes: anchoredChanges(anchor: "synthetic", receivedAt: "2026-06-15T00:00:00Z")
+        ))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let outboxURL = directory.appendingPathComponent("outbox")
+        let manifestURL = directory.appendingPathComponent("sleep.json")
+        let outbox = try FileOutbox(directory: outboxURL)
+        let store = try FileSleepSyncManifestStore(fileURL: manifestURL)
+        let bytes = try JSONEncoder().encode(transition.batch)
+        let item = try outbox.enqueue(bytes, receiverIdentity: "synthetic")
+        let pending = SleepSyncPendingTransition(
+            payload: bytes, manifest: transition.manifest, receiverBindingID: "synthetic",
+            connectionGeneration: "g-test", outboxItemID: item.id
+        )
+        try store.saveManifest(transition.manifest)
+        try store.savePendingTransition(pending)
+        let floor = UInt64.max - 2
+        let counter = SleepRecoveryTokenStore()
+        counter.token = "8"
+        counter.interruptAfterSave = true
+        do {
+            try await SleepBaselineRejectionRecovery.recover(
+                itemID: item.id, minimumResetEpoch: floor, outbox: outbox, manifestStore: store,
+                epochStore: SleepResetEpochStore(tokenStore: counter, epochFloorProvider: { 1 })
+            )
+            XCTFail("Expected interruption immediately after the durable write")
+        } catch SleepRecoveryTokenStore.Interruption.afterSave {}
+
+        let reopened = try FileOutbox(directory: outboxURL)
+        let journal = try FileSleepSyncManifestStore(fileURL: manifestURL)
+        let rejection = try XCTUnwrap(journal.loadPendingTransition())
+        XCTAssertEqual(rejection.rejectedMinimumResetEpoch, floor)
+        XCTAssertEqual(try Data(contentsOf: item.fileURL), bytes)
+        XCTAssertEqual(counter.token, String(UInt64.max - 1))
+        let replacement = SleepResetEpochStore(tokenStore: counter, epochFloorProvider: { 1 })
+        try await SleepBaselineRejectionRecovery.recover(
+            itemID: item.id, minimumResetEpoch: XCTUnwrap(rejection.rejectedMinimumResetEpoch),
+            outbox: reopened, manifestStore: journal, epochStore: replacement
+        )
+        XCTAssertTrue(try reopened.pendingItems().isEmpty)
+        XCTAssertNil(try journal.loadPendingTransition())
+        XCTAssertNil(try journal.loadManifest())
+        XCTAssertEqual(counter.writes, 1)
+        XCTAssertEqual(counter.token, String(UInt64.max - 1))
+        XCTAssertEqual(try replacement.reserveEpoch(), UInt64.max)
+    }
+
+    @MainActor
     func testSleepConflictRecoveryDurablyReservesFloorBeforeRetiringFIFOItem() async throws {
         let child = try sleepChild(
             uuid: "60000000-0000-0000-0000-000000000002",
@@ -759,6 +813,19 @@ final class SleepSyncBatchFactoryTests: XCTestCase {
             XCTAssertTrue(tokenStore.token.isEmpty)
         }
 
+        tokenStore.token = String(UInt64.max)
+        do {
+            try await SleepBaselineRejectionRecovery.recover(
+                itemID: item.id, minimumResetEpoch: 200, outbox: outbox,
+                manifestStore: store, epochStore: epochStore
+            )
+            XCTFail("No epoch remains for the replacement")
+        } catch SleepResetEpochStoreError.exhausted {}
+        XCTAssertEqual(try store.loadPendingTransition(), pending)
+        XCTAssertEqual(try store.loadManifest(), transition.manifest)
+        XCTAssertEqual(try Data(contentsOf: item.fileURL), payload)
+        tokenStore.token = ""
+
         try await SleepBaselineRejectionRecovery.recover(
             itemID: item.id,
             minimumResetEpoch: 200,
@@ -775,12 +842,20 @@ final class SleepSyncBatchFactoryTests: XCTestCase {
 }
 
 private final class SleepRecoveryTokenStore: ReceiverTokenStoring {
+    enum Interruption: Error { case afterSave }
     var token = ""
+    var interruptAfterSave = false
+    var writes = 0
 
     func loadToken() throws -> String { token }
 
     func saveToken(_ token: String) throws {
         self.token = token
+        writes += 1
+        if interruptAfterSave {
+            interruptAfterSave = false
+            throw Interruption.afterSave
+        }
     }
 }
 

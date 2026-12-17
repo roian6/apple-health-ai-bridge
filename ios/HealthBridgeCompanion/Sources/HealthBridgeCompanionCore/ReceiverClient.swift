@@ -34,17 +34,48 @@ public enum ReceiverClientError: Error, Equatable, LocalizedError {
     }
 }
 
+// Project only the submitted keys that affect a Direct receipt or Sleep
+// conflict. Receiver v1 permits categories and optional fields outside the
+// companion's narrower HealthKit export model.
+private struct SubmittedBatchKeys: Decodable {
+    struct Source: Decodable { let source_key: String }
+    struct HealthType: Decodable { let type_code: String }
+    struct Sample: Decodable {
+        let source_key: String
+        let type_code: String
+        let client_record_id: String
+    }
+    struct Record: Decodable {
+        let source_key: String
+        let client_record_id: String
+    }
+    struct Deletion: Decodable {
+        let source_key: String
+        let record_family: String
+        let client_record_id: String
+    }
+    struct Sync: Decodable { let cursors: [HealthBridgeSyncCursor] }
+
+    let sources: [Source]
+    let health_types: [HealthType]
+    let samples: [Sample]
+    let workouts: [Record]
+    let sleep_sessions: [Record]
+    let deleted_records: [Deletion]
+    let sync: Sync
+}
+
 // The Receiver binds every claimed phone key to one paired source before
 // ingest. A legacy token can accept independent sources, but no phone keys.
 private struct ReceiverSourceBinding {
     private let collapsePhoneAliases: Bool
 
-    init(_ batch: HealthBridgeBatchV1) throws {
-        var keys = Set(batch.sources.map(\.sourceKey))
-        keys.formUnion(batch.samples.lazy.map(\.sourceKey))
-        keys.formUnion(batch.workouts.lazy.map(\.sourceKey))
-        keys.formUnion(batch.sleepSessions.lazy.map(\.sourceKey))
-        keys.formUnion(batch.deletedRecords.lazy.map(\.sourceKey))
+    init(_ batch: SubmittedBatchKeys) throws {
+        var keys = Set(batch.sources.map(\.source_key))
+        keys.formUnion(batch.samples.lazy.map(\.source_key))
+        keys.formUnion(batch.workouts.lazy.map(\.source_key))
+        keys.formUnion(batch.sleep_sessions.lazy.map(\.source_key))
+        keys.formUnion(batch.deleted_records.lazy.map(\.source_key))
         keys.formUnion(batch.sync.cursors.lazy.map(\.sourceKey))
 
         let phone = HealthBridgeAppleHealthSource.legacyPhoneSourceKey
@@ -95,14 +126,14 @@ struct ReceiverBatchCounts: Codable, Equatable, Sendable {
     let deleted_record_count: Int
     let sync_cursor_count: Int
 
-    fileprivate init(_ batch: HealthBridgeBatchV1, binding: ReceiverSourceBinding) {
-        source_count = Set(batch.sources.map { binding.key($0.sourceKey) }).count
-        health_type_count = Set(batch.healthTypes.map(\.typeCode)).count
-        sample_count = Set(batch.samples.map { [binding.key($0.sourceKey), $0.typeCode, $0.clientRecordID] }).count
-        workout_count = Set(batch.workouts.map { [binding.key($0.sourceKey), $0.clientRecordID] }).count
-        sleep_session_count = Set(batch.sleepSessions.map { [binding.key($0.sourceKey), $0.clientRecordID] }).count
-        deleted_record_count = Set(batch.deletedRecords.map {
-            [binding.key($0.sourceKey), $0.recordFamily, $0.clientRecordID]
+    fileprivate init(_ batch: SubmittedBatchKeys, binding: ReceiverSourceBinding) {
+        source_count = Set(batch.sources.map { binding.key($0.source_key) }).count
+        health_type_count = Set(batch.health_types.map(\.type_code)).count
+        sample_count = Set(batch.samples.map { [binding.key($0.source_key), $0.type_code, $0.client_record_id] }).count
+        workout_count = Set(batch.workouts.map { [binding.key($0.source_key), $0.client_record_id] }).count
+        sleep_session_count = Set(batch.sleep_sessions.map { [binding.key($0.source_key), $0.client_record_id] }).count
+        deleted_record_count = Set(batch.deleted_records.map {
+            [binding.key($0.source_key), $0.record_family, $0.client_record_id]
         }).count
         // Cursor kinds allow Unicode. Match Python's exact strings without Swift normalization.
         sync_cursor_count = Set(batch.sync.cursors.map {
@@ -118,19 +149,19 @@ public struct ReceiverBatchExpectation: Codable, Equatable, Sendable {
     let sleepResetEpoch: UInt64?
 
     public init(payload: Data) throws {
-        let batch = try JSONDecoder().decode(HealthBridgeBatchV1.self, from: payload)
+        let batch = try JSONDecoder().decode(SubmittedBatchKeys.self, from: payload)
         let binding = try ReceiverSourceBinding(batch)
         counts = ReceiverBatchCounts(batch, binding: binding)
         sleepResetEpoch = Self.resetEpoch(batch, binding: binding)
     }
 
-    private static func resetEpoch(_ batch: HealthBridgeBatchV1, binding: ReceiverSourceBinding) -> UInt64? {
+    private static func resetEpoch(_ batch: SubmittedBatchKeys, binding: ReceiverSourceBinding) -> UInt64? {
         let resets = batch.sync.cursors.filter { $0.cursorKind == SleepSyncBatchFactory.baselineResetCursorKind }
         guard let first = resets.first, first.cursorValue.hasPrefix("v2:"),
               let epoch = UInt64(first.cursorValue.dropFirst(3)), epoch > 0,
               first.cursorValue == "v2:\(epoch)" else { return nil }
         let source = binding.key(first.sourceKey)
-        guard batch.sources.contains(where: { binding.key($0.sourceKey) == source }),
+        guard batch.sources.contains(where: { binding.key($0.source_key) == source }),
               resets.allSatisfy({ binding.key($0.sourceKey) == source && $0.cursorValue == first.cursorValue }),
               batch.sync.cursors.contains(where: {
                   $0.cursorKind == SleepSyncBatchFactory.anchoredCursorKind && !$0.cursorValue.isEmpty

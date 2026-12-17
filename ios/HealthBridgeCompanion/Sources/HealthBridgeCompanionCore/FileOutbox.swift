@@ -5448,17 +5448,36 @@ public final class SleepResetEpochStore {
         self.epochFloorProvider = epochFloorProvider
     }
 
-    public func reserveEpoch(after minimumEpoch: UInt64 = 0) throws -> UInt64 {
+    private func storedEpoch() throws -> UInt64 {
         let stored = try tokenStore.loadToken()
-        let currentEpoch: UInt64
-        if stored.isEmpty {
-            currentEpoch = 0
-        } else if let parsed = UInt64(stored) {
-            currentEpoch = parsed
-        } else {
-            throw SleepResetEpochStoreError.invalidStoredEpoch
+        if stored.isEmpty { return 0 }
+        guard let epoch = UInt64(stored) else { throw SleepResetEpochStoreError.invalidStoredEpoch }
+        return epoch
+    }
+
+    // Recovery needs a durable counter above the rejection floor and one
+    // further epoch for the replacement. A prior write may already suffice.
+    fileprivate func pendingRecoveryReservation(after floor: UInt64) throws -> UInt64? {
+        let current = try storedEpoch()
+        guard floor < UInt64.max - 1, current < UInt64.max else {
+            throw SleepResetEpochStoreError.exhausted
         }
-        let durableFloor = max(currentEpoch, minimumEpoch)
+        guard current <= floor else { return nil }
+        let target = max(floor + 1, epochFloorProvider())
+        guard target < UInt64.max else { throw SleepResetEpochStoreError.exhausted }
+        return target
+    }
+
+    fileprivate func reserveEpochForRecovery(after floor: UInt64) throws {
+        guard let target = try pendingRecoveryReservation(after: floor) else { return }
+        try tokenStore.saveToken(String(target))
+        let durable = try storedEpoch()
+        guard durable >= target else { throw SleepResetEpochStoreError.invalidStoredEpoch }
+        guard durable < UInt64.max else { throw SleepResetEpochStoreError.exhausted }
+    }
+
+    public func reserveEpoch(after minimumEpoch: UInt64 = 0) throws -> UInt64 {
+        let durableFloor = max(try storedEpoch(), minimumEpoch)
         guard durableFloor < UInt64.max else {
             throw SleepResetEpochStoreError.exhausted
         }
@@ -5517,11 +5536,14 @@ public enum SleepBaselineRejectionRecovery {
             throw SleepBaselineRejectionRecoveryError.invalidResetConflict
         }
         #endif
+        // Avoid journaling a rejection that cannot be recovered.
+        _ = try epochStore.pendingRecoveryReservation(after: floor)
         let rejected = pending.markingRejected(minimumResetEpoch: floor)
         revision = try await manifestStore.savePendingForSync(rejected, validate: check)
         try check()
-        _ = try epochStore.reserveEpoch(after: rejected.rejectedMinimumResetEpoch ?? 0)
         matching = try await matchingOutboxItems(rejected, in: outbox, validate: check)
+        // Recheck durable capacity after the last suspension, before deleting anything.
+        try epochStore.reserveEpochForRecovery(after: floor)
         for item in matching {
             try outbox.invalidateSleep(item, matching: rejected)
             #if !HEALTH_BRIDGE_MAILBOX_QA
