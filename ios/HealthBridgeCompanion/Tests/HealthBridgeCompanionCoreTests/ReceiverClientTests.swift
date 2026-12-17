@@ -174,7 +174,8 @@ final class ReceiverClientTests: XCTestCase {
             XCTAssertEqual(receiver.takePaths(), ["/handoff"])
 
             do {
-                _ = try await client.upload(Data("{}".utf8), to: batch, bearerToken: "synthetic")
+                let payload = try HealthBridgeBatchEncoder().encode(Todo7SwiftCharacterizationTests.syntheticBatch)
+                _ = try await client.upload(payload, to: batch, bearerToken: "synthetic")
                 XCTFail("Batch acceptance cannot follow a redirect")
             } catch ReceiverClientError.unsuccessfulStatusCode(let code, let body) {
                 XCTAssertEqual(code, status)
@@ -585,7 +586,7 @@ final class ReceiverClientTests: XCTestCase {
 
         do {
             _ = try await client.upload(
-                Data("{}".utf8),
+                HealthBridgeBatchEncoder().encode(Todo7SwiftCharacterizationTests.syntheticBatch),
                 to: try XCTUnwrap(URL(string: "http://127.0.0.1:8765/v1/batches")),
                 bearerToken: "bad-token"
             )
@@ -654,6 +655,39 @@ final class ReceiverClientTests: XCTestCase {
         }
     }
 
+    func testInlinePreflightsUnsupportedSourceMixturesBeforePOST() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [MockURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let client = ReceiverClient(session: session)
+        let url = try XCTUnwrap(URL(string: "https://receiver.example.test/v1/batches"))
+        MockURLProtocol.requestHandler = { _ in
+            XCTFail("A batch without a usable receipt expectation must not be sent")
+            throw URLError(.badServerResponse)
+        }
+        let phone = HealthBridgeAppleHealthSource.legacyPhoneSourceKey + "."
+        for suffix in [
+            "00000000-0000-4000-8000-000000000002",
+            "0x000000000040008000000000000002",
+            "0000000_000040008000000000000002",
+            "000000__000040008000000000000001"
+        ] {
+            let payload = try BatchResponseFixture.sleepPayload(
+                resets: ["v2:8"],
+                source: HealthBridgeAppleHealthSource.phone(sourceKey: phone + "00000000-0000-4000-8000-000000000001"),
+                anchorSource: phone + suffix
+            )
+            XCTAssertThrowsError(try ReceiverBatchExpectation(payload: payload))
+            do {
+                _ = try await client.upload(payload, to: url, bearerToken: "synthetic")
+                XCTFail("Unsupported source mixture was accepted")
+            } catch let error as CocoaError {
+                XCTAssertEqual(error.code, .coderInvalidValue)
+            }
+        }
+    }
+
     func testPairedMixedSourceReceiptsUseBoundDistinctCounts() async throws {
         let legacy = HealthBridgeAppleHealthSource.legacyPhoneSourceKey
         let id = "00000000-0000-4000-8000-000000000001"
@@ -687,6 +721,15 @@ final class ReceiverClientTests: XCTestCase {
             .replacingOccurrences(of: "source_count\":1", with: "source_count\":3").utf8)
         XCTAssertFalse(try BatchResponseFixture.completion(body: unbound, posted: payload).isAcceptedResponse)
         var variants = [("mixed", payload)]
+        // Keep the canonical hash alongside each spelling so the identity must match.
+        for (name, suffix) in [
+            ("mixed-hex-prefix", "0x000000000040008000000000000001"),
+            ("mixed-underscore", "0000000_000040008000000000000001")
+        ] {
+            let alias = String(decoding: payload, as: UTF8.self)
+                .replacingOccurrences(of: installation, with: legacy + "." + suffix)
+            variants.append((name, Data(alias.utf8)))
+        }
         var noMetadata = batch
         noMetadata["samples"] = try XCTUnwrap(batch["samples"] as? [[String: Any]]).map { row in
             row.filter { $0.key != "metadata" }

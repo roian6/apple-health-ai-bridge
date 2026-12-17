@@ -105,9 +105,14 @@ private struct ReceiverSourceBinding {
 
     private static func installationHash(_ suffix: String) -> String? {
         if DeliveryProtocolV1.isLowercaseHex(suffix, count: 64) { return suffix }
-        // Match the Receiver's UUID normalization, including undashed claims.
-        var uuid = suffix.replacingOccurrences(of: "-", with: "")
-        guard DeliveryProtocolV1.isLowercaseHex(uuid, count: 32) else { return nil }
+        // Python UUID checks the length after removing dashes, then parses
+        // base 16 (including a 0x prefix and single digit separators).
+        let compact = suffix.replacingOccurrences(of: "-", with: "")
+        guard compact.utf8.count == 32,
+              compact.range(of: #"\A(?:0x_?)?[0-9a-f](?:_?[0-9a-f])*\z"#, options: .regularExpression) != nil
+        else { return nil }
+        let digits = compact.dropFirst(compact.hasPrefix("0x") ? 2 : 0).replacingOccurrences(of: "_", with: "")
+        var uuid = String(repeating: "0", count: 32 - digits.utf8.count) + digits
         for position in [20, 16, 12, 8] {
             uuid.insert("-", at: uuid.index(uuid.startIndex, offsetBy: position))
         }
@@ -728,7 +733,7 @@ public final class ReceiverClient: @unchecked Sendable {
 
     static func batchResponse(
         _ response: HTTPURLResponse, body: Data, expectedURL: URL,
-        expectation: @autoclosure () -> ReceiverBatchExpectation?
+        expectation: ReceiverBatchExpectation
     ) -> ReceiverBatchResponse {
         struct Receipt: Decodable {
             let status: String
@@ -740,14 +745,14 @@ public final class ReceiverClient: @unchecked Sendable {
               isReceiverJSON(response.value(forHTTPHeaderField: "Content-Type")),
               body.count <= maximumBatchResponseBytes, !body.contains(0),
               String(data: body, encoding: .utf8) != nil,
-              DeliveryProtocolV1.isStrictReceiptJSON(body), let expected = expectation() else { return .rejected }
+              DeliveryProtocolV1.isStrictReceiptJSON(body) else { return .rejected }
 
         let decoder = JSONDecoder()
         if response.statusCode == 409 {
             guard let conflict = try? decoder.decode(SleepBaselineEpochConflictResponse.self, from: body),
                   conflict.error == "sleep_baseline_reset_epoch_conflict",
                   ReceiverBatchExpectation.permitsSleepRecovery(
-                      floor: conflict.minimumResetEpoch, submitted: expected.sleepResetEpoch
+                      floor: conflict.minimumResetEpoch, submitted: expectation.sleepResetEpoch
                   ) else { return .rejected }
             return .sleepConflict(conflict.minimumResetEpoch)
         }
@@ -755,7 +760,7 @@ public final class ReceiverClient: @unchecked Sendable {
               receipt.status == "succeeded", receipt.source == "receiver",
               let counts = try? decoder.decode(ReceiverBatchCounts.self, from: body),
               counts.source_count > 0, counts.health_type_count > 0,
-              counts == expected.counts else { return .rejected }
+              counts == expectation.counts else { return .rejected }
         return .accepted
     }
 
@@ -789,6 +794,12 @@ public final class ReceiverClient: @unchecked Sendable {
         } catch ReceiverUploadRequestFactoryError.emptyBearerToken {
             throw ReceiverClientError.emptyBearerToken
         }
+        // As with background uploads, establish what can acknowledge these
+        // exact bytes before sending them. Keep decoding details local.
+        guard let expectation = try? ReceiverBatchExpectation(payload: batchData) else {
+            throw CocoaError(.coderInvalidValue)
+        }
+        try Task.checkCancellation()
         request.timeoutInterval = Self.uploadStallTimeout
         request.httpBody = batchData
 
@@ -806,9 +817,7 @@ public final class ReceiverClient: @unchecked Sendable {
             }
             body.append(byte)
         }
-        switch Self.batchResponse(
-            http, body: body, expectedURL: url, expectation: try? ReceiverBatchExpectation(payload: batchData)
-        ) {
+        switch Self.batchResponse(http, body: body, expectedURL: url, expectation: expectation) {
         case .accepted:
             return ReceiverUploadResult(statusCode: http.statusCode, responseBody: Data())
         case .sleepConflict(let minimumResetEpoch):

@@ -314,6 +314,8 @@ def test_native_direct_packing_parity_and_retry(tmp_path: Path) -> None:
     ):
         for name in (
             "mixed",
+            "mixed-hex-prefix",
+            "mixed-underscore",
             "mixed-no-metadata",
             "mixed-blood_respiratory",
             "mixed-environmental",
@@ -322,6 +324,21 @@ def test_native_direct_packing_parity_and_retry(tmp_path: Path) -> None:
             "mixed-provider_specific",
         ):
             mixed = (Path(replay) / f"{name}.json").read_bytes()
+            if name in {"mixed-hex-prefix", "mixed-underscore"}:
+                suffix = (
+                    b"0x000000000040008000000000000001"
+                    if name == "mixed-hex-prefix"
+                    else b"0000000_000040008000000000000001"
+                )
+                assert suffix in mixed
+                foreign = mixed.replace(suffix, suffix[:-1] + b"2")
+                with pytest.raises(HTTPError) as exc:
+                    _ = post_bytes(url, TOKEN_A, foreign)
+                with closing(exc.value) as rejection:
+                    assert rejection.code == 403
+                    assert json.loads(rejection.read()) == {
+                        "error": "source_principal_mismatch"
+                    }
             for _ in range(2):
                 assert post_bytes(url, TOKEN_A, mixed, expected_counts=expected) == 202
                 assert mixed_db_connection.execute(
