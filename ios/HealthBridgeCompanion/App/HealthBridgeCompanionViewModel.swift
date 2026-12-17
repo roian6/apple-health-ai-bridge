@@ -1455,7 +1455,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             pairingRequestEpoch.invalidate()
             let transition = try await performTerminalConnectionTransitionWhileHoldingRequestGate(
                 cancelPairingOperation: true,
-                disconnecting: true
+                purpose: .disconnect
             ) { expectedGeneration in
                 let expectedBindingID = self.settingsStore.receiverBindingID
                 let backgroundSyncWasEnabled = self.backgroundSyncRequestedEnabled
@@ -2543,6 +2543,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             if try pairingCoordinator.hasPendingCancellationRecovery() {
                 let transition = try await performTerminalConnectionTransitionWhileHoldingRequestGate(
                     cancelPairingOperation: false,
+                    purpose: .cancelPairing,
                     advanceGeneration: false,
                     recoverCommittedReceiverRemoval: recoverCommittedReceiverRemoval
                 ) { expectedGeneration in
@@ -2662,6 +2663,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         do {
             let transition = try await performTerminalConnectionTransitionWhileHoldingRequestGate(
                 cancelPairingOperation: true,
+                purpose: .cancelPairing,
                 advanceGeneration: false
             ) { expectedGeneration in
                 let outcome = try self.pairingCoordinator.cancelPendingPairing(
@@ -2942,9 +2944,13 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         }
     }
 
+    private enum ConnectionTransitionPurpose {
+        case replace, disconnect, cancelPairing
+    }
+
     private func performTerminalConnectionTransitionWhileHoldingRequestGate<Result>(
         cancelPairingOperation: Bool,
-        disconnecting: Bool = false,
+        purpose: ConnectionTransitionPurpose = .replace,
         advanceGeneration: Bool = true,
         recoverCommittedReceiverRemoval: Bool = false,
         diagnosePairingCommitBarriers: Bool = false,
@@ -3015,9 +3021,11 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 if !recoverCommittedReceiverRemoval {
                     let binding = try self.settingsStore.ensureAtomicConnectionRecord()
                     guard let outbox = self.outbox else { throw ReceiverPairingStateError.outboxUnavailable }
-                    // Disconnect never adopts an order. The trusted FIFO and
-                    // receipts were rechecked after draining every writer.
-                    if !disconnecting {
+                    // A Direct disconnect may resume between its marker writes
+                    // and credential removal. Verify authority after the drain.
+                    let cancellingDirect = try purpose == .cancelPairing
+                        && self.pairingCoordinator.isCancellingDirectConnection(expectedGeneration: originalGeneration)
+                    if purpose != .disconnect && !cancellingDirect {
                         try self.pairingStateStore.prepareObservationOrder(in: outbox, binding: binding)
                     }
                     if diagnosePairingCommitBarriers, binding != nil, try outbox.hasIssuedObservation(),

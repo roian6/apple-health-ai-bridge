@@ -202,6 +202,35 @@ final class DailyProjectionRepairTests: XCTestCase {
         }
     }
 
+    func testOnlyFreshEnrollmentAcceptsEmptyLegacyProjectionTables() throws {
+        for hasEvidence in [false, true] {
+            let fixture = try Fixture()
+            defer { fixture.remove() }
+            let owner = try FileOutbox.ObservationOwner(installationID: "new-installation", receiverBindingID: fixture.receiver)
+            var manifest = try fixture.manifest()
+            manifest["nextSequence"] = 2
+            for field in ["projectionIntervals", "projectionHistory", "projectionRepairs", "projectionCompleted", "projectionProbes"] {
+                manifest[field] = [String: Any]()
+            }
+            if hasEvidence {
+                let key = [fixture.receiver, "apple_health.phone", fixture.type].joined(separator: "\n")
+                manifest["projectionHistory"] = [key: fixture.a.timeIntervalSinceReferenceDate]
+            }
+            try fixture.writeManifest(manifest)
+            XCTAssertThrowsError(try fixture.outbox.prepareObservationOrder(for: owner))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.outbox.observationURL.path))
+            if hasEvidence {
+                XCTAssertThrowsError(try fixture.outbox.prepareObservationOrder(for: owner, freshInstallation: true))
+                XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.outbox.observationURL.path))
+            } else {
+                XCTAssertNoThrow(try fixture.outbox.prepareObservationOrder(for: owner, freshInstallation: true))
+                XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.outbox.observationURL.path))
+                try fixture.reopen()
+                XCTAssertEqual(try fixture.outbox.reserveDailyProjectionObservation(for: owner).sequence, 2)
+            }
+        }
+    }
+
     func testLegacyCounterMustExceedAllProjectionEvidence() throws {
         for field in ["projectionRepairs", "projectionCompleted", "outstanding", "acknowledged", "queued"] {
             let fixture = try Fixture()

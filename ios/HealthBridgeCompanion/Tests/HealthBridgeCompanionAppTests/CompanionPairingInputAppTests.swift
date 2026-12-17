@@ -109,7 +109,47 @@ final class CompanionPairingInputAppTests: XCTestCase {
         try await exerciseLegacyDisconnect(interruptDrain: true)
     }
 
-    private func exerciseLegacyDisconnect(interruptDrain: Bool) async throws {
+    func testFreshEnrollmentAfterLegacyWorkoutOnlyAcknowledgment() async throws {
+        try await exerciseLegacyDisconnect(interruptDrain: false, afterWorkout: true)
+    }
+
+    private func drainLegacyWorkout(_ fixture: NutritionFixture, binding: String) throws {
+        let end = Date(timeIntervalSince1970: 1_780_000_000)
+        let start = end.addingTimeInterval(-600)
+        let workout = HealthKitWorkoutSummary(
+            uuid: UUID(), workoutType: "walking", start: start, end: end,
+            durationSeconds: 600, activeEnergyKcal: nil, distanceMeters: nil
+        )
+        let batch = WorkoutSyncBatchFactory.makeWorkoutBatch(
+            workouts: [workout], windowStart: start, windowEnd: end, generatedAt: end,
+            cursorKind: WorkoutSyncBatchFactory.anchoredCursorKind
+        )
+        let ledger = try DirectUploadLedger(
+            batches: [batch], generation: fixture.settings.receiverSettingsGenerationToken,
+            generations: [:], checkpoints: []
+        )
+        let items = try fixture.outbox.enqueueSequence(
+            [HealthBridgeBatchEncoder().encode(batch)], receiverIdentity: binding, direct: ledger
+        )
+        let finalizer = OutboxDeliveryCursorFinalizer(
+            outbox: fixture.outbox, cursorStore: fixture.cursors,
+            proofStore: CoreLaneUploadProofStore(userDefaults: fixture.defaults),
+            pendingGenerationStore: BackgroundSyncSettingsStore(userDefaults: fixture.defaults)
+        )
+        XCTAssertTrue(try finalizer.recordDirectReceiverAcceptance(
+            itemID: XCTUnwrap(items.first).id, receiverBindingID: binding
+        ))
+        XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty)
+        let bytes = try Data(contentsOf: fixture.outbox.directoryURL.appendingPathComponent(".fifo-sequence"))
+        let manifest = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+        XCTAssertEqual(manifest["nextSequence"] as? Int, 2)
+        XCTAssertNil(manifest["observationNamespace"])
+        for field in ["projectionHistory", "projectionRepairs", "projectionCompleted"] {
+            XCTAssertTrue(try XCTUnwrap(manifest[field] as? [String: Any]).isEmpty)
+        }
+    }
+
+    private func exerciseLegacyDisconnect(interruptDrain: Bool, afterWorkout: Bool = false) async throws {
         let fixture = try NutritionFixture()
         defer { fixture.cleanup() }
         let installation = NutritionTokenStore()
@@ -121,6 +161,7 @@ final class CompanionPairingInputAppTests: XCTestCase {
             canCreateInstallation: fixture.settings.receiverSettingsAreCleared
         )
         let oldBinding = try XCTUnwrap(fixture.settings.receiverBindingID)
+        if afterWorkout { try drainLegacyWorkout(fixture, binding: oldBinding) }
         var drains = 0
         let vm = try await fixture.makeViewModel(
             pairingOverride: state, terminalBackgroundPayloadDrain: {
@@ -167,7 +208,102 @@ final class CompanionPairingInputAppTests: XCTestCase {
         XCTAssertNotEqual(try state.existingInstallationID(), oldID)
         XCTAssertNotEqual(try XCTUnwrap(fixture.settings.receiverBindingID), oldBinding)
         XCTAssertTrue(FileManager.default.fileExists(atPath: checkpoint.path))
-        XCTAssertNoThrow(try fixture.outbox.reserveDailyProjectionObservation())
+        XCTAssertTrue(vm.canSyncWorkouts)
+        let owner = try FileOutbox.ObservationOwner(
+            installationID: state.existingInstallationID(), receiverBindingID: XCTUnwrap(fixture.settings.receiverBindingID)
+        )
+        XCTAssertEqual(try fixture.outbox.reserveDailyProjectionObservation(for: owner).sequence, afterWorkout ? 2 : 1)
+    }
+
+    func testLegacyDirectCancellationRecoversAfterEitherMarkerWrite() async throws {
+        enum Marker: CaseIterable { case intent, keychain, both }
+        for marker in Marker.allCases {
+            for retry in [false, true] {
+                let fixture = try NutritionFixture()
+                defer { fixture.cleanup() }
+                let installation = NutritionTokenStore()
+                let oldID = UUID().uuidString.lowercased()
+                try installation.saveToken(oldID)
+                let cancellation = NutritionTokenStore()
+                func reopen() -> ReceiverPairingStateStore {
+                    ReceiverPairingStateStore(
+                        pendingStore: NutritionTokenStore(), installationIDStore: installation,
+                        cancellationStore: cancellation, enrollmentStore: NutritionTokenStore(),
+                        canCreateInstallation: fixture.settings.receiverSettingsAreCleared
+                    )
+                }
+                let generation = try fixture.settings.invalidateReceiverSettingsGeneration()
+                if marker != .keychain {
+                    try fixture.settings.beginTerminalCancellationIntent(expectedGeneration: generation)
+                }
+                if marker != .intent {
+                    try reopen().beginPendingCancellation(expectedGeneration: generation)
+                }
+                let state = reopen()
+                var drains = 0
+                let vm = try await fixture.makeViewModel(
+                    pairingOverride: state, terminalBackgroundPayloadDrain: {
+                        drains += 1
+                        return !retry || drains > 1
+                    }, reopenStorage: true
+                )
+                if retry {
+                    XCTAssertTrue(vm.hasPendingPairing)
+                    XCTAssertFalse(try fixture.settings.receiverSettingsAreCleared())
+                    await vm.cancelPendingPairing()
+                }
+                XCTAssertEqual(drains, retry ? 2 : 1)
+                XCTAssertTrue(try fixture.settings.receiverSettingsAreCleared())
+                XCTAssertNil(fixture.settings.terminalCancellationExpectedGeneration)
+                XCTAssertFalse(try state.hasPendingCancellation())
+                XCTAssertFalse(vm.hasPendingPairing)
+                XCTAssertEqual(try state.existingInstallationID(), oldID)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.outbox.observationURL.path))
+                XCTAssertEqual(fixture.receiver.httpRequests, 0)
+                vm.pairingImportText = invitationSetupMaterial
+                XCTAssertTrue(vm.canImportPairingText)
+                await vm.importPairingText()
+                XCTAssertNotEqual(try state.existingInstallationID(), oldID)
+                XCTAssertTrue(vm.canSyncSleep)
+            }
+        }
+    }
+
+    func testLegacyDirectCancellationRechecksBothMarkersAfterDrain() async throws {
+        for changeIntent in [false, true] {
+            let fixture = try NutritionFixture()
+            defer { fixture.cleanup() }
+            let installation = NutritionTokenStore()
+            try installation.saveToken(UUID().uuidString.lowercased())
+            let state = ReceiverPairingStateStore(
+                pendingStore: NutritionTokenStore(), installationIDStore: installation,
+                cancellationStore: NutritionTokenStore(), enrollmentStore: NutritionTokenStore(),
+                canCreateInstallation: fixture.settings.receiverSettingsAreCleared
+            )
+            let stale = fixture.settings.receiverSettingsGenerationToken
+            let generation = try fixture.settings.invalidateReceiverSettingsGeneration()
+            let original = try fixture.settings.currentConnectionRecordV2()
+            try fixture.settings.beginTerminalCancellationIntent(expectedGeneration: generation)
+            try state.beginPendingCancellation(expectedGeneration: generation)
+            var drained = false
+            let vm = try await fixture.makeViewModel(
+                pairingOverride: state, terminalBackgroundPayloadDrain: {
+                    do {
+                        if changeIntent {
+                            try fixture.settings.beginTerminalCancellationIntent(expectedGeneration: stale)
+                        } else {
+                            try state.beginPendingCancellation(expectedGeneration: stale)
+                        }
+                        drained = true
+                        return true
+                    } catch { return false }
+                }
+            )
+            XCTAssertTrue(drained)
+            XCTAssertTrue(vm.hasPendingPairing)
+            XCTAssertEqual(try fixture.settings.currentConnectionRecordV2(), original)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.outbox.observationURL.path))
+        }
     }
 
     func testLegacyDisconnectRechecksTheEmptyQueueAfterDrain() async throws {

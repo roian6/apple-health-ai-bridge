@@ -790,6 +790,21 @@ public final class ReceiverPairingCoordinator {
             || settingsStore.terminalCancellationExpectedGeneration != nil
     }
 
+    // A crash can leave just one marker. Every surviving marker must name
+    // the current Direct generation before recovery can bypass order adoption.
+    func isCancellingDirectConnection(expectedGeneration: String) throws -> Bool {
+        guard let record = try settingsStore.currentConnectionRecordV2(),
+              record.activation == .paired(activeTransport: .directHTTP),
+              "g\(record.localScope.generation)" == expectedGeneration,
+              try stateStore.loadPending()?.mailboxBootstrap == nil else { return false }
+        let intent = settingsStore.terminalCancellationExpectedGeneration
+        guard intent == nil || intent == expectedGeneration else { return false }
+        if try stateStore.hasPendingCancellation() {
+            return try stateStore.pendingCancellationExpectedGeneration() == expectedGeneration
+        }
+        return intent != nil
+    }
+
     public func pendingPairingMatches(_ invitation: ReceiverPairingInvitation) throws -> Bool {
         guard let pending = try stateStore.loadPending() else { return false }
         return pending.matches(

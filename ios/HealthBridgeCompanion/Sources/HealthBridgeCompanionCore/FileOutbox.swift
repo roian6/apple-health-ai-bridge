@@ -1390,12 +1390,19 @@ public final class FileOutbox {
             // proving that no observation was ever reserved before this reset.
             let accountedFor = !manifest.entries.isEmpty && manifest.nextSequence == UInt64(manifest.entries.count) + 1
                 && manifest.entries.allSatisfy { $0.receiverIdentity == owner.binding }
+            // A Direct Workout ACK can persist empty projection tables. Only
+            // proven fresh enrollment may treat these as absent. Any key,
+            // even one with no intervals, remains evidence of a prior order.
+            func absent<Table: Collection>(_ table: Table?) -> Bool {
+                guard let table else { return true }
+                return freshInstallation && table.isEmpty
+            }
             guard freshInstallation || accountedFor,
-                  manifest.projectionIntervals == nil,
-                  manifest.projectionRepairs == nil, manifest.projectionHistory == nil,
-                  manifest.projectionCompleted == nil else { throw SequenceError.invalidManifest }
+                  absent(manifest.projectionIntervals), absent(manifest.projectionRepairs),
+                  absent(manifest.projectionHistory), absent(manifest.projectionCompleted)
+            else { throw SequenceError.invalidManifest }
             #if !HEALTH_BRIDGE_MAILBOX_QA
-            guard manifest.projectionProbes == nil else { throw SequenceError.invalidManifest }
+            guard absent(manifest.projectionProbes) else { throw SequenceError.invalidManifest }
             #endif
         }
         try validateLegacyOrder(manifest, owner: owner, namespace: manifest.observationNamespace)
