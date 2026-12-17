@@ -4687,6 +4687,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         backgroundAutomaticSyncUnknownStatistics = false
         let pendingBefore = trustedPendingOutboxCount().map { $0 + (directPacker?.count ?? 0) }
         var enqueuedMailboxWork = false
+        var sleepPagePending = false
         switch typeCode {
         case HealthBridgeHealthType.steps.typeCode:
             return await processAutomaticStepRepresentations(pendingGeneration: generation)
@@ -4703,7 +4704,8 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             )
             _ = await syncRecentSleepSessions(
                 executionMode: .automatic,
-                pendingGenerationRetirements: retirementGenerations
+                pendingGenerationRetirements: retirementGenerations,
+                onPagePending: { sleepPagePending = true }
             )
             guard !Task.isCancelled, terminalPayloadActionAdmissionIsOpen,
                   backgroundSyncEnabled,
@@ -4787,6 +4789,9 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 clearing: generationsClearedWithoutCollection
             )
         }
+        // An inline ACK can drain the queue before we check for another
+        // Sleep page. Only the last page covers this generation.
+        if sleepPagePending { return .deferredCovering(exactGeneration) }
         if backgroundAutomaticSyncUnknownStatistics {
             return .unknownAvailabilityCovering(handledRetirementGenerations)
         }
@@ -6423,7 +6428,11 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 deferMissingProof: deferMissingProof, page: &page
             )
             uploaded = uploaded || result
-            guard executionMode == .foreground, !Task.isCancelled, !statusIsError else { return result }
+            guard !Task.isCancelled, !statusIsError else { return result }
+            if executionMode == .automatic {
+                if page != .last { onPagePending() }
+                return result
+            }
             switch page {
             case .last:
                 return uploaded

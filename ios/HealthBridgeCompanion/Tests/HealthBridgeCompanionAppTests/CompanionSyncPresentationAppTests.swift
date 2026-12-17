@@ -98,10 +98,15 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
     func testManualMailboxResumesAtWorkoutsAfterDailyActivityACK() async throws {
         try await checkManualMailboxProgress(withSteps: false)
         try await checkManualMailboxProgress(withSteps: true)
-        try await checkManualSleepPages(mailbox: NutritionMailboxFixture(nativePairing: true))
+        try await checkSleepPages(mailbox: NutritionMailboxFixture(nativePairing: true))
     }
 
-    private func checkManualSleepPages(mailbox: NutritionMailboxFixture?) async throws {
+    func testAutomaticSleepRetainsGenerationAfterSameRunMailboxAndDirectPageACK() async throws {
+        try await checkSleepPages(mailbox: nil, automatic: true)
+        try await checkSleepPages(mailbox: NutritionMailboxFixture(nativePairing: true), automatic: true)
+    }
+
+    private func checkSleepPages(mailbox: NutritionMailboxFixture?, automatic: Bool = false) async throws {
         let fixture = try mailbox?.base ?? NutritionFixture()
         defer { fixture.cleanup() }
         try mailbox?.writeCapabilities()
@@ -122,9 +127,19 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
             receiverSettingsGeneration: generation, historyDepth: .allAvailable, historyStartDate: nil
         ))
         try store.saveManifest(established.manifest)
+        let background = BackgroundSyncSettingsStore(userDefaults: fixture.defaults)
+        let sleep = HealthBridgeHealthType.sleepAnalysis.typeCode
+        if automatic {
+            try background.setEnabledDurably(true)
+            CompanionHealthPermissionRequestStore(userDefaults: fixture.defaults).recordCompletedRequest(
+                runtimeTypeCodes: HealthKitReadTypeCatalog.availableTypeCodes(
+                    forTypeCodes: HealthBridgeBackgroundSync.supportedUnifiedReadTypeCodes
+                )
+            )
+        }
         var page = 0
         let vm = try await fixture.makeViewModel(
-            mailbox: mailbox, eligibleTypeCodes: [],
+            mailbox: mailbox, backgroundSyncStore: background, eligibleTypeCodes: automatic ? [sleep] : [],
             readAnchoredStepChanges: { _, start, now in
                 .init(stepSamples: [], deletedStepSamples: [], anchorCursorValue: fixture.anchor,
                       windowStart: start ?? now, windowEnd: now)
@@ -136,6 +151,13 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
             readWorkoutHistory: { _, _ in [] },
             readAnchoredSleepChanges: { anchor, _, now in
                 guard page < 2 else { throw CancellationError() }
+                if automatic, let mailbox {
+                    // Exercise inline delivery without a competing background publisher.
+                    let owner = withUnsafeCurrentTask { $0?.hashValue }
+                    mailbox.beforeDeliveryComponents = {
+                        guard withUnsafeCurrentTask(body: { $0?.hashValue }) == owner else { throw CancellationError() }
+                    }
+                }
                 XCTAssertTrue(anchor == (page == 0 ? "synthetic-start" : "synthetic-first"))
                 XCTAssertTrue(try store.loadManifest()?.anchorCursorValue == anchor)
                 XCTAssertTrue(try store.loadPendingTransition() == nil)
@@ -146,7 +168,29 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
                              receivedAt: now, mayHaveMoreChanges: page == 1)
             }
         )
-        if let mailbox {
+        if automatic {
+            // Put a signed ACK in the provider before deliverPending scans for receipts.
+            mailbox?.beforeTransportLocate = { [weak mailbox] in
+                guard let mailbox, let head = try fixture.outbox.pendingItems().first,
+                      head.deliveryState?.phase == .published else { return }
+                _ = try mailbox.receiveAndAcknowledge(head)
+            }
+            let runtime = AutomaticSyncRuntime(viewModel: vm, platform: .init(beginBackgroundOwner: { _ in {} }))
+            try background.markPendingObserverTypeCodes([sleep])
+            let generations = try background.loadPendingObserverTypeCodeGenerations()
+            await runtime.runAutomaticSync(reason: .scheduledRefresh)
+            XCTAssertEqual(page, 1)
+            XCTAssertEqual(fixture.receiver.batches.map(\.deletedRecords.count), [500])
+            XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty, vm.statusMessage)
+            XCTAssertTrue(try store.loadPendingTransition() == nil)
+            XCTAssertTrue(try store.loadManifest()?.anchorCursorValue == "synthetic-first")
+            XCTAssertEqual(try background.loadPendingObserverTypeCodeGenerations(), generations)
+
+            await runtime.runAutomaticSync(reason: .scheduledRefresh)
+            XCTAssertEqual(fixture.receiver.batches.map(\.deletedRecords.count), [500, 1])
+            XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty)
+            XCTAssertTrue(try background.loadPendingObserverTypeCodeGenerations().isEmpty)
+        } else if let mailbox {
             // Daily statistics pause the pass before Sleep.
             await vm.performManualSyncOpportunity { false }
             _ = try mailbox.receiveAndAcknowledge(XCTUnwrap(fixture.outbox.pendingItems().first))
@@ -2135,7 +2179,7 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
     func testForegroundDirectSleepCompletesWithTrackedACKAndFinalizedManifest() async throws {
         for interrupted in [false, true] { try await checkSleepRetryAfterReset(interruptedReset: interrupted) }
         try await checkForegroundDirectSleepCompletion(.matching)
-        try await checkManualSleepPages(mailbox: nil)
+        try await checkSleepPages(mailbox: nil)
         try await checkLargeDirectSleepJournalBeforeEnqueue()
     }
 
