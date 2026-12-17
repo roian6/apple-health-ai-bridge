@@ -170,6 +170,7 @@ jobs:
         id: swift
         env:
           HEALTH_BRIDGE_FIFO_STRESS: "1"
+          HEALTH_BRIDGE_REQUIRE_SYSTEM_KEYCHAIN_TESTS: "1"
         run: bash scripts/run-checks.sh native-builds "$MODE" swift
 
   apps:

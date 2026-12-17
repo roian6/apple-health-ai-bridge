@@ -374,7 +374,9 @@ def test_selection_keeps_full_events_and_uses_the_same_local_runner() -> None:
         in command
     )
     swift = next(step for step in native_steps if step.get("id") == "swift")
-    assert required_object(swift["env"])["HEALTH_BRIDGE_FIFO_STRESS"] == "1"
+    swift_env = required_object(swift["env"])
+    assert swift_env["HEALTH_BRIDGE_FIFO_STRESS"] == "1"
+    assert swift_env["HEALTH_BRIDGE_REQUIRE_SYSTEM_KEYCHAIN_TESTS"] == "1"
 
 
 @pytest.mark.parametrize(("passed", "skipped"), [(6, 0), (6, 1), (7, 0)])

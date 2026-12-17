@@ -31,9 +31,24 @@ final class MailboxKeyStoreTests: XCTestCase {
         XCTAssertFalse(json.contains("path"))
     }
 
+    func testSyntheticIdentityKeepsStableAlgorithmBoundPublicKeysOnly() throws {
+        try assertStablePublicIdentity(service: syntheticService(), keychain: SyntheticMailboxKeychain())
+    }
+
     func testKeychainIdentityKeepsStableAlgorithmBoundPublicKeysOnly() throws {
-        // Given
-        let service = "com.example.HealthBridgeCompanion.mailbox-tests.\(UUID().uuidString)"
+        #if os(macOS)
+        let environment = ProcessInfo.processInfo.environment
+        let ci = environment["CI"]?.lowercased() ?? ""
+        if let connection = environment["SSH_CONNECTION"], !connection.isEmpty,
+           ["", "0", "false", "no", "off"].contains(ci),
+           environment["HEALTH_BRIDGE_REQUIRE_SYSTEM_KEYCHAIN_TESTS"] == nil {
+            throw XCTSkip(
+                "SSH may lack login Keychain access. Set HEALTH_BRIDGE_REQUIRE_SYSTEM_KEYCHAIN_TESTS=1 to require it."
+            )
+        }
+        #endif
+
+        let service = syntheticService()
         let support = FileManager.default.temporaryDirectory.appendingPathComponent(
             "mailbox-key-store-tests-\(UUID().uuidString)",
             isDirectory: true
@@ -42,6 +57,10 @@ final class MailboxKeyStoreTests: XCTestCase {
         defer { deleteSyntheticKeychainItems(service: service) }
         defer { try? FileManager.default.removeItem(at: support) }
         let keychain = SystemMailboxKeychain(applicationSupportDirectory: support)
+        try assertStablePublicIdentity(service: service, keychain: keychain)
+    }
+
+    private func assertStablePublicIdentity(service: String, keychain: MailboxKeychainClient) throws {
         let firstStore = MailboxKeyStore(service: service, keychain: keychain)
 
         // When
