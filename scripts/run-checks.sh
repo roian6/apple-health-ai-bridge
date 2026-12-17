@@ -224,7 +224,7 @@ run_app_tests() (
   local first=(
     HealthBridgeCompanionResetAdmissionTests:158
     BackgroundAcceptedTransferObservationAppTests:16
-    CompanionConnectionPresentationAppTests:11 CompanionPairingInputAppTests:20
+    CompanionConnectionPresentationAppTests:11 CompanionPairingInputAppTests:22
     NutritionMailboxBackgroundStoreAppTests:1 MailboxReceiverCapabilitiesTests:9
     NutritionCompatibilityTests:15 NutritionOrderingTests:10 ReceiverCapabilityResolverTests:5
   )

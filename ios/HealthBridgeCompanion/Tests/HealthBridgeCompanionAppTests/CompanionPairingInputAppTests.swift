@@ -104,6 +104,98 @@ final class CompanionPairingInputAppTests: XCTestCase {
         XCTAssertNil(fixture.settings.receiverBindingID)
     }
 
+    func testPairedLegacyUpgradeWithoutOrderCanDisconnectAndEnrollAgain() async throws {
+        try await exerciseLegacyDisconnect(interruptDrain: false)
+        try await exerciseLegacyDisconnect(interruptDrain: true)
+    }
+
+    private func exerciseLegacyDisconnect(interruptDrain: Bool) async throws {
+        let fixture = try NutritionFixture()
+        defer { fixture.cleanup() }
+        let installation = NutritionTokenStore()
+        let oldID = UUID().uuidString.lowercased()
+        try installation.saveToken(oldID)
+        let state = ReceiverPairingStateStore(
+            pendingStore: NutritionTokenStore(), installationIDStore: installation,
+            cancellationStore: NutritionTokenStore(), enrollmentStore: NutritionTokenStore(),
+            canCreateInstallation: fixture.settings.receiverSettingsAreCleared
+        )
+        let oldBinding = try XCTUnwrap(fixture.settings.receiverBindingID)
+        var drains = 0
+        let vm = try await fixture.makeViewModel(
+            pairingOverride: state, terminalBackgroundPayloadDrain: {
+                drains += 1
+                return !interruptDrain || drains > 1
+            }
+        )
+        let checkpoint = fixture.outbox.observationURL
+        XCTAssertTrue(vm.statusIsError)
+        XCTAssertTrue(vm.canSendConnectionTest)
+        XCTAssertFalse(vm.canSyncSleep)
+        XCTAssertFalse(vm.automaticSyncRuntimeIsReady)
+        XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: checkpoint.path))
+        let synced = await vm.performManualSyncOpportunity(processPendingTypes: { false })
+        XCTAssertFalse(synced)
+        XCTAssertEqual(fixture.receiver.httpRequests, 0)
+        XCTAssertTrue(fixture.reads.isEmpty)
+        await vm.clearPendingOutbox()
+        XCTAssertTrue(vm.statusIsError)
+        XCTAssertEqual(fixture.settings.receiverBindingID, oldBinding)
+        XCTAssertFalse(fixture.outbox.destructiveRecoveryIsRequested)
+
+        if interruptDrain {
+            guard case .rejected(_, 0, true) = await vm.disconnectReceiver() else {
+                return XCTFail("An unfinished background drain must preserve the legacy connection")
+            }
+            XCTAssertEqual(drains, 1)
+            XCTAssertEqual(fixture.settings.receiverBindingID, oldBinding)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: checkpoint.path))
+        }
+
+        let outcome = await vm.disconnectReceiver()
+        XCTAssertEqual(outcome, .disconnected(pendingOutboxCount: 0))
+        XCTAssertEqual(drains, interruptDrain ? 2 : 1)
+        XCTAssertTrue(try fixture.settings.receiverSettingsAreCleared())
+        XCTAssertEqual(try state.existingInstallationID(), oldID)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: checkpoint.path))
+
+        vm.pairingImportText = invitationSetupMaterial
+        XCTAssertTrue(vm.canImportPairingText)
+        await vm.importPairingText()
+        XCTAssertEqual(fixture.receiver.routes.filter { $0.hasSuffix("/v1/pairing/redeem") }.count, 1)
+        XCTAssertNotEqual(try state.existingInstallationID(), oldID)
+        XCTAssertNotEqual(try XCTUnwrap(fixture.settings.receiverBindingID), oldBinding)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: checkpoint.path))
+        XCTAssertNoThrow(try fixture.outbox.reserveDailyProjectionObservation())
+    }
+
+    func testLegacyDisconnectRechecksTheEmptyQueueAfterDrain() async throws {
+        let fixture = try NutritionFixture()
+        defer { fixture.cleanup() }
+        let installation = NutritionTokenStore()
+        try installation.saveToken(UUID().uuidString.lowercased())
+        let state = ReceiverPairingStateStore(
+            pendingStore: NutritionTokenStore(), installationIDStore: installation,
+            cancellationStore: NutritionTokenStore(), enrollmentStore: NutritionTokenStore(),
+            canCreateInstallation: fixture.settings.receiverSettingsAreCleared
+        )
+        let original = try fixture.settings.currentConnectionRecordV2()
+        let vm = try await fixture.makeViewModel(
+            pairingOverride: state, terminalBackgroundPayloadDrain: {
+                // A restored writer made the empty-queue preflight stale.
+                let late = try? fixture.outbox.enqueue(Data("synthetic".utf8), receiverIdentity: "another-binding")
+                return late != nil
+            }
+        )
+        guard case .rejected = await vm.disconnectReceiver() else {
+            return XCTFail("Disconnect must recheck the queue after the drain")
+        }
+        XCTAssertEqual(try fixture.settings.currentConnectionRecordV2(), original)
+        XCTAssertEqual(try fixture.outbox.pendingItems().map(\.receiverIdentity), ["another-binding"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.outbox.observationURL.path))
+    }
+
     func testDisconnectCannotReauthorizeAnImportedDeviceToken() async throws {
         for manual in [false, true] {
             for sameRoute in [false, true] {

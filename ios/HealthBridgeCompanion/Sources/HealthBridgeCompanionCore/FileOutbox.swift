@@ -981,6 +981,12 @@ public final class FileOutbox {
         case invalidManifest
     }
 
+    struct MissingObservationOrder: LocalizedError {
+        var errorDescription: String? {
+            "This connection has no verifiable observation order. Disconnect in Settings and use a fresh invitation or setup code."
+        }
+    }
+
     private static let sequenceFilename = ".fifo-sequence"
     private static let clearIntentFilename = ".clear-intent"
     private static let terminalResetRequestFilename = ".terminal-reset-request"
@@ -1374,6 +1380,11 @@ public final class FileOutbox {
         // marked, losing the external file must never mint a replacement.
         guard let manifest, manifest.observationOwner == nil else { throw SequenceError.invalidManifest }
         if manifest.observationNamespace == nil {
+            if !freshInstallation, manifest.entries.isEmpty {
+                // An unused legacy installation and a lost app container look
+                // identical. Neither can start a new order while still paired.
+                throw MissingObservationOrder()
+            }
             // Validated entry sequences are unique, positive, and below
             // nextSequence. A gapless legacy queue accounts for every slot,
             // proving that no observation was ever reserved before this reset.
@@ -1416,7 +1427,9 @@ public final class FileOutbox {
         var manifest = try reconciledManifest()
         let saved = try loadObservationCheckpoint()
         if let bound = owner ?? manifest.observationOwner ?? saved?.owner {
+            #if !HEALTH_BRIDGE_MAILBOX_QA
             try ReceiverSettingsStore.requireEnrolledBinding(bound.binding)
+            #endif
             guard let saved else { throw SequenceError.invalidManifest }
             var checkpoint = try observationCheckpoint(for: bound, manifest: manifest, saved: saved)
             guard checkpoint.nextSequence < UInt64.max else { throw SequenceError.exhausted }
@@ -2796,7 +2809,9 @@ public final class FileOutbox {
 
     public func uploadablePendingItems(for receiverIdentity: String) throws -> [FileOutboxItem] {
         try requireUploadAdmission()
+        #if !HEALTH_BRIDGE_MAILBOX_QA
         try ReceiverSettingsStore.requireEnrolledBinding(receiverIdentity)
+        #endif
         guard !receiverIdentity.isEmpty else {
             throw ReceiverOutboxIdentityError.missingReceiverIdentity
         }
@@ -4001,7 +4016,9 @@ public final class FileOutbox {
         stagedPayloadCount: Int
     ) throws -> (transaction: EnqueueTransaction, manifest: SequenceManifest) {
         try requireUploadAdmission()
+        #if !HEALTH_BRIDGE_MAILBOX_QA
         try ReceiverSettingsStore.requireEnrolledBinding(receiverIdentity)
+        #endif
         guard (0 ... payloads.count).contains(stagedPayloadCount) else {
             throw SequenceError.invalidManifest
         }

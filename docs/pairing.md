@@ -204,6 +204,12 @@ HealthKit anchors. If the app cannot verify the ordering state, reset stays
 pending and uploads remain paused. A clean app container alone cannot start
 a new order for a previously enrolled installation.
 
+An older paired iPhone may have an empty queue and no record of an observation
+order. Sync and private reset stay paused in that case. To start over, choose
+**Disconnect from Server** in Settings, then use a fresh invitation or setup
+code. Disconnect waits for transfers and receipts to finish. The new
+installation cannot correct records from the previous one.
+
 Receiver 1.3.0 does not identify the database behind a Direct connection.
 The same address can serve different databases. Once the phone has reserved
 an observation, it blocks credential replacement for that installation.
