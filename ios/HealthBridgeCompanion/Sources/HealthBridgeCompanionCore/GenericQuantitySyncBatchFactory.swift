@@ -12,6 +12,12 @@ public struct DailyProjectionObservation: Codable, Equatable, Sendable {
             endTime = HealthBridgeUTCFormatter.string(from: end)
         }
 
+        init(clientRecordID: String, startTime: String, endTime: String) {
+            self.clientRecordID = clientRecordID
+            self.startTime = startTime
+            self.endTime = endTime
+        }
+
         enum CodingKeys: String, CodingKey {
             case clientRecordID = "client_record_id"
             case startTime = "start_time"

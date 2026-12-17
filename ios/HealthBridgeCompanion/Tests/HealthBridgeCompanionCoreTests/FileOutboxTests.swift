@@ -70,6 +70,36 @@ final class FileOutboxTests: XCTestCase {
         XCTAssertEqual(pending.map(\.receiverIdentity), Array(repeating: "receiver-a", count: 3))
     }
 
+    func testLegacyOversizedRecoveryPreservesPartialPublicationAndEarnedReceipts() throws {
+        for accepted in [false, true] {
+            let directory = temporaryOutboxDirectory()
+            defer { try? FileManager.default.removeItem(at: directory) }
+            _ = try FileOutbox(directory: directory)
+            let fixture = RecoveryDiskFixture(directory: directory)
+            try fixture.writeManifest(entries: [], nextSequence: 1)
+            try fixture.writeJournal(retained: [0], singleTransaction: true,
+                                     acknowledgedIDs: accepted ? fixture.ids : [])
+            try fixture.payloads[0].write(to: fixture.payloadURL(0))
+            try Data(repeating: 32, count: 5_000_001).write(to: fixture.payloadURL(1, staged: !accepted))
+            try fixture.payloads[2].write(to: fixture.payloadURL(2, staged: !accepted))
+            let journal = try Data(contentsOf: fixture.journalURL)
+            let reopened = try FileOutbox(directory: directory)
+            let record = try reopened.directFinalizationRecordReady(receiverIdentity: "receiver-a")
+            if accepted {
+                XCTAssertEqual(record?.itemIDs.count, 3)
+                XCTAssertTrue(try reopened.pendingItems().isEmpty)
+            } else {
+                XCTAssertNil(record)
+                XCTAssertThrowsError(try reopened.uploadablePendingItems(for: "receiver-a"))
+                XCTAssertTrue(try Data(contentsOf: fixture.journalURL) == journal)
+                XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.payloadURL(0).path))
+                XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.payloadURL(2, staged: true).path))
+                XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.payloadURL(2).path))
+                XCTAssertNotNil(try reopened.pendingCursorCheckpoint())
+            }
+        }
+    }
+
     func testFullyStagedSequenceRecoversAllItemsAfterCrashWindow() throws {
         for halfApplied in [false, true] {
             let directory = temporaryOutboxDirectory()
@@ -796,6 +826,41 @@ final class FileOutboxTests: XCTestCase {
             )
         ) { error in
             XCTAssertEqual(error as? ReceiverOutboxIdentityError, .unknownReceiverIdentity)
+        }
+    }
+
+    func testStagedLegacyDirectHashRequiresMatchingCredentialBeforeLargerLimit() throws {
+        let suite = "legacy-direct-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = ReceiverSettingsStore(userDefaults: defaults, tokenStore: InMemoryReceiverTokenStore(),
+                                             preCutoverBackupStore: InMemoryReceiverTokenStore())
+        let url = "https://synthetic.example/v1/batches"
+        let token = "synthetic-direct"
+        try settings.save(receiverURLString: url, bearerToken: token)
+        let binding = try XCTUnwrap(settings.receiverBindingID)
+        let payload = try HealthBridgeBatchEncoder().encode(ConnectionTestBatchFactory.make())
+            + Data(repeating: 32, count: DeliveryProtocolV1.maxPayloadBytes)
+        for matches in [false, true] {
+            let directory = temporaryOutboxDirectory()
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let identity = legacyReceiverIdentity(receiverURLString: url, bearerToken: matches ? token : "different")
+            try FileOutbox(directory: directory).stageEnqueueSequenceForTesting(
+                [payload], receiverIdentity: identity, stagedPayloadCount: 1
+            )
+            let cold = try FileOutbox(directory: directory)
+            XCTAssertTrue(try cold.pendingItems().isEmpty)
+            cold.recoverySettingsStore = settings
+            _ = try cold.migrateLegacyHashedReceiverIdentities(
+                currentReceiverURLString: url, currentBearerToken: token, currentBindingID: binding
+            )
+            let items = try FileOutbox(directory: directory).pendingItems()
+            XCTAssertEqual(items.map(\.receiverIdentity), matches ? [binding] : [])
+            if matches {
+                XCTAssertTrue(try Data(contentsOf: XCTUnwrap(items.first).fileURL) == payload)
+            } else {
+                XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: directory.path).contains { $0.hasSuffix(".staged") })
+            }
         }
     }
 
@@ -1852,6 +1917,17 @@ final class FileOutboxTests: XCTestCase {
         XCTAssertEqual(priorEpoch, 1_000)
         XCTAssertEqual(try recoveredStore.reserveEpoch(), 2_000)
         XCTAssertGreaterThan(try recoveredStore.reserveEpoch(), priorEpoch)
+    }
+
+    func testOversizedSleepReservationCanBeAbandonedWithoutSpendingAnEpoch() throws {
+        let store = SleepResetEpochStore(tokenStore: InMemoryReceiverTokenStore(), epochFloorProvider: { 1 })
+        let candidate = try store.plannedEpoch(after: 0)
+        XCTAssertEqual(try store.plannedEpoch(after: 0), candidate)
+        XCTAssertEqual(try store.reserveEpoch(), candidate)
+        XCTAssertThrowsError(try store.reservePlannedEpoch(candidate))
+        let replacement = try store.plannedEpoch(after: candidate)
+        try store.reservePlannedEpoch(replacement)
+        XCTAssertEqual(try store.reserveEpoch(), replacement + 1)
     }
 
     func testSleepResetEpochStoreReservesMonotonicEpochAboveManifestFloor() throws {

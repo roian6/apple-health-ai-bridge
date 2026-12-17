@@ -173,6 +173,31 @@ struct PreparedNutritionPayload: Sendable {
     let projection: Data?
     let remainder: Data?
     let cursors: Set<NutritionCursorKey>
+    var oversizedDependencies: Set<String>? = nil
+
+    // An immutable legacy Steps or Sleep file can only block work. Never
+    // infer a lease, acceptance or checkpoint for it from the decoded body.
+    static func blockedKeys(_ batch: HealthBridgeBatchV1) -> Set<String>? {
+        #if !HEALTH_BRIDGE_MAILBOX_QA
+        guard batch.schemaID == "health_bridge.batch.v1", batch.schemaVersion == "1.0.0",
+              batch.sources.count == 1, batch.workouts.isEmpty,
+              let type = batch.healthTypes.first?.typeCode else { return nil }
+        if batch.healthTypes == [.steps] {
+            guard batch.sleepSessions.isEmpty, batch.samples.allSatisfy({ $0.typeCode == type }),
+                  batch.deletedRecords.allSatisfy({ $0.recordFamily == "sample" }) else { return nil }
+        } else {
+            guard batch.healthTypes == [.sleepAnalysis], batch.samples.isEmpty,
+                  batch.deletedRecords.allSatisfy({ $0.recordFamily == "sleep_session" }) else { return nil }
+        }
+        var keys: Set<String> = ["type:" + type]
+        for cursor in batch.sync.cursors { keys.insert("cursor:" + cursor.cursorKind) }
+        for sample in batch.samples { keys.insert(DirectUploadLedger.recordKey(sample.clientRecordID)) }
+        for record in batch.deletedRecords { keys.insert(DirectUploadLedger.recordKey(record.clientRecordID)) }
+        return keys
+        #else
+        return nil
+        #endif
+    }
 
     func permits(_ support: NutritionSupport) -> Bool {
         !containsNutrition || (support == .supported && permitsSupported)
@@ -252,7 +277,9 @@ extension FileOutbox {
                     ),
                     cursors: Set(batch.sync.cursors.map {
                         NutritionCursorKey(sourceKey: $0.sourceKey, cursorKind: $0.cursorKind)
-                    })
+                    }),
+                    oversizedDependencies: !contains && !sealed.contains(id) && bytes.count > BatchPayloadLimit.direct
+                        ? PreparedNutritionPayload.blockedKeys(batch) : nil
                 ))
             })
         }
@@ -296,12 +323,12 @@ extension FileOutbox {
 
     func preparedNutritionItems(
         for receiverIdentity: String, support: NutritionSupport, admittedItemIDs: Set<String>?,
-        protectedItemIDs: Set<String> = []
+        protectedItemIDs: Set<String> = [], mailbox: Bool = true
     ) throws -> [FileOutboxItem] {
         try requireUploadAdmission()
+        let limit = BatchPayloadLimit.bytes(mailbox: mailbox)
         let uncertain = try uncertainDirectParents()
         var blockedCursors: Set<NutritionCursorKey> = []
-        var legacyHold = false
         var selected: [FileOutboxItem] = []
         for group in try nutritionPendingGroups(for: receiverIdentity, admittedItemIDs: admittedItemIDs) {
             switch group {
@@ -314,6 +341,16 @@ extension FileOutbox {
                     continue
                 default: break
                 }
+                // A future split may send an older workout even if its parent
+                // has only dietary cursors. Never pass that parent. Keep other
+                // Direct files in the dependency scan, including oversized ones.
+                if value.revision.size > limit, mailbox || value.containsNutrition {
+                    guard value.projection == nil else { return selected }
+                    let cursors = try nutritionCursors(for: item, including: value.cursors)
+                    guard !cursors.isEmpty else { return selected }
+                    blockedCursors.formUnion(cursors)
+                    continue
+                }
                 // A mixed parent can contain a cursorless workout. Only a
                 // definitive result permits a later update to pass its position.
                 if value.projection != nil, protectedItemIDs.contains(item.id) || uncertain.contains(item.id) {
@@ -322,15 +359,17 @@ extension FileOutbox {
                     return [item]
                 }
                 if value.projection != nil && !permitsSplit {
-                    legacyHold = true
-                    blockedCursors.formUnion(value.cursors)
+                    if selected.isEmpty { throw FileOutboxNutritionError.legacyProjectionRequiresRecovery }
+                    return selected
                 } else if value.permits(support), blockedCursors.isDisjoint(with: value.cursors) {
                     selected.append(item)
                 } else {
+                    if value.projection != nil { return selected }
                     blockedCursors.formUnion(value.cursors)
                 }
             case .split(let supported, let remainder, let cursors):
                 guard blockedCursors.isDisjoint(with: cursors) else {
+                    if supported != nil { return selected }
                     blockedCursors.formUnion(cursors)
                     continue
                 }
@@ -342,7 +381,6 @@ extension FileOutbox {
                 }
             }
         }
-        if selected.isEmpty && legacyHold { throw FileOutboxNutritionError.legacyProjectionRequiresRecovery }
         return selected
     }
 
@@ -365,12 +403,13 @@ extension FileOutbox {
             if !value.permits(support), let projection = value.projection,
                let remainder = value.remainder, item.mailboxBinding == nil {
                 try prepareNutritionProjection(
-                    for: item, payloads: (projection, remainder), cursors: value.cursors
+                    for: item, payloads: (projection, remainder), cursors: value.cursors,
+                    mailbox: directGeneration == nil
                 )
             }
         }
         let selected = try preparedNutritionItems(for: receiverIdentity, support: support, admittedItemIDs: nil,
-                                                  protectedItemIDs: protectedItemIDs)
+                                                  protectedItemIDs: protectedItemIDs, mailbox: directGeneration == nil)
         lastNutritionSelection = directGeneration.map {
             (receiverIdentity, $0, Set(preparedNutritionPayloads.keys), support)
         }

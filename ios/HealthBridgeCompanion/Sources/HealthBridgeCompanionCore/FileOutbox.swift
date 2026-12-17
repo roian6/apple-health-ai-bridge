@@ -528,6 +528,43 @@ public enum DurablePayloadEnqueueAccounting {
     }
 }
 
+// Wire ceilings apply to immutable payloads, including legacy retries.
+// The lower Direct packing target only controls how new files are grouped.
+enum BatchPayloadLimit {
+    static let direct = 5_000_000
+
+    static func bytes(mailbox: Bool) -> Int {
+        mailbox ? DeliveryProtocolV1.maxPayloadBytes : direct
+    }
+
+    static func check(_ payloads: [Data], mailbox: Bool) throws {
+        let limit = bytes(mailbox: mailbox)
+        guard payloads.allSatisfy({ $0.count <= limit }) else {
+            throw BatchSizeError.indivisiblePayloadTooLarge
+        }
+    }
+}
+
+enum BatchSizeError: LocalizedError {
+    case indivisiblePayloadTooLarge
+    case sleepTransitionTooLarge
+    case savedSleepTransitionTooLarge
+    case oversizedPendingUpload
+
+    var errorDescription: String? {
+        switch self {
+        case .indivisiblePayloadTooLarge:
+            "An indivisible batch exceeds the upload size limit. Reduce the sync history and try again."
+        case .oversizedPendingUpload:
+            "An older queued upload exceeds the receiver size limit. Pending data is held. Review the queue before resetting sync."
+        case .sleepTransitionTooLarge:
+            "The Sleep update exceeds the upload size limit. Choose a shorter history and sync again."
+        case .savedSleepTransitionTooLarge:
+            "A saved Sleep upload exceeds the size limit. Changing history cannot resize it. To discard it and all other unsent uploads, use Reset Private Sync State in Settings, then sync a shorter history."
+        }
+    }
+}
+
 public struct DurablePayloadEnqueueFailure: Error, LocalizedError {
     public let durableItemCount: Int
     public let underlyingError: Error
@@ -995,6 +1032,16 @@ public final class FileOutbox {
     private let directory: URL
     private let fileManager: FileManager
     public private(set) var requiresLegacyDirectDrain = false
+    // Rebuilt from the journal before each reconciliation. Preserve the
+    // accepted prefix while holding every member of an interrupted publication.
+    private var oversizedEnqueue: [String: UInt64] = [:]
+    var hasStagedSizeHold: Bool { !oversizedEnqueue.isEmpty }
+    private var stagedDependencies: [String: (revision: NutritionPayloadRevision, keys: Set<String>)] = [:]
+    #if !HEALTH_BRIDGE_MAILBOX_QA
+    // The default outbox can open before the connection store. Resolve
+    // untagged recovery against the live binding when it becomes available.
+    weak var recoverySettingsStore: ReceiverSettingsStore?
+    #endif
     var observeDirectPayloadHash: (Int) -> Void = { _ in }
     private var decodedJournal: (bytes: Data, transactions: [EnqueueTransaction])?
     private var decodedManifest: (bytes: Data, value: SequenceManifest)?
@@ -1358,9 +1405,61 @@ public final class FileOutbox {
         }
         for url in try fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
             where ["json", "staged"].contains(url.pathExtension) {
-            try verifyPayload(Data(contentsOf: url), binding: bindings[url.deletingPathExtension().lastPathComponent])
+            let binding = bindings[payloadID(for: url)]
+            if let owner, binding != owner.binding { throw SequenceError.invalidManifest }
+            try verifyPayload(Data(contentsOf: url), binding: binding)
         }
         guard witnessed == (namespace != nil) else { throw SequenceError.invalidManifest }
+    }
+
+    // A pre-limit writer persisted its journal before advancing the FIFO.
+    // Count complete unpublished sequences for migration only. A reset can
+    // reopen the journal before normal recovery has classified oversized work.
+    private func legacyNextSequence(_ manifest: SequenceManifest, owner: ObservationOwner) throws -> UInt64 {
+        let published = Dictionary(uniqueKeysWithValues: manifest.entries.map { ($0.id, $0) })
+        var next = manifest.nextSequence
+        for transaction in try loadEnqueueTransactions() {
+            // Published transactions can remain in the journal awaiting ACK.
+            if transaction.entries.allSatisfy({ entry in
+                published[entry.id].map { Self.hasSameCollectionIdentity($0, entry) } == true
+            }) { continue }
+            guard transaction.directAcknowledgedIDs.isEmpty, transaction.invalidatedSleepDigest == nil,
+                  transaction.mailboxDailyProjectionWork == nil, transaction.stepsRawAndDailyCoverage != true,
+                  transaction.checkpoints.allSatisfy({ $0.receiverIdentity == owner.binding }) else {
+                throw SequenceError.invalidManifest
+            }
+            var sawStaged = false
+            for entry in transaction.entries {
+                guard entry.receiverIdentity == owner.binding, published[entry.id] == nil,
+                      entry.sequence == next, next < UInt64.max, Self.isSafeItemID(entry.id),
+                      entry.id.hasPrefix(String(format: "%020llu-", next)),
+                      entry.mailboxBinding == nil, entry.deliveryState == nil, entry.dailyProjectionGrant == nil else {
+                    throw SequenceError.invalidManifest
+                }
+                // A crash can leave a renamed prefix followed by staged files.
+                let staged = stagedPayloadURL(for: entry.id)
+                let final = finalPayloadURL(for: entry.id)
+                let isStaged = fileManager.fileExists(atPath: staged.path)
+                let url = isStaged ? staged : final
+                guard isStaged != fileManager.fileExists(atPath: final.path), !sawStaged || isStaged,
+                      try fileManager.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType == .typeRegular else {
+                    throw SequenceError.invalidManifest
+                }
+                if transaction.direct != nil { _ = try verifiedDirectBytes(url, entry: entry, transaction: transaction) }
+                sawStaged = isStaged
+                next += 1
+            }
+        }
+        if manifest.entries.isEmpty, next == manifest.nextSequence { throw MissingObservationOrder() }
+        // Validated FIFO sequences are unique, positive and below nextSequence.
+        // A missing slot could be an earlier observation reservation.
+        guard manifest.nextSequence == UInt64(manifest.entries.count) + 1,
+              manifest.rawStepsTurn == nil, manifest.offeredDailyTurn == nil,
+              manifest.mailboxDailyProjectionTurns?.isEmpty != false,
+              manifest.entries.allSatisfy({ $0.receiverIdentity == owner.binding }) else {
+            throw SequenceError.invalidManifest
+        }
+        return next
     }
 
     private func observationCheckpoint(
@@ -1379,17 +1478,9 @@ public final class FileOutbox {
         // Only an intact pre-migration FIFO can establish a checkpoint. Once
         // marked, losing the external file must never mint a replacement.
         guard let manifest, manifest.observationOwner == nil else { throw SequenceError.invalidManifest }
+        var nextSequence = manifest.nextSequence
         if manifest.observationNamespace == nil {
-            if !freshInstallation, manifest.entries.isEmpty {
-                // An unused legacy installation and a lost app container look
-                // identical. Neither can start a new order while still paired.
-                throw MissingObservationOrder()
-            }
-            // Validated entry sequences are unique, positive, and below
-            // nextSequence. A gapless legacy queue accounts for every slot,
-            // proving that no observation was ever reserved before this reset.
-            let accountedFor = !manifest.entries.isEmpty && manifest.nextSequence == UInt64(manifest.entries.count) + 1
-                && manifest.entries.allSatisfy { $0.receiverIdentity == owner.binding }
+            if !freshInstallation { nextSequence = try legacyNextSequence(manifest, owner: owner) }
             // A Direct Workout ACK can persist empty projection tables. Only
             // proven fresh enrollment may treat these as absent. Any key,
             // even one with no intervals, remains evidence of a prior order.
@@ -1397,8 +1488,7 @@ public final class FileOutbox {
                 guard let table else { return true }
                 return freshInstallation && table.isEmpty
             }
-            guard freshInstallation || accountedFor,
-                  absent(manifest.projectionIntervals), absent(manifest.projectionRepairs),
+            guard absent(manifest.projectionIntervals), absent(manifest.projectionRepairs),
                   absent(manifest.projectionHistory), absent(manifest.projectionCompleted)
             else { throw SequenceError.invalidManifest }
             #if !HEALTH_BRIDGE_MAILBOX_QA
@@ -1409,7 +1499,7 @@ public final class FileOutbox {
         let namespace = manifest.observationNamespace ?? UUID().uuidString.lowercased()
         guard UUID(uuidString: namespace) != nil,
               manifest.observationNamespace == nil || manifest.nextSequence > 1 else { throw SequenceError.invalidManifest }
-        return ObservationCheckpoint(owner: owner, namespace: namespace, nextSequence: manifest.nextSequence,
+        return ObservationCheckpoint(owner: owner, namespace: namespace, nextSequence: nextSequence,
                                      issued: manifest.observationNamespace != nil)
     }
 
@@ -1429,9 +1519,17 @@ public final class FileOutbox {
         try checkpointForReset(owner)
     }
 
-    public func reserveDailyProjectionObservation(for owner: ObservationOwner? = nil) throws -> DailyProjectionObservationOrder {
+    public func reserveDailyProjectionObservation(
+        for owner: ObservationOwner? = nil, directTypes: [String] = []
+    ) throws -> DailyProjectionObservationOrder {
         try requireUploadAdmission()
         var manifest = try reconciledManifest()
+        if hasStagedSizeHold {
+            guard let owner, !directTypes.isEmpty, !manifest.isMailbox,
+                  let held = try stagedDirectTypes(for: owner.binding),
+                  held.isDisjoint(with: directTypes) else { throw BatchSizeError.oversizedPendingUpload }
+            try skipStagedSequences(in: &manifest)
+        }
         let saved = try loadObservationCheckpoint()
         if let bound = owner ?? manifest.observationOwner ?? saved?.owner {
             #if !HEALTH_BRIDGE_MAILBOX_QA
@@ -1496,9 +1594,10 @@ public final class FileOutbox {
                 }
             }
         }
+        let formatter = HealthBridgeUTCFormatter.makeFormatter()
         func noteRaw(_ id: String, startTime: String, endTime: String) throws -> ProjectionInterval {
-            guard let start = HealthBridgeUTCFormatter.date(from: startTime),
-                  let end = HealthBridgeUTCFormatter.date(from: endTime) else {
+            guard let start = formatter.date(from: startTime),
+                  let end = formatter.date(from: endTime) else {
                 throw SequenceError.invalidManifest
             }
             let identity = key + "\n" + id
@@ -1506,16 +1605,16 @@ public final class FileOutbox {
             let interval = ProjectionInterval(start: start, end: end)
             note(interval)
             if tracksDaily { index[identity] = interval }
-            evidence[id] = .init(clientRecordID: id, start: start, end: end)
+            evidence[id] = .init(clientRecordID: id, startTime: startTime, endTime: endTime)
             return interval
         }
         for batch in batches {
             var legacyStepRecordIDs: Set<String> = []
             for sample in batch.samples {
-                let interval = try noteRaw(sample.clientRecordID, startTime: sample.startTime, endTime: sample.endTime)
+                _ = try noteRaw(sample.clientRecordID, startTime: sample.startTime, endTime: sample.endTime)
                 if typeCode == "steps", sample.typeCode == typeCode, sample.sourceKey == source,
                    sample.metadata["sample_kind"] == "raw_quantity" {
-                    legacyStepRecordIDs.insert(StepCountSyncBatchFactory.legacyDailyStepRecordID(for: interval.start))
+                    legacyStepRecordIDs.insert(StepCountSyncBatchFactory.legacyDailyStepRecordID(utcStart: sample.startTime))
                 }
             }
             var deletedStepDays: [String: ProjectionInterval] = [:]
@@ -1524,7 +1623,7 @@ public final class FileOutbox {
                 if typeCode == "steps" {
                     // Without a surviving raw step the receiver cannot infer
                     // the bounds of the paired legacy day tombstone.
-                    let day = StepCountSyncBatchFactory.legacyDailyStepRecordID(for: interval.start)
+                    let day = StepCountSyncBatchFactory.legacyDailyStepRecordID(utcStart: window.startTime)
                     let previous = deletedStepDays[day] ?? interval
                     deletedStepDays[day] = ProjectionInterval(
                         start: min(previous.start, interval.start), end: max(previous.end, interval.end)
@@ -1878,6 +1977,7 @@ public final class FileOutbox {
         direct: DirectUploadLedger? = nil
     ) throws -> FileOutboxEnqueueResult {
         try requireUploadAdmission()
+        try BatchPayloadLimit.check([payload], mailbox: false)
         for item in try pendingItems() {
             guard item.receiverIdentity == receiverIdentity else { continue }
             if try Data(contentsOf: item.fileURL) == payload {
@@ -1953,6 +2053,14 @@ public final class FileOutbox {
         try pendingItems(in: reconciledManifest())
     }
 
+    // Staged files cannot be leased, but still count as pending work for
+    // connection changes and UI. ACK recovery needs the readable prefix
+    // even after its last payload has been removed.
+    func pendingQueueSnapshot() throws -> (items: [FileOutboxItem], count: Int) {
+        let items = try pendingItems()
+        return (items, items.count + oversizedEnqueue.count)
+    }
+
     // Route this synchronous operation from one reconciled manifest.
     func readMailboxPublicationRoute(
         itemID: String
@@ -1970,7 +2078,10 @@ public final class FileOutbox {
         try requireUploadAdmission()
         guard let manifest = try loadManifest() else { throw CancellationError() }
         let known = Set(manifest.entries.map(\.id))
-        guard try payloadFileURLs().allSatisfy({ known.contains(payloadID(for: $0)) }) else {
+        guard try payloadFileURLs().allSatisfy({
+            let id = payloadID(for: $0)
+            return known.contains(id) || oversizedEnqueue[id] != nil
+        }) else {
             throw CancellationError()
         }
         return try pendingItems(in: manifest)
@@ -1985,9 +2096,12 @@ public final class FileOutbox {
                 $0 != transaction.directSleepCleanupIntent?.itemID
             })
         }
+        let barrier = oversizedEnqueue.values.min()
+        let admitted = try entriesBeyondStagedHold(in: manifest, transactions: transactions)
         return manifest.entries
             .sorted { $0.sequence < $1.sequence }
-            .compactMap { entry in
+            .filter { entry in barrier.map { entry.sequence < $0 || admitted.contains(entry.id) } ?? true }
+            .compactMap { entry -> FileOutboxItem? in
                 guard payloadIDs.contains(entry.id), !evidenceIDs.contains(entry.id) else { return nil }
                 let fileURL = directory
                     .appendingPathComponent(entry.id)
@@ -2628,6 +2742,11 @@ public final class FileOutbox {
             guard previous.entries.allSatisfy({
                 $0.receiverIdentity == target.entries.first?.receiverIdentity
             }) else { return false }
+            if oversizedEnqueue[previous.entries[0].id] != nil {
+                guard let ledger = target.direct, let keys = try stagedKeys(for: previous),
+                      keys.isDisjoint(with: ledger.keys) else { return false }
+                continue
+            }
             if let left = previous.direct, let right = target.direct {
                 guard left.isIndependent(of: right) else { return false }
                 continue
@@ -2639,15 +2758,20 @@ public final class FileOutbox {
                 .isDisjoint(with: target.pendingGenerationRetirements?.keys.map { $0 } ?? []) {
                 return false
             }
-            // Only held nutrition can be bypassed, never another ordinary FIFO lane.
+            // A checked oversized predecessor can release an independent
+            // sealed transaction. The predecessor itself earns no progress.
             for entry in previous.entries where !previous.directAcknowledgedIDs.contains(entry.id) {
                 if let split = try loadManifest()?.nutritionSplits?.first(where: { $0.parentID == entry.id }),
                    !split.supportedAccepted {
                     return false
                 }
                 guard let item = try pendingItem(id: entry.id) else { return false }
-                guard let prepared = try preparedNutritionPayload(for: item),
-                      prepared.containsNutrition else { return false }
+                guard let prepared = try preparedNutritionPayload(for: item) else { return false }
+                if !prepared.containsNutrition {
+                    guard let ledger = target.direct,
+                          let keys = blockedLegacyKeys(prepared, transaction: previous),
+                          keys.isDisjoint(with: ledger.keys) else { return false }
+                }
             }
         }
         return true
@@ -2712,19 +2836,128 @@ public final class FileOutbox {
         Set(try loadManifest()?.directRetries?.compactMap { $0.value.uncertain || $0.value.auth ? $0.key : nil } ?? [])
     }
 
-    enum DirectHold: Equatable, CaseIterable { case credentials, rejected, legacyLedger, sleepGeneration }
+    enum DirectHold: Equatable, CaseIterable { case credentials, rejected, oversized, legacyLedger, sleepGeneration }
+
+    // The unpublished group owns every sequence number, including a prefix
+    // already renamed by an older writer. Never install it just to skip it.
+    private func skipStagedSequences(in manifest: inout SequenceManifest) throws {
+        guard let last = oversizedEnqueue.values.max() else { return }
+        guard last < UInt64.max else { throw SequenceError.exhausted }
+        manifest.nextSequence = max(manifest.nextSequence, last + 1)
+    }
+
+    // Recovery already verifies a sealed ledger. For legacy groups require
+    // an inventory for every member, and invalidate it if any file changes.
+    private func stagedKeys(for transaction: EnqueueTransaction) throws -> Set<String>? {
+        guard transaction.directAcknowledgedIDs.isEmpty, transaction.mailboxDailyProjectionWork == nil,
+              transaction.directSleepCleanupIntent == nil else { return nil }
+        var keys = transaction.direct?.keys ?? []
+        if transaction.direct == nil {
+            for entry in transaction.entries {
+                let staged = stagedPayloadURL(for: entry.id)
+                let final = finalPayloadURL(for: entry.id)
+                let isStaged = fileManager.fileExists(atPath: staged.path)
+                guard isStaged != fileManager.fileExists(atPath: final.path) else { return nil }
+                let url = isStaged ? staged : final
+                let revision = try NutritionPayloadRevision(url)
+                if let cached = stagedDependencies[entry.id], cached.revision == revision {
+                    keys.formUnion(cached.keys)
+                    continue
+                }
+                guard let batch = try? JSONDecoder().decode(HealthBridgeBatchV1.self, from: Data(contentsOf: url)),
+                      let inventory = PreparedNutritionPayload.blockedKeys(batch),
+                      try NutritionPayloadRevision(url) == revision else { return nil }
+                stagedDependencies[entry.id] = (revision, inventory)
+                keys.formUnion(inventory)
+            }
+        }
+        for checkpoint in transaction.checkpoints { keys.insert("cursor:" + checkpoint.cursorKind) }
+        for (type, _) in transaction.pendingGenerationRetirements ?? [:] { keys.insert("type:" + type) }
+        return keys
+    }
+
+    private func stagedBlockers(
+        in transactions: [EnqueueTransaction], binding: String, before sequence: UInt64 = .max
+    ) throws -> Set<String>? {
+        var keys = Set<String>()
+        for transaction in transactions where transaction.entries[0].sequence < sequence
+            && oversizedEnqueue[transaction.entries[0].id] != nil {
+            guard transaction.entries.allSatisfy({ $0.receiverIdentity == binding }),
+                  transaction.checkpoints.allSatisfy({ $0.receiverIdentity == binding }),
+                  let inventory = try stagedKeys(for: transaction) else { return nil }
+            keys.formUnion(inventory)
+        }
+        return keys
+    }
+
+    func stagedDirectTypes(for binding: String) throws -> Set<String>? {
+        guard hasStagedSizeHold else { return [] }
+        guard let keys = try stagedBlockers(in: loadEnqueueTransactions(), binding: binding) else { return nil }
+        return Set(keys.compactMap { $0.hasPrefix("type:") ? String($0.dropFirst(5)) : nil })
+    }
+
+    private func entriesBeyondStagedHold(
+        in manifest: SequenceManifest, transactions: [EnqueueTransaction]
+    ) throws -> Set<String> {
+        guard let first = oversizedEnqueue.values.min() else { return [] }
+        var admitted = Set<String>()
+        // Split children occupy their parent's logical position.
+        for split in manifest.nutritionSplits ?? [] where manifest.entries.contains(where: {
+            $0.id == split.parentID && $0.sequence < first
+        }) {
+            admitted.insert(split.supportedID)
+            admitted.insert(split.remainderID)
+        }
+        guard !manifest.isMailbox else { return admitted }
+        var blocked = Set<String>()
+        for transaction in transactions where transaction.entries[0].sequence > first {
+            let entry = transaction.entries[0]
+            guard oversizedEnqueue[entry.id] == nil, let direct = transaction.direct else { continue }
+            guard let binding = entry.receiverIdentity,
+                  let keys = try stagedBlockers(in: transactions, binding: binding, before: entry.sequence)
+            else { break }
+            blocked.formUnion(keys)
+            if blocked.isDisjoint(with: direct.keys) {
+                admitted.formUnion(transaction.entries.map(\.id))
+            } else {
+                blocked.formUnion(direct.keys)
+            }
+        }
+        return admitted
+    }
+
+    // Both scheduling and ACK recovery must use the same dependency set.
+    // Multi-file legacy transactions lack a complete per-file inventory.
+    private func blockedLegacyKeys(
+        _ prepared: PreparedNutritionPayload, transaction: EnqueueTransaction?
+    ) -> Set<String>? {
+        guard var keys = prepared.oversizedDependencies else { return nil }
+        guard let transaction else { return keys }
+        guard transaction.direct == nil, transaction.entries.count == 1,
+              transaction.directSleepCleanupIntent == nil else { return nil }
+        for checkpoint in transaction.checkpoints { keys.insert("cursor:" + checkpoint.cursorKind) }
+        for (type, _) in transaction.pendingGenerationRetirements ?? [:] { keys.insert("type:" + type) }
+        return keys
+    }
+
+    func exceedsDirectLimit(_ item: FileOutboxItem) throws -> Bool {
+        try NutritionPayloadRevision(item.fileURL).size > BatchPayloadLimit.direct
+    }
 
     // Inspect eventual eligibility without consuming a probe turn. Temporary
     // cooldowns still need a wake. Permanent holds require corrective action.
     func directHold(_ items: [FileOutboxItem], generation: String) throws -> DirectHold? {
+        if items.isEmpty { return oversizedEnqueue.isEmpty ? nil : .oversized }
         guard let manifest = try loadManifest() else { return nil }
-        if let head = items.first, try loadEnqueueTransactions().contains(where: { transaction in
+        let transactions = try loadEnqueueTransactions()
+        if let head = items.first, transactions.contains(where: { transaction in
             transaction.direct?.holdsSleep(for: generation) == true && transaction.entries.contains { $0.id == head.id }
         }) { return .sleepGeneration }
-        guard let retries = manifest.directRetries else { return nil }
-        let held = retries.filter { $0.value.connection == generation && $0.value.eligibleAfter == nil }
-        guard !held.isEmpty else { return nil }
+        let held = (manifest.directRetries ?? [:]).filter { $0.value.connection == generation && $0.value.eligibleAfter == nil }
         if held.values.contains(where: \.auth) { return .credentials }
+        let oversized = try !oversizedEnqueue.isEmpty || items.contains(where: exceedsDirectLimit)
+        guard oversized || !held.isEmpty else { return nil }
+        let reason: DirectHold = oversized ? .oversized : .rejected
         func hasWindow(_ candidates: [FileOutboxItem]) throws -> Bool {
             try !directUploadWindow(candidates, generation: generation, owned: [], limit: 1,
                                     now: .distantFuture, accountForProbe: false).isEmpty
@@ -2736,10 +2969,16 @@ public final class FileOutbox {
             preparedNutritionPayloads[$0.id]?.containsNutrition == true
         }
         if !needsSelection {
-            if items.count > 1, manifest.entries.contains(where: {
+            // An independent ACK may outlive its file. Allow one cold pass to
+            // rebuild the held predecessor's keys before declaring a size hold.
+            let needsACKRecovery = oversized && transactions.contains {
+                $0.direct != nil && ($0.directSleepCleanupIntent != nil ||
+                    $0.directAcknowledgedIDs.count == $0.entries.count)
+            }
+            if items.count > 1 || needsACKRecovery, manifest.entries.contains(where: {
                 $0.directPayloadSHA256 == nil && preparedNutritionPayloads[$0.id] == nil
             }) { return nil }
-            return try hasWindow(items) ? nil : .rejected
+            return try hasWindow(items) ? nil : reason
         }
         guard let binding = items.first?.receiverIdentity else { return nil }
         let ids = Set(items.map(\.id))
@@ -2752,14 +2991,14 @@ public final class FileOutbox {
             support = .unknown
         }
         func eligible(_ support: NutritionSupport) throws -> Bool {
-            try hasWindow(preparedNutritionItems(for: binding, support: support, admittedItemIDs: ids))
+            try hasWindow(preparedNutritionItems(for: binding, support: support, admittedItemIDs: ids, mailbox: false))
         }
         do {
             if try eligible(support) { return nil }
             // Discovery failed. Only request another bounded wake if a fresh
             // declaration of support could make actual delivery possible.
             if support == .unknown, try eligible(.supported) { return nil }
-            return .rejected
+            return reason
         } catch is CancellationError {
             return nil
         }
@@ -2796,7 +3035,14 @@ public final class FileOutbox {
         var probeOwned = false
         for (index, item) in items.enumerated() {
             guard let ledger = ledgers[item.id] else {
-                // Old writers and capability-held nutrition have no independent lease proof.
+                if try exceedsDirectLimit(item) {
+                    let transaction = transactions.first { $0.entries.contains { $0.id == item.id } }
+                    guard !owned.contains(item.id), let prepared = try preparedNutritionPayload(for: item),
+                          let keys = blockedLegacyKeys(prepared, transaction: transaction) else { break }
+                    blocked.formUnion(keys)
+                    continue
+                }
+                // Unproven and capability-held files remain FIFO barriers.
                 if index == 0, owned.isEmpty, eligible(item.id) { return [item] }
                 break
             }
@@ -2804,13 +3050,14 @@ public final class FileOutbox {
             // The prefix is already Receiver-bound. After a generation change
             // lease only its head, serially, under the current connection.
             guard ledger.connection == generation else {
-                if index == 0, owned.isEmpty, ready, eligible(item.id), !ledger.holdsSleep(for: generation) { return [item] }
+                if index == 0, owned.isEmpty, ready, eligible(item.id), !ledger.holdsSleep(for: generation),
+                   try !exceedsDirectLimit(item) { return [item] }
                 break
             }
             blocked.formUnion(ledger.keys)
             if owned.contains(item.id) {
                 probeOwned = probeOwned || ledger.probe
-            } else if ready, eligible(item.id) {
+            } else if ready, eligible(item.id), try !exceedsDirectLimit(item) {
                 if ledger.probe {
                     if probe == nil { probe = item }
                 } else {
@@ -2846,6 +3093,7 @@ public final class FileOutbox {
         }
         let manifest = try reconciledManifest()
         let items = try pendingItems(in: manifest)
+        if items.isEmpty, !oversizedEnqueue.isEmpty { throw BatchSizeError.oversizedPendingUpload }
         guard let first = items.first else { return [] }
         guard let oldestReceiverIdentity = first.receiverIdentity else {
             throw ReceiverOutboxIdentityError.unknownReceiverIdentity
@@ -2882,17 +3130,36 @@ public final class FileOutbox {
         Set(try loadEnqueueTransactions().filter { $0.direct != nil }.flatMap { $0.entries.map(\.id) })
     }
 
+    func nutritionCursors(for item: FileOutboxItem, including cursors: Set<NutritionCursorKey>) throws -> Set<NutritionCursorKey> {
+        var heldCursors = cursors
+        for transaction in try loadEnqueueTransactions()
+            where transaction.entries.contains(where: { $0.id == item.id }) {
+            if let checkpoint = transaction.cursorCheckpoint {
+                heldCursors.insert(NutritionCursorKey(
+                    sourceKey: checkpoint.sourceKey, cursorKind: checkpoint.cursorKind
+                ))
+            }
+        }
+        return heldCursors
+    }
+
     func prepareNutritionProjection(
-        for item: FileOutboxItem, payloads: (Data, Data), cursors: Set<NutritionCursorKey>
+        for item: FileOutboxItem, payloads: (Data, Data), cursors: Set<NutritionCursorKey>,
+        mailbox: Bool = false
     ) throws {
         var manifest = try reconciledManifest()
         guard let entry = manifest.entries.first(where: { $0.id == item.id }),
               let identity = entry.receiverIdentity else {
             throw ReceiverOutboxIdentityError.missingReceiverIdentity
         }
-        guard !(manifest.nutritionSplits ?? []).contains(where: { $0.parentID == item.id }),
+        guard oversizedEnqueue.values.min().map({ entry.sequence < $0 }) ?? true,
+              !(manifest.nutritionSplits ?? []).contains(where: { $0.parentID == item.id }),
               entry.nutritionOrderingVersion == 1,
               entry.nutritionProjectionPrepared != true else { return }
+        // Do not install either child unless both fit this route. Selection
+        // will keep the original and its dependent cursors on hold.
+        let limit = BatchPayloadLimit.bytes(mailbox: mailbox)
+        guard payloads.0.count <= limit, payloads.1.count <= limit else { return }
         guard entry.directPayloadSHA256 == nil, try !directSealedItemIDs().contains(item.id),
               entry.mailboxBinding == nil,
               entry.deliveryState == nil || entry.deliveryState?.phase == .collected,
@@ -2901,6 +3168,7 @@ public final class FileOutbox {
             throw FileOutboxNutritionError.invalidSplit
         }
         guard let prepared = try preparedNutritionPayload(for: item) else { throw CancellationError() }
+        try skipStagedSequences(in: &manifest)
         var childIDs: [String] = []
         for _ in 0..<2 {
             let sequence = manifest.nextSequence
@@ -2913,15 +3181,7 @@ public final class FileOutbox {
             manifest.nextSequence += 1
             childIDs.append(id)
         }
-        var heldCursors = cursors
-        for transaction in try loadEnqueueTransactions()
-            where transaction.entries.contains(where: { $0.id == item.id }) {
-            if let checkpoint = transaction.cursorCheckpoint {
-                heldCursors.insert(NutritionCursorKey(
-                    sourceKey: checkpoint.sourceKey, cursorKind: checkpoint.cursorKind
-                ))
-            }
-        }
+        let heldCursors = try nutritionCursors(for: item, including: cursors)
         let split = NutritionSplit(
             parentID: item.id, receiverIdentity: identity,
             parentSHA256: Self.sha256(try Data(contentsOf: item.fileURL)),
@@ -3141,8 +3401,22 @@ public final class FileOutbox {
         }
     }
 
-    func payloadForDirectLease(_ item: FileOutboxItem, generation: String) throws -> Data {
+    private func checkedDirectPayload(_ item: FileOutboxItem, read: () throws -> Data) throws -> Data {
         try requireUploadAdmission()
+        guard oversizedEnqueue[item.id] == nil,
+              try !exceedsDirectLimit(item) else {
+            throw BatchSizeError.oversizedPendingUpload
+        }
+        let bytes = try read()
+        guard bytes.count <= BatchPayloadLimit.direct else { throw BatchSizeError.oversizedPendingUpload }
+        return bytes
+    }
+
+    func payloadForDirectLease(_ item: FileOutboxItem, generation: String) throws -> Data {
+        try checkedDirectPayload(item) { try directLeaseBytes(item, generation: generation) }
+    }
+
+    private func directLeaseBytes(_ item: FileOutboxItem, generation: String) throws -> Data {
         let transactions = try loadEnqueueTransactions()
         if let transaction = transactions.first(where: { $0.entries.contains { $0.id == item.id } }),
            let entry = transaction.entries.first(where: { $0.id == item.id }), transaction.direct != nil {
@@ -3328,7 +3602,7 @@ public final class FileOutbox {
             }
             attemptedCount += 1
             do {
-                let payload = try Data(contentsOf: item.fileURL)
+                let payload = try checkedDirectPayload(item) { try Data(contentsOf: item.fileURL) }
                 try await upload(item, payload)
                 try markUploaded(item)
                 #if !HEALTH_BRIDGE_MAILBOX_QA
@@ -4048,11 +4322,21 @@ public final class FileOutbox {
         #if !HEALTH_BRIDGE_MAILBOX_QA
         try ReceiverSettingsStore.requireEnrolledBinding(receiverIdentity)
         #endif
+        try BatchPayloadLimit.check(payloads, mailbox: mailboxDailyProjectionWork != nil)
         guard (0 ... payloads.count).contains(stagedPayloadCount) else {
             throw SequenceError.invalidManifest
         }
         var manifest = try reconciledManifest()
         var transactions = try loadEnqueueTransactions()
+        if hasStagedSizeHold {
+            guard let direct, !manifest.isMailbox, mailboxDailyProjectionWork == nil,
+                  let held = try stagedBlockers(in: transactions, binding: receiverIdentity),
+                  held.isDisjoint(with: direct.keys),
+                  pendingGenerationRetirements.keys.allSatisfy({ !held.contains("type:" + $0) }) else {
+                throw BatchSizeError.oversizedPendingUpload
+            }
+            try skipStagedSequences(in: &manifest)
+        }
         guard pendingGenerationRetirements.allSatisfy({
             !$0.key.isEmpty && $0.value > 0
         }) else {
@@ -4379,8 +4663,56 @@ public final class FileOutbox {
         try persistEnqueueTransactions(transactions)
     }
 
+    private func recoveryByteLimit(for transaction: EnqueueTransaction, manifest: SequenceManifest) -> Int {
+        if transaction.mailboxDailyProjectionWork != nil || manifest.isMailbox {
+            return DeliveryProtocolV1.maxPayloadBytes
+        }
+        if transaction.direct != nil { return BatchPayloadLimit.direct }
+        #if !HEALTH_BRIDGE_MAILBOX_QA
+        if let direct = try? recoverySettingsStore?.directProcessingConnection(),
+           transaction.entries.allSatisfy({ $0.receiverIdentity == direct.binding }) {
+            return BatchPayloadLimit.direct
+        }
+        #endif
+        // A first Mailbox enqueue has no envelope or manifest route yet.
+        // Only bytes valid on both routes can be promoted without proof.
+        return DeliveryProtocolV1.maxPayloadBytes
+    }
+
+    #if !HEALTH_BRIDGE_MAILBOX_QA
+    // A pre-binding Direct writer can crash before any entry reaches the
+    // manifest. Rebind the entire unpublished journal before the first rename.
+    private func migrateStagedDirectIdentity(
+        _ transaction: EnqueueTransaction, published: [String: SequenceEntry]
+    ) -> EnqueueTransaction {
+        guard transaction.direct == nil, transaction.mailboxDailyProjectionWork == nil,
+              transaction.directAcknowledgedIDs.isEmpty, transaction.invalidatedSleepDigest == nil,
+              let identity = transaction.entries.first?.receiverIdentity, Self.isLegacyHashedReceiverIdentity(identity),
+              transaction.entries.allSatisfy({
+                  published[$0.id] == nil && $0.receiverIdentity == identity && $0.mailboxBinding == nil && $0.deliveryState == nil
+              }),
+              transaction.cursorCheckpoint.map({ $0.receiverIdentity == identity }) != false,
+              let direct = try? recoverySettingsStore?.directProcessingConnection(matchingLegacyIdentity: identity)
+        else { return transaction }
+        var entries = transaction.entries
+        for index in entries.indices { entries[index].receiverIdentity = direct.binding }
+        let checkpoint = transaction.cursorCheckpoint.map {
+            FileOutboxCursorCheckpoint(
+                receiverIdentity: direct.binding, sourceKey: $0.sourceKey, cursorKind: $0.cursorKind,
+                cursorValue: $0.cursorValue, coreLaneUploadProof: $0.coreLaneUploadProof, workoutHistoryStart: $0.workoutHistoryStart
+            )
+        }
+        return EnqueueTransaction(
+            version: transaction.version, entries: entries, cursorCheckpoint: checkpoint,
+            pendingGenerationRetirements: transaction.pendingGenerationRetirements,
+            stepsRawAndDailyCoverage: transaction.stepsRawAndDailyCoverage
+        )
+    }
+    #endif
+
     private func recoverEnqueueTransactionsIfNeeded() throws {
         var transactions = try loadEnqueueTransactions()
+        oversizedEnqueue.removeAll()
         guard !transactions.isEmpty else { return }
         let loadedManifest = try loadManifest()
         var manifest = loadedManifest ?? .empty
@@ -4399,8 +4731,9 @@ public final class FileOutbox {
         var unreadableEvidence: Set<String> = []
         #if !HEALTH_BRIDGE_MAILBOX_QA
         if !destructiveRecoveryIsRequested {
-            let checked = transactions.map {
-                recoverLegacyDirectStepsChecks($0, manifestEntries: manifestEntries, unreadableEvidence: &unreadableEvidence)
+            let checked = transactions.map { transaction in
+                let current = manifest.isMailbox ? transaction : migrateStagedDirectIdentity(transaction, published: manifestEntries)
+                return recoverLegacyDirectStepsChecks(current, manifestEntries: manifestEntries, unreadableEvidence: &unreadableEvidence)
             }
             if checked != transactions {
                 // Keep the classification durable before unlinking the only
@@ -4484,6 +4817,28 @@ public final class FileOutbox {
                         || manifestEntries[payload.entry.id]?.deliveryState?.phase == .committedFinalized
                 }
             if allPayloadsAreRecoverable {
+                // Older writers may have staged an entire over-limit sequence
+                // or renamed a prefix before crashing. Check the whole group
+                // before the first rename. ACK cleanup never re-admits bytes.
+                let unfinished = payloads.contains {
+                    $0.staged || ($0.final && manifestEntries[$0.entry.id] == nil
+                        && !acknowledgedIDs.contains($0.entry.id))
+                }
+                if unfinished, !destructiveRecoveryIsRequested {
+                    let limit = recoveryByteLimit(for: transaction, manifest: manifest)
+                    let oversized = try payloads.contains { payload in
+                        let id = payload.entry.id
+                        guard !transaction.directAcknowledgedIDs.contains(id),
+                              manifestEntries[id]?.deliveryState?.phase != .committedFinalized else { return false }
+                        let url = payload.staged ? stagedPayloadURL(for: id) : finalPayloadURL(for: id)
+                        return try NutritionPayloadRevision(url).size > limit
+                    }
+                    if oversized {
+                        for entry in transaction.entries { oversizedEnqueue[entry.id] = entry.sequence }
+                        retainedTransactions.append(transaction)
+                        continue
+                    }
+                }
                 let additionsStart = additions.endIndex
                 for payload in payloads {
                     let entry = payload.entry
@@ -4501,7 +4856,9 @@ public final class FileOutbox {
                             let bytes = try verifiedDirectBytes(finalURL, entry: entry, transaction: transaction)
                             let batch = try JSONDecoder().decode(HealthBridgeBatchV1.self, from: bytes)
                             try applyCoverage(batch, receiverBindingID: binding, to: &manifest)
-                            if let ledger = transaction.direct,
+                            // Intermediate raw pages have no anchor and must not
+                            // consume the pending daily turn as a statistics ACK.
+                            if entry.id == transaction.entries.last?.id, let ledger = transaction.direct,
                                let generation = ledger.members.first(where: { $0.type == "steps" })?.generation {
                                 let turn = RawStepsTurn(binding: binding, connection: ledger.connection, generation: generation)
                                 if batch.sync.cursors.contains(where: { $0.cursorKind == StepCountSyncBatchFactory.anchoredCursorKind }) {
@@ -4731,10 +5088,16 @@ public final class FileOutbox {
         manifest: SequenceManifest,
         transactions: [EnqueueTransaction]
     ) throws {
+        var logicalSequence = sequence
+        if let child = manifest.entries.first(where: { $0.sequence == sequence }),
+           let split = manifest.nutritionSplits?.first(where: { $0.supportedID == child.id || $0.remainderID == child.id }),
+           let parent = manifest.entries.first(where: { $0.id == split.parentID }) {
+            logicalSequence = parent.sequence
+        }
         let manifestIDs = Set(manifest.entries.map(\.id))
         guard transactions.allSatisfy({ transaction in
             transaction.entries.allSatisfy { entry in
-                entry.sequence > sequence
+                entry.sequence > logicalSequence
                     || manifestIDs.contains(entry.id)
                     || transaction.directAcknowledgedIDs.contains(entry.id)
             }
@@ -4884,7 +5247,7 @@ public final class FileOutbox {
                     modificationDate: modificationDate
                 )
             }
-            .filter { !knownIDs.contains($0.id) }
+            .filter { !knownIDs.contains($0.id) && oversizedEnqueue[$0.id] == nil }
             .sorted { lhs, rhs in
                 if lhs.modificationDate == rhs.modificationDate {
                     return lhs.id < rhs.id
@@ -5176,7 +5539,7 @@ public final class FileOutbox {
         }
     }
 
-    private static func legacyReceiverIdentity(
+    fileprivate static func legacyReceiverIdentity(
         receiverURLString: String,
         bearerToken: String
     ) -> String {
@@ -5393,6 +5756,8 @@ public struct SleepSyncPendingTransition: Codable, Equatable, Sendable {
     public let connectionGeneration: String
     public let outboxItemID: String?
     public let rejectedMinimumResetEpoch: UInt64?
+    // Optional for journals from before incremental Sleep paging.
+    public let mayHaveMoreChanges: Bool?
 
     public init(
         id: String = UUID().uuidString.lowercased(),
@@ -5401,7 +5766,8 @@ public struct SleepSyncPendingTransition: Codable, Equatable, Sendable {
         receiverBindingID: String,
         connectionGeneration: String,
         outboxItemID: String? = nil,
-        rejectedMinimumResetEpoch: UInt64? = nil
+        rejectedMinimumResetEpoch: UInt64? = nil,
+        mayHaveMoreChanges: Bool? = nil
     ) {
         self.id = id
         self.payload = payload
@@ -5410,6 +5776,7 @@ public struct SleepSyncPendingTransition: Codable, Equatable, Sendable {
         self.connectionGeneration = connectionGeneration
         self.outboxItemID = outboxItemID
         self.rejectedMinimumResetEpoch = rejectedMinimumResetEpoch
+        self.mayHaveMoreChanges = mayHaveMoreChanges
     }
 
     public func hasFinalizedMailboxProof(_ state: FileOutboxDeliveryStateV1?) -> Bool {
@@ -5428,7 +5795,8 @@ public struct SleepSyncPendingTransition: Codable, Equatable, Sendable {
             receiverBindingID: receiverBindingID,
             connectionGeneration: connectionGeneration,
             outboxItemID: outboxItemID,
-            rejectedMinimumResetEpoch: rejectedMinimumResetEpoch
+            rejectedMinimumResetEpoch: rejectedMinimumResetEpoch,
+            mayHaveMoreChanges: mayHaveMoreChanges
         )
     }
 
@@ -5442,7 +5810,8 @@ public struct SleepSyncPendingTransition: Codable, Equatable, Sendable {
             receiverBindingID: receiverBindingID,
             connectionGeneration: connectionGeneration,
             outboxItemID: outboxItemID,
-            rejectedMinimumResetEpoch: minimumResetEpoch
+            rejectedMinimumResetEpoch: minimumResetEpoch,
+            mayHaveMoreChanges: mayHaveMoreChanges
         )
     }
 }
@@ -5802,13 +6171,21 @@ public final class SleepResetEpochStore {
     }
 
     public func reserveEpoch(after minimumEpoch: UInt64 = 0) throws -> UInt64 {
-        let durableFloor = max(try storedEpoch(), minimumEpoch)
-        guard durableFloor < UInt64.max else {
-            throw SleepResetEpochStoreError.exhausted
-        }
-        let next = max(durableFloor + 1, epochFloorProvider())
+        let next = try plannedEpoch(after: minimumEpoch)
         try tokenStore.saveToken(String(next))
         return next
+    }
+
+    // Size the exact replacement before changing either durable store.
+    func plannedEpoch(after minimumEpoch: UInt64) throws -> UInt64 {
+        let durableFloor = max(try storedEpoch(), minimumEpoch)
+        guard durableFloor < UInt64.max else { throw SleepResetEpochStoreError.exhausted }
+        return max(durableFloor + 1, epochFloorProvider())
+    }
+
+    func reservePlannedEpoch(_ epoch: UInt64) throws {
+        guard try storedEpoch() < epoch else { throw CancellationError() }
+        try tokenStore.saveToken(String(epoch))
     }
 }
 
@@ -7055,7 +7432,7 @@ public final class ReceiverSettingsStore {
 
     // One credential read determines the route, binding and generation.
     // A protected-data error must never look like an unpaired connection.
-    func directProcessingConnection() throws -> (binding: String, generation: String)? {
+    func directProcessingConnection(matchingLegacyIdentity identity: String? = nil) throws -> (binding: String, generation: String)? {
         guard let stored = try loadStoredConnectionRecord() else { return nil }
         let record: ReceiverConnectionRecordV2
         switch stored {
@@ -7065,7 +7442,10 @@ public final class ReceiverSettingsStore {
         guard case .paired(activeTransport: .directHTTP) = record.activation,
               !record.localScope.bindingID.isEmpty,
               !Self.isImportedBinding(record.localScope.bindingID),
-              directHTTPConfiguration(in: record)?.bearerToken.isEmpty == false else { return nil }
+              let direct = directHTTPConfiguration(in: record), !direct.bearerToken.isEmpty else { return nil }
+        if let identity, identity != FileOutbox.legacyReceiverIdentity(
+            receiverURLString: direct.receiverURLString, bearerToken: direct.bearerToken
+        ) { return nil }
         return (record.localScope.bindingID, "g\(record.localScope.generation)")
     }
 

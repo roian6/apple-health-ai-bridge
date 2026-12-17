@@ -85,6 +85,444 @@ final class DailyProjectionRepairTests: XCTestCase {
         try exportCollision(HealthBridgeBatchEncoder().encode(batch), name: "steps-0")
     }
 
+    func testOversizedStepsKeepEvidenceAndCommitOnlyAfterFinalACK() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let removed = UUID()
+        let samples = ([removed] + (0..<500).map { _ in UUID() }).map {
+            HealthKitStepSampleSummary(
+                uuid: $0, start: fixture.b, end: fixture.b.addingTimeInterval(60), count: 1,
+                provenance: .init(sourceName: String(repeating: "é", count: 5_100))
+            )
+        }
+        let raw = StepCountSyncBatchFactory.makeAnchoredStepBatch(
+            stepSamples: samples, deletedStepSamples: [.init(uuid: removed, deletedAt: fixture.end)],
+            anchorCursorValue: "synthetic-step-anchor", windowStart: fixture.a,
+            windowEnd: fixture.end, generatedAt: fixture.end
+        )
+        let order = try fixture.outbox.reserveDailyProjectionObservation()
+        let batch = try XCTUnwrap(fixture.outbox.prepareProjectionRawBatches(
+            [raw], order: order, receiverBindingID: fixture.receiver, typeCode: "steps",
+            fallbackStart: fixture.a, end: fixture.end, calendar: fixture.calendar
+        ).first)
+        let encoder = HealthBridgeBatchEncoder()
+        XCTAssertGreaterThan(try encoder.encode(batch).count, 5_000_000)
+        XCTAssertEqual(batch.samples.count, 500)
+        XCTAssertEqual(batch.deletedRecords.count, 2)
+        XCTAssertEqual(try fixture.repairStart(type: "steps"), fixture.b)
+        let kind = StepCountSyncBatchFactory.anchoredCursorKind
+        let source = fixture.source.sourceKey
+        let checkpoint = FileOutboxCursorCheckpoint(
+            receiverIdentity: fixture.receiver, sourceKey: source, cursorKind: kind, cursorValue: "synthetic-step-anchor"
+        )
+        let daily = try XCTUnwrap(DailyActivityAggregateSyncBatchFactory.makeDailyActivityAggregateBatch(
+            aggregates: [.init(typeCode: "steps", dayStart: fixture.b, dayEnd: fixture.end, value: 500,
+                               calendarDay: "2024-03-10", timeZoneIdentifier: fixture.calendar.timeZone.identifier)],
+            typeCodes: ["steps"], windowStart: fixture.b, windowEnd: fixture.end, generatedAt: fixture.end
+        ))
+        let complete = try DailyProjectionObservation(
+            order: fixture.outbox.reserveDailyProjectionObservation(), typeCode: "steps", statisticsWindow: daily.exportWindow
+        ).appending(to: daily)
+        try exportCollision(encoder.encode(complete), name: "repair")
+        for (route, limit) in [("mailbox", DeliveryProtocolV1.maxPayloadBytes), ("direct", DirectBatchPacker.maximumBytes)] {
+            let payloads = try DirectBatchPacker.encodeRawQuantity(batch, byteLimit: limit)
+            XCTAssertGreaterThan(payloads.count, 1)
+            var parts: [HealthBridgeBatchV1] = []
+            for (index, bytes) in payloads.enumerated() {
+                XCTAssertLessThanOrEqual(bytes.count, limit)
+                if route == "mailbox" { try DeliveryProtocolV1.validatePayload(bytes) }
+                let part = try JSONDecoder().decode(HealthBridgeBatchV1.self, from: bytes)
+                parts.append(part)
+                XCTAssertEqual(try encoder.encode(part).count, bytes.count)
+                XCTAssertLessThanOrEqual(part.samples.count + part.deletedRecords.count, 500)
+                XCTAssertEqual(part.sync.cursors.contains { $0.cursorKind == kind }, index == payloads.count - 1)
+                let evidence = try projectionObservation(part)
+                XCTAssertEqual(evidence.sequence, order.sequence)
+                XCTAssertEqual(evidence.namespace, order.namespace)
+                XCTAssertEqual(Set(evidence.rawIntervals.map(\.clientRecordID)),
+                               Set(part.samples.map(\.clientRecordID) + part.deletedRecords.map(\.clientRecordID)))
+                try exportCollision(bytes, name: "\(route)-\(index)")
+            }
+            XCTAssertTrue(parts.flatMap(\.samples) == batch.samples)
+            XCTAssertTrue(parts.flatMap(\.deletedRecords) == batch.deletedRecords)
+            guard route == "direct" else { continue }
+            let ledger = try DirectUploadLedger(
+                batches: parts, generation: "generation", generations: ["steps": 1], checkpoints: [checkpoint]
+            )
+            let items = try fixture.outbox.enqueueSequence(
+                payloads, receiverIdentity: fixture.receiver, cursorCheckpoint: checkpoint, direct: ledger
+            )
+            let dailyLedger = try DirectUploadLedger(
+                batches: [complete], generation: "generation", generations: ["steps": 1], checkpoints: []
+            )
+            let dailyItem = try XCTUnwrap(fixture.outbox.enqueueSequence(
+                [encoder.encode(complete)], receiverIdentity: fixture.receiver, direct: dailyLedger
+            ).first)
+            let store = try FileSyncCursorStore(fileURL: fixture.directory.appendingPathComponent("cursors"))
+            for (index, item) in (items + [dailyItem]).enumerated() {
+                try fixture.reopen()
+                let queue = fixture.outbox
+                let window = try queue.directUploadWindow(queue.pendingItems(), generation: "generation", owned: [], limit: 3)
+                XCTAssertEqual(window.map(\.id), [item.id])
+                if index < items.count {
+                    XCTAssertTrue(try queue.payloadForDirectLease(item, generation: "generation") == payloads[index])
+                    XCTAssertNil(try store.cursorValue(receiverBindingID: fixture.receiver, sourceKey: source, cursorKind: kind))
+                    XCTAssertEqual(try fixture.repairStart(type: "steps"), fixture.b)
+                } else {
+                    XCTAssertTrue(try store.cursorValue(receiverBindingID: fixture.receiver, sourceKey: source,
+                                                        cursorKind: kind) == checkpoint.cursorValue)
+                }
+                let finalizer = OutboxDeliveryCursorFinalizer(outbox: queue, cursorStore: store)
+                _ = try finalizer.recordDirectReceiverAcceptance(itemID: item.id, receiverBindingID: fixture.receiver)
+            }
+            XCTAssertNil(try fixture.repairStart(type: "steps"))
+        }
+    }
+
+    func testOversizedTombstoneOnlyAndRecordBoundaries() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let empty = try fixture.prepareAnchoredSteps(ids: [])
+        let evidence = try projectionObservation(empty)
+        for count in [500, 501, 30_000] {
+            let deleted = (0..<count).map { _ in
+                HealthBridgeDeletedRecord(recordFamily: "sample", sourceKey: fixture.source.sourceKey,
+                    clientRecordID: "hk-step-sample-\(UUID().uuidString.lowercased())", deletedAt: empty.generatedAt)
+            }
+            let batch = HealthBridgeBatchV1(
+                generatedAt: empty.generatedAt, exportWindow: empty.exportWindow, sources: empty.sources,
+                healthTypes: empty.healthTypes, samples: [], workouts: [], sleepSessions: [],
+                deletedRecords: deleted, sync: empty.sync
+            )
+            if count == 30_000 { XCTAssertGreaterThan(try HealthBridgeBatchEncoder().encode(batch).count, 5_000_000) }
+            let pages = try DirectBatchPacker.encodeRawQuantity(batch)
+            XCTAssertEqual(pages.count, (count + 499) / 500)
+            let parts = try pages.map { try JSONDecoder().decode(HealthBridgeBatchV1.self, from: $0) }
+            XCTAssertTrue(parts.flatMap(\.deletedRecords) == deleted)
+            XCTAssertTrue(parts.dropLast().allSatisfy { $0.sync.cursors.count == 1 })
+            XCTAssertEqual(parts.last?.sync.cursors.count, 2)
+            for part in parts { XCTAssertEqual(try projectionObservation(part), evidence) }
+        }
+    }
+
+    func testOversizedSingleStepFailsClosedAtCanonicalByteBoundaries() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let template = try fixture.prepareAnchoredSteps()
+        let sample = try XCTUnwrap(template.samples.first)
+        func single(_ padding: Int) -> HealthBridgeBatchV1 {
+            let padded = HealthBridgeSample(
+                clientRecordID: sample.clientRecordID, sourceKey: sample.sourceKey, typeCode: sample.typeCode,
+                startTime: sample.startTime, endTime: sample.endTime, value: sample.value, unit: sample.unit,
+                metadata: ["healthkit_source_name": String(repeating: "x", count: padding)]
+            )
+            return HealthBridgeBatchV1(
+                generatedAt: template.generatedAt, exportWindow: template.exportWindow, sources: template.sources,
+                healthTypes: template.healthTypes, samples: [padded], workouts: [], sleepSessions: [],
+                deletedRecords: [], sync: template.sync
+            )
+        }
+        let overhead = try HealthBridgeBatchEncoder().encode(single(0)).count
+        for limit in [DeliveryProtocolV1.maxPayloadBytes, DirectBatchPacker.maximumBytes] {
+            let bytes = try DirectBatchPacker.encodeRawQuantity(single(limit - overhead), byteLimit: limit)
+            XCTAssertEqual(bytes.map(\.count), [limit])
+            XCTAssertThrowsError(try DirectBatchPacker.encodeRawQuantity(single(limit - overhead + 1), byteLimit: limit))
+        }
+        let exact = try DirectBatchPacker.encodeRawQuantity(single(5_000_000 - overhead))
+        XCTAssertEqual(exact.map(\.count), [5_000_000])
+        try exportCollision(XCTUnwrap(exact.first), name: "exact-limit")
+        XCTAssertThrowsError(try DirectBatchPacker.encodeRawQuantity(single(5_000_001 - overhead)))
+        XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty)
+    }
+
+    func testReceiverSizedDailyRepairRoundTripsAtTheDirectLimit() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let start = Date(timeIntervalSince1970: 1_609_459_200)
+        let end = start.addingTimeInterval(1_000 * 86_400)
+        let types = HealthBridgeBackgroundSync.dailyActivityTypeCodes
+        let aggregates = types.flatMap { type in
+            (0..<1_000).map { index in
+                let day = start.addingTimeInterval(Double(index * 86_400))
+                return HealthKitDailyActivityAggregate(
+                    typeCode: type, dayStart: day, dayEnd: day.addingTimeInterval(86_400), value: 1,
+                    calendarDay: String(HealthBridgeUTCFormatter.string(from: day).prefix(10)), timeZoneIdentifier: "UTC"
+                )
+            }
+        }
+        var batch = try XCTUnwrap(DailyActivityAggregateSyncBatchFactory.makeDailyActivityAggregateBatch(
+            aggregates: aggregates, typeCodes: types, windowStart: start, windowEnd: end, generatedAt: end
+        ))
+        let order = try fixture.outbox.reserveDailyProjectionObservation()
+        for type in types {
+            batch = try DailyProjectionObservation(
+                order: order, typeCode: type, statisticsWindow: batch.exportWindow
+            ).appending(to: batch)
+        }
+        let bytes = try HealthBridgeBatchEncoder().encode(batch)
+        XCTAssertGreaterThan(bytes.count, 4_000_000)
+        XCTAssertLessThanOrEqual(bytes.count, 5_000_000)
+        let item = try fixture.outbox.enqueue(bytes, receiverIdentity: fixture.receiver)
+        try fixture.reopen()
+        XCTAssertTrue(try fixture.outbox.payloadForDirectLease(item, generation: "generation") == bytes)
+        XCTAssertThrowsError(try BatchPayloadLimit.check([bytes], mailbox: true))
+        try exportCollision(bytes, name: "daily-repair")
+    }
+
+    func testIndependentDirectACKBehindHeldSequenceSurvivesReopen() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let encoder = HealthBridgeBatchEncoder()
+        let steps = try fixture.prepareAnchoredSteps()
+        let bytes = try encoder.encode(steps)
+        try fixture.outbox.stageEnqueueSequenceForTesting(
+            [bytes, bytes], receiverIdentity: fixture.receiver, stagedPayloadCount: 2
+        )
+        let staged = try FileManager.default.contentsOfDirectory(at: fixture.directory, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "staged" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+        let large = bytes + Data(repeating: 32, count: BatchPayloadLimit.direct)
+        try large.write(to: XCTUnwrap(staged.last))
+        let first = try XCTUnwrap(staged.first)
+        try FileManager.default.moveItem(at: first, to: first.deletingPathExtension().appendingPathExtension("json"))
+        try fixture.reopen()
+        let workout = WorkoutSyncBatchFactory.makeAnchoredWorkoutBatch(
+            workouts: [.init(uuid: UUID(), workoutType: "running", start: fixture.b, end: fixture.end,
+                             durationSeconds: 600, activeEnergyKcal: nil, distanceMeters: nil)],
+            deletedWorkouts: [], anchorCursorValue: "synthetic-workout", windowStart: fixture.b, windowEnd: fixture.end
+        )
+        let cursor = try XCTUnwrap(workout.sync.cursors.first)
+        let checkpoint = FileOutboxCursorCheckpoint(receiverIdentity: fixture.receiver, sourceKey: cursor.sourceKey,
+                                                     cursorKind: cursor.cursorKind, cursorValue: cursor.cursorValue)
+        let ledger = try DirectUploadLedger(batches: [workout], generation: "g1", generations: [:], checkpoints: [checkpoint])
+        let dependent = try DirectUploadLedger(batches: [steps], generation: "g1", generations: [:], checkpoints: [])
+        XCTAssertThrowsError(try fixture.outbox.enqueueSequence([bytes], receiverIdentity: fixture.receiver, direct: dependent))
+        XCTAssertThrowsError(try fixture.outbox.enqueueSequence([encoder.encode(workout)], receiverIdentity: "other", direct: ledger))
+        let item = try XCTUnwrap(fixture.outbox.enqueueSequence(
+            [encoder.encode(workout)], receiverIdentity: fixture.receiver, cursorCheckpoint: checkpoint, direct: ledger
+        ).first)
+        try fixture.reopen()
+        XCTAssertEqual(try fixture.outbox.pendingQueueSnapshot().count, 3)
+        let candidates = try fixture.outbox.uploadablePendingItems(for: fixture.receiver)
+        XCTAssertEqual(try fixture.outbox.directUploadWindow(candidates, generation: "g1", owned: [], limit: 3), [item])
+        _ = try fixture.outbox.recordDirectUploadAcceptance(
+            itemID: item.id, receiverIdentity: fixture.receiver, sleepChecked: true, onNewAcceptance: {}
+        )
+        try fixture.reopen()
+        let store = try FileSyncCursorStore(fileURL: fixture.directory.appendingPathComponent("cursors"))
+        let finalizer = OutboxDeliveryCursorFinalizer(outbox: fixture.outbox, cursorStore: store)
+        XCTAssertTrue(try finalizer.finalizeDirectAcknowledgments(receiverBindingID: fixture.receiver))
+        XCTAssertEqual(try store.cursorValue(receiverBindingID: fixture.receiver, sourceKey: cursor.sourceKey,
+                                             cursorKind: cursor.cursorKind), cursor.cursorValue)
+        XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty)
+        XCTAssertEqual(try fixture.outbox.pendingQueueSnapshot().count, 2)
+        XCTAssertTrue(try Data(contentsOf: XCTUnwrap(staged.last)) == large)
+        XCTAssertThrowsError(try fixture.outbox.enqueueSequence([bytes], receiverIdentity: fixture.receiver, direct: dependent))
+    }
+
+    @MainActor
+    func testNutritionSplitKeepsEarlierLogicalPositionAcrossStagedTail() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let parent = try NutritionOrderingTests.workoutBatch(energy: 10, includesNutrition: true, source: fixture.source)
+        let checkpoint = FileOutboxCursorCheckpoint(receiverIdentity: fixture.receiver, sourceKey: fixture.source.sourceKey,
+                                                     cursorKind: "dietary_protein", cursorValue: "synthetic-checkpoint")
+        _ = try fixture.outbox.enqueueSequence([parent], receiverIdentity: fixture.receiver, cursorCheckpoint: checkpoint)
+        let tail = try HealthBridgeBatchEncoder().encode(ConnectionTestBatchFactory.make())
+            + Data(repeating: 32, count: DeliveryProtocolV1.maxPayloadBytes)
+        try fixture.outbox.stageEnqueueSequenceForTesting([tail], receiverIdentity: fixture.receiver, stagedPayloadCount: 1)
+        let store = try FileSyncCursorStore(fileURL: fixture.directory.appendingPathComponent("cursors"))
+        for supported in [false, true] {
+            try fixture.reopen()
+            let outbox = fixture.outbox
+            try await outbox.prepareNutritionCompatibility()
+            let child = try XCTUnwrap(outbox.nutritionCompatibleItems(
+                for: fixture.receiver, support: supported ? .supported : .unsupported
+            ).first)
+            let batch = try JSONDecoder().decode(HealthBridgeBatchV1.self, from: Data(contentsOf: child.fileURL))
+            XCTAssertEqual(batch.workouts.count, supported ? 0 : 1)
+            XCTAssertEqual(batch.samples.count, supported ? 1 : 0)
+            XCTAssertTrue(child.id.hasPrefix(supported ? "00000000000000000004-" : "00000000000000000003-"))
+            let finalizer = OutboxDeliveryCursorFinalizer(outbox: outbox, cursorStore: store)
+            XCTAssertEqual(try finalizer.recordDirectReceiverAcceptance(
+                itemID: child.id, receiverBindingID: fixture.receiver
+            ), supported)
+            XCTAssertEqual(try store.cursorValue(receiverBindingID: fixture.receiver, sourceKey: fixture.source.sourceKey,
+                                                cursorKind: checkpoint.cursorKind), supported ? checkpoint.cursorValue : nil)
+        }
+        XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty)
+        XCTAssertEqual(try fixture.outbox.pendingQueueSnapshot().count, 1)
+    }
+
+    func testLegacyOversizedStagedTailCannotPublishAnyMemberOrLoseEarlierACK() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let end = fixture.end
+        let batch = WorkoutSyncBatchFactory.makeAnchoredWorkoutBatch(
+            workouts: [.init(uuid: UUID(), workoutType: "running", start: fixture.b, end: end,
+                             durationSeconds: 600, activeEnergyKcal: nil, distanceMeters: nil)],
+            deletedWorkouts: [], anchorCursorValue: "synthetic-workout-anchor",
+            windowStart: fixture.b, windowEnd: end, generatedAt: end
+        )
+        let cursor = try XCTUnwrap(batch.sync.cursors.first)
+        let checkpoint = FileOutboxCursorCheckpoint(
+            receiverIdentity: fixture.receiver, sourceKey: cursor.sourceKey,
+            cursorKind: cursor.cursorKind, cursorValue: cursor.cursorValue
+        )
+        let earlier = try XCTUnwrap(fixture.outbox.enqueueSequence(
+            [HealthBridgeBatchEncoder().encode(batch)], receiverIdentity: fixture.receiver, cursorCheckpoint: checkpoint
+        ).first)
+        try fixture.outbox.stageEnqueueSequenceForTesting(
+            [Data([2]), Data([3])], receiverIdentity: fixture.receiver, stagedPayloadCount: 2
+        )
+        let staged = try FileManager.default.contentsOfDirectory(at: fixture.directory, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "staged" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+        XCTAssertEqual(staged.count, 2)
+        try Data(repeating: 32, count: 5_000_001).write(to: XCTUnwrap(staged.last))
+        try fixture.reopen()
+        XCTAssertEqual(try fixture.outbox.pendingItems().map(\.id), [earlier.id])
+        XCTAssertNotNil(try fixture.outbox.recordDirectUploadAcceptance(
+            itemID: earlier.id, receiverIdentity: fixture.receiver, sleepChecked: true, onNewAcceptance: {}
+        ))
+        try fixture.reopen()
+        let store = try FileSyncCursorStore(fileURL: fixture.directory.appendingPathComponent("cursors"))
+        func committed() throws -> String? {
+            try store.cursorValue(receiverBindingID: fixture.receiver, sourceKey: cursor.sourceKey, cursorKind: cursor.cursorKind)
+        }
+        XCTAssertNil(try committed())
+        XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty)
+        let finalizer = OutboxDeliveryCursorFinalizer(outbox: fixture.outbox, cursorStore: store)
+        XCTAssertTrue(try finalizer.finalizeDirectAcknowledgments(receiverBindingID: fixture.receiver))
+        XCTAssertTrue(try committed() == cursor.cursorValue)
+        try fixture.reopen()
+        XCTAssertTrue(try fixture.outbox.pendingCursorCheckpoints().isEmpty)
+        XCTAssertEqual(try fixture.outbox.directHold(fixture.outbox.pendingItems(), generation: "generation"), .oversized)
+        XCTAssertThrowsError(try fixture.outbox.uploadablePendingItems(for: fixture.receiver))
+        XCTAssertThrowsError(try fixture.outbox.enqueue(Data([4]), receiverIdentity: fixture.receiver))
+        XCTAssertTrue(staged.allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: fixture.directory.path)
+            .allSatisfy { !$0.hasSuffix(".json") })
+    }
+
+    func testLegacyOversizedDirectLeaseAndPlainFlushHoldWithoutSending() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let legacy = try fixture.outbox.enqueue(Data([1]), receiverIdentity: fixture.receiver)
+        try Data(repeating: 32, count: 5_000_001).write(to: legacy.fileURL)
+        try fixture.reopen()
+        XCTAssertThrowsError(try fixture.outbox.payloadForDirectLease(legacy, generation: "generation"))
+        let summary = try await fixture.outbox.flushPending(receiverIdentity: fixture.receiver) { _, _ in
+            XCTFail("Oversized bytes must not reach transport")
+        }
+        XCTAssertEqual(summary.failedCount, 1)
+        XCTAssertEqual(try fixture.outbox.pendingItems().map(\.id), [legacy.id])
+    }
+
+    @MainActor
+    func testFittingWorkoutCannotReleaseCheckpointWithOversizedDietaryRemainder() async throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let mixed = try JSONDecoder().decode(HealthBridgeBatchV1.self, from: NutritionOrderingTests.workoutBatch(
+            energy: 10, includesNutrition: true, source: fixture.source
+        ))
+        let sample = try XCTUnwrap(mixed.samples.first)
+        let large = HealthBridgeSample(
+            clientRecordID: sample.clientRecordID, sourceKey: sample.sourceKey, typeCode: sample.typeCode,
+            startTime: sample.startTime, endTime: sample.endTime, value: sample.value, unit: sample.unit,
+            metadata: ["healthkit_source_name": String(repeating: "x", count: DeliveryProtocolV1.maxPayloadBytes)]
+        )
+        let parent = HealthBridgeBatchV1(
+            generatedAt: mixed.generatedAt, exportWindow: mixed.exportWindow, sources: mixed.sources,
+            healthTypes: mixed.healthTypes, samples: [large], workouts: mixed.workouts,
+            sleepSessions: [], deletedRecords: [], sync: mixed.sync
+        )
+        let encoder = HealthBridgeBatchEncoder()
+        let supported = try XCTUnwrap(NutritionCompatibility.supportedProjection(parent))
+        XCTAssertLessThan(try encoder.encode(supported).count, DeliveryProtocolV1.maxPayloadBytes)
+        XCTAssertGreaterThan(try encoder.encode(NutritionCompatibility.nutritionRemainder(parent)).count,
+                             DeliveryProtocolV1.maxPayloadBytes)
+        let checkpoint = FileOutboxCursorCheckpoint(receiverIdentity: fixture.receiver, sourceKey: fixture.source.sourceKey,
+                                                     cursorKind: "dietary_protein", cursorValue: "synthetic-checkpoint")
+        let bytes = try encoder.encode(parent)
+        let items = try fixture.outbox.enqueueSequence([bytes], receiverIdentity: fixture.receiver, cursorCheckpoint: checkpoint)
+        try await fixture.outbox.prepareNutritionCompatibility()
+        XCTAssertTrue(try fixture.outbox.nutritionCompatibleItems(for: fixture.receiver, support: .unsupported).isEmpty)
+        try fixture.reopen()
+        XCTAssertEqual(try fixture.outbox.pendingItems(), items)
+        XCTAssertTrue(try Data(contentsOf: XCTUnwrap(items.first).fileURL) == bytes)
+        XCTAssertEqual(try fixture.outbox.pendingCursorCheckpoint(), checkpoint)
+    }
+
+    @MainActor
+    func testOversizedNutritionTailDefersDependentCursorAndPreservesHead() async throws {
+        for legacy in [false, true] {
+            let fixture = try Fixture()
+            defer { fixture.remove() }
+            let steps = try fixture.prepareAnchoredSteps()
+            let bytes = try HealthBridgeBatchEncoder().encode(steps)
+            let head = try fixture.outbox.enqueue(bytes, receiverIdentity: fixture.receiver)
+            let source = HealthBridgeSource(sourceKey: fixture.source.sourceKey,
+                                            name: String(repeating: "x", count: 1_100_000), kind: .phone)
+            let mixed = try JSONDecoder().decode(HealthBridgeBatchV1.self, from: NutritionOrderingTests.workoutBatch(
+                energy: 1, includesNutrition: true, source: source
+            ))
+            let parent = HealthBridgeBatchV1(
+                generatedAt: mixed.generatedAt, exportWindow: mixed.exportWindow, sources: mixed.sources,
+                healthTypes: mixed.healthTypes, samples: mixed.samples, workouts: mixed.workouts,
+                sleepSessions: [], deletedRecords: [], sync: steps.sync
+            )
+            _ = try fixture.outbox.enqueue(HealthBridgeBatchEncoder().encode(parent), receiverIdentity: fixture.receiver)
+            _ = try fixture.outbox.enqueue(bytes, receiverIdentity: fixture.receiver)
+            if legacy {
+                var manifest = try fixture.manifest()
+                var entries = try XCTUnwrap(manifest["entries"] as? [[String: Any]])
+                entries[1]["nutritionOrderingVersion"] = nil
+                manifest["entries"] = entries
+                try fixture.writeManifest(manifest)
+                try fixture.reopen()
+            }
+            try await fixture.outbox.prepareNutritionCompatibility()
+            for support in [NutritionSupport.unknown, .unsupported, .supported] {
+                XCTAssertEqual(try fixture.outbox.nutritionCompatibleItems(
+                    for: fixture.receiver, support: support
+                ).map(\.id), [head.id])
+                XCTAssertEqual(try fixture.outbox.preparedNutritionItems(
+                    for: fixture.receiver, support: support
+                ).map(\.id), [head.id])
+            }
+            XCTAssertEqual(try fixture.outbox.pendingItems().count, 3)
+        }
+    }
+
+    func testOversizedSequenceRejectedBeforeAnyPublication() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let tooLarge = Data(repeating: 32, count: 5_000_001)
+        XCTAssertEqual(DirectBatchPacker.maximumBytes, 4_000_000)
+        for count in [4_000_001, 5_000_000] {
+            let item = try fixture.outbox.enqueue(tooLarge.prefix(count), receiverIdentity: fixture.receiver)
+            XCTAssertEqual(try fixture.outbox.payloadForDirectLease(item, generation: "generation").count, count)
+            try fixture.outbox.markUploaded(item)
+        }
+        let mailboxLimit = DeliveryProtocolV1.maxPayloadBytes
+        XCTAssertNoThrow(try BatchPayloadLimit.check([tooLarge.prefix(mailboxLimit)], mailbox: true))
+        XCTAssertThrowsError(try BatchPayloadLimit.check([tooLarge.prefix(mailboxLimit + 1)], mailbox: true))
+        XCTAssertThrowsError(try fixture.outbox.enqueueSequence([Data([1]), tooLarge], receiverIdentity: fixture.receiver))
+        XCTAssertThrowsError(try fixture.outbox.enqueueIfAbsent(tooLarge, receiverIdentity: fixture.receiver))
+        try fixture.reopen()
+        XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty)
+
+        // A stricter server can reject even valid bytes. Preserve them for
+        // explicit recovery without retrying on every automatic wake.
+        let item = try fixture.outbox.enqueue(Data([1]), receiverIdentity: fixture.receiver)
+        try fixture.outbox.recordDirectFailure(itemID: item.id, generation: "generation", status: 413)
+        try fixture.reopen()
+        let pending = try fixture.outbox.pendingItems()
+        XCTAssertEqual(pending.map(\.id), [item.id])
+        XCTAssertTrue(try fixture.outbox.directUploadWindow(
+            pending, generation: "generation", owned: [], limit: 3, now: .distantFuture
+        ).isEmpty)
+    }
+
     private func exportCollision(_ payload: Data, name: String) throws {
         guard let directory = ProcessInfo.processInfo.environment["HEALTH_BRIDGE_SYNTHETIC_REPLAY"] else { return }
         let url = URL(fileURLWithPath: directory).appendingPathComponent("collision-\(name).json")
@@ -206,6 +644,76 @@ final class DailyProjectionRepairTests: XCTestCase {
                 )
                 XCTAssertEqual(try reset.outbox.reserveDailyProjectionObservation(for: owner).sequence, 2)
             }
+        }
+    }
+
+    func testInterruptedLegacyResetAccountsForRenamedPrefixAndStagedTailWithoutPublication() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let owner = try FileOutbox.ObservationOwner(installationID: "synthetic", receiverBindingID: fixture.receiver)
+        let bytes = try HealthBridgeBatchEncoder().encode(ConnectionTestBatchFactory.make())
+        let large = bytes + Data(repeating: 32, count: DeliveryProtocolV1.maxPayloadBytes)
+        try fixture.outbox.stageEnqueueSequenceForTesting(
+            [bytes, large], receiverIdentity: fixture.receiver, stagedPayloadCount: 2
+        )
+        let staged = try FileManager.default.contentsOfDirectory(at: fixture.directory, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "staged" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+        let first = try XCTUnwrap(staged.first)
+        let last = try XCTUnwrap(staged.last)
+        try FileManager.default.moveItem(at: first, to: first.deletingPathExtension().appendingPathExtension("json"))
+        try FileOutbox.beginTerminalResetRequest(directory: fixture.directory)
+        try fixture.reopen()
+        try fixture.outbox.prepareObservationReset(retaining: owner)
+        XCTAssertFalse(try fixture.outbox.hasIssuedObservation())
+        XCTAssertEqual(try fixture.manifest()["nextSequence"] as? Int, 1)
+        XCTAssertTrue(try Data(contentsOf: last) == large)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: last.deletingPathExtension().appendingPathExtension("json").path))
+        try FileOutbox.beginDestructiveRecovery(directory: fixture.directory)
+        let reset = try FileOutbox.completeConfirmedTerminalReset(directory: fixture.directory, observationReset: .retained(owner))
+        XCTAssertTrue(try reset.outbox.pendingItems().isEmpty)
+        XCTAssertEqual(try reset.outbox.reserveDailyProjectionObservation(for: owner).sequence, 3)
+    }
+
+    func testLegacyResetRejectsAmbiguousStagedEvidence() throws {
+        enum Damage: CaseIterable { case foreign, gap, missing, duplicate, reversed, orphan, observation, turn, malformed }
+        for damage in Damage.allCases {
+            let fixture = try Fixture()
+            defer { fixture.remove() }
+            let owner = try FileOutbox.ObservationOwner(installationID: "synthetic", receiverBindingID: fixture.receiver)
+            if damage == .gap {
+                _ = try fixture.outbox.reserveDailyProjectionObservation()
+                var manifest = try fixture.manifest()
+                manifest.removeValue(forKey: "observationNamespace")
+                try fixture.writeManifest(manifest)
+            }
+            let batch = try fixture.batch([])
+            let observed = try DailyProjectionObservation(
+                order: .init(namespace: UUID().uuidString.lowercased(), sequence: 1),
+                typeCode: fixture.type, statisticsWindow: batch.exportWindow
+            ).appending(to: batch)
+            let bytes = try HealthBridgeBatchEncoder().encode(damage == .observation ? observed : batch)
+            try fixture.outbox.stageEnqueueSequenceForTesting(
+                [bytes, damage == .malformed ? Data([1]) : bytes],
+                receiverIdentity: damage == .foreign ? "different" : fixture.receiver,
+                stagedPayloadCount: damage == .missing ? 1 : 2
+            )
+            if damage == .turn {
+                var manifest = try fixture.manifest()
+                manifest["rawStepsTurn"] = ["binding": fixture.receiver, "connection": "legacy", "generation": 1] as [String: Any]
+                try fixture.writeManifest(manifest)
+            }
+            if damage == .orphan { try bytes.write(to: fixture.directory.appendingPathComponent("orphan.staged")) }
+            let files = try FileManager.default.contentsOfDirectory(at: fixture.directory, includingPropertiesForKeys: nil)
+                .filter { $0.pathExtension == "staged" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+            let last = try XCTUnwrap(files.last)
+            let final = last.deletingPathExtension().appendingPathExtension("json")
+            if damage == .duplicate { try FileManager.default.copyItem(at: last, to: final) }
+            if damage == .reversed { try FileManager.default.moveItem(at: last, to: final) }
+            try FileOutbox.beginTerminalResetRequest(directory: fixture.directory)
+            try fixture.reopen()
+            XCTAssertThrowsError(try fixture.outbox.prepareObservationReset(retaining: owner), "\(damage)")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.outbox.observationURL.path), "\(damage)")
+            XCTAssertTrue(fixture.outbox.destructiveRecoveryIsRequested)
         }
     }
 

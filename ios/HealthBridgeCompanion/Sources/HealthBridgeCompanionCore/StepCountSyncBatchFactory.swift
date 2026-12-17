@@ -265,6 +265,7 @@ public enum StepCountSyncBatchFactory {
             startTime: HealthBridgeUTCFormatter.string(from: windowStart),
             endTime: HealthBridgeUTCFormatter.string(from: windowEnd)
         )
+        let formatter = HealthBridgeUTCFormatter.makeFormatter()
         let validStepSamples = stepSamples
             .filter { $0.count > 0 && $0.start <= $0.end }
         var sampleRecords = validStepSamples
@@ -287,8 +288,8 @@ public enum StepCountSyncBatchFactory {
                     clientRecordID: stepSampleClientRecordID(for: sample.uuid),
                     sourceKey: source.sourceKey,
                     typeCode: HealthBridgeHealthType.steps.typeCode,
-                    startTime: HealthBridgeUTCFormatter.string(from: sample.start),
-                    endTime: HealthBridgeUTCFormatter.string(from: sample.end),
+                    startTime: HealthBridgeUTCFormatter.string(from: sample.start, using: formatter),
+                    endTime: HealthBridgeUTCFormatter.string(from: sample.end, using: formatter),
                     value: sample.count,
                     unit: HealthBridgeHealthType.steps.defaultUnit,
                     metadata: metadata
@@ -306,15 +307,17 @@ public enum StepCountSyncBatchFactory {
                     recordFamily: "sample",
                     sourceKey: source.sourceKey,
                     clientRecordID: stepSampleClientRecordID(for: deletedSample.uuid),
-                    deletedAt: HealthBridgeUTCFormatter.string(from: deletedSample.deletedAt)
+                    deletedAt: HealthBridgeUTCFormatter.string(from: deletedSample.deletedAt, using: formatter)
                 )
             }
+        let touchedDays = Set(sampleRecords.map { legacyDailyStepRecordID(utcStart: $0.startTime) })
         let intervals = removeDeletedSamples(from: &sampleRecords, deletions: deletedRawRecords)
-        let legacyAggregateTombstones = legacyDailyStepAggregateTombstones(
-            for: validStepSamples,
-            source: source,
-            deletedAt: generatedAt
-        )
+        let legacyAggregateTombstones = touchedDays.sorted().map {
+            HealthBridgeDeletedRecord(
+                recordFamily: "sample", sourceKey: source.sourceKey, clientRecordID: $0,
+                deletedAt: HealthBridgeUTCFormatter.string(from: generatedAt, using: formatter)
+            )
+        }
 
         var batch = HealthBridgeBatchV1(
             generatedAt: HealthBridgeUTCFormatter.string(from: generatedAt),
@@ -341,34 +344,16 @@ public enum StepCountSyncBatchFactory {
     }
 
     static func legacyDailyStepRecordID(for date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.dateFormat = "yyyyMMdd"
-        return "hk-steps-\(formatter.string(from: date))"
+        legacyDailyStepRecordID(utcStart: HealthBridgeUTCFormatter.string(from: date))
+    }
+
+    // Use the same UTC day as the Receiver's raw Steps pairing rule.
+    static func legacyDailyStepRecordID(utcStart: String) -> String {
+        "hk-steps-" + utcStart.prefix(10).replacingOccurrences(of: "-", with: "")
     }
 
     private static func stepSampleClientRecordID(for uuid: UUID) -> String {
         "hk-step-sample-\(uuid.uuidString.lowercased())"
-    }
-
-    private static func legacyDailyStepAggregateTombstones(
-        for samples: [HealthKitStepSampleSummary],
-        source: HealthBridgeSource,
-        deletedAt: Date
-    ) -> [HealthBridgeDeletedRecord] {
-        let touchedDayRecordIDs = Set(samples.map { legacyDailyStepRecordID(for: $0.start) })
-        return touchedDayRecordIDs
-            .sorted()
-            .map { clientRecordID in
-                HealthBridgeDeletedRecord(
-                    recordFamily: "sample",
-                    sourceKey: source.sourceKey,
-                    clientRecordID: clientRecordID,
-                    deletedAt: HealthBridgeUTCFormatter.string(from: deletedAt)
-                )
-            }
     }
 }
 
@@ -486,13 +471,16 @@ public struct HealthKitAnchoredSleepChanges: Equatable, Sendable {
     public let deletedSamples: [HealthKitDeletedSleepSample]
     public let anchorCursorValue: String
     public let receivedAt: Date
+    public let mayHaveMoreChanges: Bool
 
     public init(
         addedSamples: [HealthKitSleepChildSample],
         deletedSamples: [HealthKitDeletedSleepSample],
         anchorCursorValue: String,
-        receivedAt: Date
+        receivedAt: Date,
+        mayHaveMoreChanges: Bool = false
     ) {
+        self.mayHaveMoreChanges = mayHaveMoreChanges
         self.addedSamples = addedSamples
         self.deletedSamples = deletedSamples
         self.anchorCursorValue = anchorCursorValue
@@ -593,7 +581,8 @@ public struct AnchoredSleepSyncPreparer: Sendable {
         changes: HealthKitAnchoredSleepChanges,
         receiverSettingsGeneration: String,
         historyDepth: HealthHistoryDepth,
-        generatedAt: Date
+        generatedAt: Date,
+        mailbox: Bool = false
     ) async throws -> AnchoredSleepSyncPreparation? {
         try Task.checkCancellation()
 
@@ -618,6 +607,11 @@ public struct AnchoredSleepSyncPreparer: Sendable {
             try Task.checkCancellation()
             let payload = try HealthBridgeBatchEncoder().encode(transition.batch)
             try Task.checkCancellation()
+            // One journal and ACK cover the reset, revisions, retirements
+            // and anchor together. Never cut a transition into session slices.
+            guard payload.count <= BatchPayloadLimit.bytes(mailbox: mailbox) else {
+                throw BatchSizeError.sleepTransitionTooLarge
+            }
             return AnchoredSleepSyncPreparation(transition: transition, payload: payload)
         }
 

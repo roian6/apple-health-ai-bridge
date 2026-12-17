@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 
 from health_bridge.contract import HealthBridgeBatchV1
 from health_bridge.contract.batch_v1 import SyncCursor
+from health_bridge.queries import get_daily_summary
 from health_bridge.receiver.invitations import (
     create_pairing_invitation,
     redeem_pairing_invitation,
@@ -112,7 +113,12 @@ def post_batch(url: str, token: str, batch: HealthBridgeBatchV1) -> int:
 
 
 def post_bytes(
-    url: str, token: str, data: bytes, *, expected_counts: Path | None = None
+    url: str,
+    token: str,
+    data: bytes,
+    *,
+    timeout: int = 5,
+    expected_counts: Path | None = None,
 ) -> int:
     request = Request(
         url,
@@ -123,7 +129,7 @@ def post_bytes(
         },
         method="POST",
     )
-    with cast("HTTPResponse", urlopen(request, timeout=5)) as response:
+    with cast("HTTPResponse", urlopen(request, timeout=timeout)) as response:
         body = response.read()
         if expected_counts is not None:
             assert response.headers.get_content_type() == "application/json"
@@ -564,3 +570,133 @@ def test_native_direct_packing_parity_and_retry(tmp_path: Path) -> None:
                 assert connection.execute(
                     "select count(*) from daily_projection_fences where uncertain=1"
                 ).fetchone() == (0,)
+
+    _check_steps_and_sleep_replay(tmp_path, Path(replay))
+    _check_large_direct_replay(tmp_path, Path(replay))
+    _check_deferred_workout_replay(tmp_path, Path(replay))
+
+
+def _check_steps_and_sleep_replay(tmp_path: Path, replay: Path) -> None:
+    queries = (
+        """select client_record_id, type_code, start_time, end_time, value, unit,
+                  metadata_json from samples order by client_record_id""",
+        """select record_family, client_record_id, deleted_at from deleted_records
+           order by record_family, client_record_id""",
+        "select cursor_kind, cursor_value from sync_cursors order by cursor_kind",
+        """select client_record_id, start_time, end_time from sleep_sessions
+           order by client_record_id""",
+        """select client_record_id, stage, i.start_time, i.end_time
+           from sleep_stage_intervals i join sleep_sessions using (sleep_session_id)
+           order by client_record_id, i.start_time""",
+        "select * from daily_projection_records order by client_record_id",
+    )
+    snapshots: list[list[object]] = []
+    for route, limit in (("direct", 4_000_000), ("mailbox", 1_048_576)):
+        pages = sorted(
+            replay.glob(f"collision-{route}-*.json"),
+            key=lambda path: int(path.stem.split("-")[-1]),
+        )
+        assert len(pages) > 1
+        assert sum(path.stat().st_size for path in pages) > 5_000_000
+        db = tmp_path / f"steps-sleep-{route}.sqlite"
+        pair(db, installation_id=INSTALLATION_A, token=TOKEN_A, suffix="a")
+        with running_receiver(db) as url, closing(sqlite3.connect(db)) as connection:
+            for index, path in enumerate(
+                [
+                    *pages,
+                    replay / "collision-repair.json",
+                    replay / "sleep-0.json",
+                    replay / "sleep-1.json",
+                ]
+            ):
+                body = path.read_bytes()
+                assert len(body) <= limit
+                for _ in range(2):
+                    assert post_bytes(url, TOKEN_A, body) == 202
+                assert connection.execute(
+                    """select count(*) from sync_cursors
+                       where cursor_kind='anchored_step_sync'"""
+                ).fetchone() == (int(index >= len(pages) - 1),)
+                assert connection.execute(
+                    "select count(*) from daily_projection_fences where uncertain=1"
+                ).fetchone() == (0,)
+            rows = [connection.execute(sql).fetchall() for sql in queries]
+            assert [len(table) for table in rows[:5]] == [501, 3, 5, 12, 287]
+            assert connection.execute(
+                """select count(*) from sleep_baseline_namespaces
+                   where authoritative_applied=1"""
+            ).fetchone() == (1,)
+            snapshots.append(list(rows))
+        summary = get_daily_summary(db, "2024-03-10", "2024-03-11")
+        assert summary.days[0].daily_activity_totals == {"steps": 500.0}
+    assert snapshots[0] == snapshots[1]
+
+
+def _check_large_direct_replay(tmp_path: Path, replay: Path) -> None:
+    db = tmp_path / "large-direct.sqlite"
+    pair(db, installation_id=INSTALLATION_A, token=TOKEN_A, suffix="a")
+    with running_receiver(db) as url, closing(sqlite3.connect(db)) as connection:
+        for page, expected in enumerate((3650, 3150, 3149)):
+            body = (replay / f"sleep-page-{page}.json").read_bytes()
+            if page == 0:
+                assert 4_000_000 < len(body) <= 5_000_000
+            for _ in range(2):
+                status = post_bytes(url, TOKEN_A, body, timeout=60)
+                assert status == 202
+                assert connection.execute(
+                    "select count(*) from sleep_sessions"
+                ).fetchone() == (expected,)
+                assert connection.execute(
+                    """select count(*) from deleted_records
+                       where record_family='sleep_session'"""
+                ).fetchone() == (3650 - expected,)
+                assert connection.execute(
+                    """select count(*) from sync_cursors
+                       where cursor_kind='anchored_sleep_sync' and cursor_value=?""",
+                    (f"synthetic-page-{page}",),
+                ).fetchone() == (1,)
+                assert connection.execute(
+                    """select count(*) from sleep_baseline_namespaces
+                       where authoritative_applied=1"""
+                ).fetchone() == (1,)
+        repair = (replay / "collision-daily-repair.json").read_bytes()
+        assert 4_000_000 < len(repair) <= 5_000_000
+        for _ in range(2):
+            status = post_bytes(url, TOKEN_A, repair, timeout=60)
+            assert status == 202
+            assert connection.execute(
+                """select count(*), count(distinct type_code)
+                   from daily_projection_records where status='current'"""
+            ).fetchone() == (7000, 7)
+
+    exact_db = tmp_path / "exact-direct.sqlite"
+    pair(exact_db, installation_id=INSTALLATION_A, token=TOKEN_A, suffix="a")
+    with running_receiver(exact_db) as url:
+        exact = (replay / "collision-exact-limit.json").read_bytes()
+        assert len(exact) == 5_000_000
+        status = post_bytes(url, TOKEN_A, exact, timeout=60)
+        assert status == 202
+
+
+def _check_deferred_workout_replay(tmp_path: Path, replay: Path) -> None:
+    for route, limit in (("direct", 5_000_000), ("mailbox", 1_048_576)):
+        db = tmp_path / f"deferred-workout-{route}.sqlite"
+        pair(db, installation_id=INSTALLATION_A, token=TOKEN_A, suffix="a")
+        with running_receiver(db) as url, closing(sqlite3.connect(db)) as connection:
+            # The old supported child goes first. Neither a retry nor the
+            # dietary remainder may revert the newer workout.
+            for index, expected in enumerate((10, 20, 20)):
+                body = (replay / f"mixed-{route}-{index}.json").read_bytes()
+                assert len(body) <= limit
+                for _ in range(2):
+                    status = post_bytes(url, TOKEN_A, body)
+                    assert status == 202
+                    assert connection.execute(
+                        """select count(*) from workouts
+                           where client_record_id='synthetic-workout'
+                           and energy_kcal=?""",
+                        (expected,),
+                    ).fetchone() == (1,)
+            assert connection.execute(
+                "select count(*) from samples where type_code='dietary_protein'"
+            ).fetchone() == (1,)

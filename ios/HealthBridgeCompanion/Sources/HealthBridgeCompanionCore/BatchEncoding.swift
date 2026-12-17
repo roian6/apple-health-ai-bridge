@@ -42,7 +42,6 @@ public enum HealthBridgeUTCFormatter {
 /// Only unleased, single-type results from one automatic Direct pass enter here.
 /// The observer generation stays dirty until the sealed transaction is accepted.
 struct DirectBatchPacker {
-    enum PackingError: Error { case indivisiblePayloadTooLarge }
     static let maximumBytes = 4_000_000
     static let maximumRecords = 500
 
@@ -125,35 +124,70 @@ struct DirectBatchPacker {
     /// Split a factory chunk only before enqueue. Keep the same observation
     /// order, restrict evidence to that piece and give only the last piece
     /// the ordinary cursor. Enqueue all pieces as one required sequence.
-    static func encodeRawQuantity(_ batch: HealthBridgeBatchV1, byteLimit: Int = maximumBytes) throws -> [Data] {
-        let bytes = try HealthBridgeBatchEncoder().encode(batch)
+    static func encodeRawQuantity(_ batch: HealthBridgeBatchV1, byteLimit: Int = BatchPayloadLimit.direct) throws -> [Data] {
+        let encoder = HealthBridgeBatchEncoder()
         let total = batch.samples.count + batch.deletedRecords.count
-        if bytes.count <= byteLimit && total <= maximumRecords { return [bytes] }
+        let target = min(byteLimit, maximumBytes)
+        if total <= maximumRecords {
+            let bytes = try encoder.encode(batch)
+            if bytes.count <= (total <= 1 ? byteLimit : target) { return [bytes] }
+        }
         guard total > 1, batch.healthTypes.count == 1, batch.sleepSessions.isEmpty, batch.workouts.isEmpty,
               let cursor = batch.sync.cursors.first(where: { $0.cursorKind.hasPrefix(DailyProjectionObservation.cursorPrefix) })
-        else { throw PackingError.indivisiblePayloadTooLarge }
+        else { throw BatchSizeError.indivisiblePayloadTooLarge }
         let observation = try JSONDecoder().decode(DailyProjectionObservation.self, from: Data(cursor.cursorValue.utf8))
+        guard observation.statisticsWindow == nil else { throw BatchSizeError.indivisiblePayloadTooLarge }
         let order = DailyProjectionObservationOrder(namespace: observation.namespace, sequence: observation.sequence)
-        let pivot = total / 2
-        let sampleCount = min(pivot, batch.samples.count)
-        return try [false, true].flatMap { last -> [Data] in
-            let samples = last ? batch.samples.dropFirst(sampleCount) : batch.samples.prefix(sampleCount)
-            let deletions = last ? batch.deletedRecords.dropFirst(pivot - sampleCount)
-                                 : batch.deletedRecords.prefix(pivot - sampleCount)
+        var intervals = Dictionary(observation.rawIntervals.map { ($0.clientRecordID, $0) },
+                                   uniquingKeysWith: { first, _ in first })
+        if observation.typeCode == "steps" {
+            // The Receiver ordinarily pairs a legacy day tombstone with raw
+            // Steps in the same file. A split can separate them. Carry a
+            // matching interval explicitly, retaining suppressed-only days.
+            var days = Set(batch.deletedRecords.map(\.clientRecordID).filter { $0.hasPrefix("hk-steps-") })
+            for sample in batch.samples {
+                if days.isEmpty { break }
+                let day = StepCountSyncBatchFactory.legacyDailyStepRecordID(utcStart: sample.startTime)
+                if days.remove(day) != nil, intervals[day] == nil {
+                    intervals[day] = .init(clientRecordID: day, startTime: sample.startTime, endTime: sample.endTime)
+                }
+            }
+        }
+
+        // Bound record ranges before encoding, including tombstone-only pages.
+        // Subdivide a page further only if its canonical JSON exceeds the budget.
+        var payloads: [Data] = []
+        let count = batch.samples.count
+        func append(_ range: Range<Int>) throws {
+            let samples = batch.samples[min(range.lowerBound, count)..<min(range.upperBound, count)]
+            let deletions = batch.deletedRecords[max(0, range.lowerBound - count)..<max(0, range.upperBound - count)]
             let ids = Set(samples.map(\.clientRecordID) + deletions.map(\.clientRecordID))
             let part = HealthBridgeBatchV1(
                 generatedAt: batch.generatedAt, exportWindow: batch.exportWindow, sources: batch.sources,
                 healthTypes: batch.healthTypes, samples: Array(samples), workouts: [], sleepSessions: [],
                 deletedRecords: Array(deletions), sync: HealthBridgeSyncContext(
-                    syncWindow: batch.sync.syncWindow, cursors: last ? batch.sync.cursors.filter { $0 != cursor } : []
+                    syncWindow: batch.sync.syncWindow,
+                    cursors: range.upperBound == total ? batch.sync.cursors.filter { $0 != cursor } : []
                 )
             )
             let evidence = DailyProjectionObservation(
                 order: order, typeCode: observation.typeCode,
-                rawIntervals: observation.rawIntervals.filter { ids.contains($0.clientRecordID) }
+                rawIntervals: ids.sorted().compactMap { intervals[$0] }
             )
-            return try encodeRawQuantity(evidence.appending(to: part), byteLimit: byteLimit)
+            let bytes = try encoder.encode(evidence.appending(to: part))
+            if bytes.count <= (range.count == 1 ? byteLimit : target) {
+                payloads.append(bytes)
+                return
+            }
+            guard range.count > 1 else { throw BatchSizeError.indivisiblePayloadTooLarge }
+            let middle = range.lowerBound + range.count / 2
+            try append(range.lowerBound..<middle)
+            try append(middle..<range.upperBound)
         }
+        for start in stride(from: 0, to: total, by: maximumRecords) {
+            try append(start..<min(start + maximumRecords, total))
+        }
+        return payloads
     }
 
     // Factory clocks are fixed-width UTC. Never widen a member observation.
