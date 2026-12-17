@@ -1,4 +1,5 @@
 import json
+import shutil
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -90,48 +91,80 @@ def test_anchored_steps_cursor_contributes_to_metric_status(tmp_path: Path) -> N
     assert snapshot.metrics["heart_rate"].cursor_count == 0
 
 
+@pytest.fixture
+def seeded_database(tmp_path: Path) -> Path:
+    # Copy the database together with its migration recovery files.
+    seed = tmp_path / "seed"
+    seed.mkdir(mode=0o700)
+    _ingest_cursors(seed / "status.sqlite")
+    return seed
+
+
 @pytest.mark.parametrize(
-    ("cursor_kind", "type_code"),
+    "cases",
     [
-        ("foreground_quantity_sync:steps", "steps"),
-        ("anchored_sleep_sync", "sleep_analysis"),
-        ("foreground_sleep_sync", "sleep_analysis"),
-        ("anchored_workout_sync", "workout"),
-        ("foreground_workout_sync", "workout"),
-        ("foreground_quantity_sync:heart_rate", "heart_rate"),
-        ("healthkit_anchored_quantity:heart_rate", "heart_rate"),
-        ("automatic_healthkit_anchored_quantity:heart_rate", "heart_rate"),
-        ("foreground_quantity_sync:weight", "weight"),
-        ("foreground_quantity_sync:body_mass", "weight"),
-        ("healthkit_anchored_quantity:weight", "weight"),
-        ("automatic_healthkit_anchored_quantity:weight", "weight"),
-        ("foreground_quantity_sync:energy", "energy"),
-        ("foreground_quantity_sync:active_energy", "energy"),
-        ("healthkit_anchored_quantity:energy", "energy"),
-        ("automatic_healthkit_anchored_quantity:energy", "energy"),
+        pytest.param(
+            (
+                ("foreground_quantity_sync:steps", "steps"),
+                ("anchored_sleep_sync", "sleep_analysis"),
+                ("foreground_sleep_sync", "sleep_analysis"),
+                ("anchored_workout_sync", "workout"),
+                ("foreground_workout_sync", "workout"),
+            ),
+            id="steps-sleep-workout",
+        ),
+        pytest.param(
+            (
+                ("foreground_quantity_sync:heart_rate", "heart_rate"),
+                ("healthkit_anchored_quantity:heart_rate", "heart_rate"),
+                ("automatic_healthkit_anchored_quantity:heart_rate", "heart_rate"),
+            ),
+            id="heart-rate",
+        ),
+        pytest.param(
+            (
+                ("foreground_quantity_sync:weight", "weight"),
+                ("foreground_quantity_sync:body_mass", "weight"),
+                ("healthkit_anchored_quantity:weight", "weight"),
+                ("automatic_healthkit_anchored_quantity:weight", "weight"),
+            ),
+            id="weight",
+        ),
+        pytest.param(
+            (
+                ("foreground_quantity_sync:energy", "energy"),
+                ("foreground_quantity_sync:active_energy", "energy"),
+                ("healthkit_anchored_quantity:energy", "energy"),
+                ("automatic_healthkit_anchored_quantity:energy", "energy"),
+            ),
+            id="energy",
+        ),
     ],
 )
 def test_current_and_legacy_cursor_families_contribute_only_to_their_metric(
     tmp_path: Path,
-    cursor_kind: str,
-    type_code: str,
+    seeded_database: Path,
+    cases: tuple[tuple[str, str], ...],
 ) -> None:
-    db_path = tmp_path / "status.sqlite"
-    _ingest_cursors(db_path, cursor_kind)
+    for index, (cursor_kind, type_code) in enumerate(cases):
+        db_path = (
+            shutil.copytree(seeded_database, tmp_path / str(index)) / "status.sqlite"
+        )
+        _ingest_cursors(db_path, cursor_kind)
 
-    snapshot = _status(db_path)
+        snapshot = _status(db_path)
 
-    assert len(snapshot.sync_cursors) == 1
-    assert snapshot.metrics[type_code].cursor_count == 1
-    assert (
-        snapshot.metrics[type_code].latest_cursor_updated_at
-        == snapshot.sync_cursors[0].updated_at
-    )
-    assert all(
-        metric.cursor_count == 0 and metric.latest_cursor_updated_at is None
-        for code, metric in snapshot.metrics.items()
-        if code != type_code
-    )
+        assert len(snapshot.sync_cursors) == 1, cursor_kind
+        assert type_code in snapshot.metrics, cursor_kind
+        target = snapshot.metrics[type_code]
+        assert target.cursor_count == 1, cursor_kind
+        assert target.latest_cursor_updated_at == snapshot.sync_cursors[0].updated_at, (
+            cursor_kind
+        )
+        for code, metric in snapshot.metrics.items():
+            if code != type_code:
+                assert metric.cursor_count == 0, (cursor_kind, code)
+                assert metric.latest_cursor_updated_at is None, (cursor_kind, code)
 
 
 @pytest.mark.parametrize("type_code", ["weight", "energy"])
@@ -248,31 +281,7 @@ def test_workout_cursor_matches_metric_synthesized_from_records(tmp_path: Path) 
     assert snapshot.metrics["workout"].cursor_count == 1
 
 
-@pytest.mark.parametrize(
-    "cursor_kind",
-    [
-        "anchored_object_query",
-        "connection_test",
-        "anchored_step_bootstrap_start",
-        "anchored_workout_bootstrap_start",
-        "anchored_sleep_baseline_reset",
-        "anchored_step_sync:extra",
-        "healthkit_anchored_quantity:",
-        "healthkit_anchored_quantity:heart_rate:extra",
-        "automatic_healthkit_anchored_quantity:uncatalogued",
-        "healthkit_anchored_quantity:workout",
-        "foreground_quantity_sync:sleep_analysis",
-        "foreground_daily_steps_sync",
-        "foreground_daily_activity_aggregate_sync",
-    ],
-)
-def test_unattributed_cursor_kinds_remain_top_level_only(
-    tmp_path: Path,
-    cursor_kind: str,
-) -> None:
-    db_path = tmp_path / "status.sqlite"
-    _ingest_cursors(db_path)
-
+def _insert_unattributed_cursor(db_path: Path, cursor_kind: str) -> None:
     # Isolate reporting from the separate reset and bootstrap ingestion contracts.
     with closing(sqlite3.connect(db_path)) as connection, connection:
         _ = connection.execute(
@@ -287,15 +296,54 @@ def test_unattributed_cursor_kinds_remain_top_level_only(
             ),
         )
 
-    snapshot = _status(db_path)
 
-    assert len(snapshot.sync_cursors) == 1
-    assert snapshot.sync_cursors[0].cursor_kind == cursor_kind
-    assert "uncatalogued" not in snapshot.metrics
-    assert all(
-        metric.cursor_count == 0 and metric.latest_cursor_updated_at is None
-        for metric in snapshot.metrics.values()
-    )
+@pytest.mark.parametrize(
+    "cursor_kinds",
+    [
+        pytest.param(
+            (
+                "anchored_step_bootstrap_start",
+                "anchored_workout_bootstrap_start",
+                "anchored_sleep_baseline_reset",
+            ),
+            id="reset-bootstrap",
+        ),
+        pytest.param(
+            (
+                "anchored_object_query",
+                "connection_test",
+                "anchored_step_sync:extra",
+                "healthkit_anchored_quantity:",
+                "healthkit_anchored_quantity:heart_rate:extra",
+                "automatic_healthkit_anchored_quantity:uncatalogued",
+                "healthkit_anchored_quantity:workout",
+                "foreground_quantity_sync:sleep_analysis",
+                "foreground_daily_steps_sync",
+                "foreground_daily_activity_aggregate_sync",
+            ),
+            id="ambiguous-unknown",
+        ),
+    ],
+)
+def test_unattributed_cursor_kinds_remain_top_level_only(
+    tmp_path: Path,
+    seeded_database: Path,
+    cursor_kinds: tuple[str, ...],
+) -> None:
+    for index, cursor_kind in enumerate(cursor_kinds):
+        db_path = (
+            shutil.copytree(seeded_database, tmp_path / str(index)) / "status.sqlite"
+        )
+        _insert_unattributed_cursor(db_path, cursor_kind)
+
+        snapshot = _status(db_path)
+
+        assert len(snapshot.sync_cursors) == 1, cursor_kind
+        assert snapshot.sync_cursors[0].cursor_kind == cursor_kind, cursor_kind
+        assert "uncatalogued" not in snapshot.metrics, cursor_kind
+        for code, metric in snapshot.metrics.items():
+            assert metric.cursor_count == 0, (cursor_kind, code)
+            assert metric.latest_cursor_updated_at is None, (cursor_kind, code)
 
 
 def test_empty_and_catalog_only_stores_have_no_metric_progress(tmp_path: Path) -> None:
