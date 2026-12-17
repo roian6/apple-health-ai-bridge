@@ -222,7 +222,7 @@ run_app_tests() (
   local lane="$1" suite simulator selection device runtime total=0
   # Balance by XCTest duration. Keep storage, actor and provider tests on iOS.
   local first=(
-    HealthBridgeCompanionResetAdmissionTests:154
+    HealthBridgeCompanionResetAdmissionTests:155
     BackgroundAcceptedTransferObservationAppTests:16
     CompanionConnectionPresentationAppTests:11 CompanionPairingInputAppTests:16
     NutritionMailboxBackgroundStoreAppTests:1 MailboxReceiverCapabilitiesTests:9
@@ -233,6 +233,12 @@ run_app_tests() (
     MailboxForegroundLaunchCatchUpTests:49
   )
   local suites=() filters=()
+  local app_args=(
+    -project HealthBridgeCompanion.xcodeproj -scheme HealthBridgeCompanion
+    -derivedDataPath "$output/$lane" -parallel-testing-enabled NO
+    CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
+    OTHER_SWIFT_FLAGS='$(inherited) -D HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST'
+  )
   selection="$(xcrun simctl list devices available -j | python3 -c '
 import json, sys
 phones = [
@@ -270,42 +276,46 @@ print(*max(phones)[1:])
     simulator="$(xcrun simctl create "HealthBridge-$lane-$$" "$device" "$runtime")"
     [[ "$simulator" =~ ^[0-9A-Fa-f-]{36}$ ]] || exit 1
     trap 'xcrun simctl delete "$simulator"' EXIT
-    if ! xcrun simctl boot "$simulator" || ! xcrun simctl bootstatus "$simulator" -b ||
-       ! python3 -c '
+    local booted=yes
+    if ! xcrun simctl boot "$simulator" || ! xcrun simctl bootstatus "$simulator" -b; then
+      booted=no
+    fi
+    # A cold Xcode launch can consume most of a short discovery timeout
+    # before it prints the command banner. Reuse the test scheme and settings.
+    if ! python3 -c '
 import re, subprocess, sys, time
-device = sys.argv[1]
-command = ["xcodebuild", "-project", "HealthBridgeCompanion.xcodeproj",
-           "-scheme", "HealthBridgeCompanion", "-showdestinations"]
+device, booted, *args = sys.argv[1:]
+command = ["xcodebuild", *args, "-showdestinations"]
+deadline = time.monotonic() + 180
+output = ""
 for attempt in range(12):
+    if attempt:
+        time.sleep(max(0, min(2, deadline - time.monotonic())))
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        break
     try:
         listing = subprocess.run(command, text=True, stdout=subprocess.PIPE,
-                                 stderr=subprocess.STDOUT, timeout=10)
+                                 stderr=subprocess.STDOUT, timeout=min(60, remaining))
     except subprocess.TimeoutExpired:
-        continue
-    available = listing.stdout.split("Ineligible destinations")[0]
-    if listing.returncode == 0 and re.search(r"\bid:\s*" + re.escape(device) + r"\b", available):
-        sys.exit(0)
-    time.sleep(1)
-sys.exit("Simulator missing from scheme destinations: " + device)
-' "$simulator"; then
+        print(f"Timed out listing scheme destinations (attempt {attempt + 1})", file=sys.stderr)
+    else:
+        output = listing.stdout
+        available = output.split("Ineligible destinations")[0]
+        if booted == "yes" and listing.returncode == 0 and re.search(r"\bid:\s*" + re.escape(device) + r"\b", available, re.I):
+            sys.exit(0)
+    if booted != "yes":
+        break
+print(output, file=sys.stderr)
+sys.exit(("Simulator boot failed: " if booted != "yes" else "Simulator missing from scheme destinations: ") + device)
+' "$simulator" "$booted" "${app_args[@]}"; then
       xcrun simctl list runtimes >&2 || true
       xcrun simctl list devices available >&2 || true
-      python3 -c '
-import subprocess
-try:
-    subprocess.run(["xcodebuild", "-project", "HealthBridgeCompanion.xcodeproj",
-                    "-scheme", "HealthBridgeCompanion", "-showdestinations"], timeout=10)
-except subprocess.TimeoutExpired:
-    print("Timed out listing scheme destinations")
-' >&2 || true
       exit 1
     fi
     filters+=(test)
   fi
-  xcodebuild -project HealthBridgeCompanion.xcodeproj -scheme HealthBridgeCompanion \
-    -destination "platform=iOS Simulator,id=$simulator" -derivedDataPath "$output/$lane" \
-    -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
-    OTHER_SWIFT_FLAGS='$(inherited) -D HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST' \
+  xcodebuild "${app_args[@]}" -destination "platform=iOS Simulator,id=$simulator" \
     "${filters[@]}" | tee "$output/$lane.log"
   for suite in "${suites[@]}"; do
     check_suite "$suite" "$output/$lane.log"

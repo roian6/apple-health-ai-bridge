@@ -77,32 +77,32 @@ final class AutomaticSyncRuntime {
         },
         performOpportunity: { @MainActor [weak self, weak viewModel] opportunity, processPendingTypes in
             guard let self, let viewModel else { return }
-            if opportunity.reason == .manualSync {
-                await viewModel.performManualSyncOpportunity(
-                    processPendingTypes: processPendingTypes
-                )
-                return
-            }
             let startingUnlockGeneration = self.unlockGeneration
             // Requests arriving during this await belong to the next coalesced
             // opportunity, even when it takes another trigger's diagnostic ID.
             let processing = opportunity.processingRequestIDs.compactMap {
                 self.pendingProcessing.removeValue(forKey: $0)
             }
-            let diagnostic = await viewModel.performAutomaticSyncOpportunity(
-                opportunity: opportunity,
-                processPendingTypes: processPendingTypes
-            )
+            let succeeded: Bool
+            if opportunity.reason == .manualSync {
+                succeeded = await viewModel.performManualSyncOpportunity(processPendingTypes: processPendingTypes)
+            } else {
+                let diagnostic = await viewModel.performAutomaticSyncOpportunity(
+                    opportunity: opportunity,
+                    processPendingTypes: processPendingTypes
+                )
+                let outcome = diagnostic.record.runOutcome
+                succeeded = outcome == .completed || outcome == .deferred
+            }
             // Settle each grant before the owner can start unrelated trailing work.
             if !processing.isEmpty {
                 let final = viewModel.directProcessingSnapshot()
-                let outcome = diagnostic.record.runOutcome
                 for request in processing {
-                    request.succeeded = final.generation == request.generation
+                    request.succeeded = succeeded && final.generation == request.generation
                         && (final.work == .pending || final.work == .empty)
-                        && (outcome == .completed || outcome == .deferred)
                 }
             }
+            guard opportunity.reason != .manualSync else { return }
             // A query that was already running at unlock can report a lock error
             // afterwards. Clear its newly recorded backoff before the owner drains
             // the coalesced trailing opportunity.

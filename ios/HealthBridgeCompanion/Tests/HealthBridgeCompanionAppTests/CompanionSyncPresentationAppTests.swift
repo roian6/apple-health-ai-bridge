@@ -1040,7 +1040,7 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
             let sync = Task { @MainActor in
                 await vm.performManualSyncOpportunity(processPendingTypes: { false })
             }
-            await sync.value
+            _ = await sync.value
             XCTAssertTrue(sync.isCancelled)
         }
 
@@ -2203,7 +2203,7 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
         )
         fixture.acceptedTransferStore.record(current)
         probe.release()
-        await sync.value
+        _ = await sync.value
 
         XCTAssertFalse(probe.watchdogExpired)
         XCTAssertFalse(fixture.receiver.records.isEmpty)

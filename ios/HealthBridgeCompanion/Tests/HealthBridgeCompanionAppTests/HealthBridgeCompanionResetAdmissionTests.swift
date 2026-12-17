@@ -184,7 +184,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
             // its own wait budget instead of borrowing time from the HTTP hold.
             barrier.startDriver(action: drivePreparation)
             XCTAssertTrue(response.release())
-            await firstDrain.value
+            _ = await firstDrain.value
         } else {
             barrier.startDriver(action: drivePreparation)
             await model.performManualSyncOpportunity(processPendingTypes: { false })
@@ -312,7 +312,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         let committedURL = fixture.settings.receiverURLString
         model.receiverURLString = "https://draft.invalid/v1/batches"
         XCTAssertTrue(held.release())
-        await drain.value
+        _ = await drain.value
         XCTAssertEqual(fixture.settings.receiverURLString, committedURL)
         XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty)
         XCTAssertEqual(model.lastAcceptedTransferObservation?.bindingID, binding)
@@ -342,7 +342,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
             XCTAssertEqual(model.syncPresentation.detail, "\(remaining - 1) queued on this iPhone, 1 in flight.")
             XCTAssertTrue(reply.release())
         }
-        await drain.value
+        _ = await drain.value
         XCTAssertEqual(model.pendingOutboxCount, 0)
         XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty)
     }
@@ -12234,6 +12234,56 @@ extension HealthBridgeCompanionResetAdmissionTests {
         XCTAssertTrue(try reopened.pendingCursorCheckpoints().isEmpty)
         XCTAssertEqual(try fixture.base.pending(), generations.filter { fixture.inactiveTypes.contains($0.key) })
         await retry.automaticSyncRuntime.cancelAndWait()
+    }
+
+    func testProcessingGrantSettlesWithCoalescedManualOpportunity() async throws {
+        for succeeds in [true, false] {
+            let fixture = try NutritionFixture()
+            defer { fixture.cleanup() }
+            let store = BackgroundSyncSettingsStore(userDefaults: fixture.defaults)
+            try store.setEnabledDurably(true)
+            CompanionHealthPermissionRequestStore(userDefaults: fixture.defaults).recordCompletedRequest(
+                runtimeTypeCodes: HealthKitReadTypeCatalog.availableTypeCodes(forTypeCodes: HealthBridgeBackgroundSync.supportedUnifiedReadTypeCodes)
+            )
+            fixture.values = [:]
+            let anchor = fixture.anchor
+            let vm = try await fixture.makeViewModel(
+                backgroundSyncStore: store, eligibleTypeCodes: [],
+                readAnchoredStepChanges: { _, start, now in
+                    .init(stepSamples: [], deletedStepSamples: [], anchorCursorValue: anchor, windowStart: start ?? now, windowEnd: now)
+                },
+                readAnchoredWorkoutChanges: { _, start, now in
+                    .init(workouts: [], deletedWorkouts: [], anchorCursorValue: anchor, windowStart: start ?? now, windowEnd: now)
+                },
+                readWorkoutHistory: { _, _ in [] },
+                readAnchoredSleepChanges: { _, _, now in
+                    .init(addedSamples: [], deletedSamples: [], anchorCursorValue: anchor, receivedAt: now)
+                }
+            )
+            let runtime = AutomaticSyncRuntime(viewModel: vm, platform: .init(beginBackgroundOwner: { _ in {} }))
+            let item = try fixture.enqueueMixed()
+            fixture.receiver.status = 500
+            let first = NutritionCodecProbe(blocking: true)
+            defer { first.release() }
+            fixture.receiver.responseProbe = first
+            let owner = Task { await runtime.runAutomaticSync(reason: .launchCatchUp) }
+            await fulfillment(of: [first.entered], timeout: 30)
+            fixture.receiver.status = succeeds ? 202 : 500
+
+            // Join the held owner in order on the main actor. The manual
+            // opportunity is already trailing when processing attaches.
+            let grant = Task { @MainActor in
+                Task { @MainActor in first.release() }
+                return await runtime.handleDirectProcessing()
+            }
+            await runtime.runAutomaticSync(reason: .manualSync)
+            let result = await grant.value
+            await owner.value
+            XCTAssertFalse(first.watchdogExpired)
+            XCTAssertEqual(fixture.receiver.routes.filter { $0 == "GET /health" }.count, 1)
+            XCTAssertEqual(try fixture.outbox.pendingItem(id: item.id) == nil, succeeds)
+            XCTAssertEqual(result, succeeds, vm.statusMessage)
+        }
     }
 
     func testDirectProcessingKeepsSettledDrainWhenTrailingObserverExpires() async throws {

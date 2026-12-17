@@ -179,7 +179,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
 
         func run(
             processPendingTypes: @escaping AutomaticSyncEngine.ProcessPendingTypes
-        ) async {
+        ) async -> Bool {
             do {
                 let preflightSucceeded = try await viewModel.runWithExclusiveDirectOutboxTransfer {
                     await self.prepareManualSync()
@@ -189,7 +189,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                         viewModel.isSyncing = false
                     }
                 }
-                guard preflightSucceeded else { return }
+                guard preflightSucceeded else { return false }
                 let scope = mailboxScope
                 if paused?.scope != scope { paused = nil }
                 // Run the observer pre-pass once per manual pass. New observations
@@ -197,15 +197,16 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 if viewModel.automaticSyncRuntimeIsReady, paused == nil {
                     _ = try? await processPendingTypes()
                 }
-                guard !Task.isCancelled else { return }
-                try await viewModel.runWithExclusiveDirectOutboxTransfer {
-                    guard self.mailboxScope == scope else { return }
-                    await self.performManualSync(scope: scope)
+                guard !Task.isCancelled else { return false }
+                return try await viewModel.runWithExclusiveDirectOutboxTransfer {
+                    guard self.mailboxScope == scope else { return false }
+                    return await self.performManualSync(scope: scope)
                 }
-            } catch is CancellationError { return } catch {
+            } catch is CancellationError { return false } catch {
                 viewModel.statusIsError = true
                 viewModel.statusMessage =
                     "Sync could not acquire private storage access: \(viewModel.describe(error))"
+                return false
             }
         }
 
@@ -240,12 +241,12 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             }
         }
 
-        private func performManualSync(scope: ReceiverSyncProgressScope?) async {
+        private func performManualSync(scope: ReceiverSyncProgressScope?) async -> Bool {
             var remaining = paused?.lanes ?? ManualSyncLane.allCases[...]
             if viewModel.pendingOutboxCount > 0 || viewModel.hasPendingManualMailboxRetry {
                 guard await viewModel.flushPendingOutbox(executionMode: .foreground) else {
                     viewModel.statusMessage = "Sync stopped: \(viewModel.statusMessage)"
-                    return
+                    return false
                 }
                 if await viewModel.shouldStopManualSyncForPendingMailboxAcknowledgment() {
                     if let scope, scope == mailboxScope, !viewModel.statusIsError {
@@ -253,33 +254,34 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                     }
                     viewModel.statusIsError = false
                     viewModel.statusMessage = "Sync paused while the encrypted iCloud mailbox waits for authenticated receiver confirmation. Queued uploads: \(viewModel.pendingOutboxCount)."
-                    return
+                    return false
                 }
             }
 
             paused = nil
             while let lane = remaining.popFirst() {
-                guard scope == mailboxScope else { return }
+                guard scope == mailboxScope else { return false }
                 guard !viewModel.hasPendingPairing, !Task.isCancelled else {
                     viewModel.statusIsError = true
                     viewModel.statusMessage =
                         "Sync stopped because pairing recovery is in progress."
-                    return
+                    return false
                 }
-                guard await runManualLane(lane, scope: scope, remaining: remaining) else { return }
+                guard await runManualLane(lane, scope: scope, remaining: remaining) else { return false }
             }
 
             if viewModel.acceptedFinalizationHold?.reason == .proofMissing,
                let message = viewModel.acceptedFinalizationRecoveryMessage {
                 viewModel.statusIsError = true
                 viewModel.statusMessage = message
-                return
+                return false
             }
             let completion = CompanionSyncNowCompletion.summary(
                 pendingOutboxCount: viewModel.pendingOutboxCount
             )
             viewModel.statusIsError = completion.isError
             viewModel.statusMessage = completion.message
+            return !Task.isCancelled && !completion.isError
         }
 
         private func runManualLane(
@@ -1677,11 +1679,12 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         }
     }
 
+    @discardableResult
     func performManualSyncOpportunity(
         processPendingTypes: @escaping AutomaticSyncEngine.ProcessPendingTypes
-    ) async {
-        guard !Task.isCancelled else { return }
-        await manualSyncProcessor.run(processPendingTypes: processPendingTypes)
+    ) async -> Bool {
+        guard !Task.isCancelled else { return false }
+        return await manualSyncProcessor.run(processPendingTypes: processPendingTypes)
     }
 
     private func runWithExclusiveDirectOutboxTransfer<Result>(

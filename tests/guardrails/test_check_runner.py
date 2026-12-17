@@ -18,7 +18,7 @@ APP_CASES: Final = {
     "CompanionConnectionPresentationAppTests": 11,
     "CompanionPairingInputAppTests": 16,
     "CompanionSyncPresentationAppTests": 57,
-    "HealthBridgeCompanionResetAdmissionTests": 154,
+    "HealthBridgeCompanionResetAdmissionTests": 155,
     "MailboxForegroundLaunchCatchUpTests": 49,
     "MailboxReceiverCapabilitiesTests": 9,
     "NutritionCompatibilityAppTests": 27,
@@ -61,6 +61,11 @@ if [[ "$program" == swift && "$1" == test && "$FAIL_ON" != swift-missing ]]; the
   echo 'Executed 3 tests, with 0 failures'
 fi
 if [[ "$program" == xcodebuild && " $* " == *" -showdestinations "* ]]; then
+  if [[ "$FAIL_ON" == cold-destination && ! -e "$CHECK_CALLS.cold" ]]; then
+    touch "$CHECK_CALLS.cold"
+    echo "Ineligible destinations for the scheme: { platform:iOS Simulator, id:$PHONE }"
+    exit 0
+  fi
   echo "Available destinations: { platform:iOS Simulator, id:$PHONE, name:iPhone }"
 fi
 if [[ "$program" == uv && "$*" == *test_native_direct_packing_parity_and_retry* ]]; then
@@ -307,7 +312,7 @@ def test_hosted_shards_cover_every_suite_once_on_disposable_devices(
 ) -> None:
     environment, calls = tools
     covered: set[str] = set()
-    for shard, count in ((1, 237), (2, 133)):
+    for shard, count in ((1, 238), (2, 133)):
         _ = subprocess.run(
             ["/bin/bash", str(RUNNER), "native-builds", "full", f"shard-{shard}"],
             env=environment,
@@ -321,11 +326,9 @@ def test_hosted_shards_cover_every_suite_once_on_disposable_devices(
         assert create[-2:] == ["type", "com.apple.CoreSimulator.SimRuntime.iOS-18-2"]
         assert boot[2:] == ["simctl", "boot", PHONE]
         assert ready[2:] == ["simctl", "bootstatus", PHONE, "-b"]
-        assert discovery[-3:] == [
-            "-scheme",
-            "HealthBridgeCompanion",
-            "-showdestinations",
-        ]
+        assert discovery[-1] == "-showdestinations"
+        assert discovery[:-1] == app[: app.index("-destination")]
+        assert "CODE_SIGNING_ALLOWED=NO" in discovery
         assert delete[2:] == ["simctl", "delete", PHONE]
         assert app[0] == "xcodebuild"
         assert app[-1] == "test"
@@ -348,6 +351,24 @@ def test_hosted_shards_cover_every_suite_once_on_disposable_devices(
         assert suites.isdisjoint(covered)
         covered.update(suites)
     assert covered == set(APP_CASES) - {"ReceiverCapabilitiesTests"}
+
+
+def test_cold_destination_retries_until_the_booted_device_is_eligible(
+    tools: tuple[Mapping[str, str], Path],
+) -> None:
+    environment, calls = tools
+    _ = subprocess.run(
+        ["/bin/bash", str(RUNNER), "native-builds", "native", "shard-1"],
+        env={**environment, "FAIL_ON": "cold-destination"},
+        check=True,
+        timeout=10,
+    )
+    _, _, _, _, ready, first, retry, app, delete = _calls(calls)
+    assert ready[2:] == ["simctl", "bootstatus", PHONE, "-b"]
+    assert first == retry
+    assert first[-1] == "-showdestinations"
+    assert app[-1] == "test"
+    assert delete[2:] == ["simctl", "delete", PHONE]
 
 
 @pytest.mark.parametrize("lane", ["shard-1", "shard-2"])
