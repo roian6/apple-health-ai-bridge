@@ -287,7 +287,7 @@ final class AutomaticSyncRuntime {
         pendingProcessing[id] = request
         defer { pendingProcessing[id] = nil }
         do {
-            try await engine.requestRun(reason: .scheduledRefresh, processingRequestID: id)
+            try await engine.requestRun(reason: .directProcessing, processingRequestID: id)
         } catch {
             if request.succeeded == nil, Task.isCancelled { viewModel.noteAutomaticSyncExpiration() }
         }

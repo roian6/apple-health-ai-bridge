@@ -430,6 +430,12 @@ public struct DirectUploadLedger: Codable, Equatable, Sendable {
         "record:" + Data(SHA256.hash(data: Data(id.utf8))).base64EncodedString()
     }
 
+    // The Sleep transition and its baseline proof belong to the original
+    // generation. A binding match alone cannot authorize rewriting either.
+    func holdsSleep(for generation: String) -> Bool {
+        connection != generation && types.contains(HealthBridgeHealthType.sleepAnalysis.typeCode)
+    }
+
     func isIndependent(of other: Self) -> Bool {
         connection == other.connection && keys.isDisjoint(with: other.keys)
     }
@@ -2365,12 +2371,16 @@ public final class FileOutbox {
         Set(try loadManifest()?.directRetries?.compactMap { $0.value.uncertain || $0.value.auth ? $0.key : nil } ?? [])
     }
 
-    enum DirectHold: Equatable, CaseIterable { case credentials, rejected, legacyLedger }
+    enum DirectHold: Equatable, CaseIterable { case credentials, rejected, legacyLedger, sleepGeneration }
 
     // Inspect eventual eligibility without consuming a probe turn. Temporary
     // cooldowns still need a wake. Permanent holds require corrective action.
     func directHold(_ items: [FileOutboxItem], generation: String) throws -> DirectHold? {
-        guard let manifest = try loadManifest(), let retries = manifest.directRetries else { return nil }
+        guard let manifest = try loadManifest() else { return nil }
+        if let head = items.first, try loadEnqueueTransactions().contains(where: { transaction in
+            transaction.direct?.holdsSleep(for: generation) == true && transaction.entries.contains { $0.id == head.id }
+        }) { return .sleepGeneration }
+        guard let retries = manifest.directRetries else { return nil }
         let held = retries.filter { $0.value.connection == generation && $0.value.eligibleAfter == nil }
         guard !held.isEmpty else { return nil }
         if held.values.contains(where: \.auth) { return .credentials }
@@ -2453,7 +2463,7 @@ public final class FileOutbox {
             // The prefix is already Receiver-bound. After a generation change
             // lease only its head, serially, under the current connection.
             guard ledger.connection == generation else {
-                if index == 0, owned.isEmpty, ready, eligible(item.id) { return [item] }
+                if index == 0, owned.isEmpty, ready, eligible(item.id), !ledger.holdsSleep(for: generation) { return [item] }
                 break
             }
             blocked.formUnion(ledger.keys)
@@ -2787,12 +2797,17 @@ public final class FileOutbox {
         }
     }
 
-    func payloadForDirectLease(_ item: FileOutboxItem) throws -> Data {
+    func payloadForDirectLease(_ item: FileOutboxItem, generation: String) throws -> Data {
         try requireUploadAdmission()
         let transactions = try loadEnqueueTransactions()
         if let transaction = transactions.first(where: { $0.entries.contains { $0.id == item.id } }),
            let entry = transaction.entries.first(where: { $0.id == item.id }), transaction.direct != nil {
-            return try verifiedDirectBytes(item.fileURL, entry: entry, transaction: transaction)
+            let bytes = try verifiedDirectBytes(item.fileURL, entry: entry, transaction: transaction)
+            // Manual retry bypasses the automatic selection window.
+            guard transaction.direct?.holdsSleep(for: generation) != true else {
+                throw FileOutboxCursorCheckpointError.pendingCommit
+            }
+            return bytes
         }
         return try Data(contentsOf: item.fileURL)
     }

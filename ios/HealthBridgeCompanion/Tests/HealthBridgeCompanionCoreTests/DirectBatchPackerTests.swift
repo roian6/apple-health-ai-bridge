@@ -184,7 +184,7 @@ final class DirectBatchPackerTests: XCTestCase {
             if afterACK {
                 XCTAssertThrowsError(try FileOutbox(directory: directory).pendingItems())
             } else {
-                XCTAssertThrowsError(try FileOutbox(directory: directory).payloadForDirectLease(item))
+                XCTAssertThrowsError(try FileOutbox(directory: directory).payloadForDirectLease(item, generation: generation))
             }
             XCTAssertEqual(try Data(contentsOf: item.fileURL), replacement.payload)
             try file.payload.write(to: item.fileURL, options: .atomic)
@@ -215,7 +215,7 @@ final class DirectBatchPackerTests: XCTestCase {
             try await reopened.prepareNutritionCompatibility()
             let pending = try reopened.nutritionCompatibleItems(for: binding, support: .unsupported)
             for candidate in try reopened.directUploadWindow(pending, generation: generation, owned: [], limit: 3) {
-                _ = try reopened.payloadForDirectLease(candidate)
+                _ = try reopened.payloadForDirectLease(candidate, generation: generation)
                 requests += 1
             }
             XCTFail("A substituted body must never produce a projection")
@@ -271,10 +271,10 @@ final class DirectBatchPackerTests: XCTestCase {
             XCTAssertEqual(window, [items[0]])
         }
         XCTAssertEqual(hashSizes, [])
-        XCTAssertEqual(try reopened.payloadForDirectLease(items[0]), bytes[0])
+        XCTAssertEqual(try reopened.payloadForDirectLease(items[0], generation: generation), bytes[0])
         XCTAssertEqual(hashSizes, [bytes[0].count])
         try bytes[1].write(to: items[0].fileURL, options: .atomic)
-        XCTAssertThrowsError(try reopened.payloadForDirectLease(items[0]))
+        XCTAssertThrowsError(try reopened.payloadForDirectLease(items[0], generation: generation))
         XCTAssertEqual(hashSizes, [bytes[0].count, bytes[1].count])
     }
 
@@ -309,7 +309,7 @@ final class DirectBatchPackerTests: XCTestCase {
             XCTAssertThrowsError(try held.directFinalizationRecordReady(receiverIdentity: binding)) {
                 XCTAssertEqual($0 as? FileOutboxCompatibilityError, .unverifiedDirectLedger)
             }
-            XCTAssertThrowsError(try held.payloadForDirectLease(item))
+            XCTAssertThrowsError(try held.payloadForDirectLease(item, generation: generation))
             XCTAssertEqual(try Data(contentsOf: url), original)
             XCTAssertEqual(FileManager.default.fileExists(atPath: item.fileURL.path), !accepted)
         }
@@ -400,7 +400,7 @@ final class DirectBatchPackerTests: XCTestCase {
         let prefix = try queue.uploadablePendingItems(for: binding)
         let window = try queue.directUploadWindow(prefix, generation: repaired, owned: [], limit: 3)
         XCTAssertEqual(window, [item])
-        XCTAssertEqual(try queue.payloadForDirectLease(XCTUnwrap(window.first)), file.payload)
+        XCTAssertEqual(try queue.payloadForDirectLease(XCTUnwrap(window.first), generation: repaired), file.payload)
         try pending.markPendingObserverTypeCodes(["heart_rate"])
         func accept(_ lease: String) throws -> DirectUploadFinalizationOutcome {
             try DirectUploadFinalizer.finish(

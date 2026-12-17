@@ -75,6 +75,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
         task: Task<BackgroundUploadCancellationResult, Never>
     )?
     @MainActor private var pendingCancellationFinalizationTaskIDs: Set<Int> = []
+    @MainActor private var unverifiedRemovals: [Int: BackgroundUploadTaskOwnership] = [:]
     @MainActor private var legacyCancellationFlight: (
         id: UUID,
         task: Task<BackgroundUploadCancellationResult, Never>
@@ -366,7 +367,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
             alreadyScheduledItemIDs: scheduledItemIDs
         ) { plan in
             guard let item = admitted.first(where: { $0.id == plan.itemID }) else { throw CancellationError() }
-            _ = try outbox.payloadForDirectLease(item)
+            _ = try outbox.payloadForDirectLease(item, generation: plan.receiverGeneration)
             let task = self.session.uploadTask(
                 with: plan.request,
                 fromFile: plan.fileURL
@@ -956,7 +957,12 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
 
     @MainActor
     private func releaseMissingOwners(_ records: [BackgroundUploadTaskOwnership]) async {
-        let candidates = records.filter { $0.completion == nil && !leasedTaskIDs.contains($0.taskID) }
+        // A rename can succeed while every verification read fails. Recheck
+        // the exact missing owner even if it no longer appears on disk.
+        let recordedIDs = Set(records.map(\.taskID))
+        // A visible record owns its own retry or late callback again.
+        unverifiedRemovals = unverifiedRemovals.filter { !recordedIDs.contains($0.key) }
+        let candidates = records.filter { $0.completion == nil && !leasedTaskIDs.contains($0.taskID) } + unverifiedRemovals.values
         let before = eventFinalizationCoordinator.stateSnapshot()
         guard !candidates.isEmpty, before.isIdle, let taskOwnershipStore,
               let first = await tasks(in: session), await drainSessionDelegateQueue(),
@@ -969,21 +975,26 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
                   !leasedTaskIDs.contains(owner.taskID), !reconciling.contains(owner.taskID),
                   let directory = currentOutboxDirectory() else { continue }
             do {
-                let outbox = try FileOutbox(directory: directory)
-                if !outbox.terminalResetRequestIsActive {
-                    try outbox.preserveUnconfirmedParent(
-                        itemID: owner.itemID, binding: owner.receiverBindingID, generation: owner.receiverGeneration
-                    )
-                }
-                guard before.generation == eventFinalizationCoordinator.stateSnapshot().generation else { continue }
-                do {
-                    guard try taskOwnershipStore.releaseAbsentOwner(owner) else { continue }
-                } catch {
-                    // Hardening and its verification can both fail after rename.
-                    // Only a successful locked reread can release this barrier.
-                    guard try taskOwnershipStore.record(forTaskID: owner.taskID) == nil else { continue }
+                if recordedIDs.contains(owner.taskID) {
+                    let outbox = try FileOutbox(directory: directory)
+                    if !outbox.terminalResetRequestIsActive {
+                        try outbox.preserveUnconfirmedParent(
+                            itemID: owner.itemID, binding: owner.receiverBindingID, generation: owner.receiverGeneration
+                        )
+                    }
+                    guard before.generation == eventFinalizationCoordinator.stateSnapshot().generation else { continue }
+                    do {
+                        guard try taskOwnershipStore.releaseAbsentOwner(owner) else { continue }
+                    } catch {
+                        unverifiedRemovals[owner.taskID] = owner
+                        guard try taskOwnershipStore.record(forTaskID: owner.taskID) == nil else { continue }
+                    }
+                } else {
+                    guard unverifiedRemovals[owner.taskID] == owner,
+                          try taskOwnershipStore.record(forTaskID: owner.taskID) == nil else { continue }
                 }
             } catch { continue }
+            unverifiedRemovals[owner.taskID] = nil
             pendingCancellationFinalizationTaskIDs.remove(owner.taskID)
             await cancellationBarrier.complete(owner.taskID)
         }

@@ -43,6 +43,7 @@ public enum AutomaticSyncReason: Equatable, Sendable {
     case observer(typeCode: String)
     case observerBatch(typeCodes: [String])
     case scheduledRefresh
+    case directProcessing
     case launchCatchUp
     case manualSync
 
@@ -52,7 +53,7 @@ public enum AutomaticSyncReason: Equatable, Sendable {
             return [typeCode]
         case .observerBatch(let typeCodes):
             return typeCodes
-        case .scheduledRefresh, .launchCatchUp, .manualSync:
+        case .scheduledRefresh, .directProcessing, .launchCatchUp, .manualSync:
             return []
         }
     }
@@ -66,7 +67,7 @@ public enum AutomaticSyncTriggerPolicy {
     ) -> [String] {
         let pendingTypeCodes = Array(pendingGenerations.keys)
         switch reason {
-        case .scheduledRefresh, .launchCatchUp, .observer, .observerBatch:
+        case .scheduledRefresh, .directProcessing, .launchCatchUp, .observer, .observerBatch:
             return GenericQuantityCoveragePolicy.canonicalTypeCodes(
                 for: pendingTypeCodes + selectedEligibleTypeCodes
             )
@@ -501,7 +502,7 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
         let pending = try pendingStore.loadPendingObserverTypeCodeGenerations()
         // Scheduled refresh is already spaced by the system. Give each such
         // opportunity a turn even if an observer failed just before it.
-        let ready = reason == .manualSync || reason == .scheduledRefresh
+        let ready = reason == .manualSync || reason == .scheduledRefresh || reason == .directProcessing
             ? pending
             : pendingStore.readyGenerations(pending)
         let continuation = pendingStore.automaticSyncTypeCodesInContinuationOrder(Array(ready.keys))

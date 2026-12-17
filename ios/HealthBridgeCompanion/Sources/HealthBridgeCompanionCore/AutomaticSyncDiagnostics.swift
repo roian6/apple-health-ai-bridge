@@ -132,6 +132,7 @@ public enum AutomaticSyncDiagnosticWakeSource: String, Codable, Equatable, Senda
     case healthKitObserver = "healthkit_observer"
     case observerRetry = "observer_retry"
     case backgroundAppRefresh = "bg_app_refresh"
+    case directProcessing = "bg_direct_processing"
     case launchCatchUp = "launch_catch_up"
 }
 

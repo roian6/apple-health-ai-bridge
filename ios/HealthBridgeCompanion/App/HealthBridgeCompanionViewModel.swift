@@ -507,6 +507,8 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             return "HealthKit observer wake recorded."
         case "bg_app_refresh":
             return "BG app refresh wake recorded."
+        case AutomaticSyncDiagnosticWakeSource.directProcessing.rawValue:
+            return "Direct background processing wake recorded."
         default:
             return "Automatic-sync wake recorded."
         }
@@ -5020,7 +5022,9 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             if bootstrapBeforeRun, !Task.isCancelled,
                self.terminalPayloadActionAdmissionIsOpen {
                 await self.bootstrap()
-                self.noteBackgroundRefreshHandlerStarted(source: "bg_app_refresh")
+            }
+            if reason == .directProcessing || bootstrapBeforeRun, !Task.isCancelled {
+                self.noteBackgroundRefreshHandlerStarted(source: diagnostic.record.wakeSource.rawValue)
             }
             await self.performBackgroundRefreshWork(
                 reason: reason,
@@ -8290,7 +8294,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             var transportBackedOff = false
             do {
                 let prepared = try outbox.preparedNutritionPayload(for: item)
-                let payload = try outbox.payloadForDirectLease(item)
+                let payload = try outbox.payloadForDirectLease(item, generation: expectedGeneration)
                 let sleepInput: (store: any SleepSyncManifestStoring, snapshot: SleepOperationSnapshot)?
                 if prepared?.mayContainSleep != false {
                     guard let store = sleepManifestStore else {

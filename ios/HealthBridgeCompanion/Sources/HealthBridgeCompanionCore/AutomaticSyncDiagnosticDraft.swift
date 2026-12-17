@@ -65,8 +65,8 @@ public final class AutomaticSyncDiagnosticDraft {
             triggerLane = Self.triggerLane(for: typeCodes)
             triggerTypeCodes = GenericQuantityCoveragePolicy.canonicalTypeCodes(for: typeCodes)
             observerCompletionLatencyBucket = .notApplicable
-        case .scheduledRefresh:
-            wakeSource = .backgroundAppRefresh
+        case .scheduledRefresh, .directProcessing:
+            wakeSource = reason == .directProcessing ? .directProcessing : .backgroundAppRefresh
             triggerReason = .scheduledRefresh
             triggerLane = nil
             triggerTypeCodes = []
