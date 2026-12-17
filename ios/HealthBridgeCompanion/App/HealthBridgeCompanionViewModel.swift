@@ -4514,7 +4514,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         let candidates = continuation.filter { type in
             guard let reentry = automaticDirectReentryTypes else { return true }
             if type == "steps", let acknowledged = automaticDirectRawStepsGeneration,
-               pending[type] != acknowledged { return false }
+               let live = pending[type], live < acknowledged { return false }
             return reentry.contains(type) && (priorities[type] != .probe || selectedProbes?.contains(type) == true)
         }
         let highWater = try directHighWater()
@@ -4817,7 +4817,8 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         pendingGeneration: Int
     ) async -> AutomaticSyncTypeResult {
         let expectedGeneration = settingsStore.receiverSettingsGenerationToken
-        let pendingGenerationRetirements = [HealthBridgeHealthType.steps.typeCode: pendingGeneration]
+        let dailyGeneration = automaticDirectRawStepsGeneration ?? pendingGeneration
+        let pendingGenerationRetirements = [HealthBridgeHealthType.steps.typeCode: dailyGeneration]
         do {
             guard let pendingBeforeRead = trustedPendingOutboxCount() else { return .blocked }
             let mailbox = settingsStore.activeTransport == .mailbox
@@ -4860,8 +4861,16 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             }
             // A raw ACK from this opportunity covers only the generation that produced it.
             let hasRawTurn = try !mailbox && automaticDirectPendingTypes != nil && outbox?.hasRawStepsTurn(
-                binding: settingsStore.receiverBindingID ?? "", connection: expectedGeneration, generation: pendingGeneration
+                binding: settingsStore.receiverBindingID ?? "", connection: expectedGeneration, generation: dailyGeneration
             ) == true
+            if dailyGeneration != pendingGeneration {
+                // An observer advanced during the raw POST. Only the proven
+                // generation owns this daily file and its retirement.
+                guard hasRawTurn, dailyGeneration < pendingGeneration else {
+                    return .deferredCovering(["steps": pendingGeneration])
+                }
+                collectingGenerations["steps"] = dailyGeneration
+            }
             if !acknowledgedMailboxTurn, !hasRawTurn, automaticDirectRawStepsGeneration != pendingGeneration {
                 let raw = await performRecentStepCounts(executionMode: .automatic)
                 try requireCurrentConnectionGeneration(expectedGeneration)
@@ -4902,7 +4911,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
 
             if !mailbox, let binding = settingsStore.receiverBindingID, automaticDirectPendingTypes != nil {
                 try outbox?.offerDailyStepsTurn(
-                    binding: binding, connection: expectedGeneration, generation: pendingGeneration
+                    binding: binding, connection: expectedGeneration, generation: dailyGeneration
                 )
             }
             // The daily retirement follows the raw read. For Direct fallback
@@ -8243,7 +8252,8 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         }
         #endif
         var pendingItems = (hasNutrition
-            ? try outbox.nutritionCompatibleItems(for: receiverIdentity, support: support, protectedItemIDs: protectedIDs)
+            ? try outbox.nutritionCompatibleItems(for: receiverIdentity, support: support,
+                                                 protectedItemIDs: protectedIDs, directGeneration: expectedGeneration)
             : allPending)[...]
         let admittedNutritionItemIDs = hasNutrition ? Set(allPending.map(\.id)) : nil
         var attemptedCount = 0

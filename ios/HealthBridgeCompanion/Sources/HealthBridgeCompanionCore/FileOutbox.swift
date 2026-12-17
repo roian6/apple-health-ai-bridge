@@ -963,7 +963,7 @@ public final class FileOutbox {
     private var decodedManifest: (bytes: Data, value: SequenceManifest)?
     var observeNutritionCodec: @Sendable () -> Void = {}
     var preparedNutritionPayloads: [String: PreparedNutritionPayload] = [:]
-    var lastNutritionSelection: (binding: String, support: NutritionSupport)?
+    var lastNutritionSelection: (binding: String, generation: String, itemIDs: Set<String>, support: NutritionSupport)?
     var nutritionSplitFault: (NutritionSplitBoundary) throws -> Void = { _ in }
 
     #if !HEALTH_BRIDGE_MAILBOX_QA
@@ -2372,27 +2372,44 @@ public final class FileOutbox {
         let held = retries.filter { $0.value.connection == generation && $0.value.eligibleAfter == nil }
         guard !held.isEmpty else { return nil }
         if held.values.contains(where: \.auth) { return .credentials }
-        let candidates: [FileOutboxItem]
-        if let binding = items.first?.receiverIdentity,
-           manifest.nutritionSplits?.contains(where: { $0.receiverIdentity == binding }) == true {
-            // Children occupy the parent's logical FIFO position. A cold
-            // queue can request discovery until the capability is known.
-            let selection = lastNutritionSelection
-            let support = selection?.binding == binding ? selection?.support : nil
-            do {
-                candidates = try preparedNutritionItems(for: binding, support: support ?? .supported,
-                                                        admittedItemIDs: Set(items.map(\.id)))
-            } catch is CancellationError {
-                // No current codec snapshot. Allow preparation on the next grant.
-                return nil
-            }
-        } else {
-            candidates = items
+        func hasWindow(_ candidates: [FileOutboxItem]) throws -> Bool {
+            try !directUploadWindow(candidates, generation: generation, owned: [], limit: 1,
+                                    now: .distantFuture, accountForProbe: false).isEmpty
         }
-        let eventual = try directUploadWindow(
-            candidates, generation: generation, owned: [], limit: 1, now: .distantFuture, accountForProbe: false
-        )
-        return eventual.isEmpty ? .rejected : nil
+
+        // A cold, unsplit legacy prefix may hide an independent workout.
+        // Let the next grant prepare its cursor and capability evidence.
+        let needsSelection = manifest.nutritionSplits?.isEmpty == false || items.contains {
+            preparedNutritionPayloads[$0.id]?.containsNutrition == true
+        }
+        if !needsSelection {
+            if items.count > 1, manifest.entries.contains(where: {
+                $0.directPayloadSHA256 == nil && preparedNutritionPayloads[$0.id] == nil
+            }) { return nil }
+            return try hasWindow(items) ? nil : .rejected
+        }
+        guard let binding = items.first?.receiverIdentity else { return nil }
+        let ids = Set(items.map(\.id))
+        let evidence = lastNutritionSelection
+        let support: NutritionSupport
+        if let evidence, evidence.binding == binding, evidence.generation == generation,
+           ids.isSubset(of: evidence.itemIDs) {
+            support = evidence.support
+        } else {
+            support = .unknown
+        }
+        func eligible(_ support: NutritionSupport) throws -> Bool {
+            try hasWindow(preparedNutritionItems(for: binding, support: support, admittedItemIDs: ids))
+        }
+        do {
+            if try eligible(support) { return nil }
+            // Discovery failed. Only request another bounded wake if a fresh
+            // declaration of support could make actual delivery possible.
+            if support == .unknown, try eligible(.supported) { return nil }
+            return .rejected
+        } catch is CancellationError {
+            return nil
+        }
     }
 
     /// Scan in sequence order, including *blocked* predecessors. Otherwise a

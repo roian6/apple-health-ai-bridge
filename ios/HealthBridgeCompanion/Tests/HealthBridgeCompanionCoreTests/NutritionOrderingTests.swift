@@ -80,7 +80,7 @@ final class NutritionOrderingTests: XCTestCase {
             XCTAssertEqual(try reopened.directHold(reopened.pendingItems(), generation: "g1"), rejectChild ? .rejected : nil)
             try await reopened.prepareNutritionCompatibility()
             for support in [NutritionSupport.unsupported, .supported] {
-                let logical = try reopened.nutritionCompatibleItems(for: "synthetic", support: support)
+                let logical = try reopened.nutritionCompatibleItems(for: "synthetic", support: support, directGeneration: "g1")
                 let window = try reopened.directUploadWindow(logical, generation: "g1", owned: [], limit: 1)
                 let blocked = rejectChild || support == .unsupported
                 XCTAssertEqual(window.isEmpty, blocked)
@@ -88,6 +88,39 @@ final class NutritionOrderingTests: XCTestCase {
                 if let first = window.first {
                     XCTAssertNotEqual(first.id, newer.id)
                     XCTAssertNotEqual(first.id, child.id)
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testHoldMatchesUnsplitDietaryAndWorkoutOrder() async throws {
+        for rejectDietary in [true, false] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let queue = try FileOutbox(directory: root)
+            let mixed = try JSONDecoder().decode(HealthBridgeBatchV1.self, from: makeBatch(energy: 10, includesNutrition: true))
+            let dietary = try queue.enqueue(JSONEncoder().encode(NutritionCompatibility.nutritionRemainder(mixed)),
+                                             receiverIdentity: "synthetic")
+            let workout = try queue.enqueue(makeBatch(energy: 20, includesNutrition: false), receiverIdentity: "synthetic")
+            try queue.recordDirectFailure(itemID: rejectDietary ? dietary.id : workout.id, generation: "g1", status: 422)
+            let reopened = try FileOutbox(directory: root)
+            try await reopened.prepareNutritionCompatibility()
+            for support in [NutritionSupport.unsupported, .supported] {
+                let logical = try reopened.nutritionCompatibleItems(for: "synthetic", support: support, directGeneration: "g1")
+                let window = try reopened.directUploadWindow(logical, generation: "g1", owned: [], limit: 1)
+                let eligible = support == .supported ? !rejectDietary : rejectDietary
+                XCTAssertEqual(window, eligible ? [rejectDietary ? workout : dietary] : [])
+                XCTAssertEqual(try reopened.directHold(reopened.pendingItems(), generation: "g1"), eligible ? nil : .rejected)
+                if !rejectDietary, support == .unsupported {
+                    // Neither a new connection nor a new queue can inherit the
+                    // earlier negative capability result.
+                    try reopened.recordDirectFailure(itemID: workout.id, generation: "g2", status: 422)
+                    XCTAssertNil(try reopened.directHold(reopened.pendingItems(), generation: "g2"))
+                    try reopened.recordDirectFailure(itemID: workout.id, generation: "g1", status: 422)
+                    _ = try reopened.enqueue(makeBatch(energy: 30, includesNutrition: false), receiverIdentity: "synthetic")
+                    try await reopened.prepareNutritionCompatibility()
+                    XCTAssertNil(try reopened.directHold(reopened.pendingItems(), generation: "g1"))
                 }
             }
         }

@@ -349,7 +349,8 @@ extension FileOutbox {
     /// Keep the collection owner immutable, and deliver linked children in its
     /// original position. A committed split never replays the mixed original.
     public func nutritionCompatibleItems(
-        for receiverIdentity: String, support: NutritionSupport, protectedItemIDs: Set<String> = []
+        for receiverIdentity: String, support: NutritionSupport, protectedItemIDs: Set<String> = [],
+        directGeneration: String? = nil
     ) throws -> [FileOutboxItem] {
         try requireUploadAdmission()
         let pending = try pendingItems()
@@ -370,7 +371,9 @@ extension FileOutbox {
         }
         let selected = try preparedNutritionItems(for: receiverIdentity, support: support, admittedItemIDs: nil,
                                                   protectedItemIDs: protectedItemIDs)
-        lastNutritionSelection = (receiverIdentity, support)
+        lastNutritionSelection = directGeneration.map {
+            (receiverIdentity, $0, Set(preparedNutritionPayloads.keys), support)
+        }
         return selected
     }
 }
