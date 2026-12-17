@@ -222,6 +222,20 @@ final class AutomaticSyncRuntime {
         if Task.isCancelled { viewModel.noteAutomaticSyncExpiration() }
     }
 
+    func handleDirectProcessing() async -> Bool {
+        guard !Task.isCancelled else { return false }
+        await viewModel.bootstrap()
+        guard !Task.isCancelled, viewModel.automaticSyncRuntimeIsReady else { return false }
+        guard !viewModel.usesMailboxTransport, viewModel.pendingOutboxCount > 0 else { return true }
+        do {
+            try await engine.requestRun(reason: .scheduledRefresh)
+            return !Task.isCancelled && !viewModel.statusIsError
+        } catch {
+            if Task.isCancelled { viewModel.noteAutomaticSyncExpiration() }
+            return false
+        }
+    }
+
     func runAutomaticSync(
         reason: AutomaticSyncReason,
         diagnosticRunID: UUID = UUID()

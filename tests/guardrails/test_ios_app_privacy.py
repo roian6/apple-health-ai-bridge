@@ -1020,6 +1020,8 @@ def test_ios_companion_declares_healthkit_background_delivery_capability() -> No
     assert entitlements["com.apple.developer.healthkit"] is True
     assert entitlements["com.apple.developer.healthkit.background-delivery"] is True
     assert "fetch" in background_modes
+    assert "processing" in background_modes
+    assert "$(PRODUCT_BUNDLE_IDENTIFIER).direct-processing" in permitted_identifiers
     assert "$(PRODUCT_BUNDLE_IDENTIFIER).refresh" in permitted_identifiers
 
 

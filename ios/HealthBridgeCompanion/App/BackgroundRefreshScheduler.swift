@@ -4,6 +4,36 @@ import Foundation
 @MainActor
 enum BackgroundRefreshScheduler {
     private static let requests = BackgroundRefreshRequestCoalescer()
+    private static let processing = BackgroundRefreshRequestCoalescer()
+    private static let processingID = HealthBridgeAppIdentity.bundleIdentifier + ".direct-processing"
+
+    static func registerDirectProcessing(runtime: AutomaticSyncRuntime) {
+        #if !HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+        BGTaskScheduler.shared.register(forTaskWithIdentifier: processingID, using: .main) { task in
+            let work = Task { @MainActor in
+                processing.requestWasConsumed()
+                let succeeded = await runtime.handleDirectProcessing()
+                task.setTaskCompleted(success: succeeded && !Task.isCancelled)
+            }
+            task.expirationHandler = { work.cancel() }
+        }
+        #endif
+    }
+
+    /// Ask only when a Direct backlog survives inline drain. Submission is
+    /// optional and never replaces a file task or changes its ownership.
+    static func scheduleDirectProcessingIfNeeded(viewModel: HealthBridgeCompanionViewModel) {
+        #if !HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+        guard viewModel.backgroundRefreshSchedulingAdmissionIsOpen, viewModel.backgroundSyncEnabled,
+              !viewModel.usesMailboxTransport, viewModel.pendingOutboxCount > 0 else { return }
+        let request = BGProcessingTaskRequest(identifier: processingID)
+        request.requiresNetworkConnectivity = true
+        request.earliestBeginDate = HealthBridgeBackgroundSync.nextEarliestBeginDate(enabled: true, now: Date())
+        try? processing.submitIfNeeded(generation: viewModel.backgroundRefreshConnectionGeneration) {
+            try BGTaskScheduler.shared.submit(request)
+        }
+        #endif
+    }
 
     static func noteRequestConsumed() {
         requests.requestWasConsumed()
@@ -11,6 +41,8 @@ enum BackgroundRefreshScheduler {
 
     static func cancelPendingRefresh() {
         requests.invalidate()
+        processing.invalidate()
+        BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: processingID)
         BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: HealthBridgeBackgroundSync.appRefreshIdentifier)
     }
 

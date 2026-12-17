@@ -11904,7 +11904,8 @@ extension HealthBridgeCompanionResetAdmissionTests {
         XCTAssertEqual(try fixture.base.pending(), generations)
         fixture.base.recorder.setHeldResponseHandler { _ in false }
         runtime.viewModel.inlineTimeLimit = 25
-        await runtime.automaticSyncRuntime.runAutomaticSync(reason: .launchCatchUp)
+        let finished = await runtime.automaticSyncRuntime.handleDirectProcessing()
+        XCTAssertTrue(finished)
         XCTAssertTrue(try reopened.pendingItems().isEmpty)
         XCTAssertTrue(try reopened.pendingCursorCheckpoints().isEmpty)
         XCTAssertEqual(try fixture.base.pending(), generations.filter { fixture.inactiveTypes.contains($0.key) })

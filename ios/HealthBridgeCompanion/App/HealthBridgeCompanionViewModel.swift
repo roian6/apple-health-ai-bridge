@@ -3976,6 +3976,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         else {
             return
         }
+        BackgroundRefreshScheduler.scheduleDirectProcessingIfNeeded(viewModel: self)
         do {
             try Task.checkCancellation()
             let scheduledCount: Int
