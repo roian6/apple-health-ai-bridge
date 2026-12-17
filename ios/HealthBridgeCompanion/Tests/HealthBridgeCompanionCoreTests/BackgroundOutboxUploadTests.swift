@@ -18,6 +18,13 @@ final class BackgroundOutboxUploadTests: XCTestCase {
         XCTAssertNil(request.httpBody)
     }
 
+    func testOnlyReceiverBatchPathsMaySend() throws {
+        for path in ["/health", "/v1/batches/health", "/v1/batches//", "/v1/batches%2F", "/v1/batches?other"] {
+            let url = try XCTUnwrap(URL(string: "https://example.test" + path))
+            XCTAssertThrowsError(try ReceiverUploadRequestFactory.makeJSONPostRequest(url: url, bearerToken: "synthetic"))
+        }
+    }
+
     func testReceiverUploadRequestFactoryRejectsEmptyBearerToken() throws {
         let url = try XCTUnwrap(URL(string: "https://receiver.example.test/v1/batches"))
 
@@ -179,8 +186,21 @@ final class BackgroundOutboxUploadTests: XCTestCase {
             from: Data(#"{"statusCode":202,"hadTransportError":false}"#.utf8)
         )
         let health = try XCTUnwrap(URL(string: "https://receiver.example.test/mount/health"))
+        let zeroReceipt = Data(String(decoding: BatchResponseFixture.receipt, as: UTF8.self)
+            .replacingOccurrences(of: ":1", with: ":0").utf8)
+        let batch = ConnectionTestBatchFactory.make()
+        let impossible = HealthBridgeBatchV1(
+            generatedAt: batch.generatedAt, exportWindow: batch.exportWindow,
+            sources: [], healthTypes: [], samples: [], workouts: [], sleepSessions: [], deletedRecords: [],
+            sync: HealthBridgeSyncContext(syncWindow: batch.sync.syncWindow, cursors: [])
+        )
         let cases = try [
-            legacy, BatchResponseFixture.completion(status: 200, body: BatchResponseFixture.portal, contentType: "text/html"),
+            legacy, BatchResponseFixture.completion(originalURL: health),
+            BatchResponseFixture.completion(body: zeroReceipt, posted: HealthBridgeBatchEncoder().encode(impossible)),
+            BatchResponseFixture.completion(posted: HealthBridgeBatchEncoder().encode(ConnectionTestBatchFactory.make())),
+            BatchResponseFixture.completion(body: BatchResponseFixture.receipt.dropLast() + Data(",}".utf8)),
+            BatchResponseFixture.completion(body: BatchResponseFixture.receipt.dropLast() + Data(#","source":"receiver"}"#.utf8)),
+            BatchResponseFixture.completion(status: 200, body: BatchResponseFixture.portal, contentType: "text/html"),
             BatchResponseFixture.completion(status: 204), BatchResponseFixture.completion(status: 199),
             BatchResponseFixture.completion(status: 300), BatchResponseFixture.completion(finalURL: health),
             BatchResponseFixture.completion(redirectCount: 2), BatchResponseFixture.completion(redirectCount: nil),
@@ -189,7 +209,7 @@ final class BackgroundOutboxUploadTests: XCTestCase {
             BatchResponseFixture.completion(body: BatchResponseFixture.receipt + Data(repeating: 32, count: 65_536)),
             BatchResponseFixture.completion(error: URLError(.timedOut)),
             BackgroundUploadTaskCompletion(originalRequest: nil, currentRequest: nil, redirectCount: nil,
-                                           response: nil, responseBody: nil, error: nil)
+                                           response: nil, responseBody: nil, expectedCounts: nil, error: nil)
         ]
         for completion in cases {
             let journal = try JSONEncoder().encode(completion)
@@ -237,33 +257,28 @@ final class BackgroundOutboxUploadTests: XCTestCase {
         )
     }
 
-    func testCompletionPolicyParsesOnlyTypedSleepEpochConflictBodies() {
-        let body = Data(
-            #"{"error":"sleep_baseline_reset_epoch_conflict","minimum_reset_epoch":200}"#.utf8
-        )
-
-        XCTAssertEqual(
-            BackgroundOutboxUploadCompletionPolicy.sleepBaselineConflictMinimumResetEpoch(
-                error: nil,
-                httpStatusCode: 409,
-                responseBody: body
-            ),
-            200
-        )
-        XCTAssertNil(
-            BackgroundOutboxUploadCompletionPolicy.sleepBaselineConflictMinimumResetEpoch(
-                error: nil,
-                httpStatusCode: 500,
-                responseBody: body
-            )
-        )
-        XCTAssertNil(
-            BackgroundOutboxUploadCompletionPolicy.sleepBaselineConflictMinimumResetEpoch(
-                error: nil,
-                httpStatusCode: 409,
-                responseBody: Data(#"{"error":"other","minimum_reset_epoch":200}"#.utf8)
-            )
-        )
+    func testCompletionPolicyParsesOnlyTypedSleepEpochConflictBodies() throws {
+        let body = Data(#"{"error":"sleep_baseline_reset_epoch_conflict","minimum_reset_epoch":200}"#.utf8)
+        let health = try XCTUnwrap(URL(string: "https://receiver.example.test/health"))
+        XCTAssertEqual(try BatchResponseFixture.conflict(200).sleepMinimumResetEpoch, 200)
+        let invalid = try [
+            BatchResponseFixture.completion(status: 500, body: body),
+            BatchResponseFixture.completion(status: 409, body: body, contentType: "text/html"),
+            BatchResponseFixture.completion(status: 409, body: body, originalURL: health),
+            BatchResponseFixture.completion(status: 409, body: body, finalURL: health),
+            BatchResponseFixture.completion(status: 409, body: body, redirectCount: 1),
+            BatchResponseFixture.completion(status: 409, body: body + Data(repeating: 32, count: 65_536)),
+            BatchResponseFixture.completion(status: 409, body: body.dropLast() + Data(",}".utf8)),
+            BatchResponseFixture.completion(status: 409, body: body.dropLast() + Data(#","minimum_reset_epoch":7}"#.utf8)),
+            BatchResponseFixture.completion(status: 409, body: Data(#"{"error":"other","minimum_reset_epoch":200}"#.utf8)),
+            JSONDecoder().decode(BackgroundUploadTaskCompletion.self, from: Data(
+                #"{"statusCode":409,"hadTransportError":false,"sleepMinimumResetEpoch":200}"#.utf8
+            ))
+        ]
+        for completion in invalid {
+            XCTAssertNil(completion.sleepMinimumResetEpoch)
+            XCTAssertFalse(completion.isAcceptedResponse)
+        }
     }
 
     func testBackgroundEventCompletionWaitsForUploadFinalization() throws {

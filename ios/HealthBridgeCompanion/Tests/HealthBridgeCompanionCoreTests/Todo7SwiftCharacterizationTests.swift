@@ -150,7 +150,7 @@ final class Todo7SwiftCharacterizationTests: XCTestCase {
 
     private static let expectedBatchJSON = #"{"deleted_records":[],"export_window":{"end_time":"2026-07-20T00:00:00Z","start_time":"2026-07-19T00:00:00Z"},"generated_at":"2026-07-20T00:00:01Z","health_types":[{"aliases":["HKQuantityTypeIdentifierStepCount"],"category":"activity","default_unit":"count","display_name":"Steps","sensitivity":"low","type_code":"steps"}],"samples":[{"client_record_id":"synthetic-step-sample","end_time":"2026-07-20T00:00:00Z","metadata":{"aggregation":"synthetic_daily_sum"},"source_key":"apple_health.synthetic","start_time":"2026-07-19T00:00:00Z","type_code":"steps","unit":"count","value":42}],"schema_id":"health_bridge.batch.v1","schema_version":"1.0.0","sleep_sessions":[],"sources":[{"bundle_id":"com.example.synthetic","device_model":"Synthetic iPhone","kind":"phone","name":"Synthetic Apple Health","source_key":"apple_health.synthetic"}],"sync":{"cursors":[{"cursor_kind":"anchored_object_query","cursor_value":"synthetic-cursor-7","source_key":"apple_health.synthetic"}],"sync_window":{"end_time":"2026-07-20T00:00:00Z","start_time":"2026-07-19T00:00:00Z"}},"workouts":[]}"#
 
-    private static let syntheticBatch = HealthBridgeBatchV1(
+    static let syntheticBatch = HealthBridgeBatchV1(
         generatedAt: "2026-07-20T00:00:01Z",
         exportWindow: HealthBridgeTimeWindow(
             startTime: "2026-07-19T00:00:00Z",

@@ -16,11 +16,21 @@ enum BatchResponseFixture {
         """.utf8)
     static let portal = Data("<html>synthetic-private-portal</html>".utf8)
 
+    static func receipt(for payload: Data) throws -> Data {
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(
+            ReceiverBatchCounts(payload: payload)
+        )) as? [String: Any])
+        object["status"] = "succeeded"
+        object["source"] = "receiver"
+        return try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+    }
+
     static func completion(
         status: Int = 202, body: Data = receipt, contentType: String = "application/json",
-        finalURL: URL? = nil, redirectCount: Int? = 0, error: Error? = nil
+        originalURL: URL? = nil, finalURL: URL? = nil, redirectCount: Int? = 0, error: Error? = nil,
+        posted: Data? = nil
     ) throws -> BackgroundUploadTaskCompletion {
-        let url = try XCTUnwrap(URL(string: "https://receiver.example.test/mount/v1/batches"))
+        let url = try XCTUnwrap(originalURL ?? URL(string: "https://receiver.example.test/mount/v1/batches"))
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         return BackgroundUploadTaskCompletion(
@@ -28,7 +38,10 @@ enum BatchResponseFixture {
             response: try XCTUnwrap(HTTPURLResponse(
                 url: finalURL ?? url, statusCode: status, httpVersion: nil,
                 headerFields: ["Content-Type": contentType]
-            )), responseBody: body, error: error
+            )), responseBody: body,
+            expectedCounts: try posted.map { try ReceiverBatchCounts(payload: $0) }
+                ?? JSONDecoder().decode(ReceiverBatchCounts.self, from: receipt),
+            error: error
         )
     }
 

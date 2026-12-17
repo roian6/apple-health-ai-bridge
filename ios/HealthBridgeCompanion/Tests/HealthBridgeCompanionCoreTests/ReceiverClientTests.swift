@@ -194,11 +194,20 @@ final class ReceiverClientTests: XCTestCase {
         let other = try XCTUnwrap(URL(string: "https://other.example/mount/v1/batches"))
         let json = "application/json"
         let receipt = BatchResponseFixture.receipt
+        let payload = try HealthBridgeBatchEncoder().encode(Todo7SwiftCharacterizationTests.syntheticBatch)
         let jsonText = String(decoding: receipt, as: UTF8.self)
+        let conflict = Data(#"{"error":"sleep_baseline_reset_epoch_conflict","minimum_reset_epoch":2}"#.utf8)
         let cases: [(URL, Int, String?, Data)] = [
             (batch, 200, "text/html", BatchResponseFixture.portal), (batch, 200, json, receipt),
             (batch, 204, json, receipt), (health, 202, json, receipt), (other, 202, json, receipt),
             (batch, 202, "text/html", receipt), (batch, 202, nil, receipt),
+            (batch, 409, "text/html", conflict), (health, 409, json, conflict),
+            (batch, 409, json, conflict.dropLast() + Data(",}".utf8)),
+            (batch, 409, json, conflict + Data(repeating: 32, count: 65_536)),
+            (batch, 202, json, Data(jsonText.replacingOccurrences(of: ":1", with: ":0").utf8)),
+            (batch, 202, json, Data(jsonText.replacingOccurrences(of: "sample_count\":1", with: "sample_count\":2").utf8)),
+            (batch, 202, json, receipt.dropLast() + Data(",}".utf8)),
+            (batch, 202, json, receipt.dropLast() + Data(#","status":"succeeded"}"#.utf8)),
             (batch, 202, json, Data()), (batch, 202, json, BatchResponseFixture.portal),
             (batch, 202, json, Data(#"{"status":"succeeded","source":"receiver"}"#.utf8)),
             (batch, 202, json, Data(jsonText.replacingOccurrences(of: "succeeded", with: "failed").utf8)),
@@ -216,7 +225,7 @@ final class ReceiverClientTests: XCTestCase {
             for bounded in [false, true] {
                 do {
                     _ = try await client.upload(
-                        Data("{}".utf8), to: batch, bearerToken: "synthetic",
+                        payload, to: batch, bearerToken: "synthetic",
                         deadline: bounded ? .now.advanced(by: .seconds(5)) : nil
                     )
                     XCTFail("An invalid response must not grant batch acceptance")
@@ -228,8 +237,101 @@ final class ReceiverClientTests: XCTestCase {
         }
     }
 
+    func testInlineRejectsNonBatchPathBeforeSending() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [MockURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        MockURLProtocol.requestHandler = { _ in
+            XCTFail("No upload should leave the app")
+            throw URLError(.badServerResponse)
+        }
+        do {
+            _ = try await ReceiverClient(session: session).upload(
+                Data(), to: XCTUnwrap(URL(string: "https://receiver.example.test/health")), bearerToken: "synthetic"
+            )
+            XCTFail("Unexpected acceptance")
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .badURL)
+        }
+    }
+
+    func testInlineCancelsOnFirstOverflowByteWithoutWaitingForEOF() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [MockURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let client = ReceiverClient(session: session)
+        let url = try XCTUnwrap(URL(string: "https://receiver.example.test/mount/v1/batches/"))
+        let payload = try HealthBridgeBatchEncoder().encode(Todo7SwiftCharacterizationTests.syntheticBatch)
+        let receipt = BatchResponseFixture.receipt
+        let limit = receipt + Data(repeating: 32, count: 65_536 - receipt.count)
+        let response = try XCTUnwrap(HTTPURLResponse(
+            url: url, statusCode: 202, httpVersion: nil, headerFields: ["Content-Type": "application/json; charset=utf-8"]
+        ))
+        MockURLProtocol.requestHandler = { _ in MockURLProtocolResponse(response: response, body: limit) }
+        _ = try await client.upload(payload, to: url, bearerToken: "synthetic")
+
+        let cancelled = expectation(description: "Oversized upload response cancelled")
+        MockURLProtocol.requestHandler = { _ in
+            MockURLProtocolResponse(response: response, body: limit + Data([32]), holdUntilCancelled: cancelled)
+        }
+        do {
+            _ = try await client.upload(payload, to: url, bearerToken: "synthetic", deadline: .now.advanced(by: .seconds(5)))
+            XCTFail("A valid prefix cannot authorize an oversized response")
+        } catch ReceiverClientError.unsuccessfulStatusCode(let status, let body) {
+            XCTAssertEqual(status, 202)
+            XCTAssertTrue(body.isEmpty)
+        }
+        await fulfillment(of: [cancelled], timeout: 2)
+    }
+
+    func testDistinctReceiptCountsOnDuplicateRecordsAndReplay() async throws {
+        var root = URL(fileURLWithPath: #filePath)
+        for _ in 0..<5 { root.deleteLastPathComponent() }
+        let data = try Data(contentsOf: root.appendingPathComponent("fixtures/health_bridge_batch_v1.synthetic.json"))
+        var batch = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        for key in ["sources", "health_types", "samples", "workouts", "sleep_sessions", "deleted_records"] {
+            let rows = try XCTUnwrap(batch[key] as? [[String: Any]])
+            batch[key] = rows + rows
+        }
+        var sync = try XCTUnwrap(batch["sync"] as? [String: Any])
+        let cursors = try XCTUnwrap(sync["cursors"] as? [[String: Any]])
+        sync["cursors"] = cursors + cursors
+        batch["sync"] = sync
+        let payload = try JSONSerialization.data(withJSONObject: batch)
+        let receipt = Data("""
+            {"status":"succeeded","source":"receiver","source_count":2,"health_type_count":4,"sample_count":3,
+             "workout_count":1,"sleep_session_count":1,"deleted_record_count":1,"sync_cursor_count":2}
+            """.utf8)
+        let url = try XCTUnwrap(URL(string: "https://receiver.example.test/a%2Fb/v1/batches/"))
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [MockURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let client = ReceiverClient(session: session)
+        MockURLProtocol.requestHandler = { request in
+            MockURLProtocolResponse(response: try XCTUnwrap(HTTPURLResponse(
+                url: XCTUnwrap(request.url), statusCode: 202, httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )), body: receipt)
+        }
+        for _ in 0..<2 {
+            let result = try await client.upload(payload, to: url, bearerToken: "synthetic")
+            XCTAssertEqual(result.statusCode, 202)
+            XCTAssertTrue(try BatchResponseFixture.completion(body: receipt, originalURL: url, posted: payload).isAcceptedResponse)
+        }
+        let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: receipt) as? [String: Any])
+        for key in fields.keys where key.hasSuffix("_count") {
+            var wrong = fields
+            wrong[key] = 99
+            let mismatch = try JSONSerialization.data(withJSONObject: wrong)
+            XCTAssertFalse(try BatchResponseFixture.completion(body: mismatch, posted: payload).isAcceptedResponse, key)
+        }
+    }
+
     func testUploadPostsBatchWithBearerTokenAndJSONContentType() async throws {
-        let expectedBody = Data(#"{"schema_id":"health_bridge.batch.v1"}"#.utf8)
+        let expectedBody = try HealthBridgeBatchEncoder().encode(Todo7SwiftCharacterizationTests.syntheticBatch)
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [MockURLProtocol.self]
         let session = URLSession(configuration: configuration)
@@ -1796,10 +1898,12 @@ private final class RedirectReceiver: @unchecked Sendable {
 private struct MockURLProtocolResponse {
     let response: HTTPURLResponse
     let body: Data
+    var holdUntilCancelled: XCTestExpectation? = nil
 }
 
 private final class MockURLProtocol: URLProtocol, @unchecked Sendable {
     nonisolated(unsafe) static var requestHandler: ((URLRequest) throws -> MockURLProtocolResponse)?
+    private var held: XCTestExpectation?
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -1807,15 +1911,16 @@ private final class MockURLProtocol: URLProtocol, @unchecked Sendable {
     override func startLoading() {
         do {
             let handled = try XCTUnwrap(Self.requestHandler)(request)
+            held = handled.holdUntilCancelled
             client?.urlProtocol(self, didReceive: handled.response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: handled.body)
-            client?.urlProtocolDidFinishLoading(self)
+            if held == nil { client?.urlProtocolDidFinishLoading(self) }
         } catch {
             client?.urlProtocol(self, didFailWithError: error)
         }
     }
 
-    override func stopLoading() {}
+    override func stopLoading() { held?.fulfill() }
 }
 
 private enum SyntheticPairingStoreError: Error {

@@ -722,7 +722,8 @@ final class BackgroundAcceptedTransferObservationAppTests: XCTestCase {
         task.taskDescription = plan.taskDescription
         let taskID = task.taskIdentifier
         try ownership.begin(BackgroundUploadTaskOwnership(
-            taskID: taskID, itemID: item.id, receiverGeneration: generation, receiverBindingID: binding
+            taskID: taskID, itemID: item.id, receiverGeneration: generation, receiverBindingID: binding,
+            expectedCounts: try ReceiverBatchCounts(payload: payload)
         ))
         try beforeResume()
         let callback = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
@@ -751,7 +752,11 @@ final class BackgroundAcceptedTransferObservationAppTests: XCTestCase {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { data, _, end, error in
             let bytes = partial + (data ?? Data())
             if bytes.starts(with: Data("GET /health ".utf8)) || bytes.starts(with: Data("POST /health ".utf8)) {
-                XCTFail("The redirect target received a request")
+                // The system daemon may follow before reporting metrics. The queue
+                // and checkpoint assertions must hold even if the target replies.
+                #if targetEnvironment(simulator)
+                XCTFail("The in-process delegate must refuse the redirect")
+                #endif
                 let health = Data("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
                 connection.send(content: health, completion: .contentProcessed { _ in connection.cancel() })
                 return
@@ -760,7 +765,16 @@ final class BackgroundAcceptedTransferObservationAppTests: XCTestCase {
                bytes.endIndex - separator.upperBound >= payload.count {
                 XCTAssertTrue(bytes.starts(with: Data("POST /v1/batches HTTP/1.1\r\n".utf8)))
                 XCTAssertEqual(Data(bytes[separator.upperBound...]), payload)
-                let body = status == 202 ? BatchResponseFixture.receipt : status == 200 ? BatchResponseFixture.portal : Data()
+                let body: Data
+                if status == 202 {
+                    guard let receipt = try? BatchResponseFixture.receipt(for: payload) else {
+                        connection.cancel()
+                        return XCTFail("Invalid synthetic batch")
+                    }
+                    body = receipt
+                } else {
+                    body = status == 200 ? BatchResponseFixture.portal : Data()
+                }
                 let type = status == 200 ? "text/html" : "application/json"
                 let location = (300..<400).contains(status) ? "Location: /health\r\n" : ""
                 let header = "HTTP/1.1 \(status) Response\r\n\(location)Content-Type: \(type)\r\n"

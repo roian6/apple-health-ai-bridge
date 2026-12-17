@@ -1,6 +1,12 @@
 import Foundation
 
 extension DeliveryProtocolV1 {
+    // Foundation decoding alone permits duplicate keys and trailing commas.
+    static func isStrictReceiptJSON(_ data: Data) -> Bool {
+        var parser = DeliveryJSONParser(bytes: Array(data), unsignedIntegersOnly: true)
+        return (try? parser.parse()) != nil
+    }
+
     static func validatePayload(_ plaintext: Data) throws {
         guard plaintext.count <= maxPayloadBytes else { throw DeliveryProtocolV1Error.payloadOversize }
         do {
@@ -40,6 +46,7 @@ private struct DeliveryJSONParser {
     let bytes: [UInt8]
     var index = 0
     var nodes = 0
+    var unsignedIntegersOnly = false
 
     mutating func parse() throws -> DeliveryJSONValue {
         skipWhitespace()
@@ -141,6 +148,10 @@ private struct DeliveryJSONParser {
     }
 
     private mutating func parseNumber() throws {
+        if unsignedIntegersOnly {
+            guard consume(UInt8(ascii: "0")) || consumeDigits(firstMustBeNonzero: true) else { throw invalid }
+            return
+        }
         if consume(UInt8(ascii: "-")) { guard index < bytes.count else { throw invalid } }
         guard index < bytes.count else { throw invalid }
         if consume(UInt8(ascii: "0")) {

@@ -110,7 +110,9 @@ def post_batch(url: str, token: str, batch: HealthBridgeBatchV1) -> int:
     return post_bytes(url, token, batch.model_dump_json().encode())
 
 
-def post_bytes(url: str, token: str, data: bytes) -> int:
+def post_bytes(
+    url: str, token: str, data: bytes, *, expected_counts: Path | None = None
+) -> int:
     request = Request(
         url,
         data=data,
@@ -121,7 +123,14 @@ def post_bytes(url: str, token: str, data: bytes) -> int:
         method="POST",
     )
     with cast("HTTPResponse", urlopen(request, timeout=5)) as response:
-        _ = response.read()
+        body = response.read()
+        if expected_counts is not None:
+            assert response.headers.get_content_type() == "application/json"
+            counts = TypeAdapter(dict[str, int]).validate_json(
+                expected_counts.read_bytes()
+            )
+            receipt = TypeAdapter(dict[str, int | str]).validate_json(body, strict=True)
+            assert receipt == {"status": "succeeded", "source": "receiver", **counts}
         return int(response.status)
 
 
@@ -265,8 +274,9 @@ def test_native_direct_packing_parity_and_retry(tmp_path: Path) -> None:
         ]
         with running_receiver(db) as url, closing(sqlite3.connect(db)) as connection:
             for attempt in (1, 2):
-                for body in bodies:
-                    assert post_bytes(url, TOKEN_A, body) == 202
+                for index, body in enumerate(bodies):
+                    counts = Path(replay) / f"{stream}-{index}.counts.json"
+                    assert post_bytes(url, TOKEN_A, body, expected_counts=counts) == 202
                 rows = [connection.execute(sql).fetchall() for sql in queries]
                 assert [len(table) for table in rows[:7]] == [1, 13, 3, 3, 13, 3, 13]
                 assert connection.execute(

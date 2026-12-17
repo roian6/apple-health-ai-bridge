@@ -102,7 +102,7 @@ final class NutritionReceiver: @unchecked Sendable {
                     workoutsValue[workout.sourceKey + "\n" + workout.clientRecordID] = workout
                 }
             }
-            return (statusValue, statusValue == 200 ? BatchResponseFixture.portal : BatchResponseFixture.receipt)
+            return (statusValue, statusValue == 200 ? BatchResponseFixture.portal : try BatchResponseFixture.receipt(for: body))
         }
     }
 }

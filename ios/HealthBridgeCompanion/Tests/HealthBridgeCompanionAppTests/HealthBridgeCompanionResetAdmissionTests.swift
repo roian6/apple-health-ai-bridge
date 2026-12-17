@@ -8504,7 +8504,8 @@ private final class PayloadFenceURLProtocol: URLProtocol, @unchecked Sendable {
         completeLoading(with: payload)
     }
 
-    private func completeLoading(with payload: Data?) {
+    private func completeLoading(with requestBody: Data?) {
+        let payload = request.url?.path.hasSuffix("/v1/batches") == true ? requestBody : nil
         let statusCode = Self.networkRecorder?.responseStatusCode(for: payload) ?? (payload == nil ? 200 : 202)
         guard let url = request.url,
               let response = HTTPURLResponse(
@@ -8533,7 +8534,15 @@ private final class PayloadFenceURLProtocol: URLProtocol, @unchecked Sendable {
             : statusCode == 200 ? #"{"status":"ok"}"# : #"{"status":"synthetic_failure"}"#
         let capabilityBody = statusCode == 200 && url.path == "/v1/capabilities"
             ? Self.networkRecorder?.capabilityResponseBody : nil
-        client?.urlProtocol(self, didLoad: statusCode == 202 ? BatchResponseFixture.receipt : capabilityBody ?? Data(body.utf8))
+        if statusCode == 202, let payload {
+            guard let receipt = try? BatchResponseFixture.receipt(for: payload) else {
+                client?.urlProtocol(self, didFailWithError: URLError(.cannotDecodeContentData))
+                return
+            }
+            client?.urlProtocol(self, didLoad: receipt)
+        } else {
+            client?.urlProtocol(self, didLoad: capabilityBody ?? Data(body.utf8))
+        }
         if statusCode == 202, let payload { Self.networkRecorder?.recordAcceptedPayload(payload) }
         client?.urlProtocolDidFinishLoading(self)
     }

@@ -15,12 +15,22 @@ public enum ReceiverUploadRequestFactoryError: Error, Equatable, LocalizedError,
 }
 
 public enum ReceiverUploadRequestFactory {
+    static func isBatchURL(_ url: URL) -> Bool {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let scheme = components.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              components.host?.isEmpty == false, components.user == nil, components.password == nil,
+              components.query == nil, components.fragment == nil else { return false }
+        let path = components.percentEncodedPath
+        return path.hasSuffix("/v1/batches") || path.hasSuffix("/v1/batches/")
+    }
+
     public static func makeJSONPostRequest(url: URL, bearerToken: String) throws -> URLRequest {
         let trimmedToken = bearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedToken.isEmpty else {
             throw ReceiverUploadRequestFactoryError.emptyBearerToken
         }
 
+        guard isBatchURL(url) else { throw URLError(.badURL) }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("Bearer \(trimmedToken)", forHTTPHeaderField: "Authorization")
@@ -316,13 +326,17 @@ public enum BackgroundOutboxUploadPlanner {
 public struct BackgroundUploadTaskCompletion: Codable, Equatable, Sendable {
     public let statusCode: Int?
     public let hadTransportError: Bool
-    public let sleepMinimumResetEpoch: UInt64?
+    // Only replay decisions from the validated contract. Older journals can
+    // contain a status or conflict floor without proof of a Receiver response.
+    private let countsMatched: Bool?
+    private let verifiedSleepFloor: UInt64?
 
-    // Old journals contain only HTTP status. Missing evidence must retry on replay.
-    private let verifiedBatchReceipt: Bool?
+    public var sleepMinimumResetEpoch: UInt64? {
+        !hadTransportError && statusCode == 409 ? verifiedSleepFloor : nil
+    }
 
     public var isAcceptedResponse: Bool {
-        !hadTransportError && statusCode == 202 && verifiedBatchReceipt == true
+        !hadTransportError && statusCode == 202 && countsMatched == true
     }
 
     public init(
@@ -331,22 +345,30 @@ public struct BackgroundUploadTaskCompletion: Codable, Equatable, Sendable {
         redirectCount: Int?,
         response: HTTPURLResponse?,
         responseBody: Data?,
+        expectedCounts: ReceiverBatchCounts?,
         error: Error?
     ) {
         statusCode = response?.statusCode
         hadTransportError = error != nil
         guard error == nil, redirectCount == 0,
               originalRequest?.httpMethod == "POST", currentRequest?.httpMethod == "POST",
-              let url = originalRequest?.url, currentRequest?.url == url, let response, response.url == url,
-              let responseBody, responseBody.count <= ReceiverClient.maximumBatchResponseBytes else {
-            sleepMinimumResetEpoch = nil
-            verifiedBatchReceipt = false
+              let url = originalRequest?.url, currentRequest?.url == url,
+              let response, let responseBody, let expectedCounts else {
+            verifiedSleepFloor = nil
+            countsMatched = false
             return
         }
-        sleepMinimumResetEpoch = BackgroundOutboxUploadCompletionPolicy.sleepBaselineConflictMinimumResetEpoch(
-            error: error, httpStatusCode: statusCode, responseBody: responseBody
-        )
-        verifiedBatchReceipt = ReceiverClient.acceptsBatch(response: response, body: responseBody, expectedURL: url)
+        switch ReceiverClient.batchResponse(response, body: responseBody, expectedURL: url, expectedCounts: expectedCounts) {
+        case .accepted:
+            countsMatched = true
+            verifiedSleepFloor = nil
+        case .sleepConflict(let floor):
+            countsMatched = false
+            verifiedSleepFloor = floor
+        case .rejected:
+            countsMatched = false
+            verifiedSleepFloor = nil
+        }
     }
 }
 
@@ -440,6 +462,8 @@ public struct BackgroundUploadTaskOwnership: Codable, Equatable, Sendable {
     public let itemID: String
     public let receiverGeneration: String
     public let receiverBindingID: String
+    // Keep aggregate expectations only while in flight, including across a relaunch.
+    let expectedCounts: ReceiverBatchCounts?
     public let completion: BackgroundUploadTaskCompletion?
 
     public init(
@@ -447,12 +471,14 @@ public struct BackgroundUploadTaskOwnership: Codable, Equatable, Sendable {
         itemID: String,
         receiverGeneration: String,
         receiverBindingID: String,
+        expectedCounts: ReceiverBatchCounts? = nil,
         completion: BackgroundUploadTaskCompletion? = nil
     ) {
         self.taskID = taskID
         self.itemID = itemID
         self.receiverGeneration = receiverGeneration
         self.receiverBindingID = receiverBindingID
+        self.expectedCounts = expectedCounts
         self.completion = completion
     }
 
@@ -701,16 +727,6 @@ public final class FileBackgroundUploadTaskOwnershipStore: @unchecked Sendable {
 }
 
 public enum BackgroundOutboxUploadCompletionPolicy {
-    private struct SleepEpochConflictResponse: Decodable {
-        let error: String
-        let minimumResetEpoch: UInt64
-
-        enum CodingKeys: String, CodingKey {
-            case error
-            case minimumResetEpoch = "minimum_reset_epoch"
-        }
-    }
-
     public static func shouldMarkUploaded(
         completion: BackgroundUploadTaskCompletion,
         taskReceiverGeneration: String?,
@@ -724,24 +740,6 @@ public enum BackgroundOutboxUploadCompletionPolicy {
             return false
         }
         return completion.isAcceptedResponse
-    }
-
-    public static func sleepBaselineConflictMinimumResetEpoch(
-        error: Error?,
-        httpStatusCode: Int?,
-        responseBody: Data?
-    ) -> UInt64? {
-        guard error == nil,
-              httpStatusCode == 409,
-              let responseBody,
-              let response = try? JSONDecoder().decode(
-                SleepEpochConflictResponse.self,
-                from: responseBody
-              ),
-              response.error == "sleep_baseline_reset_epoch_conflict" else {
-            return nil
-        }
-        return response.minimumResetEpoch
     }
 }
 

@@ -326,7 +326,9 @@ def test_background_sleep_conflict_body_is_recovered_before_task_finalization() 
     initializer = policy.split("public struct BackgroundUploadTaskCompletion:", 1)[
         1
     ].split("\n}", 1)[0]
-    assert "sleepBaselineConflictMinimumResetEpoch(" in initializer
+    assert "ReceiverClient.batchResponse(" in initializer
+    assert "case .sleepConflict(let floor):" in initializer
+    assert "verifiedSleepFloor = floor" in initializer
     assert "responseBody: responseBody" in completion[parse:current_task_start]
     persist = completion.index("taskOwnershipStore.recordCompletion(")
     helper_start = completion.index("private func finishCompletedUpload(")

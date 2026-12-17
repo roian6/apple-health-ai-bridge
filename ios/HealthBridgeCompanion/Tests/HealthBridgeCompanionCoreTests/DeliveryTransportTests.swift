@@ -273,7 +273,7 @@ private func makeDirectTransport(
     schedule: @escaping DirectHTTPTransport.Schedule = { _ in }
 ) -> DirectHTTPTransport {
     DirectHTTPTransport(
-        receiverURL: URL(string: "https://receiver.invalid/v1/ingest")!,
+        receiverURL: URL(string: "https://receiver.invalid/v1/batches")!,
         bearerToken: "synthetic-token",
         receiverGeneration: receiverGeneration,
         receiverBindingID: "binding-current",

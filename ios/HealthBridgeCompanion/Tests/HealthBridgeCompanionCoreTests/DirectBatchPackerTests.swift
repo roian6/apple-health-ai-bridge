@@ -73,6 +73,10 @@ final class DirectBatchPackerTests: XCTestCase {
             for (name, stream) in ["single": try batches.map(encoder.encode), "packed": files.map(\.payload)] {
                 for (index, bytes) in stream.enumerated() {
                     try bytes.write(to: url.appendingPathComponent("\(name)-\(index).json"), options: .withoutOverwriting)
+                    let counts = try ReceiverBatchCounts(payload: bytes)
+                    try JSONEncoder().encode(counts).write(
+                        to: url.appendingPathComponent("\(name)-\(index).counts.json"), options: .withoutOverwriting
+                    )
                 }
             }
         }
