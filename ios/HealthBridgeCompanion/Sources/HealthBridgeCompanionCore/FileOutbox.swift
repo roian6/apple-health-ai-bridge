@@ -725,6 +725,8 @@ public final class FileOutbox {
         let owner: ObservationOwner
         let namespace: String
         var nextSequence: UInt64
+        var issued: Bool
+        var detached = false
     }
 
     public enum ObservationReset {
@@ -1124,7 +1126,7 @@ public final class FileOutbox {
             // be mistaken for a new installation after an interrupted clear.
             try outbox.persistManifest(clean)
         case .unpaired:
-            try outbox.removeIfExists(outbox.observationURL)
+            try outbox.detachObservationOrder()
         case nil:
             // Legacy callers cannot discard a bound ordering fence.
             guard try outbox.loadObservationCheckpoint() == nil,
@@ -1180,21 +1182,23 @@ public final class FileOutbox {
     // Keep only the ordering fence outside the resettable queue. No sample IDs,
     // intervals, anchors, credentials or delivery state belong in this file.
     var observationURL: URL {
-        directory.deletingLastPathComponent().appendingPathComponent(".\(directory.lastPathComponent).observation-order")
+        directory.deletingLastPathComponent()
+            .appendingPathComponent(".\(directory.lastPathComponent).observation-order", isDirectory: true)
+            .appendingPathComponent("checkpoint")
     }
 
-    private func protectObservationFile() throws {
-        let attributes = try fileManager.attributesOfItem(atPath: observationURL.path)
+    private func protectObservationFile(_ url: URL) throws {
+        let attributes = try fileManager.attributesOfItem(atPath: url.path)
         guard attributes[.type] as? FileAttributeType == .typeRegular else { throw SequenceError.invalidManifest }
         if attributes[.posixPermissions] as? Int != 0o600 {
-            try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: observationURL.path)
+            try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
         }
-        try Self.applySensitiveFileAttributes(to: observationURL, fileManager: fileManager)
+        try Self.applySensitiveFileAttributes(to: url, fileManager: fileManager)
     }
 
     private func loadObservationCheckpoint() throws -> ObservationCheckpoint? {
         do {
-            try protectObservationFile()
+            try protectObservationFile(observationURL)
         } catch CocoaError.fileReadNoSuchFile {
             return nil
         }
@@ -1211,15 +1215,36 @@ public final class FileOutbox {
     }
 
     private func saveObservationCheckpoint(_ checkpoint: ObservationCheckpoint) throws {
+        let parent = observationURL.deletingLastPathComponent()
+        try fileManager.createDirectory(at: parent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        guard try fileManager.attributesOfItem(atPath: parent.path)[.type] as? FileAttributeType == .typeDirectory
+        else { throw SequenceError.invalidManifest }
+        try fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parent.path)
+        try Self.applySensitiveFileAttributes(to: parent, fileManager: fileManager)
         let json = try JSONEncoder().encode(checkpoint)
         let bytes = Data(SHA256.hash(data: json)) + json
-        try bytes.write(to: observationURL, options: .atomic)
-        try protectObservationFile()
+        let staged = parent.appendingPathComponent(UUID().uuidString + ".staged")
+        defer { try? fileManager.removeItem(at: staged) }
+        try bytes.write(to: staged, options: .withoutOverwriting)
+        try protectObservationFile(staged)
+        guard rename(staged.path, observationURL.path) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+    }
+
+    public func hasIssuedObservation() throws -> Bool {
+        try loadObservationCheckpoint()?.issued == true
+    }
+
+    private func detachObservationOrder() throws {
+        guard var saved = try loadObservationCheckpoint(), !saved.detached else { return }
+        saved.detached = true
+        try saveObservationCheckpoint(saved)
     }
 
     // Called only with an authoritative connection read and upload admission
     // closed. A new binding is a boundary only after the old queue has drained.
-    public func prepareObservationOrder(for owner: ObservationOwner?) throws {
+    func prepareObservationOrder(for owner: ObservationOwner?, freshInstallation: Bool = false) throws {
         try requireUploadAdmission()
         guard var manifest = try loadManifest() else { throw SequenceError.invalidManifest }
         var saved = try loadObservationCheckpoint()
@@ -1229,6 +1254,13 @@ public final class FileOutbox {
         let priorOwner = manifest.observationOwner ?? saved?.owner
         if owner == nil || (priorOwner != nil && priorOwner?.binding != owner?.binding) {
             guard priorOwner != nil || manifest.observationNamespace != nil else { return }
+            // A local credential rotation does not change the Receiver's
+            // installation principal. Never mint a second order for it.
+            if let owner, let priorOwner {
+                guard let saved, !saved.issued ||
+                        (freshInstallation && priorOwner.installationDigest != owner.installationDigest)
+                else { throw SequenceError.invalidManifest }
+            }
             guard manifest.entries.allSatisfy({ $0.deliveryState?.phase == .committedFinalized }),
                   try payloadFileURLs().isEmpty, try loadEnqueueTransactions().isEmpty else {
                 throw SequenceError.invalidManifest
@@ -1242,12 +1274,17 @@ public final class FileOutbox {
             #if !HEALTH_BRIDGE_MAILBOX_QA
             manifest.projectionProbes = nil
             #endif
+            try detachObservationOrder()
             try persistManifest(manifest)
-            try removeIfExists(observationURL)
-            saved = nil
+            if let owner {
+                let initial = ObservationCheckpoint(owner: owner, namespace: UUID().uuidString.lowercased(),
+                                                    nextSequence: manifest.nextSequence, issued: false)
+                try saveObservationCheckpoint(initial)
+                saved = initial
+            }
         }
         guard let owner else { return }
-        let checkpoint = try observationCheckpoint(for: owner, manifest: manifest, saved: saved)
+        let checkpoint = try observationCheckpoint(for: owner, manifest: manifest, saved: saved, freshInstallation: freshInstallation)
         if saved != checkpoint { try saveObservationCheckpoint(checkpoint) }
         // A queue with no observations may contain unrelated recovery
         // evidence. Leave its bytes intact until the first reservation.
@@ -1261,17 +1298,74 @@ public final class FileOutbox {
         }
     }
 
+    // A pre-checkpoint namespace was global to the queue. Only actual
+    // observations (not a newly queued, unrelated payload) attest its owner.
+    private func validateLegacyOrder(
+        _ manifest: SequenceManifest, owner: ObservationOwner, namespace: String
+    ) throws {
+        var witnessed = false
+        func verifyKey(_ key: String, components: Int = 3) throws {
+            let fields = key.components(separatedBy: "\n")
+            guard fields.count == components, fields.first == owner.binding,
+                  fields.allSatisfy({ !$0.isEmpty }) else { throw SequenceError.invalidManifest }
+            witnessed = true
+        }
+        func verifySequence(_ sequence: UInt64) throws {
+            guard sequence > 0, sequence < manifest.nextSequence else { throw SequenceError.invalidManifest }
+        }
+        for (key, _) in manifest.projectionIntervals ?? [:] { try verifyKey(key, components: 4) }
+        for (key, _) in manifest.projectionHistory ?? [:] { try verifyKey(key) }
+        for table in [manifest.projectionRepairs, manifest.projectionCompleted] {
+            for (key, intervals) in table ?? [:] {
+                try verifyKey(key)
+                for interval in intervals { try verifySequence(interval.sequence) }
+            }
+        }
+        #if !HEALTH_BRIDGE_MAILBOX_QA
+        for (key, probes) in manifest.projectionProbes ?? [:] {
+            try verifyKey(key)
+            if let probe = probes.outstanding { try verifySequence(probe.sequence) }
+            if let probe = probes.acknowledged { try verifySequence(probe.sequence) }
+        }
+        #endif
+        func verifyPayload(_ bytes: Data, binding: String?) throws {
+            let batch = try JSONDecoder().decode(HealthBridgeBatchV1.self, from: bytes)
+            for cursor in batch.sync.cursors where cursor.cursorKind.hasPrefix("daily_projection_observation:") {
+                let order = try JSONDecoder().decode(DailyProjectionObservationOrder.self, from: Data(cursor.cursorValue.utf8))
+                guard binding == owner.binding, order.namespace == namespace else { throw SequenceError.invalidManifest }
+                try verifySequence(order.sequence)
+                witnessed = true
+            }
+        }
+        var bindings: [String: String] = [:]
+        for entry in manifest.entries + (try loadEnqueueTransactions()).flatMap(\.entries) {
+            guard entry.receiverIdentity == owner.binding else { throw SequenceError.invalidManifest }
+            bindings[entry.id] = entry.receiverIdentity
+        }
+        for split in manifest.nutritionSplits ?? [] {
+            for data in [split.supportedPayload, split.remainderPayload].compactMap({ $0 }) {
+                try verifyPayload(data, binding: split.receiverIdentity)
+            }
+        }
+        for url in try fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            where ["json", "staged"].contains(url.pathExtension) {
+            try verifyPayload(Data(contentsOf: url), binding: bindings[url.deletingPathExtension().lastPathComponent])
+        }
+        guard witnessed else { throw SequenceError.invalidManifest }
+    }
+
     private func observationCheckpoint(
-        for owner: ObservationOwner, manifest: SequenceManifest?, saved: ObservationCheckpoint?
+        for owner: ObservationOwner, manifest: SequenceManifest?, saved: ObservationCheckpoint?,
+        freshInstallation: Bool = false
     ) throws -> ObservationCheckpoint {
         guard manifest?.observationOwner == nil || manifest?.observationOwner == owner,
               saved == nil || saved?.owner == owner else { throw SequenceError.invalidManifest }
-        if let saved {
-            guard manifest?.observationNamespace == nil || manifest?.observationNamespace == saved.namespace else {
+        if var saved {
+            guard !saved.detached, manifest?.observationNamespace == nil || manifest?.observationNamespace == saved.namespace else {
                 throw SequenceError.invalidManifest
             }
-            return ObservationCheckpoint(owner: owner, namespace: saved.namespace,
-                                         nextSequence: max(saved.nextSequence, manifest?.nextSequence ?? 0))
+            saved.nextSequence = max(saved.nextSequence, manifest?.nextSequence ?? 0)
+            return saved
         }
         // Only an intact pre-migration FIFO can establish a checkpoint. Once
         // marked, losing the external file must never mint a replacement.
@@ -1280,15 +1374,22 @@ public final class FileOutbox {
             // Validated entry sequences are unique, positive, and below
             // nextSequence. A gapless legacy queue accounts for every slot,
             // proving that no observation was ever reserved before this reset.
-            guard !destructiveRecoveryIsRequested || manifest.nextSequence == UInt64(manifest.entries.count) + 1,
+            let accountedFor = !manifest.entries.isEmpty && manifest.nextSequence == UInt64(manifest.entries.count) + 1
+                && manifest.entries.allSatisfy { $0.receiverIdentity == owner.binding }
+            guard freshInstallation || accountedFor,
                   manifest.projectionIntervals == nil,
                   manifest.projectionRepairs == nil, manifest.projectionHistory == nil,
                   manifest.projectionCompleted == nil else { throw SequenceError.invalidManifest }
+            #if !HEALTH_BRIDGE_MAILBOX_QA
+            guard manifest.projectionProbes == nil else { throw SequenceError.invalidManifest }
+            #endif
         }
         let namespace = manifest.observationNamespace ?? UUID().uuidString.lowercased()
         guard UUID(uuidString: namespace) != nil,
               manifest.observationNamespace == nil || manifest.nextSequence > 1 else { throw SequenceError.invalidManifest }
-        return ObservationCheckpoint(owner: owner, namespace: namespace, nextSequence: manifest.nextSequence)
+        if manifest.observationNamespace != nil { try validateLegacyOrder(manifest, owner: owner, namespace: namespace) }
+        return ObservationCheckpoint(owner: owner, namespace: namespace, nextSequence: manifest.nextSequence,
+                                     issued: manifest.observationNamespace != nil)
     }
 
     @discardableResult
@@ -1321,6 +1422,7 @@ public final class FileOutbox {
             // Publish the high-water mark first. A failed FIFO write may skip
             // an order but can never reissue one after restart or reset.
             checkpoint.nextSequence += 1
+            checkpoint.issued = true
             try saveObservationCheckpoint(checkpoint)
         }
         guard manifest.nextSequence < UInt64.max else { throw SequenceError.exhausted }
@@ -1826,7 +1928,7 @@ public final class FileOutbox {
 
     private func pendingItems(in manifest: SequenceManifest) throws -> [FileOutboxItem] {
         let payloadIDs = Set(try payloadFileURLs().map { payloadID(for: $0) })
-        let transactions = terminalResetRequestIsActive ? [] : try loadEnqueueTransactions()
+        let transactions = destructiveRecoveryIsRequested ? [] : try loadEnqueueTransactions()
         let evidenceIDs = transactions.reduce(into: Set<String>()) { ids, transaction in
             guard transaction.hasUncheckedDirectSleepAcknowledgment else { return }
             ids.formUnion(transaction.uncheckedDirectAcknowledgmentIDs.filter {
@@ -4661,7 +4763,7 @@ public final class FileOutbox {
 
     private func reconciledManifest() throws -> SequenceManifest {
         // Hold all recovery, including orphan adoption, until terminal reset proceeds.
-        if terminalResetRequestIsActive {
+        if destructiveRecoveryIsRequested {
             return try loadManifest() ?? .empty
         }
         if requiresLegacyDirectDrain { throw FileOutboxCompatibilityError.unverifiedDirectLedger }
@@ -6031,6 +6133,9 @@ public final class ReceiverPairingStateStore {
     private static let cancellationGenerationPrefix = "generation:"
     private let pendingStore: ReceiverTokenStoring
     private let installationIDStore: ReceiverTokenStoring
+    private let enrollmentStore: ReceiverTokenStoring?
+    private var freshInstallationID: String?
+    private let canCreateInstallation: () throws -> Bool
     private let cancellationStore: ReceiverTokenStoring
     private let installationIDGenerator: () -> String
     private let deviceCredentialGenerator: () -> String
@@ -6039,6 +6144,8 @@ public final class ReceiverPairingStateStore {
         pendingStore: ReceiverTokenStoring = KeychainReceiverTokenStore(account: "pending-pairing"),
         installationIDStore: ReceiverTokenStoring = KeychainReceiverTokenStore(account: "pairing-installation-id"),
         cancellationStore: ReceiverTokenStoring = KeychainReceiverTokenStore(account: "pairing-cancellation"),
+        enrollmentStore: ReceiverTokenStoring? = nil,
+        canCreateInstallation: @escaping () throws -> Bool = { true },
         installationIDGenerator: @escaping () -> String = { UUID().uuidString.lowercased() },
         deviceCredentialGenerator: @escaping () -> String = {
             var generator = SystemRandomNumberGenerator()
@@ -6050,6 +6157,8 @@ public final class ReceiverPairingStateStore {
     ) {
         self.pendingStore = pendingStore
         self.installationIDStore = installationIDStore
+        self.enrollmentStore = enrollmentStore
+        self.canCreateInstallation = canCreateInstallation
         self.cancellationStore = cancellationStore
         self.installationIDGenerator = installationIDGenerator
         self.deviceCredentialGenerator = deviceCredentialGenerator
@@ -6112,12 +6221,29 @@ public final class ReceiverPairingStateStore {
         return installationID
     }
 
-    public func loadOrCreateInstallationID() throws -> String {
-        var installationID = try installationIDStore.loadToken()
-        if installationID.isEmpty {
-            installationID = installationIDGenerator()
-            try installationIDStore.saveToken(installationID)
+    // Only a new installation receives a one-use enrollment marker. A
+    // surviving Keychain identity alone cannot authorize a new namespace.
+    public func prepareObservationOrder(in outbox: FileOutbox, binding: String?) throws {
+        guard let binding else { return try outbox.prepareObservationOrder(for: nil) }
+        let id = try existingInstallationID()
+        let owner = try FileOutbox.ObservationOwner(installationID: id, receiverBindingID: binding)
+        let fresh = try (enrollmentStore?.loadToken() ?? freshInstallationID) == id
+        try outbox.prepareObservationOrder(for: owner, freshInstallation: fresh)
+        // Do not admit a reservation until the proof has been consumed.
+        if fresh {
+            try enrollmentStore?.saveToken("")
+            freshInstallationID = nil
         }
+    }
+
+    public func loadOrCreateInstallationID() throws -> String {
+        let stored = try installationIDStore.loadToken()
+        if !stored.isEmpty { return stored }
+        guard try canCreateInstallation() else { throw KeychainReceiverTokenStoreError.invalidData }
+        let installationID = installationIDGenerator()
+        try enrollmentStore?.saveToken(installationID)
+        try installationIDStore.saveToken(installationID)
+        if enrollmentStore == nil { freshInstallationID = installationID }
         return installationID
     }
 
@@ -6930,6 +7056,24 @@ public final class ReceiverSettingsStore {
             ]
         )
         try persist(record)
+    }
+
+    func renewDirectCredential(
+        previous: DirectHTTPConnectionConfigurationV1, token: String, expectedGeneration: String
+    ) throws {
+        let current = try authoritativeRecordForMutation()
+        guard current.activation == .paired(activeTransport: .directHTTP),
+              directHTTPConfiguration(in: current) == previous,
+              "g\(current.localScope.generation)" == expectedGeneration,
+              !token.isEmpty, token != previous.bearerToken else { throw ReceiverSettingsGenerationError.staleGeneration }
+        try persist(ReceiverConnectionRecordV2(
+            localScope: .init(generation: try Self.nextGeneration(after: current.localScope.generation),
+                              bindingID: current.localScope.bindingID),
+            mailboxIdentity: current.mailboxIdentity, activation: current.activation,
+            transportConfigurations: [.directHTTP(activation: .active, configuration: .init(
+                receiverURLString: previous.receiverURLString, bearerToken: token
+            ))]
+        ))
     }
 
     func requireNativePairingAdmission(expectedGeneration: String) throws {

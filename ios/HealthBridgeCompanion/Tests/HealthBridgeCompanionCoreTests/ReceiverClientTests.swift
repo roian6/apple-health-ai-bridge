@@ -1635,6 +1635,118 @@ final class ReceiverClientTests: XCTestCase {
         XCTAssertEqual(settingsStore.receiverSettingsGeneration, 2)
     }
 
+    @MainActor
+    func testKeychainEnrollmentCannotBeReusedAfterContainerLoss() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = MemoryReceiverTokenStore()
+        let enrollment = MemoryReceiverTokenStore()
+        var paired = false
+        func reopen() -> ReceiverPairingStateStore {
+            ReceiverPairingStateStore(
+                pendingStore: MemoryReceiverTokenStore(), installationIDStore: installation,
+                cancellationStore: MemoryReceiverTokenStore(), enrollmentStore: enrollment, canCreateInstallation: { !paired },
+                installationIDGenerator: { syntheticInstallationID }
+            )
+        }
+        let first = reopen()
+        XCTAssertEqual(try first.loadOrCreateInstallationID(), syntheticInstallationID)
+        paired = true
+        let outbox = try FileOutbox(directory: root.appendingPathComponent("queue"))
+        try reopen().prepareObservationOrder(in: outbox, binding: "binding")
+        _ = try outbox.reserveDailyProjectionObservation()
+        try FileManager.default.removeItem(at: root)
+        let clean = try FileOutbox(directory: outbox.directoryURL)
+        XCTAssertThrowsError(try reopen().prepareObservationOrder(in: clean, binding: "binding"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: clean.observationURL.path))
+        try installation.saveToken("")
+        XCTAssertThrowsError(try reopen().loadOrCreateInstallationID())
+    }
+
+    @MainActor
+    func testCredentialRenewalNeedsOldRevocationAndPreservesIssuedOrder() async throws {
+        for revoked in [false, true] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let outbox = try FileOutbox(directory: root.appendingPathComponent("queue"))
+            let suite = "DirectRenewal.\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let settings = ReceiverSettingsStore(userDefaults: defaults, tokenStore: MemoryReceiverTokenStore(),
+                                                 preCutoverBackupStore: MemoryReceiverTokenStore())
+            let invitation = try ReceiverPairingInvitation(jsonData: Data(validInvitationJSON.utf8))
+            try settings.save(receiverURLString: invitation.receiverURLString, bearerToken: syntheticDeviceCredential)
+            let newCredential = "hb_" + String(repeating: "b", count: 64)
+            let state = ReceiverPairingStateStore(
+                pendingStore: MemoryReceiverTokenStore(), installationIDStore: MemoryReceiverTokenStore(),
+                cancellationStore: MemoryReceiverTokenStore(), installationIDGenerator: { syntheticInstallationID },
+                deviceCredentialGenerator: { newCredential }
+            )
+            let owner = try FileOutbox.ObservationOwner(installationID: state.loadOrCreateInstallationID(),
+                                                        receiverBindingID: XCTUnwrap(settings.receiverBindingID))
+            try state.prepareObservationOrder(in: outbox, binding: settings.receiverBindingID)
+            let first = try outbox.reserveDailyProjectionObservation(for: owner)
+            let original = try settings.currentConnectionRecordV2()
+            var redeemed = false
+            MockURLProtocol.requestHandler = { request in
+                if request.httpMethod == "POST" {
+                    redeemed = true
+                    return pairingCompletionResponse(for: request)
+                }
+                XCTAssertEqual(request.url?.path, "/v1/capabilities")
+                let old = request.value(forHTTPHeaderField: "Authorization") == "Bearer \(syntheticDeviceCredential)"
+                XCTAssertTrue(old || redeemed)
+                let deny = redeemed && old && revoked
+                let body = deny ? #"{"error":"unauthorized"}"# :
+                    #"{"schema_id":"health_bridge.receiver_capabilities.v1","batch_schema_id":"health_bridge.batch.v1","nutrition_supported":true}"#
+                return MockURLProtocolResponse(response: try XCTUnwrap(HTTPURLResponse(
+                    url: XCTUnwrap(request.url), statusCode: deny ? 401 : 200, httpVersion: nil,
+                    headerFields: ["Content-Type": "application/json", "Cache-Control": "no-store", "WWW-Authenticate": "Bearer"]
+                )), body: Data(body.utf8))
+            }
+            let coordinator = ReceiverPairingCoordinator(client: makeClient(), stateStore: state,
+                                                        settingsStore: settings, observationOutbox: outbox)
+            do {
+                _ = try await coordinator.pair(invitation: invitation)
+                XCTAssertTrue(revoked)
+            } catch ReceiverPairingRedeemError.invalidResponse where !revoked {
+                XCTAssertEqual(try settings.currentConnectionRecordV2(), original)
+                continue
+            }
+            XCTAssertEqual(try settings.loadBearerToken(), newCredential)
+            XCTAssertEqual(settings.receiverBindingID, original?.localScope.bindingID)
+            XCTAssertGreaterThan(settings.receiverSettingsGeneration, try XCTUnwrap(original?.localScope.generation))
+            let reopened = try FileOutbox(directory: outbox.directoryURL)
+            try state.prepareObservationOrder(in: reopened, binding: settings.receiverBindingID)
+            let id = UUID()
+            let start = Date(timeIntervalSince1970: 1_700_000_000)
+            let end = start.addingTimeInterval(60)
+            var prior: UInt64 = 0
+            for index in 0...2 {
+                let order = try index == 0 ? first : reopened.reserveDailyProjectionObservation(for: owner)
+                XCTAssertEqual(order.namespace, first.namespace)
+                XCTAssertGreaterThan(order.sequence, prior)
+                prior = order.sequence
+                let type = "basal_energy"
+                let changes = HealthKitAnchoredQuantityChanges(
+                    typeCode: type, samples: index == 2 ? [] : [
+                        .init(uuid: id, typeCode: type, start: start, end: end, value: 1)
+                    ], deletedSamples: index == 2 ? [.init(uuid: id, typeCode: type, deletedAt: end)] : [],
+                    anchorCursorValue: UUID().uuidString, windowStart: start, windowEnd: end
+                )
+                let batches = GenericQuantitySyncBatchFactory.makeAnchoredQuantityBatches(changes: changes, generatedAt: end)
+                let observed = try XCTUnwrap(reopened.prepareProjectionRawBatches(
+                    batches, order: order, receiverBindingID: XCTUnwrap(settings.receiverBindingID),
+                    typeCode: type, fallbackStart: start, end: end, calendar: .current
+                ).first)
+                if let directory = ProcessInfo.processInfo.environment["HEALTH_BRIDGE_SYNTHETIC_REPLAY"] {
+                    let file = URL(fileURLWithPath: directory).appendingPathComponent("renew-\(index).json")
+                    try HealthBridgeBatchEncoder().encode(observed).write(to: file, options: .withoutOverwriting)
+                }
+            }
+        }
+    }
+
     private func makeClient() -> ReceiverClient {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [MockURLProtocol.self]

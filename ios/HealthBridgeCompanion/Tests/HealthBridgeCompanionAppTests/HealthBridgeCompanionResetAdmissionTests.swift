@@ -1302,7 +1302,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         let runtime = try await makeIssue63Runtime(fixture)
         _ = try fixture.admit(["steps"])
         await runtime.automaticSyncRuntime.runAutomaticSync(reason: .observerBatch(typeCodes: ["steps"]))
-        let orderFile = fixture.root.appendingPathComponent(".outbox.observation-order")
+        let orderFile = fixture.root.appendingPathComponent(".outbox.observation-order/checkpoint")
         let saved = try Data(contentsOf: orderFile)
         try Data("invalid".utf8).write(to: orderFile, options: .atomic)
         await runtime.viewModel.clearPendingOutbox()
@@ -1324,7 +1324,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         await runtime.automaticSyncRuntime.cancelAndWait()
     }
 
-    func testObservationOrderRetiredAfterCommittedSwitchAndDisconnect() async throws {
+    func testAmbiguousReplacementCannotReuseObservationOrderEvenAfterDisconnect() async throws {
         let fixture = try AutomaticStepsFaultFixture()
         defer { fixture.cleanUp() }
         let runtime = try await makeIssue63Runtime(fixture)
@@ -1334,12 +1334,13 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         model.receiverURLString = "http://127.0.0.1:8766/v1/batches"
         model.bearerToken = "synthetic-replacement"
         await model.saveReceiverSettings()
-        XCTAssertFalse(model.statusIsError, model.statusMessage)
+        XCTAssertTrue(model.statusIsError)
         let second = try queue.reserveDailyProjectionObservation()
-        XCTAssertNotEqual(first.namespace, second.namespace)
+        XCTAssertEqual(first.namespace, second.namespace)
+        XCTAssertGreaterThan(second.sequence, first.sequence)
         _ = await model.disconnectReceiver()
         XCTAssertFalse(model.statusIsError, model.statusMessage)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.root.appendingPathComponent(".outbox.observation-order").path))
+        XCTAssertThrowsError(try queue.reserveDailyProjectionObservation())
         let manifest = try JSONDecoder().decode(Issue63OutboxOrderSnapshot.self,
             from: Data(contentsOf: queue.directoryURL.appendingPathComponent(".fifo-sequence")))
         XCTAssertNil(manifest.observationNamespace)

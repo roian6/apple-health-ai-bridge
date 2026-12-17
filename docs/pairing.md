@@ -201,8 +201,16 @@ next sequence for that installation and receiver binding. This lets the receiver
 apply later corrections and deletions to samples read again after reset. The
 protected ordering file sits outside the outbox and contains no samples or
 HealthKit anchors. If the app cannot verify the ordering state, reset stays
-pending and uploads remain paused. A different connection starts with its own
-namespace.
+pending and uploads remain paused. A clean app container alone cannot start
+a new order for a previously enrolled installation.
+
+To renew a Direct credential after sending ordered observations, pair again
+while the current connection still works. The app checks the existing
+credential at the saved address before pairing. It keeps the order only when
+the replacement credential works and the receiver explicitly rejects the old
+one. Disconnecting first, pasting a replacement key, or reusing an address
+alone cannot establish continuity. The app blocks ambiguous reuse to protect
+the receiver's existing records.
 
 The app offers an explicit destructive cancel action backed by a generation-bound Keychain marker and a non-secret durable terminal intent. It first verifies that the caller still owns the expected connection generation, persists the intent and marker, clears the uncertain active connection, removes the pending attempt, and clears both markers last. A stale cancellation cannot delete newer credentials. A legacy marker with no generation remains fail-closed until the user explicitly confirms cancellation again; it is never applied to the current connection automatically. If the app exits or a Keychain operation fails midway, bootstrap finishes a bound cancellation instead of resuming pairing or automatic sync.
 

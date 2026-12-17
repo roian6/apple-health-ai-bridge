@@ -239,13 +239,29 @@ def test_native_private_reset_preserves_tombstone_order(tmp_path: Path) -> None:
     if not replay:
         pytest.skip("Set HEALTH_BRIDGE_SYNTHETIC_REPLAY for the Swift export")
 
-    for stream in ("control", "reset"):
+    for stream in ("control", "reset", "renew"):
         db = tmp_path / f"{stream}.sqlite"
         pair(db, installation_id=INSTALLATION_A, token=TOKEN_A, suffix="a")
         with running_receiver(db) as url, closing(sqlite3.connect(db)) as connection:
-            for index in range(3):
+            token = TOKEN_A
+            for index in (0, 1, 2, 2):
+                if index == 1 and stream == "renew":
+                    capabilities = url.removesuffix("batches") + "capabilities"
+                    previous = Request(
+                        capabilities, headers={"Authorization": f"Bearer {token}"}
+                    )
+                    with cast("HTTPResponse", urlopen(previous, timeout=5)) as reply:
+                        assert reply.status == 200
+                    pair(db, installation_id=INSTALLATION_A, token=TOKEN_B, suffix="b")
+                    token = TOKEN_B
+                    with pytest.raises(HTTPError) as denied:
+                        _ = cast("HTTPResponse", urlopen(previous, timeout=5))
+                    with denied.value as rejection:
+                        assert rejection.code == 401
+                        assert rejection.headers["WWW-Authenticate"] == "Bearer"
+                        assert json.loads(rejection.read()) == {"error": "unauthorized"}
                 body = (Path(replay) / f"{stream}-{index}.json").read_bytes()
-                assert post_bytes(url, TOKEN_A, body) == 202
+                assert post_bytes(url, token, body) == 202
                 assert connection.execute(
                     """select (select count(*) from samples),
                               (select count(*) from deleted_records)"""

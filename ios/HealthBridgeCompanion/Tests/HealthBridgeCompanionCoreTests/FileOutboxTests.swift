@@ -1007,6 +1007,12 @@ final class FileOutboxTests: XCTestCase {
             try fixture.payloads[index].write(to: fixture.payloadURL(index))
         }
         try restarted.beginClearIntent()
+        // Status reads under either reset marker must not reconcile or
+        // delete a legacy journal before its ordering state is verified.
+        let journal = try Data(contentsOf: fixture.journalURL)
+        XCTAssertEqual(try restarted.pendingItems().count, fixture.entries.count)
+        XCTAssertEqual(try Data(contentsOf: fixture.journalURL), journal)
+        XCTAssertEqual(try restarted.clearPendingWhileIntentIsActive(), fixture.entries.count)
         XCTAssertTrue(try restarted.pendingItems().isEmpty)
         XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.journalURL.path))
         XCTAssertTrue(restarted.clearIntentIsActive)

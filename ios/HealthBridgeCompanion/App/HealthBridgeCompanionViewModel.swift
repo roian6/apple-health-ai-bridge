@@ -719,7 +719,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     init(
         receiverClient: ReceiverClient = ReceiverClient(),
         settingsStore: ReceiverSettingsStore = ReceiverSettingsStore(),
-        pairingStateStore: ReceiverPairingStateStore = ReceiverPairingStateStore(),
+        pairingStateStore: ReceiverPairingStateStore? = nil,
         backgroundSyncStore: BackgroundSyncSettingsStore = BackgroundSyncSettingsStore(),
         automaticSyncDiagnosticStore: AutomaticSyncDiagnosticStore = AutomaticSyncDiagnosticStore(),
         healthPermissionRequestStore: CompanionHealthPermissionRequestStore = CompanionHealthPermissionRequestStore(),
@@ -770,6 +770,10 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         ) async throws -> HealthKitAnchoredQuantityChanges)? = nil,
         requestProjectionReadAuthorization: (@MainActor ([String]) async throws -> Void)? = nil
     ) {
+        let pairingStateStore = pairingStateStore ?? ReceiverPairingStateStore(
+            enrollmentStore: KeychainReceiverTokenStore(account: "pairing-observation-enrollment"),
+            canCreateInstallation: settingsStore.receiverSettingsAreCleared
+        )
         let pendingPairingMayExist: Bool
         do {
             pendingPairingMayExist = try pairingStateStore.loadPending() != nil
@@ -785,6 +789,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             client: receiverClient,
             stateStore: pairingStateStore,
             settingsStore: settingsStore,
+            observationOutbox: outbox,
             mailboxKeyStore: mailboxKeyStore,
             nativeMailboxIO: nativeMailboxIO
         )
@@ -1360,6 +1365,11 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                     transition = try await performTerminalConnectionTransitionWhileHoldingRequestGate(
                         cancelPairingOperation: true
                     ) { expectedGeneration in
+                        if try self.outbox?.hasIssuedObservation() == true,
+                           try self.settingsStore.loadBearerToken() != newBearerToken
+                            || self.settingsStore.receiverURLString != newReceiverURLString {
+                            throw ReceiverPairingRedeemError.invalidResponse
+                        }
                         try self.settingsStore.save(
                             receiverURLString: newReceiverURLString,
                             bearerToken: newBearerToken,
@@ -2983,7 +2993,9 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 // admission. Migrate a legacy FIFO under its original binding.
                 if !recoverCommittedReceiverRemoval {
                     let binding = try self.settingsStore.ensureAtomicConnectionRecord()
-                    try self.outbox?.prepareObservationOrder(for: binding.map(self.observationOwner))
+                    if let outbox = self.outbox {
+                        try self.pairingStateStore.prepareObservationOrder(in: outbox, binding: binding)
+                    }
                 }
                 // With admission closed and drained, keep this check and any
                 // preliminary generation write in the same MainActor turn.
@@ -3374,6 +3386,9 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                     cancelPairingOperation: false,
                     diagnosePairingCommitBarriers: true
                 ) { expectedGeneration in
+                    guard try self.outbox?.hasIssuedObservation() != true else {
+                        throw ReceiverPairingRedeemError.invalidResponse
+                    }
                     try self.settingsStore.save(
                         receiverURLString: bundle.receiverURLString,
                         bearerToken: bundle.bearerToken,
@@ -8001,7 +8016,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             throw KeychainReceiverTokenStoreError.unavailable
         }
         try outbox.requireUploadAdmission()
-        try outbox.prepareObservationOrder(for: settingsStore.ensureAtomicConnectionRecord().map(observationOwner))
+        try pairingStateStore.prepareObservationOrder(in: outbox, binding: settingsStore.ensureAtomicConnectionRecord())
         if settingsStore.activeTransport == .directHTTP,
            let receiverBindingID = settingsStore.receiverBindingID {
             let recovery = try sleepOperationSnapshot(store: sleepManifestStore, outbox: outbox)
