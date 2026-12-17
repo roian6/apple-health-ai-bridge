@@ -2262,6 +2262,30 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
         XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty)
     }
 
+    func testMailboxFlushWaitsForPublishedHeadBeforeReportingStagedHold() async throws {
+        let mailbox = try NutritionMailboxFixture(nativePairing: true)
+        let fixture = mailbox.base
+        defer { fixture.cleanup() }
+        let head = try fixture.outbox.enqueue(
+            HealthBridgeBatchEncoder().encode(ConnectionTestBatchFactory.make()), receiverIdentity: mailbox.identity.opaqueBinding
+        )
+        _ = try await mailbox.delivery().publishPendingFIFOHead()
+        let staged = try stageOversizedSteps(fixture, limit: DeliveryProtocolV1.maxPayloadBytes)
+        let vm = try await fixture.makeViewModel(
+            mailbox: mailbox, eligibleTypeCodes: [],
+            requestReadAuthorization: { _ in XCTFail("Waiting for an ACK must pause collection") }, reopenStorage: true
+        )
+
+        await vm.performManualSyncOpportunity { false }
+
+        XCTAssertFalse(vm.statusIsError, vm.statusMessage)
+        XCTAssertTrue(vm.statusMessage.contains("receiver confirmation"), vm.statusMessage)
+        XCTAssertEqual(vm.pendingOutboxCount, 2)
+        XCTAssertEqual(try fixture.outbox.pendingItem(id: head.id)?.deliveryState?.phase, .providerObserved)
+        XCTAssertEqual(mailbox.envelopeNumber, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: staged.path))
+    }
+
     func testMailboxFlushReportsStagedHoldAfterEarlierACK() async throws {
         let mailbox = try NutritionMailboxFixture(nativePairing: true)
         let fixture = mailbox.base

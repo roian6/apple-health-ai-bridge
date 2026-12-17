@@ -2022,11 +2022,12 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             refreshPendingOutboxCount()
             if target.route == .mailbox,
                summary.failedCount == 0 {
-                // Let the readable prefix earn its receipts first. A staged
-                // size hold has no published envelope to wait for.
-                if outbox.hasStagedSizeHold { throw BatchSizeError.oversizedPendingUpload }
+                // The published FIFO head still needs its ACK. A staged tail has no envelope yet.
+                if outbox.hasStagedSizeHold && !hasPublishedMailboxItem {
+                    throw BatchSizeError.oversizedPendingUpload
+                }
                 statusIsError = false
-                statusMessage = "Secure mailbox delivery confirmed \(summary.uploadedCount) item(s). Waiting for receiver confirmation: \(pendingOutboxCount)."
+                statusMessage = "Secure mailbox delivery confirmed \(summary.uploadedCount) item(s). Waiting for receiver confirmation: \(inFlightCount)."
             } else if summary.failedCount > 0 {
                 statusIsError = true
                 statusMessage = "Some queued uploads did not finish: attempted \(summary.attemptedCount), uploaded \(summary.uploadedCount), failed \(summary.failedCount). \(Self.firstFailureSentence(summary)) Queued uploads: \(pendingOutboxCount)."
