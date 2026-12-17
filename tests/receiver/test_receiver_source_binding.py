@@ -298,16 +298,11 @@ def test_paired_sleep_conflict_only_for_older_ordered_reset(tmp_path: Path) -> N
             ).fetchall() == [(f"v2:{stored}",)]
 
 
-def test_native_direct_packing_parity_and_retry(tmp_path: Path) -> None:
-    """Use the same empty scratch directory for the Swift exporter and this test."""
-    replay = os.environ.get("HEALTH_BRIDGE_SYNTHETIC_REPLAY")
-    if not replay:
-        pytest.skip("Set HEALTH_BRIDGE_SYNTHETIC_REPLAY for the Swift export")
-
+def _assert_mixed_source_replay(tmp_path: Path, replay: Path) -> None:
     # Paired aliases collapse before the Receiver computes every distinct count.
     mixed_db = tmp_path / "mixed.sqlite"
     pair(mixed_db, installation_id=INSTALLATION_A, token=TOKEN_A, suffix="a")
-    expected = Path(replay) / "mixed.counts.json"
+    expected = replay / "mixed.counts.json"
     with (
         running_receiver(mixed_db) as url,
         closing(sqlite3.connect(mixed_db)) as mixed_db_connection,
@@ -323,7 +318,7 @@ def test_native_direct_packing_parity_and_retry(tmp_path: Path) -> None:
             "mixed-other",
             "mixed-provider_specific",
         ):
-            mixed = (Path(replay) / f"{name}.json").read_bytes()
+            mixed = (replay / f"{name}.json").read_bytes()
             if name in {"mixed-hex-prefix", "mixed-underscore"}:
                 suffix = (
                     b"0x000000000040008000000000000001"
@@ -350,6 +345,15 @@ def test_native_direct_packing_parity_and_retry(tmp_path: Path) -> None:
                               (select count(*) from deleted_records),
                               (select count(*) from sync_cursors)"""
                 ).fetchone() == (1, 4, 3, 1, 1, 1, 1)
+
+
+def test_native_direct_packing_parity_and_retry(tmp_path: Path) -> None:
+    """Use the same empty scratch directory for the Swift exporter and this test."""
+    replay = os.environ.get("HEALTH_BRIDGE_SYNTHETIC_REPLAY")
+    if not replay:
+        pytest.skip("Set HEALTH_BRIDGE_SYNTHETIC_REPLAY for the Swift export")
+
+    _assert_mixed_source_replay(tmp_path, Path(replay))
 
     # Exclude only surrogate row IDs and server ingestion timestamps.
     queries = (
