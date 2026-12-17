@@ -73,6 +73,10 @@ final class DirectBatchPackerTests: XCTestCase {
             for (name, stream) in ["single": try batches.map(encoder.encode), "packed": files.map(\.payload)] {
                 for (index, bytes) in stream.enumerated() {
                     try bytes.write(to: url.appendingPathComponent("\(name)-\(index).json"), options: .withoutOverwriting)
+                    let counts = try ReceiverBatchExpectation(payload: bytes).counts
+                    try JSONEncoder().encode(counts).write(
+                        to: url.appendingPathComponent("\(name)-\(index).counts.json"), options: .withoutOverwriting
+                    )
                 }
             }
         }
@@ -405,7 +409,7 @@ final class DirectBatchPackerTests: XCTestCase {
         func accept(_ lease: String) throws -> DirectUploadFinalizationOutcome {
             try DirectUploadFinalizer.finish(
                 descriptor: .init(itemID: item.id, receiverGeneration: lease, receiverBindingID: binding),
-                completion: .init(statusCode: 202, hadTransportError: false, sleepMinimumResetEpoch: nil),
+                completion: try BatchResponseFixture.completion(),
                 currentReceiverGeneration: repaired, currentReceiverBindingID: binding,
                 recoverSleepBaseline: { _, _ in XCTFail() }
             ) { id, receiver in
