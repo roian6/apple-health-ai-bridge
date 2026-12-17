@@ -86,17 +86,20 @@ public final class BackgroundRefreshFinalizationOwner {
 
 @MainActor
 public final class BackgroundRefreshRequestCoalescer {
-    private var submittedGeneration: String?
+    private enum Submission: Equatable { case revalidation, connection(String) }
+    private var submission: Submission?
 
     public init() {}
-    public func requestWasConsumed() { submittedGeneration = nil }
-    public func invalidate() { submittedGeneration = nil }
+    public func requestWasConsumed() { submission = nil }
+    public func invalidate() { submission = nil }
 
-    public func submitIfNeeded(generation: String, submit: () throws -> Void) throws {
-        guard submittedGeneration != generation else { return }
+    public func submitIfNeeded(generation: String?, submit: () throws -> Void) throws {
+        let next = generation.map(Submission.connection) ?? .revalidation
+        guard submission != next else { return }
+        if submission != nil, next == .revalidation || submission == .revalidation { return }
         try submit()
         // Failed submissions remain eligible at the next external opportunity;
         // there is no retry loop and a pending request is never pushed later.
-        submittedGeneration = generation
+        submission = next
     }
 }

@@ -330,6 +330,14 @@ public final class AutomaticSyncDiagnosticDraft {
         defaultUnknownFailureIfNeeded(for: outcome)
     }
 
+    // A drain can send a file from an earlier opportunity. Its failure
+    // belongs to this run even when no current read lane owns the file.
+    func noteTransportFailure() {
+        if firstOperationalFailure == nil {
+            firstOperationalFailure = .classified(stage: .transport, isCancellation: false)
+        }
+    }
+
     func preserveOperationalFailure() {
         // Do not attribute an earlier failure to the final successful lane.
         if let firstOperationalFailure { failure = firstOperationalFailure }

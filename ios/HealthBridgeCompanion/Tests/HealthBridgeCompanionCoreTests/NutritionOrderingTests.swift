@@ -8,46 +8,60 @@ import XCTest
 
 final class NutritionOrderingTests: XCTestCase {
     @MainActor
-    func testMixedParentStaysImmutableAcrossLiveLeaseAndAmbiguousFailure() async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let outbox = try FileOutbox(directory: root)
-        let bytes = try makeBatch(energy: 10, includesNutrition: true)
-        let item = try outbox.enqueue(bytes, receiverIdentity: "synthetic")
-        try await outbox.prepareNutritionCompatibility()
-        XCTAssertTrue(try outbox.nutritionCompatibleItems(
-            for: "synthetic", support: .unknown, protectedItemIDs: [item.id]
-        ).isEmpty)
-        try outbox.recordDirectFailure(itemID: item.id, generation: "g1", status: nil)
-        XCTAssertTrue(try outbox.nutritionCompatibleItems(for: "synthetic", support: .unsupported).isEmpty)
-        XCTAssertEqual(try outbox.pendingItems(), [item])
-        XCTAssertEqual(try Data(contentsOf: item.fileURL), bytes)
-        try outbox.recordDirectFailure(itemID: item.id, generation: "g1", status: 422)
-        let split = try XCTUnwrap(outbox.nutritionCompatibleItems(for: "synthetic", support: .unsupported).first)
-        XCTAssertNotEqual(split.id, item.id)
+    func testUncertainMixedParentFencesNewerWorkoutThroughReopenAndReselection() async throws {
+        for supported in [true, false] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            var outbox = try FileOutbox(directory: root)
+            let bytes = try makeBatch(energy: 10, includesNutrition: true)
+            let parent = try outbox.enqueue(bytes, receiverIdentity: "synthetic")
+            let newer = try outbox.enqueue(makeBatch(energy: 20, includesNutrition: false), receiverIdentity: "synthetic")
+            try await outbox.prepareNutritionCompatibility()
+            XCTAssertTrue(try outbox.nutritionCompatibleItems(
+                for: "synthetic", support: .unknown, protectedItemIDs: [parent.id]
+            ).isEmpty)
+            try outbox.recordDirectFailure(itemID: parent.id, generation: "g1", status: nil)
+            outbox = try FileOutbox(directory: root)
+            try await outbox.prepareNutritionCompatibility()
+            XCTAssertTrue(try outbox.nutritionCompatibleItems(for: "synthetic", support: .unknown).isEmpty)
+            XCTAssertTrue(try outbox.preparedNutritionItems(
+                for: "synthetic", support: .unsupported, admittedItemIDs: [parent.id, newer.id]
+            ).isEmpty)
+            XCTAssertEqual(try outbox.pendingItems(), [parent, newer])
+            XCTAssertEqual(try Data(contentsOf: parent.fileURL), bytes)
+            if !supported { try outbox.recordDirectFailure(itemID: parent.id, generation: "g1", status: 422) }
+            var workouts: [HealthBridgeWorkout] = []
+            for _ in 0..<2 {
+                let item = try XCTUnwrap(outbox.nutritionCompatibleItems(
+                    for: "synthetic", support: supported ? .supported : .unsupported
+                ).first)
+                workouts += try JSONDecoder().decode(HealthBridgeBatchV1.self, from: Data(contentsOf: item.fileURL)).workouts
+                try outbox.markUploaded(item)
+            }
+            XCTAssertEqual(workouts.map(\.clientRecordID), ["synthetic-workout", "synthetic-workout"])
+            XCTAssertEqual(workouts.map(\.energyKcal), [10, 20])
+        }
     }
 
     @MainActor
-    func testSupportedProjectionPrecedesNewerWorkoutUpdate() async throws {
-        // Given an older mixed batch followed by an update to the same workout.
+    func testAcceptedChildReleasesConnectionWideAuthHoldBeforeRemainder() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
         let outbox = try FileOutbox(directory: root)
         _ = try outbox.enqueue(makeBatch(energy: 10, includesNutrition: true), receiverIdentity: "synthetic")
-        _ = try outbox.enqueue(makeBatch(energy: 20, includesNutrition: false), receiverIdentity: "synthetic")
+        let newer = try outbox.enqueue(makeBatch(energy: 20, includesNutrition: false), receiverIdentity: "synthetic")
         try await outbox.prepareNutritionCompatibility()
-
-        // When a legacy receiver receives the supported records.
-        var workouts: [HealthBridgeWorkout] = []
-        for _ in 0..<3 {
-            guard let item = try outbox.nutritionCompatibleItems(for: "synthetic", support: .unsupported).first else { break }
-            workouts += try JSONDecoder().decode(HealthBridgeBatchV1.self, from: Data(contentsOf: item.fileURL)).workouts
-            try outbox.markUploaded(item)
-        }
-
-        // Then the newer value is delivered last, not overwritten by the projection.
-        XCTAssertEqual(workouts.map(\.clientRecordID), ["synthetic-workout", "synthetic-workout"])
-        XCTAssertEqual(workouts.map(\.energyKcal), [10, 20])
+        let child = try XCTUnwrap(outbox.nutritionCompatibleItems(for: "synthetic", support: .unsupported).first)
+        try outbox.recordDirectFailure(itemID: child.id, generation: "g1", status: 401)
+        XCTAssertTrue(try outbox.directUploadWindow([newer], generation: "g1", owned: [], limit: 1).isEmpty)
+        try outbox.markUploaded(child)
+        let reopened = try FileOutbox(directory: root)
+        try await reopened.prepareNutritionCompatibility()
+        let selected = try reopened.nutritionCompatibleItems(for: "synthetic", support: .unsupported)
+        let window = try reopened.directUploadWindow(selected, generation: "g1", owned: [], limit: 1)
+        XCTAssertEqual(window, [newer])
+        try reopened.markUploaded(XCTUnwrap(window.first))
+        XCTAssertTrue(try reopened.nutritionCompatibleItems(for: "synthetic", support: .unsupported).isEmpty)
     }
 
     @MainActor

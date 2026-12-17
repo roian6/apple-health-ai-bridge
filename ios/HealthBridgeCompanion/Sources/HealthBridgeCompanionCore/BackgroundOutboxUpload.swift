@@ -469,6 +469,7 @@ public final class FileBackgroundUploadTaskOwnershipStore: @unchecked Sendable {
     private let lock = NSLock()
     private var callbacks: [Int: BackgroundUploadTaskCompletion] = [:]
     var completionWriteProbe: ((Bool) throws -> Void)?
+    private var needsMetadataRepair = false
 
     public init(fileURL: URL, fileManager: FileManager = .default) throws {
         self.fileURL = fileURL
@@ -492,7 +493,11 @@ public final class FileBackgroundUploadTaskOwnershipStore: @unchecked Sendable {
     public func records() throws -> [BackgroundUploadTaskOwnership] {
         lock.lock()
         defer { lock.unlock() }
-        return try loadManifest().records.sorted { $0.taskID < $1.taskID }
+        let manifest = try loadManifest()
+        if needsMetadataRepair, !manifest.records.isEmpty {
+            try? hardenManifest()
+        }
+        return manifest.records.sorted { $0.taskID < $1.taskID }
     }
 
     public func record(forTaskID taskID: Int) throws -> BackgroundUploadTaskOwnership? {
@@ -546,13 +551,26 @@ public final class FileBackgroundUploadTaskOwnershipStore: @unchecked Sendable {
         guard owner.completion == nil, callbacks[owner.taskID] == nil,
               let index = manifest.records.firstIndex(of: owner) else { return false }
         manifest.records.remove(at: index)
-        try persist(manifest)
+        try persistRemoval(manifest)
         return true
     }
 
     public func remove(taskID: Int) throws {
-        try mutate { manifest in
-            manifest.records.removeAll { $0.taskID == taskID }
+        lock.lock()
+        defer { lock.unlock() }
+        var manifest = try loadManifest()
+        manifest.records.removeAll { $0.taskID == taskID }
+        try persistRemoval(manifest)
+    }
+
+    private func persistRemoval(_ manifest: Manifest) throws {
+        do {
+            try persist(manifest)
+        } catch {
+            // A post-rename protection error must not strand the completed
+            // event. Verify the entire surviving owner set under the lock.
+            guard try loadManifest().records == manifest.records else { throw error }
+            needsMetadataRepair = !manifest.records.isEmpty
         }
     }
 
@@ -590,11 +608,16 @@ public final class FileBackgroundUploadTaskOwnershipStore: @unchecked Sendable {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         try encoder.encode(manifest).write(to: fileURL, options: [.atomic])
+        try hardenManifest()
+    }
+
+    private func hardenManifest() throws {
         try Self.applySensitiveFileAttributes(
             to: fileURL,
             permissions: 0o600,
             fileManager: fileManager
         )
+        needsMetadataRepair = false
     }
 
     private static func applySensitiveFileAttributes(

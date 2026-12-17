@@ -1464,9 +1464,10 @@ public final class BackgroundSyncSettingsStore {
         } else {
             data = userDefaults.data(forKey: Key.automaticSchedule)
         }
-        guard let data, let decoded = try? JSONDecoder().decode(Schedule.self, from: data) else {
+        guard let data, var decoded = try? JSONDecoder().decode(Schedule.self, from: data) else {
             return Schedule()
         }
+        decoded.deferredTurns = decoded.deferredTurns?.filter { (0...100).contains($0.value) }
         return decoded
     }
 
@@ -1490,7 +1491,9 @@ public final class BackgroundSyncSettingsStore {
         var waits = (schedule.deferredTurns ?? [:]).filter { eligible.contains($0.key) }
         let reserved = ordered.filter { waits[$0, default: 0] >= 2 }
             .max { waits[$0, default: 0] < waits[$1, default: 0] }
-        for type in eligible { waits[type] = min(100, waits[type, default: 0] + 1) }
+        for type in eligible {
+            waits[type] = min(99, max(0, waits[type, default: 0])) + 1
+        }
         schedule.deferredTurns = waits
         saveSchedule(schedule)
         return reserved

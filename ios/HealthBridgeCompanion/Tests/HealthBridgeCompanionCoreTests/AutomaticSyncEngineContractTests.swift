@@ -4,6 +4,22 @@ import XCTest
 
 final class AutomaticSyncEngineContractTests: XCTestCase {
     @MainActor
+    func testInvalidDeferredCountIsDiscardedWithoutLosingGenerations() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = BackgroundSyncSettingsStore(userDefaults: defaults)
+        try store.markPendingObserverTypeCodes(["steps"])
+        let generations = try store.loadPendingObserverTypeCodeGenerations()
+        let key = "healthBridge.backgroundSync.schedule"
+        var hints = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(defaults.data(forKey: key))) as? [String: Any])
+        hints["deferredTurns"] = ["steps": Int.max]
+        defaults.set(try JSONSerialization.data(withJSONObject: hints), forKey: key)
+        XCTAssertNil(store.reserveDeferredTurn(["steps"], eligible: ["steps"]))
+        XCTAssertEqual(try store.loadPendingObserverTypeCodeGenerations(), generations)
+    }
+
+    @MainActor
     func testProcessingIdentitiesBelongOnlyToTheirCoalescedOpportunity() async throws {
         for firstSucceeded in [false, true] {
             let fixture = try PendingGenerationFixture()

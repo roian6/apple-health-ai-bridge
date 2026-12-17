@@ -184,6 +184,24 @@ extension DirectUploadLedger {
         }
         guard remaining.isEmpty, keys == actual.keys, probe == actual.probe,
               let last = batches.last else { throw FileOutboxCursorCheckpointError.checkpointMismatch }
+        try validateCheckpoints(in: last)
+    }
+
+    // A factory sequence may have already retired earlier pieces. Its
+    // ordered digests bind each piece to the original validated sequence.
+    func validatePiece(_ bytes: Data, last: Bool) throws {
+        let batch = try JSONDecoder().decode(HealthBridgeBatchV1.self, from: bytes)
+        let generations = Dictionary(members.compactMap { member in
+            member.generation.map { (member.type, $0) }
+        }, uniquingKeysWith: { first, _ in first })
+        let actual = try Self(batches: [batch], generation: connection, generations: generations, checkpoints: [])
+        guard actual.keys.isSubset(of: keys), actual.members.allSatisfy(members.contains) else {
+            throw FileOutboxCursorCheckpointError.checkpointMismatch
+        }
+        if last { try validateCheckpoints(in: batch) }
+    }
+
+    private func validateCheckpoints(in last: HealthBridgeBatchV1) throws {
         for checkpoint in checkpoints {
             // The automatic Steps fallback stores the same wire anchor in a private lane.
             let fallback = types == ["steps"] && checkpoint.cursorKind ==

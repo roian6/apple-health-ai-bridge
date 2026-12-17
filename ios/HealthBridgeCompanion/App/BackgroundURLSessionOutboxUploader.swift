@@ -306,9 +306,6 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
             ? await ReceiverClient().nutritionSupport(forBatchURL: receiverURL, bearerToken: bearerToken)
             : NutritionSupport.unknown
         guard isUploadAllowed(), !Task.isCancelled else { return 0 }
-        guard try outbox.uploadablePendingItems(for: receiverBindingID) == allPending else {
-            throw CancellationError()
-        }
         guard let scheduledItemIDs = await currentScheduledItemIDs() else {
             return 0
         }
@@ -328,8 +325,8 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
                                                  protectedItemIDs: Set(ownership.map(\.itemID)))
             : allPending
         guard !pendingItems.isEmpty else { return 0 }
-        let preparedPending = try outbox.pendingItems()
         if let first = completed.first {
+            let preparedPending = try outbox.pendingItems()
             guard receiverSettingsStore.receiverSettingsGenerationToken == receiverGeneration,
                   receiverSettingsStore.receiverBindingID == receiverBindingID,
                   !preparedPending.contains(where: { $0.id == first.itemID }) else { return 0 }
@@ -356,7 +353,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
             alreadyScheduledItemIDs: scheduledItemIDs
         ) { plan in
             guard let item = admitted.first(where: { $0.id == plan.itemID }) else { throw CancellationError() }
-            try outbox.verifyDirectPayload(item, bytes: Data(contentsOf: plan.fileURL))
+            _ = try outbox.payloadForDirectLease(item)
             let task = self.session.uploadTask(
                 with: plan.request,
                 fromFile: plan.fileURL
@@ -951,9 +948,12 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
                   !leasedTaskIDs.contains(owner.taskID), !reconciling.contains(owner.taskID),
                   let directory = currentOutboxDirectory() else { continue }
             do {
-                try FileOutbox(directory: directory).preserveUnconfirmedParent(
-                    itemID: owner.itemID, binding: owner.receiverBindingID, generation: owner.receiverGeneration
-                )
+                let outbox = try FileOutbox(directory: directory)
+                if !outbox.terminalResetRequestIsActive {
+                    try outbox.preserveUnconfirmedParent(
+                        itemID: owner.itemID, binding: owner.receiverBindingID, generation: owner.receiverGeneration
+                    )
+                }
                 guard before.generation == eventFinalizationCoordinator.stateSnapshot().generation,
                       try taskOwnershipStore.releaseAbsentOwner(owner) else { continue }
             } catch { continue }
@@ -1301,7 +1301,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
                 }
             )
             if outcome == .retained {
-                if !completion.isAcceptedResponse, completion.sleepMinimumResetEpoch == nil,
+                if !outbox.terminalResetRequestIsActive, !completion.isAcceptedResponse, completion.sleepMinimumResetEpoch == nil,
                    settingsStore.receiverSettingsGenerationToken == descriptor.receiverGeneration,
                    settingsStore.receiverBindingID == descriptor.receiverBindingID {
                     if cancellationFlight != nil && completion.hadTransportError {

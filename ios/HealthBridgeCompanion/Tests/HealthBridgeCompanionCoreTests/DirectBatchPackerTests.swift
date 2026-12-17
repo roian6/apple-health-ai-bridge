@@ -179,12 +179,105 @@ final class DirectBatchPackerTests: XCTestCase {
                 do { try replacement.payload.write(to: item.fileURL, options: .atomic) } catch { XCTFail() }
             })
             XCTAssertEqual(acknowledged, afterACK)
-            XCTAssertThrowsError(try FileOutbox(directory: directory).pendingItems())
+            // Unleased files are checked on admission. ACK replay must
+            // validate before it can unlink or grant any progress.
+            if afterACK {
+                XCTAssertThrowsError(try FileOutbox(directory: directory).pendingItems())
+            } else {
+                XCTAssertThrowsError(try FileOutbox(directory: directory).payloadForDirectLease(item))
+            }
             XCTAssertEqual(try Data(contentsOf: item.fileURL), replacement.payload)
             try file.payload.write(to: item.fileURL, options: .atomic)
             let recovered = try FileOutbox(directory: directory)
             XCTAssertEqual(try recovered.pendingItems().isEmpty, afterACK)
             XCTAssertEqual(try recovered.pendingCursorCheckpoints(), file.ledger.checkpoints)
+        }
+    }
+
+    func testTamperedSecondCheckpointCannotPublishBeforeOrAfterPayloadRetirement() throws {
+        for acknowledged in [false, true] {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let outbox = try FileOutbox(directory: directory)
+            let file = try XCTUnwrap(pack(raw.enumerated().map { try fragment($1, index: $0) }).first)
+            let item = try XCTUnwrap(outbox.enqueueSequence(
+                [file.payload], receiverIdentity: binding, cursorCheckpoint: file.ledger.checkpoints.first,
+                pendingGenerationRetirements: file.retirements, direct: file.ledger
+            ).first)
+            if acknowledged {
+                _ = try outbox.recordDirectUploadAcceptance(itemID: item.id, receiverIdentity: binding,
+                                                           sleepChecked: true, onNewAcceptance: {})
+            }
+            let url = directory.appendingPathComponent(".enqueue-transaction")
+            let original = try String(contentsOf: url, encoding: .utf8)
+            let modified = original.replacingOccurrences(of: file.ledger.checkpoints[1].cursorValue, with: UUID().uuidString)
+            XCTAssertNotEqual(original, modified)
+            try Data(modified.utf8).write(to: url, options: .atomic)
+            XCTAssertThrowsError(try FileOutbox(directory: directory).pendingItems())
+            XCTAssertThrowsError(try outbox.directFinalizationRecordReady(receiverIdentity: binding))
+            XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), modified)
+            XCTAssertEqual(FileManager.default.fileExists(atPath: item.fileURL.path), !acknowledged)
+        }
+    }
+
+    func testChunkedQueueListsWithoutHashingAndRevalidatesOnlyLeasedBytes() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let batches = try (0..<100).map { try fragment("heart_rate", index: $0) }
+        let ledger = try DirectUploadLedger(batches: batches, generation: generation, generations: [:], checkpoints: [])
+        let bytes = try batches.map(encoder.encode)
+        let items = try FileOutbox(directory: directory).enqueueSequence(bytes, receiverIdentity: binding, direct: ledger)
+        let reopened = try FileOutbox(directory: directory)
+        var hashSizes: [Int] = []
+        reopened.observeDirectPayloadHash = { hashSizes.append($0) }
+        for _ in 0..<3 {
+            let snapshot = try reopened.uploadablePendingItems(for: binding)
+            XCTAssertEqual(snapshot.count, 100)
+            let window = try reopened.directUploadWindow(snapshot, generation: generation, owned: [], limit: 3)
+            XCTAssertEqual(window, [items[0]])
+        }
+        XCTAssertEqual(hashSizes, [])
+        XCTAssertEqual(try reopened.payloadForDirectLease(items[0]), bytes[0])
+        XCTAssertEqual(hashSizes, [bytes[0].count])
+        try bytes[1].write(to: items[0].fileURL, options: .atomic)
+        XCTAssertThrowsError(try reopened.payloadForDirectLease(items[0]))
+        XCTAssertEqual(hashSizes, [bytes[0].count, bytes[1].count])
+    }
+
+    func testLegacyPreviewV2IsHeldWithoutBlessingPayloadsOrReceipts() throws {
+        for accepted in [false, true] {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let file = try XCTUnwrap(pack(raw.enumerated().map { try fragment($1, index: $0) }).first)
+            let queue = try FileOutbox(directory: directory)
+            let item = try XCTUnwrap(queue.enqueueSequence(
+                [file.payload], receiverIdentity: binding, cursorCheckpoint: file.ledger.checkpoints.first,
+                pendingGenerationRetirements: file.retirements, direct: file.ledger
+            ).first)
+            if accepted {
+                _ = try queue.recordDirectUploadAcceptance(itemID: item.id, receiverIdentity: binding,
+                                                          sleepChecked: true, onNewAcceptance: {})
+            }
+            let url = directory.appendingPathComponent(".enqueue-transaction")
+            var journal = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+            var transactions = try XCTUnwrap(journal["transactions"] as? [[String: Any]])
+            var entries = try XCTUnwrap(transactions[0]["entries"] as? [[String: Any]])
+            XCTAssertEqual(transactions[0]["version"] as? Int, 3)
+            transactions[0]["version"] = 2
+            transactions[0]["integritySHA256"] = nil
+            entries[0]["directPayloadSHA256"] = nil
+            transactions[0]["entries"] = entries
+            journal["transactions"] = transactions
+            let original = try JSONSerialization.data(withJSONObject: journal)
+            try original.write(to: url, options: .atomic)
+            let held = try FileOutbox(directory: directory)
+            XCTAssertTrue(held.requiresLegacyDirectDrain)
+            XCTAssertThrowsError(try held.directFinalizationRecordReady(receiverIdentity: binding)) {
+                XCTAssertEqual($0 as? FileOutboxCompatibilityError, .unverifiedDirectLedger)
+            }
+            XCTAssertThrowsError(try held.payloadForDirectLease(item))
+            XCTAssertEqual(try Data(contentsOf: url), original)
+            XCTAssertEqual(FileManager.default.fileExists(atPath: item.fileURL.path), !accepted)
         }
     }
 

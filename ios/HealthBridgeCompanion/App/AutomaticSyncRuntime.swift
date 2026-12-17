@@ -60,6 +60,8 @@ final class AutomaticSyncRuntime {
     }
 
     private var pendingProcessing: [UUID: ProcessingRequest] = [:]
+    private var preparingProcessingGrants = 0
+    var isPreparingProcessingGrant: Bool { preparingProcessingGrants > 0 }
 
     private lazy var engine = AutomaticSyncEngine(
         pendingStore: viewModel.automaticSyncSettingsStore,
@@ -242,21 +244,30 @@ final class AutomaticSyncRuntime {
 
     func handleDirectProcessing() async -> Bool {
         BackgroundRefreshScheduler.noteProcessingRequestConsumed()
-        let generation = viewModel.backgroundRefreshConnectionGeneration
+        let initial = viewModel.directProcessingSnapshot()
         defer {
-            // Expiration cancels this task. Replace its consumed request synchronously
-            // before reporting completion, even if the retry never sealed new work.
-            if viewModel.backgroundRefreshConnectionGeneration == generation {
-                BackgroundRefreshScheduler.scheduleDirectProcessingIfNeeded(viewModel: viewModel)
-            }
+            BackgroundRefreshScheduler.scheduleDirectProcessingIfNeeded(
+                viewModel: viewModel, expectedGeneration: initial.generation
+            )
         }
         guard !Task.isCancelled else { return false }
-        if !viewModel.automaticSyncRuntimeIsReady { await viewModel.bootstrap() }
-        guard !Task.isCancelled, viewModel.automaticSyncRuntimeIsReady,
-              viewModel.backgroundRefreshConnectionGeneration == generation else { return false }
-        switch viewModel.directProcessingWork {
+        if initial.work == .unavailable && initial.generation == nil { return false }
+        if !viewModel.automaticSyncRuntimeIsReady {
+            // Revalidation can activate the runtime. This grant already owns
+            // the upcoming drain, including its final backlog check.
+            preparingProcessingGrants += 1
+            defer { preparingProcessingGrants -= 1 }
+            await viewModel.bootstrap()
+        }
+        guard !Task.isCancelled, viewModel.automaticSyncRuntimeIsReady else { return false }
+        let current = viewModel.directProcessingSnapshot()
+        if let initialGeneration = initial.generation, current.generation != initialGeneration { return false }
+        switch current.work {
         case .empty: return true
         case .unavailable: return false
+        case .held(let reason):
+            viewModel.noteDirectHold(reason)
+            return false
         case .pending: break
         }
         let request = ProcessingRequest()
@@ -265,7 +276,10 @@ final class AutomaticSyncRuntime {
         defer { pendingProcessing[id] = nil }
         do {
             try await engine.requestRun(reason: .scheduledRefresh, processingRequestID: id)
-            return !Task.isCancelled && viewModel.directProcessingWork != .unavailable && (request.outcome == .completed || request.outcome == .deferred)
+            let final = viewModel.directProcessingSnapshot()
+            return !Task.isCancelled && final.generation == current.generation
+                && (final.work == .pending || final.work == .empty)
+                && (request.outcome == .completed || request.outcome == .deferred)
         } catch {
             if Task.isCancelled { viewModel.noteAutomaticSyncExpiration() }
             return false

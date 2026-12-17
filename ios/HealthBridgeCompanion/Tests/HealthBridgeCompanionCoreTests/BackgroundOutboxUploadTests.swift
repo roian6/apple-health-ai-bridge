@@ -293,6 +293,47 @@ final class BackgroundOutboxUploadTests: XCTestCase {
         XCTAssertTrue(coordinator.stateSnapshot().isIdle)
     }
 
+    func testOwnerRemovalCompletesOnceWhenSurvivingManifestNeedsProtectionRepair() throws {
+        final class Fault: FileManager, @unchecked Sendable {
+            var fail = false
+            var repaired = false
+            override func setAttributes(_ attributes: [FileAttributeKey: Any], ofItemAtPath path: String) throws {
+                if fail {
+                    fail = false
+                    repaired = false
+                    throw CocoaError(.fileWriteUnknown)
+                }
+                try super.setAttributes(attributes, ofItemAtPath: path)
+                repaired = true
+            }
+        }
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let files = Fault()
+        let url = directory.appendingPathComponent("owners")
+        let store = try FileBackgroundUploadTaskOwnershipStore(fileURL: url, fileManager: files)
+        let events = BackgroundEventFinalizationCoordinator<Int>()
+        var finished = 0
+        XCTAssertNil(events.setCompletionHandler { finished += 1 })
+        events.begin(1)
+        XCTAssertNil(events.markEventsFinished())
+        for id in 1...2 {
+            try store.begin(.init(taskID: id, itemID: "file-\(id)", receiverGeneration: "g1", receiverBindingID: "synthetic"))
+        }
+        try store.recordCompletion(.init(statusCode: 202, hadTransportError: false, sleepMinimumResetEpoch: nil), forTaskID: 1)
+        files.fail = true
+        try store.remove(taskID: 1)
+        XCTAssertFalse(files.fail)
+        XCTAssertFalse(files.repaired)
+        events.complete(1)?()
+        events.complete(1)?()
+        XCTAssertEqual(finished, 1)
+        XCTAssertTrue(events.stateSnapshot().isIdle)
+        XCTAssertEqual(try store.records().map(\.taskID), [2])
+        XCTAssertTrue(files.repaired)
+        XCTAssertEqual(try FileBackgroundUploadTaskOwnershipStore(fileURL: url).records().map(\.taskID), [2])
+    }
+
     func testCompletionWriteRetriesAcrossBothSidesOfAtomicReplacement() throws {
         for after in [false, true] {
             let directory = try temporaryDirectory()

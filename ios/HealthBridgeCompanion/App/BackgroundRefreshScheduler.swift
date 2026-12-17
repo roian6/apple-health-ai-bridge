@@ -29,16 +29,26 @@ enum BackgroundRefreshScheduler {
 
     /// Ask only when a Direct backlog survives inline drain. Submission is
     /// optional and never replaces a file task or changes its ownership.
-    static func scheduleDirectProcessingIfNeeded(viewModel: HealthBridgeCompanionViewModel) {
+    static func scheduleDirectProcessingIfNeeded(
+        viewModel: HealthBridgeCompanionViewModel, expectedGeneration: String? = nil
+    ) {
         #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
         guard let submitProcessingForTesting else { return }
         #endif
-        guard viewModel.directProcessingWork != .empty else { return }
+        let snapshot = viewModel.directProcessingSnapshot()
+        if let expectedGeneration, let current = snapshot.generation, current != expectedGeneration { return }
+        switch snapshot.work {
+        case .empty: return
+        case .held(let reason):
+            viewModel.noteDirectHold(reason)
+            return
+        case .unavailable, .pending: break
+        }
         let request = BGProcessingTaskRequest(identifier: processingID)
         request.requiresNetworkConnectivity = true
         request.earliestBeginDate = HealthBridgeBackgroundSync.nextEarliestBeginDate(enabled: true, now: Date())
         do {
-            try processing.submitIfNeeded(generation: viewModel.backgroundRefreshConnectionGeneration) {
+            try processing.submitIfNeeded(generation: snapshot.generation) {
                 #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
                 try submitProcessingForTesting(request)
                 #else

@@ -210,7 +210,7 @@ extension FileOutbox {
         let payloadNames = Set(pending.map { $0.fileURL.lastPathComponent })
         let revision = allowingTailAppend ? nil : try nutritionStorageRevision(payloadNames: payloadNames)
         let payloads = try pending.map { item in
-            (item.id, try NutritionPayloadRevision(item.fileURL), try Data(contentsOf: item.fileURL))
+            (item.id, try NutritionPayloadRevision(item.fileURL), item.fileURL)
         }
         let previous = preparedNutritionPayloads
         let observe = observeNutritionCodec
@@ -223,11 +223,13 @@ extension FileOutbox {
         let sleepCursorKinds: Set<String> = []
         #endif
         let prepared = try await SleepSyncValueWork.run {
-            try Dictionary(uniqueKeysWithValues: payloads.map { id, revision, bytes in
+            try Dictionary(uniqueKeysWithValues: payloads.map { id, revision, url in
                 if let retained = previous[id], retained.revision == revision {
                     return (id, retained)
                 }
                 observe()
+                let bytes = try Data(contentsOf: url)
+                guard try NutritionPayloadRevision(url) == revision else { throw CancellationError() }
                 let batch = try JSONDecoder().decode(HealthBridgeBatchV1.self, from: bytes)
                 let contains = NutritionCompatibility.containsNutrition(batch)
                 let projection = contains
@@ -289,9 +291,11 @@ extension FileOutbox {
     }
 
     func preparedNutritionItems(
-        for receiverIdentity: String, support: NutritionSupport, admittedItemIDs: Set<String>?
+        for receiverIdentity: String, support: NutritionSupport, admittedItemIDs: Set<String>?,
+        protectedItemIDs: Set<String> = []
     ) throws -> [FileOutboxItem] {
         try requireUploadAdmission()
+        let uncertain = try uncertainDirectParents()
         var blockedCursors: Set<NutritionCursorKey> = []
         var legacyHold = false
         var selected: [FileOutboxItem] = []
@@ -305,6 +309,13 @@ extension FileOutbox {
                     selected.append(item)
                     continue
                 default: break
+                }
+                // A mixed parent can contain a cursorless workout. Only a
+                // definitive result permits a later update to pass its position.
+                if value.projection != nil, protectedItemIDs.contains(item.id) || uncertain.contains(item.id) {
+                    guard selected.isEmpty, !protectedItemIDs.contains(item.id),
+                          value.permits(support), blockedCursors.isDisjoint(with: value.cursors) else { return selected }
+                    return [item]
                 }
                 if value.projection != nil && !permitsSplit {
                     legacyHold = true
@@ -353,6 +364,7 @@ extension FileOutbox {
                 )
             }
         }
-        return try preparedNutritionItems(for: receiverIdentity, support: support)
+        return try preparedNutritionItems(for: receiverIdentity, support: support, admittedItemIDs: nil,
+                                          protectedItemIDs: protectedItemIDs)
     }
 }
