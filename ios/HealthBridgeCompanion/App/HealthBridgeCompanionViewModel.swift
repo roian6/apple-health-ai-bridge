@@ -1031,6 +1031,17 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         settingsStore.receiverSettingsGenerationToken
     }
 
+    // Expiration can interrupt storage preparation. A future wake may be
+    // requested for a verified queue even then. Upload still requires full readiness.
+    var hasQueuedDirectUploads: Bool {
+        guard terminalPayloadActionAdmissionIsOpen, automaticSyncLaunchPreparationIsAllowed,
+              backgroundSyncRequestedEnabled, backgroundSyncEnabled, !hasPendingPairing,
+              settingsStore.activeTransport == .directHTTP, let binding = settingsStore.receiverBindingID,
+              outboxIdentityMigrationReady, let outbox, !outbox.destructiveRecoveryIsRequested,
+              let items = try? outbox.pendingItems() else { return false }
+        return items.first?.receiverIdentity == binding
+    }
+
     var canImportPairingText: Bool {
         !taskUIPublicationIsSuppressed
             && connectionTerminalBarrier.admissionIsOpen

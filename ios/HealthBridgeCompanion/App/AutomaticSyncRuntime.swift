@@ -223,10 +223,20 @@ final class AutomaticSyncRuntime {
     }
 
     func handleDirectProcessing() async -> Bool {
+        BackgroundRefreshScheduler.noteProcessingRequestConsumed()
+        let generation = viewModel.backgroundRefreshConnectionGeneration
+        defer {
+            // Expiration cancels this task. Replace its consumed request synchronously
+            // before reporting completion, even if the retry never sealed new work.
+            if viewModel.backgroundRefreshConnectionGeneration == generation {
+                BackgroundRefreshScheduler.scheduleDirectProcessingIfNeeded(viewModel: viewModel)
+            }
+        }
         guard !Task.isCancelled else { return false }
-        await viewModel.bootstrap()
-        guard !Task.isCancelled, viewModel.automaticSyncRuntimeIsReady else { return false }
-        guard !viewModel.usesMailboxTransport, viewModel.pendingOutboxCount > 0 else { return true }
+        if !viewModel.automaticSyncRuntimeIsReady { await viewModel.bootstrap() }
+        guard !Task.isCancelled, viewModel.automaticSyncRuntimeIsReady,
+              viewModel.backgroundRefreshConnectionGeneration == generation else { return false }
+        guard viewModel.hasQueuedDirectUploads else { return true }
         do {
             try await engine.requestRun(reason: .scheduledRefresh)
             return !Task.isCancelled && !viewModel.statusIsError

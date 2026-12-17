@@ -18,7 +18,7 @@ APP_CASES: Final = {
     "CompanionConnectionPresentationAppTests": 11,
     "CompanionPairingInputAppTests": 16,
     "CompanionSyncPresentationAppTests": 57,
-    "HealthBridgeCompanionResetAdmissionTests": 133,
+    "HealthBridgeCompanionResetAdmissionTests": 134,
     "MailboxForegroundLaunchCatchUpTests": 49,
     "MailboxReceiverCapabilitiesTests": 9,
     "NutritionCompatibilityAppTests": 27,
@@ -293,7 +293,7 @@ def test_hosted_shards_cover_every_suite_once_on_disposable_devices(
 ) -> None:
     environment, calls = tools
     covered: set[str] = set()
-    for shard, count in ((1, 212), (2, 133)):
+    for shard, count in ((1, 213), (2, 133)):
         _ = subprocess.run(
             ["/bin/bash", str(RUNNER), "native-builds", "full", f"shard-{shard}"],
             env=environment,

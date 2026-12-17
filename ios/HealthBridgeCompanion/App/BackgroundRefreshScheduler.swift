@@ -11,7 +11,6 @@ enum BackgroundRefreshScheduler {
         #if !HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
         BGTaskScheduler.shared.register(forTaskWithIdentifier: processingID, using: .main) { task in
             let work = Task { @MainActor in
-                processing.requestWasConsumed()
                 let succeeded = await runtime.handleDirectProcessing()
                 task.setTaskCompleted(success: succeeded && !Task.isCancelled)
             }
@@ -20,19 +19,31 @@ enum BackgroundRefreshScheduler {
         #endif
     }
 
+    static func noteProcessingRequestConsumed() {
+        processing.requestWasConsumed()
+    }
+
+    #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+    static var submitProcessingForTesting: ((BGProcessingTaskRequest) -> Void)?
+    #endif
+
     /// Ask only when a Direct backlog survives inline drain. Submission is
     /// optional and never replaces a file task or changes its ownership.
     static func scheduleDirectProcessingIfNeeded(viewModel: HealthBridgeCompanionViewModel) {
-        #if !HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
-        guard viewModel.backgroundRefreshSchedulingAdmissionIsOpen, viewModel.backgroundSyncEnabled,
-              !viewModel.usesMailboxTransport, viewModel.pendingOutboxCount > 0 else { return }
+        #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+        guard let submitProcessingForTesting else { return }
+        #endif
+        guard viewModel.hasQueuedDirectUploads else { return }
         let request = BGProcessingTaskRequest(identifier: processingID)
         request.requiresNetworkConnectivity = true
         request.earliestBeginDate = HealthBridgeBackgroundSync.nextEarliestBeginDate(enabled: true, now: Date())
         try? processing.submitIfNeeded(generation: viewModel.backgroundRefreshConnectionGeneration) {
+            #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+            submitProcessingForTesting(request)
+            #else
             try BGTaskScheduler.shared.submit(request)
+            #endif
         }
-        #endif
     }
 
     static func noteRequestConsumed() {

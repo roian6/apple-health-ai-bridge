@@ -1,3 +1,4 @@
+import BackgroundTasks
 import Combine
 import CryptoKit
 import Darwin
@@ -1414,6 +1415,75 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
 
     func testAutomaticRetainedDirectFailureDoesNotRecollectOrLosePendingWork() async throws {
         try await exerciseRetainedDirectCursor(rejectUpload: true)
+    }
+
+    func testDirectProcessingRearmsRetainedUploadAfterFailureAndExpiration() async throws {
+        #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+        let fixture = try AutomaticStepsFaultFixture()
+        defer {
+            BackgroundRefreshScheduler.submitProcessingForTesting = nil
+            BackgroundRefreshScheduler.noteProcessingRequestConsumed()
+            fixture.cleanUp()
+        }
+        let runtime = try await makeStepsFaultRuntime(
+            fixture, eligibleTypeCodes: [], automaticSyncPlatform: .init(
+                scheduleRefresh: { _ in }, cancelRefresh: {}, setUploadAdmission: { _ in },
+                beginBackgroundOwner: { _ in {} }, healthDataAvailable: { false }
+            ), platformBackgroundPayloadDrain: { true }
+        )
+        await runtime.bootstrap()
+        await runtime.automaticSyncRuntime.waitForForegroundCatchUp()
+        await runtime.viewModel.waitForBootstrapAndForegroundWork()
+        let queue = try FileOutbox(directory: fixture.root.appendingPathComponent("outbox"))
+        let payload = try HealthBridgeBatchEncoder().encode(ConnectionTestBatchFactory.make())
+        let item = try queue.enqueue(payload, receiverIdentity: fixture.receiverBindingID)
+        // The displayed count can lag durable work when a launch or callback expires.
+        XCTAssertEqual(runtime.viewModel.pendingOutboxCount, 0)
+        var submissions: [Int] = []
+        let earliest = Date().addingTimeInterval(HealthBridgeBackgroundSync.defaultMinimumInterval)
+        BackgroundRefreshScheduler.submitProcessingForTesting = { request in
+            XCTAssertTrue(request.requiresNetworkConnectivity)
+            XCTAssertGreaterThanOrEqual(request.earliestBeginDate ?? .distantPast, earliest)
+            submissions.append(fixture.recorder.payloads.count)
+        }
+
+        fixture.recorder.setResponseStatusCode(500)
+        let succeeded = await runtime.automaticSyncRuntime.handleDirectProcessing()
+        XCTAssertFalse(succeeded)
+        XCTAssertTrue(runtime.viewModel.statusIsError)
+        XCTAssertEqual(try queue.pendingItems(), [item])
+        XCTAssertEqual(submissions, [1])
+        BackgroundRefreshScheduler.scheduleDirectProcessingIfNeeded(viewModel: runtime.viewModel)
+        XCTAssertEqual(submissions, [1], "A duplicate request must not push back the retry")
+
+        let started = expectation(description: "Retry reached the receiver")
+        fixture.recorder.setHeldResponseHandler { _ in
+            started.fulfill()
+            return true
+        }
+        let expiring = Task { await runtime.automaticSyncRuntime.handleDirectProcessing() }
+        await fulfillment(of: [started], timeout: 10)
+        expiring.cancel()
+        let completed = await expiring.value
+        XCTAssertFalse(completed)
+        XCTAssertEqual(try queue.pendingItems(), [item])
+        XCTAssertEqual(submissions, [1, 2])
+        XCTAssertEqual(fixture.recorder.payloads, [payload, payload])
+
+        // The system may expire a grant before its main-actor work starts.
+        let expired = Task { await runtime.automaticSyncRuntime.handleDirectProcessing() }
+        expired.cancel()
+        let ran = await expired.value
+        XCTAssertFalse(ran)
+        XCTAssertEqual(submissions, [1, 2, 2])
+
+        fixture.recorder.setHeldResponseHandler { _ in false }
+        fixture.recorder.setResponseStatusCode(200)
+        let drained = await runtime.automaticSyncRuntime.handleDirectProcessing()
+        XCTAssertTrue(drained)
+        XCTAssertTrue(try queue.pendingItems().isEmpty)
+        XCTAssertEqual(submissions, [1, 2, 2], "No replacement after acceptance")
+        #endif
     }
 
     func testAutomaticCorruptDirectFIFOBlocksDeliveryAndUnclassifiedReads() async throws {
