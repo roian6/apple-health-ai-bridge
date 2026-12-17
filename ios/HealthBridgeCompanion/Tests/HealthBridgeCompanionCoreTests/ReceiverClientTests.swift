@@ -930,6 +930,8 @@ final class ReceiverClientTests: XCTestCase {
             redemptionRequestCount += 1
             return pairingCompletionResponse(for: request)
         }
+        let queue = try pairingQueue()
+        _ = try stateStore.loadOrCreateInstallationID()
         let coordinator = ReceiverPairingCoordinator(
             client: makeClient(),
             stateStore: stateStore,
@@ -937,7 +939,7 @@ final class ReceiverClientTests: XCTestCase {
                 userDefaults: defaults,
                 tokenStore: MemoryReceiverTokenStore()
             ),
-            mailboxKeyStore: mailboxKeyStore
+            observationOutbox: { queue }, mailboxKeyStore: mailboxKeyStore
         )
         let invitation = try ReceiverPairingInvitation(
             jsonData: Data(mailboxInvitationJSON.utf8)
@@ -980,10 +982,12 @@ final class ReceiverClientTests: XCTestCase {
             receiverURLString: "https://old.example/v1/batches",
             bearerToken: "old-synthetic-token"
         )
+        let queue = try pairingQueue()
+        _ = try stateStore.loadOrCreateInstallationID()
         let coordinator = ReceiverPairingCoordinator(
             client: makeClient(),
             stateStore: stateStore,
-            settingsStore: settingsStore
+            settingsStore: settingsStore, observationOutbox: { queue }
         )
         let explicit = validInvitationJSON
             .replacingOccurrences(of: "/v1/batches", with: "/nested/a%2Fb/v1/batches")
@@ -1039,10 +1043,12 @@ final class ReceiverClientTests: XCTestCase {
             userDefaults: defaults,
             tokenStore: MemoryReceiverTokenStore()
         )
+        let queue = try pairingQueue()
+        _ = try stateStore.loadOrCreateInstallationID()
         let coordinator = ReceiverPairingCoordinator(
             client: makeClient(),
             stateStore: stateStore,
-            settingsStore: settingsStore
+            settingsStore: settingsStore, observationOutbox: { queue }
         )
         let invitation = try ReceiverPairingInvitation(jsonData: Data(validInvitationJSON.utf8))
         var submittedCredentials: [String] = []
@@ -1094,10 +1100,12 @@ final class ReceiverClientTests: XCTestCase {
             receiverURLString: "https://old.example/v1/batches",
             bearerToken: "old-synthetic-token"
         )
+        let queue = try pairingQueue()
+        _ = try stateStore.loadOrCreateInstallationID()
         let coordinator = ReceiverPairingCoordinator(
             client: makeClient(),
             stateStore: stateStore,
-            settingsStore: settingsStore
+            settingsStore: settingsStore, observationOutbox: { queue }
         )
         let invitation = try ReceiverPairingInvitation(jsonData: Data(validInvitationJSON.utf8))
         MockURLProtocol.requestHandler = { request in
@@ -1144,10 +1152,12 @@ final class ReceiverClientTests: XCTestCase {
             receiverURLString: "https://old.example/v1/batches",
             bearerToken: "old-synthetic-token"
         )
+        let queue = try pairingQueue()
+        _ = try stateStore.loadOrCreateInstallationID()
         let coordinator = ReceiverPairingCoordinator(
             client: makeClient(),
             stateStore: stateStore,
-            settingsStore: settingsStore
+            settingsStore: settingsStore, observationOutbox: { queue }
         )
         let invitation = try ReceiverPairingInvitation(jsonData: Data(validInvitationJSON.utf8))
         let requestStarted = expectation(description: "pairing request started")
@@ -1193,10 +1203,12 @@ final class ReceiverClientTests: XCTestCase {
             receiverURLString: "https://old.example/v1/batches",
             bearerToken: "old-synthetic-token"
         )
+        let queue = try pairingQueue()
+        _ = try stateStore.loadOrCreateInstallationID()
         let coordinator = ReceiverPairingCoordinator(
             client: makeClient(),
             stateStore: stateStore,
-            settingsStore: settingsStore
+            settingsStore: settingsStore, observationOutbox: { queue }
         )
         let invitation = try ReceiverPairingInvitation(jsonData: Data(validInvitationJSON.utf8))
         let requestStarted = expectation(description: "pairing request started")
@@ -1610,10 +1622,12 @@ final class ReceiverClientTests: XCTestCase {
             bearerToken: "old-synthetic-token"
         )
         activeStore.shouldFail = true
+        let queue = try pairingQueue()
+        _ = try stateStore.loadOrCreateInstallationID()
         let coordinator = ReceiverPairingCoordinator(
             client: makeClient(),
             stateStore: stateStore,
-            settingsStore: settingsStore
+            settingsStore: settingsStore, observationOutbox: { queue }
         )
         let invitation = try ReceiverPairingInvitation(jsonData: Data(validInvitationJSON.utf8))
         MockURLProtocol.requestHandler = { request in pairingCompletionResponse(for: request) }
@@ -1633,6 +1647,224 @@ final class ReceiverClientTests: XCTestCase {
         XCTAssertNil(try stateStore.loadPending())
         XCTAssertEqual(try settingsStore.loadBearerToken(), syntheticDeviceCredential)
         XCTAssertEqual(settingsStore.receiverSettingsGeneration, 2)
+    }
+
+    @MainActor
+    func testKeychainEnrollmentCannotBeReusedAfterContainerLoss() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let installation = MemoryReceiverTokenStore()
+        let enrollment = MemoryReceiverTokenStore()
+        var paired = false
+        func reopen() -> ReceiverPairingStateStore {
+            ReceiverPairingStateStore(
+                pendingStore: MemoryReceiverTokenStore(), installationIDStore: installation,
+                cancellationStore: MemoryReceiverTokenStore(), enrollmentStore: enrollment, canCreateInstallation: { !paired },
+                installationIDGenerator: { syntheticInstallationID }
+            )
+        }
+        let first = reopen()
+        XCTAssertEqual(try first.loadOrCreateInstallationID(), syntheticInstallationID)
+        paired = true
+        let outbox = try FileOutbox(directory: root.appendingPathComponent("queue"))
+        try reopen().prepareObservationOrder(in: outbox, binding: "binding")
+        _ = try outbox.reserveDailyProjectionObservation()
+        try FileManager.default.removeItem(at: root)
+        let clean = try FileOutbox(directory: outbox.directoryURL)
+        XCTAssertThrowsError(try reopen().prepareObservationOrder(in: clean, binding: "binding"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: clean.observationURL.path))
+        try installation.saveToken("")
+        XCTAssertThrowsError(try reopen().loadOrCreateInstallationID())
+    }
+
+    @MainActor
+    func testSameURLCannotProveReceiverContinuityEvenAfterOutboxRecovery() async throws {
+        let suite = "DirectRenewal.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = ReceiverSettingsStore(userDefaults: defaults, tokenStore: MemoryReceiverTokenStore(),
+                                             preCutoverBackupStore: MemoryReceiverTokenStore())
+        let invitation = try ReceiverPairingInvitation(jsonData: Data(validInvitationJSON.utf8))
+        let state = ReceiverPairingStateStore(
+            pendingStore: MemoryReceiverTokenStore(), installationIDStore: MemoryReceiverTokenStore(),
+            cancellationStore: MemoryReceiverTokenStore()
+        )
+        let installation = try state.loadOrCreateInstallationID()
+        try settings.save(receiverURLString: invitation.receiverURLString, bearerToken: syntheticDeviceCredential)
+        let queue = try pairingQueue()
+        let binding = try XCTUnwrap(settings.receiverBindingID)
+        let owner = try FileOutbox.ObservationOwner(installationID: installation, receiverBindingID: binding)
+        try state.prepareObservationOrder(in: queue, binding: binding)
+        let first = try queue.reserveDailyProjectionObservation(for: owner)
+        let original = try settings.currentConnectionRecordV2()
+        @MainActor final class CurrentOutbox { var value: FileOutbox? }
+        let current = CurrentOutbox()
+        let coordinator = ReceiverPairingCoordinator(client: makeClient(), stateStore: state,
+            settingsStore: settings, observationOutbox: { current.value })
+        MockURLProtocol.requestHandler = { _ in
+            XCTFail("Neither capability probes nor redemption may run for an ambiguous rotation.")
+            throw URLError(.unsupportedURL)
+        }
+        for expected in [ReceiverPairingStateError.outboxUnavailable, .orderedSource] {
+            do {
+                _ = try await coordinator.pair(invitation: invitation)
+                XCTFail("Renewal must be held")
+            } catch { XCTAssertEqual(error as? ReceiverPairingStateError, expected) }
+            XCTAssertNil(try state.loadPending())
+            XCTAssertEqual(try settings.currentConnectionRecordV2(), original)
+            current.value = try FileOutbox(directory: queue.directoryURL)
+        }
+        let next = try queue.reserveDailyProjectionObservation(for: owner)
+        XCTAssertEqual(first.namespace, next.namespace)
+        XCTAssertGreaterThan(next.sequence, first.sequence)
+    }
+
+    @MainActor
+    func testUnpairedUpgradePersistsNewEnrollmentAndFinishesPromotedCleanup() async throws {
+        let suite = "Upgrade.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = ReceiverSettingsStore(userDefaults: defaults, tokenStore: MemoryReceiverTokenStore(),
+                                             preCutoverBackupStore: MemoryReceiverTokenStore())
+        let installation = MemoryReceiverTokenStore()
+        try installation.saveToken(syntheticInstallationID)
+        let pending = ToggleFailingReceiverTokenStore()
+        let enrollment = MemoryReceiverTokenStore()
+        let queue = try pairingQueue()
+        func state() -> ReceiverPairingStateStore {
+            ReceiverPairingStateStore(pendingStore: pending, installationIDStore: installation,
+                cancellationStore: MemoryReceiverTokenStore(), enrollmentStore: enrollment,
+                canCreateInstallation: settings.receiverSettingsAreCleared)
+        }
+        func open() -> ReceiverPairingCoordinator {
+            ReceiverPairingCoordinator(client: makeClient(), stateStore: state(), settingsStore: settings,
+                                       observationOutbox: { queue })
+        }
+        let invitation = try ReceiverPairingInvitation(jsonData: Data(validInvitationJSON.utf8))
+        var requests: [[String: String]] = []
+        MockURLProtocol.requestHandler = { request in
+            let body = try XCTUnwrap(request.httpBodyStream?.readAllData())
+            let fields = try JSONDecoder().decode([String: String].self, from: body)
+            requests.append(fields)
+            XCTAssertEqual(try state().loadPending()?.redemptionBinding, "")
+            XCTAssertEqual(fields["installation_id"], enrollment.token)
+            XCTAssertNotEqual(fields["installation_id"], syntheticInstallationID)
+            if requests.count == 1 { throw URLError(.timedOut) }
+            pending.shouldFail = true
+            return pairingCompletionResponse(for: request)
+        }
+        do {
+            _ = try await open().pair(invitation: invitation)
+            XCTFail("Expected lost response")
+        } catch let error as URLError { XCTAssertEqual(error.code, .timedOut) }
+        let staged = try XCTUnwrap(state().loadPending())
+        do {
+            _ = try await open().resumePendingPairing()
+            XCTFail("Expected failed cleanup after promotion")
+        } catch SyntheticPairingStoreError.saveFailed {}
+        pending.shouldFail = false
+        let committed = try XCTUnwrap(settings.currentConnectionRecordV2())
+        XCTAssertEqual(try settings.loadBearerToken(), staged.deviceCredential)
+        XCTAssertEqual(try state().loadPending(), staged)
+        _ = try await open().resumePendingPairing()
+        XCTAssertEqual(requests.count, 2)
+        XCTAssertEqual(requests.first, requests.last)
+        XCTAssertNil(try state().loadPending())
+        XCTAssertEqual(try settings.currentConnectionRecordV2(), committed)
+        try state().prepareObservationOrder(in: queue, binding: settings.receiverBindingID)
+        XCTAssertTrue(enrollment.token.isEmpty)
+        XCTAssertNoThrow(try queue.reserveDailyProjectionObservation())
+    }
+
+    @MainActor
+    func testURLMailboxPromotionSurvivesInterruptedPendingCleanup() async throws {
+        final class Pending: ReceiverTokenStoring {
+            var value = ""
+            var failCleanup = true
+            func loadToken() -> String { value }
+            func saveToken(_ token: String) throws {
+                if token.isEmpty, failCleanup {
+                    failCleanup = false
+                    throw SyntheticPairingStoreError.saveFailed
+                }
+                value = token
+            }
+        }
+        let suite = "MailboxCleanup.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let primary = MemoryReceiverTokenStore()
+        let backup = MemoryReceiverTokenStore()
+        let pending = Pending()
+        let installation = MemoryReceiverTokenStore()
+        let enrollment = MemoryReceiverTokenStore()
+        let queue = try pairingQueue()
+        let keys = MailboxKeyStore(service: repairService(), keychain: RepairSyntheticMailboxKeychain())
+        func settings() -> ReceiverSettingsStore {
+            ReceiverSettingsStore(userDefaults: defaults, tokenStore: primary, preCutoverBackupStore: backup)
+        }
+        func state() -> ReceiverPairingStateStore {
+            ReceiverPairingStateStore(pendingStore: pending, installationIDStore: installation,
+                cancellationStore: MemoryReceiverTokenStore(), enrollmentStore: enrollment)
+        }
+        func reopen() -> ReceiverPairingCoordinator {
+            ReceiverPairingCoordinator(client: makeClient(), stateStore: state(), settingsStore: settings(),
+                observationOutbox: { queue }, mailboxKeyStore: keys)
+        }
+        let invitation = try ReceiverPairingInvitation(jsonData: Data(mailboxInvitationJSON.utf8))
+        var posts = 0
+        MockURLProtocol.requestHandler = { request in
+            posts += 1
+            let completion = pairingCompletionResponse(for: request)
+            var body = try XCTUnwrap(JSONSerialization.jsonObject(with: completion.body) as? [String: Any])
+            body["mailbox_protocol_version"] = 1
+            body["mailbox_receiver_id"] = String(repeating: "1", count: 32)
+            body["mailbox_device_id"] = String(repeating: "2", count: 32)
+            body["mailbox_receiver_binding_id"] = Data(repeating: 0x43, count: 32).base64URLEncodedString()
+            body["mailbox_connection_generation"] = 1
+            body["mailbox_receiver_signing_public_key"] = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+            body["mailbox_receiver_agreement_public_key"] = "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8"
+            body["mailbox_receiver_signing_key_id"] = "6c9a98e60055e4d14e5d591d6b7c1104"
+            body["mailbox_receiver_agreement_key_id"] = "cf09eac7ec4fb8e8acc48b7cc1ee77e5"
+            return MockURLProtocolResponse(response: completion.response, body: try JSONSerialization.data(withJSONObject: body))
+        }
+        do {
+            _ = try await reopen().pair(invitation: invitation)
+            XCTFail("Expected interruption after settings promotion")
+        } catch SyntheticPairingStoreError.saveFailed {}
+        let committed = try XCTUnwrap(settings().currentConnectionRecordV2())
+        let staged = try XCTUnwrap(state().loadPending())
+        XCTAssertEqual(committed.activation, .paired(activeTransport: .mailbox))
+        XCTAssertEqual(staged.installationID, installation.token)
+        XCTAssertEqual(try settings().loadBearerToken(), staged.deviceCredential)
+        let original = pending.value
+        var document = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(original.utf8)) as? [String: Any])
+        var identity = try XCTUnwrap(document["redeemedMailboxIdentity"] as? [String: Any])
+        identity["receiverID"] = String(repeating: "9", count: 32)
+        document["redeemedMailboxIdentity"] = identity
+        pending.value = String(decoding: try JSONSerialization.data(withJSONObject: document), as: UTF8.self)
+        XCTAssertThrowsError(try reopen().pendingCredentialIsPromoted()) { error in
+            XCTAssertEqual(error as? ReceiverPairingStateError, .pendingPairingConflict)
+        }
+        pending.value = original
+        installation.token = UUID().uuidString.lowercased()
+        XCTAssertFalse(try reopen().pendingCredentialIsPromoted())
+        installation.token = staged.installationID
+        XCTAssertEqual(try settings().currentConnectionRecordV2(), committed)
+        let resumed = reopen()
+        XCTAssertTrue(try resumed.pendingCredentialIsPromoted())
+        let recovered = try await resumed.resumePendingPairing()
+        XCTAssertEqual(recovered?.bearerToken, staged.deviceCredential)
+        XCTAssertEqual(try XCTUnwrap(recovered?.mailboxIdentity).opaqueBinding, committed.localScope.bindingID)
+        XCTAssertEqual(try settings().currentConnectionRecordV2(), committed)
+        XCTAssertNil(try state().loadPending())
+        XCTAssertEqual(posts, 1)
+    }
+
+    private func pairingQueue() throws -> FileOutbox {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        return try FileOutbox(directory: root.appendingPathComponent("queue"))
     }
 
     private func makeClient() -> ReceiverClient {

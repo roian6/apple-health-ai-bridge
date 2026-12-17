@@ -239,6 +239,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
         refilling: Bool = false,
         isUploadAllowed: @escaping @MainActor () -> Bool = { true }
     ) async throws -> Int {
+        try ReceiverSettingsStore.requireEnrolledBinding(receiverBindingID)
         rememberOutboxDirectory(outbox.directoryURL)
         await recoverPersistedTaskCompletions()
         try await outbox.prepareNutritionCompatibility {

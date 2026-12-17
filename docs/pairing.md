@@ -196,6 +196,31 @@ that intent until a clean outbox has been reopened. After a successful deletion,
 bootstrap and automatic HealthKit delivery are reactivated when the saved
 preference remains enabled.
 
+When reset keeps the connection, the app retains the observation namespace and
+next sequence for that installation and receiver binding. This lets the receiver
+apply later corrections and deletions to samples read again after reset. The
+protected ordering file sits outside the outbox and contains no samples or
+HealthKit anchors. If the app cannot verify the ordering state, reset stays
+pending and uploads remain paused. A clean app container alone cannot start
+a new order for a previously enrolled installation.
+
+An older paired iPhone may have an empty queue and no record of an observation
+order. Sync and private reset stay paused in that case. To start over, choose
+**Disconnect from Server** in Settings, then use a fresh invitation or setup
+code. Disconnect waits for transfers and receipts to finish. The new
+installation cannot correct records from the previous one.
+
+Receiver 1.3.0 does not identify the database behind a Direct connection.
+The same address can serve different databases. Once the phone has reserved
+an observation, it blocks credential replacement for that installation.
+Keep the saved connection to send corrections and deletions for its records.
+Reset Private Sync State preserves that connection and its ordering history.
+
+When the phone is unpaired, starting a new pairing creates a new installation
+identity if the old one may have been used. The receiver treats this as a
+separate source. It cannot correct records from the previous installation.
+Retrying a pending invitation reuses the original installation and credential.
+
 The app offers an explicit destructive cancel action backed by a generation-bound Keychain marker and a non-secret durable terminal intent. It first verifies that the caller still owns the expected connection generation, persists the intent and marker, clears the uncertain active connection, removes the pending attempt, and clears both markers last. A stale cancellation cannot delete newer credentials. A legacy marker with no generation remains fail-closed until the user explicitly confirms cancellation again; it is never applied to the current connection automatically. If the app exits or a Keychain operation fails midway, bootstrap finishes a bound cancellation instead of resuming pairing or automatic sync.
 
 The source-address limiter is process-local. It is suitable for the default single receiver process, but it does not coordinate multiple workers or replicas and resets on restart. A public or replicated deployment needs a shared ingress/application limiter.
@@ -262,7 +287,9 @@ uv run health-bridge receiver revoke-device \
 
 ## Legacy v1 compatibility
 
-Already paired devices and existing `/v1/batches` bearer credentials continue to work. The iOS parser accepts v1 pairing material during the migration window.
+Already paired devices and existing `/v1/batches` bearer credentials continue to work. After disconnecting, pair with a fresh invitation or setup code. A pasted key or v1 bundle may still point to an earlier installation even if the server URL has changed.
+
+Before the first ordered sample, the app can still save replacement v1 or manually entered credentials on an existing connection. You can check or disconnect the saved destination. Health reads and uploads stay paused until you enroll with a fresh invitation or setup code. To preserve corrections when resetting private storage, keep the existing connection.
 
 New CLI pairing defaults to invitation v2. Creating a v1 QR bundle that directly contains a long-lived bearer requires explicit expert opt-in:
 
@@ -311,7 +338,7 @@ A complete pairing test proves:
 - network loss, termination, and active-Keychain failure preserve retry state and the previous active connection;
 - successful promotion stores the final credential and clears pending pairing state;
 - re-pairing the same installation revokes its previous active v2 token in the redemption transaction;
-- v1 material still imports during the compatibility window;
+- an unpaired phone requires enrollment and rejects a pasted key or v1 bundle;
 - the app moves to Health permission or ready-to-sync state;
 - foreground sync creates new receiver-side sync runs after Health permission.
 
