@@ -424,6 +424,16 @@ final class AutomaticSyncCausalDiagnosticsTests: XCTestCase {
         XCTAssertEqual(draft.firstReadFailure, readFailure)
     }
 
+    func testCancellationStopsRunWithoutReplacingEarlierTransportFailure() {
+        let draft = AutomaticSyncDiagnosticDraft(reason: .scheduledRefresh)
+        draft.noteTransportFailure()
+        XCTAssertFalse(draft.wasCancelled)
+        draft.noteFailure(.classified(stage: .unknown, isCancellation: true))
+        draft.preserveOperationalFailure()
+        XCTAssertTrue(draft.wasCancelled)
+        XCTAssertEqual(draft.record.failure, .classified(stage: .transport, isCancellation: false))
+    }
+
     func testUnknownVersionAndMalformedOrTruncatedEvidenceHolds() throws {
         var valid = record(core.map(evidence))
         valid.causalChain?.version = 999

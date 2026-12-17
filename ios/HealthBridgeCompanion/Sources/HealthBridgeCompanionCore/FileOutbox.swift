@@ -409,7 +409,7 @@ public enum MailboxDailyProjectionWork: Codable, Equatable, Sendable {
     case projection(MailboxDailyProjectionTurn)
 }
 
-/// Version 2 Direct transactions bind every member to the same required item
+/// Version 3 Direct transactions bind every member to the same required item
 /// sequence. Missing metadata (v1) is a FIFO barrier, never inferred from bytes.
 public struct DirectUploadLedger: Codable, Equatable, Sendable {
     struct Member: Codable, Equatable, Sendable {
@@ -2329,13 +2329,15 @@ public final class FileOutbox {
         let owner = try nutritionCollectionOwner(itemID)
         guard manifest.entries.contains(where: { $0.id == owner }) else { return }
         var retries = manifest.directRetries ?? [:]
-        let attempts = min(6, max(0, retries[itemID]?.attempts ?? 0)) + 1
+        let existing = retries[itemID]
+        let attempts = min(6, max(0, existing?.attempts ?? 0)) + 1
         let permanent = status.map { (400..<500).contains($0) && ![408, 409, 425, 429].contains($0) } ?? false
         let delay = TimeInterval(30 << (attempts - 1))
         retries[itemID] = DirectRetry(
             connection: generation, attempts: attempts,
             eligibleAfter: permanent ? nil : now.addingTimeInterval(delay),
-            auth: status == 401 || status == 403, uncertain: status == nil
+            auth: status == 401 || status == 403,
+            uncertain: status == nil || (!permanent && existing?.uncertain == true)
         )
         manifest.directRetries = retries
         try persistManifest(manifest)
@@ -2447,8 +2449,13 @@ public final class FileOutbox {
                 if index == 0, owned.isEmpty, eligible(item.id) { return [item] }
                 break
             }
-            guard ledger.connection == generation else { break }
             let ready = blocked.isDisjoint(with: ledger.keys)
+            // The prefix is already Receiver-bound. After a generation change
+            // lease only its head, serially, under the current connection.
+            guard ledger.connection == generation else {
+                if index == 0, owned.isEmpty, ready, eligible(item.id) { return [item] }
+                break
+            }
             blocked.formUnion(ledger.keys)
             if owned.contains(item.id) {
                 probeOwned = probeOwned || ledger.probe
@@ -2905,12 +2912,13 @@ public final class FileOutbox {
             }
         }
         try removeIfExists(enqueueTransactionURL)
-        if var manifest = try loadManifest(),
-           manifest.version == SequenceManifest.nutritionDirectVersion {
+        if var manifest = try loadManifest(), !manifest.isMailbox,
+           manifest.version == SequenceManifest.nutritionDirectVersion
+            || manifest.entries.contains(where: { $0.directPayloadSHA256 != nil }) {
             let splitIDs = Set((manifest.nutritionSplits ?? []).flatMap {
                 [$0.parentID, $0.supportedID, $0.remainderID]
             })
-            manifest.entries.removeAll { splitIDs.contains($0.id) }
+            manifest.entries.removeAll { $0.directPayloadSHA256 != nil || splitIDs.contains($0.id) }
             manifest.nutritionSplits = nil
             manifest.version = SequenceManifest.directOnlyVersion
             // Retire recovery intent before payload deletion. The clear marker

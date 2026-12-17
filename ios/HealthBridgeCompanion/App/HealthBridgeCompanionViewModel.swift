@@ -491,6 +491,13 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             return "BG app refresh request status is unavailable."
         }
     }
+    var directProcessingScheduleLine: String {
+        switch backgroundSyncStore.lastDirectProcessingSchedule?.status {
+        case "submitted": return "Direct background processing request submitted."
+        case "failed": return "Direct background processing request failed."
+        default: return "No Direct background processing request recorded."
+        }
+    }
     var automaticSyncWakeLine: String {
         guard let wake = backgroundSyncStore.lastWakeEvent else {
             return "No automatic-sync wake recorded."
@@ -1091,9 +1098,12 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         backgroundSyncStatus = statusMessage
     }
 
-    func noteDirectProcessingScheduleFailed() {
-        backgroundSyncStatus = "Direct background processing request failed."
-        backgroundSyncStore.recordTaskSchedule(at: Date(), status: "failed", summary: backgroundSyncStatus)
+    func noteDirectProcessingSchedule(submitted: Bool) {
+        guard terminalPayloadActionAdmissionIsOpen else { return }
+        let failure = "Direct background processing request failed."
+        let summary = submitted ? "Direct background processing request submitted." : failure
+        backgroundSyncStore.recordDirectProcessingSchedule(at: Date(), submitted: submitted, summary: summary)
+        if !submitted || backgroundSyncStatus == failure { backgroundSyncStatus = summary }
     }
 
     var canImportPairingText: Bool {
@@ -1995,6 +2005,10 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 return false
             }
         } catch {
+            // A target change can stop the drain without cancelling the Task.
+            if executionMode == .automatic, error is CancellationError {
+                outbox.automaticSyncDiagnosticDraft?.noteFailure(.classified(stage: .unknown, isCancellation: true))
+            }
             refreshPendingOutboxCount()
             statusIsError = true
             statusMessage = "Queued upload retry failed: \(describe(error))"
@@ -5027,7 +5041,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         startedAt: Date,
         expectedGeneration: String
     ) async {
-        let cancelled = Task.isCancelled || diagnostic.record.failure?.category == .cancellation
+        let cancelled = Task.isCancelled || diagnostic.wasCancelled
         if cancelled {
             diagnostic.noteFailure(.classified(stage: .unknown, isCancellation: true))
             let pendingTypeCodes = (try? backgroundSyncStore

@@ -49,6 +49,7 @@ struct ActivityDiagnosticsView: View {
                         Text(viewModel.automaticSyncCoverageDetail)
                         LabeledContent("Registration", value: viewModel.automaticSyncRegistrationLine)
                         LabeledContent("Background request", value: viewModel.automaticSyncScheduleLine)
+                        LabeledContent("Direct processing", value: viewModel.directProcessingScheduleLine)
                         LabeledContent("Last wake", value: viewModel.automaticSyncWakeLine)
                         LabeledContent("Last run", value: viewModel.automaticSyncRunLine)
                         Text(viewModel.automaticSyncLaneDiagnosticLine)

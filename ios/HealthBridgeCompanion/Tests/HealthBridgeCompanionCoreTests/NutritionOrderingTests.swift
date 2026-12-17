@@ -21,6 +21,7 @@ final class NutritionOrderingTests: XCTestCase {
                 for: "synthetic", support: .unknown, protectedItemIDs: [parent.id]
             ).isEmpty)
             try outbox.recordDirectFailure(itemID: parent.id, generation: "g1", status: nil)
+            try outbox.recordDirectFailure(itemID: parent.id, generation: "g1", status: 500)
             outbox = try FileOutbox(directory: root)
             try await outbox.prepareNutritionCompatibility()
             XCTAssertTrue(try outbox.nutritionCompatibleItems(for: "synthetic", support: .unknown).isEmpty)

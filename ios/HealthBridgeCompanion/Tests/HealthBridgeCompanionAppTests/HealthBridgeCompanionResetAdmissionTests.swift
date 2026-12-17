@@ -2071,7 +2071,9 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
     }
 
     func testRecoveredRemovalRefillsOneSlotWhileTwoRemainLeased() async throws {
-        try await exerciseThreeLeases(finishWake: false, refill: true)
+        for finishFirst in [false, true] {
+            try await exerciseThreeLeases(finishWake: finishFirst, refill: true)
+        }
     }
 
     private func exerciseThreeLeases(finishWake: Bool, refill: Bool = false) async throws {
@@ -2138,10 +2140,30 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
             }
             fixture.recorder.setResponseStatusCode(200)
             removal.arm(ownership, survivors: 2)
+            let finished = expectation(description: "Wake finishes independently of the fourth upload")
+            finished.assertForOverFulfill = true
+            uploader.setBackgroundCompletionHandler(forSessionIdentifier: BackgroundURLSessionOutboxUploader.sessionIdentifier) {
+                finished.fulfill()
+            }
             uploader.setAutomaticContinuationAdmissionOpen(true)
-            barrier.release()
             responses.resumeOne()
-            await fulfillment(of: [fourth], timeout: 10)
+            if finishWake {
+                let received = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                    (try? ownership.records().contains { $0.completion != nil }) == true
+                }, object: nil)
+                await fulfillment(of: [received], timeout: 30)
+                uploader.urlSessionDidFinishEvents(forBackgroundURLSession: URLSession.shared)
+                barrier.release()
+            } else {
+                barrier.release()
+                let deferred = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                    MainActor.assumeIsolated { uploader.refillAfterEvents }
+                }, object: nil)
+                await fulfillment(of: [deferred], timeout: 30)
+                uploader.urlSessionDidFinishEvents(forBackgroundURLSession: URLSession.shared)
+            }
+            await fulfillment(of: [finished, fourth], timeout: 30)
+            XCTAssertFalse(uploader.refillAfterEvents)
             let live = try ownership.records().map(\.itemID)
             XCTAssertTrue(removal.verificationFailed)
             XCTAssertEqual(Set(live).intersection(initial).count, 2)
@@ -12194,14 +12216,51 @@ extension HealthBridgeCompanionResetAdmissionTests {
         XCTAssertEqual(try fixture.base.pending(), generations)
         fixture.base.recorder.setHeldResponseHandler { _ in false }
         await timeout.automaticSyncRuntime.cancelAndWait()
+        let settings = fixture.base.makeSettingsStore(defaults: try XCTUnwrap(UserDefaults(suiteName: fixture.base.suiteName)))
+        let original = settings.receiverSettingsGenerationToken
+        XCTAssertNotEqual(try settings.invalidateReceiverSettingsGeneration(expectedGeneration: original), original)
+        XCTAssertEqual(settings.receiverBindingID, fixture.base.receiverBindingID)
         let retry = try await makeIssue63StreamRuntime(fixture, eligible: types)
-        retry.viewModel.directRetryNow = { Date().addingTimeInterval(180) }
         let finished = await retry.automaticSyncRuntime.handleDirectProcessing()
         XCTAssertTrue(finished)
+        XCTAssertEqual(fixture.base.recorder.acceptedPayloads, payloads)
         XCTAssertTrue(try reopened.pendingItems().isEmpty)
         XCTAssertTrue(try reopened.pendingCursorCheckpoints().isEmpty)
         XCTAssertEqual(try fixture.base.pending(), generations.filter { fixture.inactiveTypes.contains($0.key) })
         await retry.automaticSyncRuntime.cancelAndWait()
+    }
+
+    func testDirectProcessingKeepsSettledDrainWhenTrailingObserverExpires() async throws {
+        let fixture = try Issue63StreamFixture()
+        defer { fixture.base.cleanUp() }
+        let runtime = try await makeIssue63StreamRuntime(fixture, eligible: [])
+        let queue = try FileOutbox(directory: fixture.base.root.appendingPathComponent("outbox"))
+        let payload = try HealthBridgeBatchEncoder().encode(ConnectionTestBatchFactory.make())
+        _ = try queue.enqueue(payload, receiverIdentity: fixture.base.receiverBindingID)
+        let first = expectation(description: "Processing upload in flight")
+        let responses = ResponseBarrier()
+        defer { responses.release() }
+        fixture.base.recorder.setHeldResponseHandler { resume in
+            guard responses.hold(resume) else { return false }
+            first.fulfill()
+            return true
+        }
+        let processing = Task { await runtime.automaticSyncRuntime.handleDirectProcessing() }
+        await fulfillment(of: [first], timeout: 30)
+        let trailing = try queue.enqueue(payload, receiverIdentity: fixture.base.receiverBindingID)
+        fixture.base.recorder.setHeldResponseHandler { _ in
+            processing.cancel()
+            return true
+        }
+        // The observer joins this owner before the main actor releases its first POST.
+        Task { @MainActor in responses.release() }
+        await runtime.automaticSyncRuntime.runAutomaticSync(reason: .observer(typeCode: "steps"))
+        let result = await processing.value
+        XCTAssertTrue(result)
+        XCTAssertTrue(processing.isCancelled)
+        XCTAssertEqual(fixture.base.recorder.acceptedPayloads, [payload])
+        XCTAssertEqual(try queue.pendingItems(), [trailing])
+        XCTAssertEqual(runtime.viewModel.automaticSyncSettingsStore.lastRun?.outcome, .interrupted)
     }
 
     func testDirectProcessingRecoversPackedACKWithoutResendingAfterAnchorSaveFailure() async throws {
@@ -12394,6 +12453,11 @@ extension HealthBridgeCompanionResetAdmissionTests {
     }
 
     func testSleepConflictRecoveryPreservesEarlierInlineServerFailure() async throws {
+        try await exerciseSleepConflictAfterServerFailure(changeDraft: false)
+        try await exerciseSleepConflictAfterServerFailure(changeDraft: true)
+    }
+
+    private func exerciseSleepConflictAfterServerFailure(changeDraft: Bool) async throws {
         let fixture = try SleepStoreFaultFixture(point: .pendingSave, withReadableBaseline: true)
         defer { fixture.cleanUp() }
         let binding = try XCTUnwrap(fixture.settings.receiverBindingID)
@@ -12414,17 +12478,29 @@ extension HealthBridgeCompanionResetAdmissionTests {
         try fixture.store.base.savePendingTransition(fixture.pending.assigningOutboxItemID(sleep.id))
         let runtime = try await makeSleepStoreFaultRuntime(fixture)
         let recorder = fixture.recorder
-        recorder.setHeldResponseHandler { [weak recorder] _ in
-            recorder?.setResponseStatusCode(recorder?.payloads.count == 1 ? 500 : 409)
-            return false
+        let responses = ResponseBarrier()
+        defer { responses.release() }
+        let second = expectation(description: "Sleep response held after HTTP 500")
+        recorder.setHeldResponseHandler { [weak recorder] resume in
+            let initial = recorder?.payloads.count == 1
+            recorder?.setResponseStatusCode(initial ? 500 : 409)
+            guard !initial, responses.hold(resume) else { return false }
+            second.fulfill()
+            return true
         }
-        let succeeded = await runtime.automaticSyncRuntime.handleDirectProcessing()
+        let processing = Task { await runtime.automaticSyncRuntime.handleDirectProcessing() }
+        await fulfillment(of: [second], timeout: 30)
+        if changeDraft { runtime.viewModel.receiverURLString = "https://draft.invalid/v1/batches" }
+        responses.release()
+        let succeeded = await processing.value
         XCTAssertFalse(succeeded)
+        XCTAssertFalse(processing.isCancelled)
         XCTAssertEqual(recorder.payloads.count, 2)
-        XCTAssertEqual(try fixture.outbox.pendingItems(), [first])
-        XCTAssertNil(try fixture.store.loadPendingTransition())
+        XCTAssertEqual(try fixture.outbox.pendingItems(), changeDraft ? [first, sleep] : [first])
+        XCTAssertEqual(try fixture.store.loadPendingTransition() != nil, changeDraft)
         XCTAssertEqual(fixture.diagnostics.latestRecord?.failure?.stage, .transport)
-        XCTAssertEqual(fixture.diagnostics.latestRecord?.runOutcome, .failed)
+        XCTAssertEqual(fixture.diagnostics.latestRecord?.runOutcome, changeDraft ? .interrupted : .failed)
+        if changeDraft { XCTAssertTrue(runtime.viewModel.backgroundSyncStatus.contains("cancelled or expired")) }
         XCTAssertTrue(runtime.viewModel.statusIsError)
     }
 
@@ -12472,9 +12548,10 @@ extension HealthBridgeCompanionResetAdmissionTests {
             completion: .init(statusCode: 409, hadTransportError: false, sleepMinimumResetEpoch: 3)
         ))
         try Data("{".utf8).write(to: queue.directoryURL.appendingPathComponent(".fifo-sequence"), options: .atomic)
-        // Missing-owner release leaves two owners. Replaying the rejected
-        // Sleep callback leaves only the live request to cancel.
-        removal.arm(ownership, survivors: 1)
+        // A previous cancellation still awaits this missing owner. Fault
+        // its removal in one run and the rejected Sleep replay in the other.
+        uploader.retainUnfinishedCancellationForTesting(taskID: 321)
+        removal.arm(ownership, survivors: damagedConnection ? 1 : 2)
         fixture.tokenStore.invalidData = damagedConnection
         await runtime.viewModel.clearPendingOutbox()
         XCTAssertFalse(fixture.tokenStore.invalidData)
@@ -12515,9 +12592,22 @@ extension HealthBridgeCompanionResetAdmissionTests {
         XCTAssertEqual(runtime.viewModel.directProcessingWork, .unavailable)
         XCTAssertEqual(submissions, 2)
         BackgroundRefreshScheduler.noteProcessingRequestConsumed()
+        let store = runtime.viewModel.automaticSyncSettingsStore
+        runtime.viewModel.noteBackgroundRefreshScheduled(earliestBeginDate: Date())
+        let refresh = try XCTUnwrap(store.lastTaskSchedule)
         BackgroundRefreshScheduler.submitProcessingForTesting = { _ in throw CocoaError(.fileWriteUnknown) }
         BackgroundRefreshScheduler.scheduleDirectProcessingIfNeeded(viewModel: runtime.viewModel)
         XCTAssertTrue(runtime.viewModel.backgroundSyncStatus.contains("request failed"))
+        XCTAssertEqual(store.lastTaskSchedule, refresh)
+        XCTAssertEqual(store.lastDirectProcessingSchedule?.status, "failed")
+        XCTAssertEqual(runtime.viewModel.directProcessingScheduleLine, "Direct background processing request failed.")
+        BackgroundRefreshScheduler.submitProcessingForTesting = { _ in submissions += 1 }
+        BackgroundRefreshScheduler.scheduleDirectProcessingIfNeeded(viewModel: runtime.viewModel)
+        XCTAssertEqual(submissions, 3)
+        XCTAssertEqual(store.lastTaskSchedule, refresh)
+        XCTAssertEqual(store.lastDirectProcessingSchedule?.status, "submitted")
+        XCTAssertEqual(runtime.viewModel.directProcessingScheduleLine, "Direct background processing request submitted.")
+        XCTAssertFalse(runtime.viewModel.backgroundSyncStatus.contains("request failed"))
         try FileManager.default.removeItem(at: journal)
         XCTAssertEqual(try queue.pendingItems(), [item])
         XCTAssertEqual(fixture.base.recorder.payloads.count, 1)

@@ -1182,6 +1182,7 @@ public final class BackgroundSyncSettingsStore {
         static let lastTaskScheduleAttemptedAt = "healthBridge.bgTask.lastScheduleAttemptedAt"
         static let lastTaskScheduleStatus = "healthBridge.bgTask.lastScheduleStatus"
         static let lastTaskScheduleSummary = "healthBridge.bgTask.lastScheduleSummary"
+        static let directSchedule = "healthBridge.directProcessing.lastSchedule"
         static let lastWakeEnteredAt = "healthBridge.backgroundWake.lastEnteredAt"
         static let lastWakeSource = "healthBridge.backgroundWake.lastSource"
         static let lastWakeSummary = "healthBridge.backgroundWake.lastSummary"
@@ -1304,6 +1305,13 @@ public final class BackgroundSyncSettingsStore {
             status: status,
             summary: summary
         )
+    }
+
+    var lastDirectProcessingSchedule: BackgroundTaskScheduleStatus? {
+        guard let record = userDefaults.dictionary(forKey: Key.directSchedule) as? [String: String],
+              let attemptedAt = record["attemptedAt"], let status = record["status"],
+              let summary = record["summary"] else { return nil }
+        return BackgroundTaskScheduleStatus(attemptedAt: attemptedAt, status: status, summary: summary)
     }
 
     public var lastWakeEvent: BackgroundWakeEvent? {
@@ -1731,6 +1739,14 @@ public final class BackgroundSyncSettingsStore {
         userDefaults.set(dateFormatter.string(from: attemptedAt), forKey: Key.lastRegistrationAttemptedAt)
         userDefaults.set(succeeded, forKey: Key.lastRegistrationSucceeded)
         userDefaults.set(summary, forKey: Key.lastRegistrationSummary)
+    }
+
+    func recordDirectProcessingSchedule(at attemptedAt: Date, submitted: Bool, summary: String) {
+        userDefaults.set([
+            "attemptedAt": dateFormatter.string(from: attemptedAt),
+            "status": submitted ? "submitted" : "failed",
+            "summary": summary
+        ], forKey: Key.directSchedule)
     }
 
     public func recordTaskSchedule(at attemptedAt: Date, status: String, summary: String) {

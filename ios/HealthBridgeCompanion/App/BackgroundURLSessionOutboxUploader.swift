@@ -152,10 +152,12 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
     @MainActor private var reconciling = Set<Int>()
 
     @MainActor private(set) var automaticContinuationAdmissionIsOpen = false
+    @MainActor private(set) var refillAfterEvents = false
 
     @MainActor
     func setAutomaticContinuationAdmissionOpen(_ isOpen: Bool) {
         automaticContinuationAdmissionIsOpen = isOpen
+        if !isOpen { refillAfterEvents = false }
     }
 
     @MainActor
@@ -184,6 +186,11 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
 
     #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
     var testConfiguration: URLSessionConfiguration?
+
+    @MainActor
+    func retainUnfinishedCancellationForTesting(taskID: Int) {
+        pendingCancellationFinalizationTaskIDs.insert(taskID)
+    }
     #endif
 
     private lazy var session: URLSession = {
@@ -228,6 +235,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
         receiverGeneration: String,
         receiverBindingID: String,
         collectionBarrier: CollectionBarrier? = nil,
+        refilling: Bool = false,
         isUploadAllowed: @escaping @MainActor () -> Bool = { true }
     ) async throws -> Int {
         rememberOutboxDirectory(outbox.directoryURL)
@@ -276,7 +284,11 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
         }
         func currentEventsAllowScheduling() -> Bool {
             let state = eventFinalizationCoordinator.stateSnapshot()
-            return state.isIdle || (!state.pendingIDs.isEmpty && state.pendingIDs.isSubset(of: retainedIDs))
+            if state.pendingIDs.isEmpty {
+                if refilling, !state.isIdle { refillAfterEvents = true }
+                return state.isIdle
+            }
+            return state.pendingIDs.isSubset(of: retainedIDs)
         }
         guard cancellationFlight == nil,
               legacyCancellationFlight == nil,
@@ -444,6 +456,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
                 bearerToken: bearerToken,
                 receiverGeneration: generation,
                 receiverBindingID: receiverBindingID,
+                refilling: true,
                 isUploadAllowed: { [weak self] in
                     self?.automaticContinuationAdmissionIsOpen == true && self?.exclusiveTransfer == false
                         && settingsStore.receiverSettingsGenerationToken == generation
@@ -796,9 +809,16 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
         completionHandler: @escaping () -> Void
     ) {
         if identifier == Self.sessionIdentifier {
-            Self.dispatchCompletionHandler(
-                eventFinalizationCoordinator.setCompletionHandler(completionHandler)
-            )
+            // A callback may free a slot before didFinishEvents. Give iOS
+            // its completion first, then recheck admission once for this wake.
+            Self.dispatchCompletionHandler(eventFinalizationCoordinator.setCompletionHandler { [weak self] in
+                completionHandler()
+                Task { @MainActor [weak self] in
+                    guard let self, self.refillAfterEvents else { return }
+                    self.refillAfterEvents = false
+                    await self.scheduleNextDirectUploadIfPossible()
+                }
+            })
             _ = session
             return
         }
@@ -955,8 +975,14 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
                         itemID: owner.itemID, binding: owner.receiverBindingID, generation: owner.receiverGeneration
                     )
                 }
-                guard before.generation == eventFinalizationCoordinator.stateSnapshot().generation,
-                      try taskOwnershipStore.releaseAbsentOwner(owner) else { continue }
+                guard before.generation == eventFinalizationCoordinator.stateSnapshot().generation else { continue }
+                do {
+                    guard try taskOwnershipStore.releaseAbsentOwner(owner) else { continue }
+                } catch {
+                    // Hardening and its verification can both fail after rename.
+                    // Only a successful locked reread can release this barrier.
+                    guard try taskOwnershipStore.record(forTaskID: owner.taskID) == nil else { continue }
+                }
             } catch { continue }
             pendingCancellationFinalizationTaskIDs.remove(owner.taskID)
             await cancellationBarrier.complete(owner.taskID)

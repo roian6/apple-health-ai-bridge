@@ -56,7 +56,10 @@ final class AutomaticSyncRuntime {
     #endif
 
     private final class ProcessingRequest {
-        var outcome: AutomaticSyncDiagnosticRunOutcome?
+        let generation: String?
+        var succeeded: Bool?
+
+        init(generation: String?) { self.generation = generation }
     }
 
     private var pendingProcessing: [UUID: ProcessingRequest] = [:]
@@ -90,7 +93,16 @@ final class AutomaticSyncRuntime {
                 opportunity: opportunity,
                 processPendingTypes: processPendingTypes
             )
-            for request in processing { request.outcome = diagnostic.record.runOutcome }
+            // Settle each grant before the owner can start unrelated trailing work.
+            if !processing.isEmpty {
+                let final = viewModel.directProcessingSnapshot()
+                let outcome = diagnostic.record.runOutcome
+                for request in processing {
+                    request.succeeded = final.generation == request.generation
+                        && (final.work == .pending || final.work == .empty)
+                        && (outcome == .completed || outcome == .deferred)
+                }
+            }
             // A query that was already running at unlock can report a lock error
             // afterwards. Clear its newly recorded backoff before the owner drains
             // the coalesced trailing opportunity.
@@ -270,20 +282,16 @@ final class AutomaticSyncRuntime {
             return false
         case .pending: break
         }
-        let request = ProcessingRequest()
+        let request = ProcessingRequest(generation: current.generation)
         let id = UUID()
         pendingProcessing[id] = request
         defer { pendingProcessing[id] = nil }
         do {
             try await engine.requestRun(reason: .scheduledRefresh, processingRequestID: id)
-            let final = viewModel.directProcessingSnapshot()
-            return !Task.isCancelled && final.generation == current.generation
-                && (final.work == .pending || final.work == .empty)
-                && (request.outcome == .completed || request.outcome == .deferred)
         } catch {
-            if Task.isCancelled { viewModel.noteAutomaticSyncExpiration() }
-            return false
+            if request.succeeded == nil, Task.isCancelled { viewModel.noteAutomaticSyncExpiration() }
         }
+        return request.succeeded ?? false
     }
 
     func runAutomaticSync(

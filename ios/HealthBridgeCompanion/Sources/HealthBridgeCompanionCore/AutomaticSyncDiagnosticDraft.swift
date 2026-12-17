@@ -2,6 +2,7 @@ import Foundation
 
 public final class AutomaticSyncDiagnosticDraft {
     public let runID: UUID
+    private(set) var wasCancelled = false
     public private(set) var firstOperationalFailure: AutomaticSyncDiagnosticFailure?
     public private(set) var firstReadFailure: AutomaticSyncDiagnosticFailure?
     private var causalChain = AutomaticSyncCausalChain(lanes: [])
@@ -345,6 +346,8 @@ public final class AutomaticSyncDiagnosticDraft {
 
     public func noteFailure(_ failure: AutomaticSyncDiagnosticFailure) {
         noteLaneFailure(failure)
+        // Cancellation stops the run even when its first failure is stronger evidence.
+        if failure.category == .cancellation { wasCancelled = true }
         self.failure = firstOperationalFailure ?? failure
     }
 

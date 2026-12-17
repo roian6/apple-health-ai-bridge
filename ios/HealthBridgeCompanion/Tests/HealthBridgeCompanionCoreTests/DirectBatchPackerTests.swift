@@ -345,6 +345,23 @@ final class DirectBatchPackerTests: XCTestCase {
         }
     }
 
+    func testClearPendingRetiresSealedEntriesBeforeReconciliation() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let queue = try FileOutbox(directory: root)
+        for file in try pack(raw.enumerated().map { try fragment($1, index: $0) }, records: 1) {
+            _ = try queue.enqueueSequence(
+                [file.payload], receiverIdentity: binding, cursorCheckpoint: file.ledger.checkpoints.first,
+                pendingGenerationRetirements: file.retirements, direct: file.ledger
+            )
+        }
+        XCTAssertEqual(try queue.clearPending(), raw.count)
+        let reopened = try FileOutbox(directory: root)
+        XCTAssertFalse(reopened.clearIntentIsActive)
+        XCTAssertTrue(try reopened.pendingItems().isEmpty)
+        XCTAssertTrue(try reopened.pendingCursorCheckpoints().isEmpty)
+    }
+
     func testLegacyBarrierAndPackedACKSurviveRelaunchAndNewGeneration() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let suite = UUID().uuidString
@@ -377,10 +394,28 @@ final class DirectBatchPackerTests: XCTestCase {
         XCTAssertEqual(try queue.downgradeReadiness(), .hold(.incompatibleEnqueueJournal))
         XCTAssertThrowsError(try queue.acknowledgeCursorCheckpoint(XCTUnwrap(file.ledger.checkpoints.first)))
         XCTAssertEqual(try queue.pendingCursorCheckpoints(), file.ledger.checkpoints)
-        XCTAssertEqual(try Data(contentsOf: item.fileURL), file.payload)
+        // A repaired connection may reclaim these bytes, never the old lease.
+        let repaired = "g2"
+        XCTAssertThrowsError(try queue.uploadablePendingItems(for: "other"))
+        let prefix = try queue.uploadablePendingItems(for: binding)
+        let window = try queue.directUploadWindow(prefix, generation: repaired, owned: [], limit: 3)
+        XCTAssertEqual(window, [item])
+        XCTAssertEqual(try queue.payloadForDirectLease(XCTUnwrap(window.first)), file.payload)
         try pending.markPendingObserverTypeCodes(["heart_rate"])
-        _ = try queue.recordDirectUploadAcceptance(itemID: item.id, receiverIdentity: binding,
-                                                     sleepChecked: true, onNewAcceptance: {})
+        func accept(_ lease: String) throws -> DirectUploadFinalizationOutcome {
+            try DirectUploadFinalizer.finish(
+                descriptor: .init(itemID: item.id, receiverGeneration: lease, receiverBindingID: binding),
+                completion: .init(statusCode: 202, hadTransportError: false, sleepMinimumResetEpoch: nil),
+                currentReceiverGeneration: repaired, currentReceiverBindingID: binding,
+                recoverSleepBaseline: { _, _ in XCTFail() }
+            ) { id, receiver in
+                _ = try queue.recordDirectUploadAcceptance(itemID: id, receiverIdentity: receiver,
+                                                           sleepChecked: true, onNewAcceptance: {})
+            }
+        }
+        XCTAssertEqual(try accept(generation), .stale)
+        XCTAssertEqual(try queue.pendingItems(), [item])
+        XCTAssertEqual(try accept(repaired), .retired)
         // Simulate process death after the durable response, before cursor publication.
         queue = try FileOutbox(directory: directory)
         XCTAssertTrue(try queue.pendingItems().isEmpty)
@@ -429,6 +464,9 @@ final class DirectBatchPackerTests: XCTestCase {
         func window(_ owned: Set<String>) throws -> [FileOutboxItem] {
             try queue.directUploadWindow(queue.pendingItems(), generation: generation, owned: owned, limit: 3 - owned.count)
         }
+        let prefix = try queue.uploadablePendingItems(for: binding)
+        XCTAssertEqual(try queue.directUploadWindow(prefix, generation: "g2", owned: [], limit: 3), [held])
+        XCTAssertTrue(try queue.directUploadWindow(prefix, generation: "g2", owned: [sleep.id], limit: 3).isEmpty)
         XCTAssertEqual(try window([]), [steps, sleep, heart])
         XCTAssertEqual(try window([held.id]), [steps, sleep])
         XCTAssertEqual(try window([held.id, sleep.id]), [steps])

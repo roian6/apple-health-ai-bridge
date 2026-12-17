@@ -12,7 +12,7 @@ enum BackgroundRefreshScheduler {
         BGTaskScheduler.shared.register(forTaskWithIdentifier: processingID, using: .main) { task in
             let work = Task { @MainActor in
                 let succeeded = await runtime.handleDirectProcessing()
-                task.setTaskCompleted(success: succeeded && !Task.isCancelled)
+                task.setTaskCompleted(success: succeeded)
             }
             task.expirationHandler = { work.cancel() }
         }
@@ -54,9 +54,10 @@ enum BackgroundRefreshScheduler {
                 #else
                 try BGTaskScheduler.shared.submit(request)
                 #endif
+                viewModel.noteDirectProcessingSchedule(submitted: true)
             }
         } catch {
-            viewModel.noteDirectProcessingScheduleFailed()
+            viewModel.noteDirectProcessingSchedule(submitted: false)
         }
     }
 

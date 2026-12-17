@@ -24,10 +24,12 @@ final class AutomaticSyncEngineContractTests: XCTestCase {
         for firstSucceeded in [false, true] {
             let fixture = try PendingGenerationFixture()
             defer { fixture.remove() }
+            var callbacks: [Set<UUID>] = []
             var outcomes: [UUID: Bool] = [:]
             var first = true
             let engine = AutomaticSyncEngine(pendingStore: fixture.store, processType: { _, _ in .blocked },
                 performOpportunity: { opportunity, _ in
+                    callbacks.append(opportunity.processingRequestIDs)
                     for id in opportunity.processingRequestIDs { outcomes[id] = first ? firstSucceeded : !firstSucceeded }
                     first = false
                 })
@@ -35,6 +37,7 @@ final class AutomaticSyncEngineContractTests: XCTestCase {
             engine.requestRunWithoutWaiting(reason: .observer(typeCode: "steps"), diagnosticRunID: UUID())
             engine.requestRunWithoutWaiting(reason: .scheduledRefresh, diagnosticRunID: UUID(), processingRequestID: ids[0])
             try await engine.requestRun(reason: .scheduledRefresh, processingRequestID: ids[1])
+            XCTAssertEqual(callbacks, [[], Set(ids)])
             XCTAssertEqual(outcomes, [ids[0]: !firstSucceeded, ids[1]: !firstSucceeded])
         }
     }

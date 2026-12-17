@@ -51,10 +51,17 @@ def test_background_event_completion_waits_for_persistent_finalization() -> None
         "eventFinalizationCoordinator.begin(taskID)",
         "finalizationCoordinator.complete(taskID)",
         "eventFinalizationCoordinator.markEventsFinished()",
-        "eventFinalizationCoordinator.setCompletionHandler(completionHandler)",
+        "eventFinalizationCoordinator.setCompletionHandler {",
     )
     for fragment in required_fragments:
         assert fragment in text
+
+    # A deferred refill must never hold the system wake open for network work.
+    handler = text.split("eventFinalizationCoordinator.setCompletionHandler {", 1)[1]
+    handler = handler.split("_ = session", 1)[0]
+    assert handler.index("completionHandler()") < handler.index(
+        "await self.scheduleNextDirectUploadIfPossible()"
+    )
 
 
 def test_build3_background_tasks_cancel_before_bootstrap() -> None:
