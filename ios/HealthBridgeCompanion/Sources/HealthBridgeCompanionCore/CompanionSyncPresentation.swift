@@ -38,7 +38,8 @@ public struct CompanionSyncPresentation: Equatable, Sendable {
         hasPendingPrivateStorageRecovery: Bool,
         usesMailboxTransport: Bool,
         backgroundSyncEnabled: Bool,
-        hasPublishedMailboxItem: Bool
+        hasPublishedMailboxItem: Bool,
+        inFlightCount: Int = 0
     ) {
         if hasPendingPrivateStorageRecovery {
             phase = .recoveryRequired
@@ -102,9 +103,11 @@ public struct CompanionSyncPresentation: Equatable, Sendable {
                 "heart.text.square", .attention
             )
         case .syncing:
+            let active = max(0, min(snapshot.pendingOutboxCount, inFlightCount))
+            let waiting = max(0, snapshot.pendingOutboxCount - active)
             (title, detail, symbol, tone) = (
                 "Syncing",
-                "Checking and sending allowed Apple Health data.",
+                "\(waiting) queued on this iPhone, \(active) in flight.",
                 "arrow.triangle.2.circlepath", .active
             )
         case .directQueued:

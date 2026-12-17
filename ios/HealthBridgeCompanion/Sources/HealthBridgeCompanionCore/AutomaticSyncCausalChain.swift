@@ -19,6 +19,7 @@ public struct AutomaticSyncLaneEvidence: Codable, Equatable, Sendable {
     public static let maximumPendingItems = 64
     public let lane: AutomaticSyncDiagnosticLane
     public let typeCode: String?
+    var timing: AutomaticSyncStageTiming?
     public var attempted = false
     public var query: AutomaticSyncQueryOutcome = .notRun
     public var queryTimeBucket: Int?
@@ -84,6 +85,7 @@ public enum AutomaticSyncDurableAdmission: String, Codable, Sendable {
 }
 
 public struct AutomaticSyncCausalChain: Codable, Equatable, Sendable {
+    var opportunity: AutomaticSyncOpportunityTiming?
     public var version = 2
     public var durableAdmission: AutomaticSyncDurableAdmission
     public var observerFailureRetention: BackgroundRecoveryDurableState?
@@ -101,13 +103,14 @@ public struct AutomaticSyncCausalChain: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case version, durableAdmission, lanes, truncated
+        case version, durableAdmission, lanes, truncated, opportunity
         case observerFailureRetention, initialRecoveryPending, remainingRecoveryPending
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         version = try container.decode(Int.self, forKey: .version)
+        opportunity = try? container.decode(AutomaticSyncOpportunityTiming.self, forKey: .opportunity)
         observerFailureRetention = try? container.decode(BackgroundRecoveryDurableState.self, forKey: .observerFailureRetention)
         initialRecoveryPending = try? container.decode(BackgroundObserverPendingDiagnostic.self, forKey: .initialRecoveryPending)
         remainingRecoveryPending = try? container.decode(BackgroundObserverPendingDiagnostic.self, forKey: .remainingRecoveryPending)
@@ -129,6 +132,7 @@ public struct AutomaticSyncCausalChain: Codable, Equatable, Sendable {
         bounded.bound()
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(bounded.version, forKey: .version)
+        try container.encodeIfPresent(bounded.opportunity, forKey: .opportunity)
         try container.encode(bounded.durableAdmission, forKey: .durableAdmission)
         try container.encodeIfPresent(bounded.observerFailureRetention, forKey: .observerFailureRetention)
         try container.encodeIfPresent(bounded.initialRecoveryPending, forKey: .initialRecoveryPending)
@@ -166,6 +170,10 @@ public struct AutomaticSyncCausalChain: Codable, Equatable, Sendable {
             guard lanes[index].lane == old.lane,
                   lanes[index].typeCode == old.typeCode,
                   lanes[index].queryTimeBucket == old.queryTimeBucket else { continue }
+            if let timing = old.timing, timing.stage == .accepted || timing.stage == .finalized
+                || timing.stage == .callback || timing.stage == .resumed || timing.stage == .owned {
+                lanes[index].timing = timing
+            }
             if old.delivery == .rejected || old.delivery == .retired {
                 lanes[index].outbox = .failed
                 lanes[index].delivery = old.delivery

@@ -4,6 +4,86 @@ import Glibc
 #endif
 
 public final class AutomaticSyncDiagnosticStore {
+    static let timingPreference = "healthBridge.localStageTiming"
+    private let preferences: UserDefaults
+    var timingEnabled: Bool { preferences.bool(forKey: Self.timingPreference) }
+    private var sealedAt: [UUID: ContinuousClock.Instant] = [:]
+    @MainActor private static var lastFinalization: (URL, ContinuousClock.Instant)?
+
+    func noteSealed(_ ids: [UUID]) {
+        guard timingEnabled else { return }
+        for id in ids.prefix(AutomaticSyncLaneEvidence.maximumPendingItems) {
+            if sealedAt.count >= AutomaticSyncLaneEvidence.maximumPendingItems { sealedAt.removeAll() }
+            sealedAt[id] = .now
+        }
+    }
+
+    // Join only against temporary references already held by the causal chain.
+    // Neither request fields nor a second mapping are stored on disk.
+    @discardableResult
+    func updateStage(_ itemID: String, _ update: (inout AutomaticSyncStageTiming) -> Void) -> Bool {
+        guard timingEnabled, let id = UUID(uuidString: String(itemID.suffix(36))) else { return false }
+        var snapshot = recoveringSnapshot()
+        for index in snapshot.records.indices.reversed() {
+            guard var chain = snapshot.records[index].causalChain,
+                  let lane = chain.lanes.firstIndex(where: { $0.pendingItems.contains(id) }),
+                  var timing = chain.lanes[lane].timing else { continue }
+            update(&timing)
+            chain.lanes[lane].timing = timing
+            snapshot.records[index].causalChain = chain
+            return persistFailOpen(snapshot)
+        }
+        return false
+    }
+
+    @MainActor
+    func noteResume(_ itemID: String, file: URL) {
+        guard timingEnabled, let id = UUID(uuidString: String(itemID.suffix(36))) else { return }
+        let instant = ContinuousClock.now
+        let elapsed = AutomaticSyncStageTiming.elapsed(since: sealedAt[id], until: instant)
+        let creation = try? file.resourceValues(forKeys: [.creationDateKey]).creationDate
+        let previous = Self.lastFinalization
+        updateStage(itemID) {
+            $0.stage = .resumed
+            $0.sealToResumeMS = elapsed ?? creation.flatMap { AutomaticSyncStageTiming.milliseconds(-$0.timeIntervalSinceNow) }
+            if previous?.0 == fileURL {
+                $0.finalizeToResumeMS = AutomaticSyncStageTiming.elapsed(since: previous?.1, until: instant)
+            }
+        }
+    }
+
+    @MainActor
+    func noteFinalized(_ itemID: String, callback: ContinuousClock.Instant?) {
+        let now = ContinuousClock.now
+        if updateStage(itemID, {
+            $0.stage = .finalized
+            $0.callbackToFinalizeMS = AutomaticSyncStageTiming.elapsed(since: callback, until: now)
+        }) {
+            Self.lastFinalization = (fileURL, now)
+        }
+        if let id = UUID(uuidString: String(itemID.suffix(36))) { sealedAt[id] = nil }
+    }
+
+    var timingSummary: String {
+        guard let record = history.last(where: { $0.causalChain?.opportunity != nil }),
+              let chain = record.causalChain, let counts = chain.opportunity else {
+            return "No local stage timings recorded."
+        }
+        let queue = "\(counts.queued) queued, \(counts.inFlight) in flight. Oldest read \(counts.oldestRead.rawValue), oldest file \(counts.oldestSealed.rawValue)."
+        let reasons = "\(counts.eligible) eligible, \(counts.waitingForCoverage) waiting for coverage, \(counts.dependency) waiting for delivery, \(counts.locked) locked, \(counts.backpressure) held by queue depth, \(counts.probeLimit) over probe limit."
+        let access = counts.protectedDataAvailable ? "available" : "locked"
+        let budget = counts.budgetSeconds.map { "\($0) s" } ?? "unavailable"
+        var lines = ["App \(counts.app.rawValue), protected data \(access), background time \(budget).", queue, reasons]
+        if let timing = chain.lanes.compactMap(\.timing).last(where: { $0.stage != .waitingForCoverage }) {
+            func duration(_ value: UInt32?) -> String { value.map { "\($0) ms" } ?? "unavailable" }
+            lines.append("Last measured lane (\(timing.stage.rawValue))")
+            lines.append("Query to seal \(duration(timing.queryToSealMS)), seal to resume \(duration(timing.sealToResumeMS)).")
+            lines.append("Resume to network \(duration(timing.resumeToNetworkMS)), network to response \(duration(timing.networkToResponseMS)).")
+            lines.append("Response to callback \(duration(timing.responseToCallbackMS)), callback to finish \(duration(timing.callbackToFinalizeMS)).")
+        }
+        return lines.joined(separator: "\n")
+    }
+
     public enum Event: String, Codable, Sendable {
         case trigger, lockedRead, read, enqueue, expiration, acknowledgment
     }
@@ -71,8 +151,10 @@ public final class AutomaticSyncDiagnosticStore {
     public init(
         fileURL: URL,
         maximumRecordCount: Int = AutomaticSyncDiagnosticStore.maximumRecordCount,
-        fileManager: FileManager = .default
+        fileManager: FileManager = .default,
+        preferences: UserDefaults = .standard
     ) {
+        self.preferences = preferences
         self.fileURL = fileURL
         self.maximumRecordCount = min(Self.maximumRecordCount, max(1, maximumRecordCount))
         self.fileManager = fileManager

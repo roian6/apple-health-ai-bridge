@@ -57,6 +57,12 @@ final class CompanionSyncPresentationTests: XCTestCase {
         XCTAssertEqual(presentation.tone, .attention)
     }
 
+    func testSyncingAlwaysSeparatesQueuedAndActiveFiles() {
+        XCTAssertTrue(makePresentation(syncing: true).detail.contains("0 queued on this iPhone, 0 in flight"))
+        let sending = makePresentation(syncing: true, pending: 5, inFlight: 1)
+        XCTAssertTrue(sending.detail.contains("4 queued on this iPhone, 1 in flight"))
+    }
+
     func testActiveSyncOutranksErrorQueueAndPermissionRequest() {
         let presentation = makePresentation(
             permissionsRequested: false, syncing: true, error: true, pending: 2
@@ -125,6 +131,7 @@ final class CompanionSyncPresentationTests: XCTestCase {
         syncing: Bool = false,
         error: Bool = false,
         pending: Int = 0,
+        inFlight: Int = 0,
         pairing: Bool = false,
         pendingPairing: Bool = false,
         recovery: Bool = false,
@@ -149,7 +156,8 @@ final class CompanionSyncPresentationTests: XCTestCase {
             hasPendingPrivateStorageRecovery: recovery,
             usesMailboxTransport: mailbox,
             backgroundSyncEnabled: automatic,
-            hasPublishedMailboxItem: published
+            hasPublishedMailboxItem: published,
+            inFlightCount: inFlight
         )
     }
 }

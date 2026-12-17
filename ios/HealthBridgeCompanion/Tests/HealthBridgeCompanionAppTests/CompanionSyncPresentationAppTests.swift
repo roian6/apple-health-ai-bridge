@@ -88,6 +88,11 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
         XCTAssertTrue(fixture.receiver.batches.isEmpty)
         XCTAssertEqual(viewModel.syncPresentation.phase, .directQueued)
         XCTAssertTrue(viewModel.syncPresentation.detail.contains("Sync Now"), viewModel.syncPresentation.detail)
+        viewModel.setAutomaticSyncOwnerActive(true)
+        XCTAssertEqual(viewModel.syncPresentation.phase, .syncing)
+        XCTAssertTrue(viewModel.activityStatusDetail.contains("1 queued"))
+        XCTAssertTrue(viewModel.activityStatusDetail.contains("0 in flight"))
+        viewModel.setAutomaticSyncOwnerActive(false)
 
         await runtime.viewModel.performPrimaryAction()
 

@@ -6,6 +6,31 @@ public final class AutomaticSyncDiagnosticDraft {
     private var causalChain = AutomaticSyncCausalChain(lanes: [])
     private var activeLaneIndex: Int?
     private var queryStarted = false
+    private var queryStart: ContinuousClock.Instant?
+
+    func noteOpportunity(_ timing: AutomaticSyncOpportunityTiming) {
+        causalChain.opportunity = timing
+    }
+
+    func noteSelection(_ plan: AutomaticReadPlan, highWater: Bool, held: Set<String>) {
+        guard causalChain.opportunity != nil else { return }
+        let blocked = held.intersection(plan.ordered).count
+        causalChain.opportunity?.eligible = plan.ordered.count - blocked
+        causalChain.opportunity?.dependency = blocked
+        causalChain.opportunity?.waitingForCoverage = plan.waitingForCoverage.count
+        for index in causalChain.lanes.indices {
+            if let type = causalChain.lanes[index].typeCode, plan.waitingForCoverage.contains(type) {
+                causalChain.lanes[index].timing = AutomaticSyncStageTiming(stage: .waitingForCoverage)
+            }
+        }
+        causalChain.opportunity?.backpressure = highWater ? plan.deferredProbes : 0
+        causalChain.opportunity?.probeLimit = highWater ? 0 : plan.deferredProbes
+    }
+
+    func noteLocked() {
+        causalChain.opportunity?.locked += 1
+        if let activeLaneIndex { causalChain.lanes[activeLaneIndex].timing?.stage = .locked }
+    }
     private let wakeSource: AutomaticSyncDiagnosticWakeSource
     private let triggerReason: AutomaticSyncDiagnosticTriggerReason
     private let triggerLane: AutomaticSyncDiagnosticLane?
@@ -145,6 +170,7 @@ public final class AutomaticSyncDiagnosticDraft {
             lanes: evidence,
             durableAdmission: causalChain.durableAdmission
         )
+        causalChain.opportunity = previous.opportunity
         causalChain.observerFailureRetention = previous.observerFailureRetention
         causalChain.initialRecoveryPending = previous.initialRecoveryPending
         causalChain.remainingRecoveryPending = previous.remainingRecoveryPending
@@ -164,6 +190,13 @@ public final class AutomaticSyncDiagnosticDraft {
         activeLaneIndex = causalChain.lanes.firstIndex {
             !$0.attempted && $0.typeCode == canonical
         }
+        if activeLaneIndex == nil, causalChain.opportunity != nil, causalChain.lanes.count < 128,
+           let prior = causalChain.lanes.first(where: { $0.typeCode == canonical }) {
+            // A post-ACK reentry has its own query, seal and delivery. Never
+            // associate a second file with the already accepted observation.
+            activeLaneIndex = causalChain.lanes.count
+            causalChain.lanes.append(AutomaticSyncLaneEvidence(lane: prior.lane, typeCode: canonical))
+        }
         if activeLaneIndex == nil {
             noteAttempt(AutomaticSyncDiagnosticLane(typeCode: canonical))
             return
@@ -172,17 +205,42 @@ public final class AutomaticSyncDiagnosticDraft {
         if let activeLaneIndex { causalChain.lanes[activeLaneIndex].attempted = true }
     }
 
-    public func noteQueryStarted() { queryStarted = true }
+    public func noteQueryStarted() {
+        queryStarted = true
+        guard causalChain.opportunity != nil, let index = activeLaneIndex else { return }
+        if causalChain.lanes[index].timing?.stage == .sealed, causalChain.lanes.count < 128 {
+            // Raw Steps and its daily projection can both seal in one turn.
+            let raw = causalChain.lanes[index]
+            activeLaneIndex = causalChain.lanes.count
+            var projection = AutomaticSyncLaneEvidence(lane: raw.lane, typeCode: raw.typeCode)
+            projection.attempted = true
+            causalChain.lanes.append(projection)
+        }
+        guard let activeLaneIndex else { return }
+        queryStart = .now
+        causalChain.lanes[activeLaneIndex].timing = AutomaticSyncStageTiming(stage: .querying)
+    }
 
     public func noteQuery(_ outcome: AutomaticSyncQueryOutcome, newestSampleAge: TimeInterval?, now: Date = Date()) {
         guard let activeLaneIndex else { return }
         queryStarted = false
         causalChain.lanes[activeLaneIndex].noteQuery(outcome, newestSampleAge: newestSampleAge, now: now)
+        if var timing = causalChain.lanes[activeLaneIndex].timing {
+            timing.queryMS = AutomaticSyncStageTiming.elapsed(since: queryStart)
+            if timing.stage != .locked {
+                timing.stage = outcome == .cancelled || outcome == .failed ? .interrupted : .queried
+            }
+            causalChain.lanes[activeLaneIndex].timing = timing
+        }
     }
 
     public func noteQueued(itemIDs: [UUID], complete: Bool, now: Date = Date()) {
         guard let activeLaneIndex else { return }
         causalChain.lanes[activeLaneIndex].noteQueued(itemIDs: itemIDs, complete: complete, now: now)
+        if complete, !itemIDs.isEmpty {
+            causalChain.lanes[activeLaneIndex].timing?.queryToSealMS = AutomaticSyncStageTiming.elapsed(since: queryStart)
+            causalChain.lanes[activeLaneIndex].timing?.stage = .sealed
+        }
         causalChain.truncated = causalChain.truncated || causalChain.lanes[activeLaneIndex].truncated
     }
 

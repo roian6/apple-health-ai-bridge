@@ -3,6 +3,7 @@ import SwiftUI
 struct ActivityDiagnosticsView: View {
     @ObservedObject var viewModel: HealthBridgeCompanionViewModel
     @State private var showsAdvanced = false
+    @AppStorage(AutomaticSyncDiagnosticStore.timingPreference) private var recordTimings = false
 
     var body: some View {
         Form {
@@ -52,6 +53,11 @@ struct ActivityDiagnosticsView: View {
                         LabeledContent("Last run", value: viewModel.automaticSyncRunLine)
                         Text(viewModel.automaticSyncLaneDiagnosticLine)
                             .textSelection(.enabled)
+                        Toggle("Record local stage timings", isOn: $recordTimings)
+                        if recordTimings {
+                            Text(viewModel.automaticSyncTimingSummary)
+                                .textSelection(.enabled)
+                        }
                         if let mailboxFailure = viewModel.activityMailboxFailureMessage {
                             Text(mailboxFailure)
                                 .textSelection(.enabled)
