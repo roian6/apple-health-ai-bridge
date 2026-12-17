@@ -267,7 +267,7 @@ public enum StepCountSyncBatchFactory {
         )
         let validStepSamples = stepSamples
             .filter { $0.count > 0 && $0.start <= $0.end }
-        let sampleRecords = validStepSamples
+        var sampleRecords = validStepSamples
             .sorted { lhs, rhs in
                 if lhs.start == rhs.start {
                     return lhs.uuid.uuidString < rhs.uuid.uuidString
@@ -309,13 +309,14 @@ public enum StepCountSyncBatchFactory {
                     deletedAt: HealthBridgeUTCFormatter.string(from: deletedSample.deletedAt)
                 )
             }
+        let intervals = removeDeletedSamples(from: &sampleRecords, deletions: deletedRawRecords)
         let legacyAggregateTombstones = legacyDailyStepAggregateTombstones(
             for: validStepSamples,
             source: source,
             deletedAt: generatedAt
         )
 
-        return HealthBridgeBatchV1(
+        var batch = HealthBridgeBatchV1(
             generatedAt: HealthBridgeUTCFormatter.string(from: generatedAt),
             exportWindow: window,
             sources: [source],
@@ -335,6 +336,8 @@ public enum StepCountSyncBatchFactory {
                 ]
             )
         )
+        batch.supersededSampleIntervals = intervals
+        return batch
     }
 
     static func legacyDailyStepRecordID(for date: Date) -> String {
@@ -1356,6 +1359,7 @@ public enum WorkoutSyncBatchFactory {
             startTime: HealthBridgeUTCFormatter.string(from: windowStart),
             endTime: HealthBridgeUTCFormatter.string(from: windowEnd)
         )
+        let deletedIDs = Set(deletedWorkouts.map(\.uuid))
         let deletedRecords = deletedWorkouts
             .sorted { lhs, rhs in
                 if lhs.deletedAt == rhs.deletedAt {
@@ -1378,7 +1382,7 @@ public enum WorkoutSyncBatchFactory {
             sources: [source],
             healthTypes: [.workouts],
             samples: [],
-            workouts: workoutRecords(from: workouts, source: source),
+            workouts: workoutRecords(from: workouts.filter { !deletedIDs.contains($0.uuid) }, source: source),
             sleepSessions: [],
             deletedRecords: deletedRecords,
             sync: HealthBridgeSyncContext(

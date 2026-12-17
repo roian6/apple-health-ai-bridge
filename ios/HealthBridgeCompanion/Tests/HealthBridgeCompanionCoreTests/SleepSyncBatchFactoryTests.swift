@@ -2,6 +2,21 @@ import XCTest
 @testable import HealthBridgeCompanionCore
 
 final class SleepSyncBatchFactoryTests: XCTestCase {
+    func testSameObservationSleepChildDeletionWinsBeforeSessionGrouping() throws {
+        let child = try sleepChild(
+            uuid: "30000000-0000-0000-0000-000000000001", stage: "deep",
+            start: "2026-06-14T15:00:00Z", end: "2026-06-14T22:30:00Z"
+        )
+        let transition = try XCTUnwrap(makeAnchoredSleepTransition(
+            previousManifest: nil, changes: anchoredChanges(
+                added: [child], deletedUUIDs: [child.uuid],
+                anchor: UUID().uuidString, receivedAt: "2026-06-15T01:00:00Z"
+            )
+        ))
+        XCTAssertTrue(transition.batch.sleepSessions.isEmpty)
+        XCTAssertTrue(transition.manifest.activeChildSamples.isEmpty)
+    }
+
     func testFactoryBuildsStableSleepSessionRecordsForReceiverContract() throws {
         let sessionID = try XCTUnwrap(UUID(uuidString: "C3E4C5B6-1111-2222-3333-444455556666"))
         let sleepSessions = [
