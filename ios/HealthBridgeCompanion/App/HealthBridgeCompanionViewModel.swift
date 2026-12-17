@@ -566,7 +566,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     private var retainedOwners = Set<String>()
     private var directPacker: DirectBatchPacker?
     private var sealedThisOpportunity = 0
-    private var canStartDirectRead: Bool {
+    var canStartDirectRead: Bool {
         guard let directPacker else { return true }
         // Admit complete factory sequences. Never truncate a chunked
         // transaction to fit the ordinary four-file collection budget.
@@ -1039,7 +1039,12 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
               settingsStore.activeTransport == .directHTTP, let binding = settingsStore.receiverBindingID,
               outboxIdentityMigrationReady, let outbox, !outbox.destructiveRecoveryIsRequested,
               let items = try? outbox.pendingItems() else { return false }
-        return items.first?.receiverIdentity == binding
+        if let first = items.first { return first.receiverIdentity == binding }
+        // A durable ACK may have retired the last payload before anchor
+        // publication. Only retry progress with the necessary proof.
+        return (try? outbox.directFinalizationRecordReady(receiverIdentity: binding) { record, unchecked, intent in
+            intent != nil || !record.isDirectSleepRecord || unchecked.isEmpty
+        }) != nil
     }
 
     var canImportPairingText: Bool {
@@ -1784,13 +1789,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 // durable. A cancelled owner must never publish after reset.
                 try self.requireCurrentPayloadDeliveryTarget(target)
                 guard self.outbox === outbox else { throw CancellationError() }
-                for file in self.directPacker?.files ?? [] {
-                    try self.enqueuePayloads(
-                        [file.payload], into: outbox, expectedGeneration: target.generation,
-                        cursorCheckpoint: file.ledger.checkpoints.first,
-                        pendingGenerationRetirements: file.retirements, direct: file.ledger
-                    )
-                }
+                try self.sealStagedQuantities(into: outbox, target: target)
                 self.directPacker = DirectBatchPacker(generation: target.generation)
                 self.refreshPendingOutboxCount()
                 #if os(iOS)
@@ -4467,8 +4466,6 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
            (try? directHighWater()) != false, let generation = pendingGenerations[typeCode] {
             return .deferredCovering([typeCode: generation])
         }
-        // Stop this snapshot without clearing the unattempted generations.
-        guard canStartDirectRead else { return .blocked }
         if directPacker != nil { collectingGenerations = pendingGenerations }
         let result = await collectAutomaticSyncType(typeCode, pendingGenerations: pendingGenerations)
         #if os(iOS)
@@ -5132,6 +5129,9 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             return
         }
         diagnostic.noteRunAccepted()
+        // ACK-only recovery has no new lane or HTTP response to clear a
+        // previous transport error. Start the admitted Direct run clean.
+        if !usesMailboxTransport { statusIsError = false }
         if !diagnostic.defersPersistenceUntilObserverAcknowledgement {
             persistAcceptedAutomaticSyncDiagnostic(diagnostic)
         }
@@ -6973,6 +6973,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             var totalDeletedCount = 0
             var totalBatchCount = 0
             var queuedAnyPayload = false
+            var stagedAnyPayload = false
 
             for typeCode in selectedTypeCodes {
                 if automaticDirectPendingTypes?.contains(typeCode) == true { continue }
@@ -7192,8 +7193,10 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                     }
                     try requireCurrentReceiverSyncProgressScope(progressScope)
                     try requireCurrentPayloadDeliveryTarget(target)
-                    if deliveryResult.directUpload == nil {
-                        queuedAnyPayload = true
+                    switch deliveryResult.state {
+                    case .staged: stagedAnyPayload = true
+                    case .queued: queuedAnyPayload = true
+                    case .uploaded: break
                     }
                     quantityObservationStore.markObserved(typeCodes: [queryPlan.canonicalTypeCode])
                     if historicalBackfillTypeCodes.contains(queryPlan.canonicalTypeCode),
@@ -7267,6 +7270,10 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             }
 
             statusIsError = false
+            if stagedAnyPayload {
+                statusMessage = "Preparing quantity updates for Direct delivery."
+                return admission
+            }
             let metricList = Array(Set(completedTypeCodes)).sorted().joined(separator: ", ")
             let chunkDescription = totalBatchCount > completedTypeCodes.count
                 ? " in \(totalBatchCount) ordered batches"
@@ -7387,8 +7394,18 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     }
 
     private struct PayloadDelivery {
-        let directUpload: ReceiverUploadResult?
+        enum State {
+            case staged, queued
+            case uploaded(ReceiverUploadResult)
+        }
+
+        let state: State
         let connectionGeneration: String
+
+        var directUpload: ReceiverUploadResult? {
+            guard case .uploaded(let result) = state else { return nil }
+            return result
+        }
     }
 
     private struct AutomaticSyncProgressHold: Error {}
@@ -7431,6 +7448,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         queuedDescription: String,
         outboxNotice: String
     ) -> String {
+        if case .staged = delivery.state { return "Preparing quantity updates for Direct delivery." }
         if let uploadResult = delivery.directUpload {
             return "\(uploadedDescription) with HTTP \(uploadResult.statusCode). Pending outbox: \(pendingOutboxCount).\(outboxNotice)"
         }
@@ -7487,7 +7505,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                                         generations: collectingGenerations,
                                         retirements: pendingGenerationRetirements) == true {
                 outbox.automaticSyncDiagnosticDraft?.stageQuantity()
-                return PayloadDelivery(directUpload: nil, connectionGeneration: expectedGeneration)
+                return PayloadDelivery(state: .staged, connectionGeneration: expectedGeneration)
             }
             let batches = try payloads.map { try JSONDecoder().decode(HealthBridgeBatchV1.self, from: $0) }
             if !batches.contains(where: NutritionCompatibility.containsNutrition) {
@@ -7518,7 +7536,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             lastOutboxNotice = " Exact payload sequence is durably queued for encrypted iCloud mailbox publication."
             schedulePendingBackgroundOutboxUploadsIfAllowed()
             return PayloadDelivery(
-                directUpload: nil,
+                state: .queued,
                 connectionGeneration: expectedGeneration
             )
         }
@@ -7527,7 +7545,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             lastOutboxNotice = " Exact payload sequence is durably queued for background Direct delivery."
             schedulePendingBackgroundOutboxUploadsIfAllowed()
             return PayloadDelivery(
-                directUpload: nil,
+                state: .queued,
                 connectionGeneration: expectedGeneration
             )
         }
@@ -7547,7 +7565,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             } ?? " Durable Direct retry remains queued."
             schedulePendingBackgroundOutboxUploadsIfAllowed()
             return PayloadDelivery(
-                directUpload: nil,
+                state: .queued,
                 connectionGeneration: expectedGeneration
             )
         }
@@ -7555,9 +7573,31 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             throw ReceiverClientError.nonHTTPResponse
         }
         return PayloadDelivery(
-            directUpload: lastResult,
+            state: .uploaded(lastResult),
             connectionGeneration: expectedGeneration
         )
+    }
+
+    private func sealStagedQuantities(into outbox: FileOutbox, target: PayloadDeliveryTarget) throws {
+        guard let files = directPacker?.files, !files.isEmpty else { return }
+        do {
+            for file in files {
+                try enqueuePayloads(
+                    [file.payload], into: outbox, expectedGeneration: target.generation,
+                    cursorCheckpoint: file.ledger.checkpoints.first,
+                    pendingGenerationRetirements: file.retirements, direct: file.ledger
+                )
+            }
+            if !statusIsError {
+                statusMessage = "Quantity updates are durably queued for Direct delivery."
+            }
+        } catch {
+            if !Task.isCancelled, (try? capturePayloadDeliveryTarget()) == target {
+                statusIsError = true
+                statusMessage = "Health Bridge could not finish saving quantity updates. Unsaved changes remain pending."
+            }
+            throw error
+        }
     }
 
     private func enqueuePayloads(
@@ -7602,7 +7642,8 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             let finalItemIDs = finalItems.map { Set($0.map(\.id)) }
             if let finalItems {
                 outbox.noteDiagnosticEnqueue(
-                    finalItems.filter { !initialItemIDs.contains($0.id) }, complete: false
+                    finalItems.filter { !initialItemIDs.contains($0.id) }, complete: false,
+                    types: direct?.types ?? []
                 )
             }
             let durableItemCount = DurablePayloadEnqueueAccounting.durableItemCount(

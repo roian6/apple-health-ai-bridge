@@ -55,6 +55,12 @@ final class AutomaticSyncRuntime {
     }
     #endif
 
+    private final class ProcessingRequest {
+        var outcome: AutomaticSyncDiagnosticRunOutcome?
+    }
+
+    private var pendingProcessing: [ProcessingRequest] = []
+
     private lazy var engine = AutomaticSyncEngine(
         pendingStore: viewModel.automaticSyncSettingsStore,
         processType: { @MainActor [weak viewModel] typeCode, pendingGenerations in
@@ -73,10 +79,15 @@ final class AutomaticSyncRuntime {
                 return
             }
             let startingUnlockGeneration = self.unlockGeneration
-            _ = await viewModel.performAutomaticSyncOpportunity(
+            // Requests arriving during this await belong to the next coalesced
+            // opportunity, even when it takes another trigger's diagnostic ID.
+            let processing = self.pendingProcessing
+            self.pendingProcessing.removeAll()
+            let diagnostic = await viewModel.performAutomaticSyncOpportunity(
                 opportunity: opportunity,
                 processPendingTypes: processPendingTypes
             )
+            for request in processing { request.outcome = diagnostic.record.runOutcome }
             // A query that was already running at unlock can report a lock error
             // afterwards. Clear its newly recorded backoff before the owner drains
             // the coalesced trailing opportunity.
@@ -91,7 +102,8 @@ final class AutomaticSyncRuntime {
         },
         selectReads: { @MainActor [weak viewModel] continuation, pending in
             try viewModel?.selectAutomaticReads(continuation, pending: pending) ?? []
-        }
+        },
+        canStartAutomaticRead: { [weak viewModel] in viewModel?.canStartDirectRead == true }
     )
 
     init(viewModel: HealthBridgeCompanionViewModel, platform: Platform? = nil) {
@@ -237,9 +249,12 @@ final class AutomaticSyncRuntime {
         guard !Task.isCancelled, viewModel.automaticSyncRuntimeIsReady,
               viewModel.backgroundRefreshConnectionGeneration == generation else { return false }
         guard viewModel.hasQueuedDirectUploads else { return true }
+        let request = ProcessingRequest()
+        pendingProcessing.append(request)
+        defer { pendingProcessing.removeAll { $0 === request } }
         do {
             try await engine.requestRun(reason: .scheduledRefresh)
-            return !Task.isCancelled && !viewModel.statusIsError
+            return !Task.isCancelled && (request.outcome == .completed || request.outcome == .deferred)
         } catch {
             if Task.isCancelled { viewModel.noteAutomaticSyncExpiration() }
             return false

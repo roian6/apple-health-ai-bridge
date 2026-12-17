@@ -105,6 +105,31 @@ final class DirectBatchPackerTests: XCTestCase {
         XCTAssertThrowsError(try DirectBatchPacker.encodeRawQuantity(full, byteLimit: 1))
     }
 
+    func testPlainFlushStopsBeforePackedFileAndPreservesItsLedger() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let queue = try FileOutbox(directory: directory)
+        let plain = try queue.enqueue(Data("plain".utf8), receiverIdentity: binding)
+        let file = try XCTUnwrap(pack(raw.enumerated().map { try fragment($1, index: $0) }).first)
+        let packed = try XCTUnwrap(queue.enqueueSequence(
+            [file.payload], receiverIdentity: binding, cursorCheckpoint: file.ledger.checkpoints.first,
+            pendingGenerationRetirements: file.retirements, direct: file.ledger
+        ).first)
+        var sent: [String] = []
+        do {
+            _ = try await queue.flushPending(receiverIdentity: binding) { item, _ in sent.append(item.id) }
+            XCTFail("A plain flush cannot finalize packed progress")
+        } catch {
+            XCTAssertEqual(error as? FileOutboxCursorCheckpointError, .pendingCommit)
+        }
+        XCTAssertEqual(sent, [plain.id])
+        let reopened = try FileOutbox(directory: directory)
+        XCTAssertEqual(try reopened.pendingItems(), [packed])
+        XCTAssertEqual(try Data(contentsOf: packed.fileURL), file.payload)
+        XCTAssertEqual(try reopened.pendingCursorCheckpoints(), file.ledger.checkpoints)
+        XCTAssertTrue(try reopened.hasPendingGenerationRetirements(file.retirements))
+    }
+
     func testLegacyBarrierAndPackedACKSurviveRelaunchAndNewGeneration() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let suite = UUID().uuidString

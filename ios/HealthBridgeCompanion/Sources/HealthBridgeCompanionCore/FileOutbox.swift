@@ -2652,6 +2652,9 @@ public final class FileOutbox {
         upload: (FileOutboxItem, Data) async throws -> Void
     ) async throws -> FileOutboxFlushSummary {
         let items = try uploadablePendingItems(for: receiverIdentity)
+        let ledgerItems = Set(try loadEnqueueTransactions()
+            .filter { $0.direct != nil }
+            .flatMap { $0.entries.map(\.id) })
         var attemptedCount = 0
         var uploadedCount = 0
         var failedItemIDs: [String] = []
@@ -2659,6 +2662,9 @@ public final class FileOutbox {
 
         for item in items {
             try requireUploadAdmission()
+            // This convenience path has no checkpoint finalizer. Stop before
+            // sending a file whose acceptance needs a durable ledger ACK.
+            guard !ledgerItems.contains(item.id) else { throw FileOutboxCursorCheckpointError.pendingCommit }
             attemptedCount += 1
             do {
                 let payload = try Data(contentsOf: item.fileURL)

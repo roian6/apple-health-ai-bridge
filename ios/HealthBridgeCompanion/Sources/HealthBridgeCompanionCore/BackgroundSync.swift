@@ -286,6 +286,7 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
     ) throws -> [String]
 
     private let selectReads: SelectReads?
+    private let canStartAutomaticRead: @MainActor @Sendable () -> Bool
     private let pendingStore: BackgroundSyncSettingsStore
     private let processType: ProcessType
     private let performOpportunity: PerformOpportunity
@@ -364,8 +365,10 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
         processType: @escaping ProcessType,
         performOpportunity: PerformOpportunity? = nil,
         startOwner: StartOwner? = nil,
-        selectReads: SelectReads? = nil
+        selectReads: SelectReads? = nil,
+        canStartAutomaticRead: @escaping @MainActor @Sendable () -> Bool = { true }
     ) {
+        self.canStartAutomaticRead = canStartAutomaticRead
         self.selectReads = selectReads
         self.pendingStore = pendingStore
         self.processType = processType
@@ -505,6 +508,8 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
             try Task.checkCancellation()
             guard let generation = snapshot[typeCode] else { continue }
             if reason != .manualSync {
+                // A budget stop must leave the first unattempted lane in place.
+                guard canStartAutomaticRead() else { return false }
                 // Retain this generation, but let the next opportunity reach
                 // other types if processing consumes the remaining lifetime.
                 try pendingStore.advanceAutomaticSyncContinuation(

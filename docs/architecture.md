@@ -58,6 +58,8 @@ Automatic Direct sync combines independent quantity changes and groups empty cov
 
 The app sends ready files during a bounded execution window. When work remains, it can request a network-connected background processing opportunity and schedule up to three independent file uploads with iOS. Updates to the same type or cursor wait for earlier work, including raw Steps before daily totals. Sleep transitions, Workouts, deletions and Nutrition keep their own delivery boundaries. Older queued files retain their original order. Actual delivery time depends on iOS execution opportunities and receiver availability.
 
+Before downgrading to a companion that cannot read the version 2 Direct ledger, let the current app finish all uploads and save their acknowledged progress. An empty upload queue alone does not confirm that checkpoint recovery has finished.
+
 For mailbox delivery, the app applies application-layer encryption and a sender signature before publishing to the user's iCloud container. The user-owned receiver decrypts and commits accepted batches before publishing an encrypted, receiver-signed ACK. The app advances committed progress only after validating a committed ACK. Failed or interrupted deliveries remain queued and retry in order on their selected transport.
 
 Cursorless automatic reads may send a bounded recent window but do not silently consume the wider foreground backfill. Status surfaces expose cursor metadata and sync outcomes without exposing opaque cursor values.
