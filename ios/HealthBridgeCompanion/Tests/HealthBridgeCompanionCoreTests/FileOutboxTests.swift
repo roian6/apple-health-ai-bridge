@@ -829,6 +829,41 @@ final class FileOutboxTests: XCTestCase {
         }
     }
 
+    func testStagedLegacyDirectHashRequiresMatchingCredentialBeforeLargerLimit() throws {
+        let suite = "legacy-direct-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = ReceiverSettingsStore(userDefaults: defaults, tokenStore: InMemoryReceiverTokenStore(),
+                                             preCutoverBackupStore: InMemoryReceiverTokenStore())
+        let url = "https://synthetic.example/v1/batches"
+        let token = "synthetic-direct"
+        try settings.save(receiverURLString: url, bearerToken: token)
+        let binding = try XCTUnwrap(settings.receiverBindingID)
+        let payload = try HealthBridgeBatchEncoder().encode(ConnectionTestBatchFactory.make())
+            + Data(repeating: 32, count: DeliveryProtocolV1.maxPayloadBytes)
+        for matches in [false, true] {
+            let directory = temporaryOutboxDirectory()
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let identity = legacyReceiverIdentity(receiverURLString: url, bearerToken: matches ? token : "different")
+            try FileOutbox(directory: directory).stageEnqueueSequenceForTesting(
+                [payload], receiverIdentity: identity, stagedPayloadCount: 1
+            )
+            let cold = try FileOutbox(directory: directory)
+            XCTAssertTrue(try cold.pendingItems().isEmpty)
+            cold.recoverySettingsStore = settings
+            _ = try cold.migrateLegacyHashedReceiverIdentities(
+                currentReceiverURLString: url, currentBearerToken: token, currentBindingID: binding
+            )
+            let items = try FileOutbox(directory: directory).pendingItems()
+            XCTAssertEqual(items.map(\.receiverIdentity), matches ? [binding] : [])
+            if matches {
+                XCTAssertTrue(try Data(contentsOf: XCTUnwrap(items.first).fileURL) == payload)
+            } else {
+                XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: directory.path).contains { $0.hasSuffix(".staged") })
+            }
+        }
+    }
+
     func testV2CredentialHashesMigrateMatchingItemsAndQuarantineOthers() throws {
         let directory = temporaryOutboxDirectory()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

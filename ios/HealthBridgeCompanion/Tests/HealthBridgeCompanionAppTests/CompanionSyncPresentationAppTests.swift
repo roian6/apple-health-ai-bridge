@@ -150,7 +150,10 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
             },
             readWorkoutHistory: { _, _ in [] },
             readAnchoredSleepChanges: { anchor, _, now in
-                guard page < 2 else { throw CancellationError() }
+                guard page < 2 else {
+                    XCTFail("Sleep read past the final page")
+                    throw CancellationError()
+                }
                 if automatic, let mailbox {
                     // Exercise inline delivery without a competing background publisher.
                     let owner = withUnsafeCurrentTask { $0?.hashValue }
@@ -2153,6 +2156,161 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
             }
             try super.moveItem(at: srcURL, to: dstURL)
         }
+    }
+
+    private func stageOversizedSteps(_ fixture: NutritionFixture, limit: Int) throws -> URL {
+        let now = Date()
+        let batch = StepCountSyncBatchFactory.makeAnchoredStepBatch(
+            stepSamples: [.init(uuid: UUID(), start: now, end: now, count: 1,
+                                provenance: .init(sourceName: String(repeating: "x", count: limit)))],
+            deletedStepSamples: [], anchorCursorValue: fixture.anchor, windowStart: now, windowEnd: now
+        )
+        try fixture.outbox.stageEnqueueSequenceForTesting(
+            [Data([1])], receiverIdentity: XCTUnwrap(fixture.settings.receiverBindingID), stagedPayloadCount: 1
+        )
+        let file = try XCTUnwrap(FileManager.default.contentsOfDirectory(
+            at: fixture.outbox.directoryURL, includingPropertiesForKeys: nil
+        ).first { $0.pathExtension == "staged" })
+        try HealthBridgeBatchEncoder().encode(batch).write(to: file, options: .atomic)
+        return file
+    }
+
+    func testStagedStepsHoldAdmitsIndependentDirectWorkout() async throws {
+        let fixture = try NutritionFixture()
+        defer { fixture.cleanup() }
+        let staged = try stageOversizedSteps(fixture, limit: BatchPayloadLimit.direct)
+        let background = BackgroundSyncSettingsStore(userDefaults: fixture.defaults)
+        try background.setEnabledDurably(true)
+        CompanionHealthPermissionRequestStore(userDefaults: fixture.defaults).recordCompletedRequest(
+            runtimeTypeCodes: HealthKitReadTypeCatalog.availableTypeCodes(
+                forTypeCodes: HealthBridgeBackgroundSync.supportedUnifiedReadTypeCodes
+            )
+        )
+        let vm = try await fixture.makeViewModel(
+            backgroundSyncStore: background, eligibleTypeCodes: ["workout", "steps"],
+            readAnchoredStepChanges: { _, _, _ in
+                XCTFail("A held Steps sequence still owns its lane")
+                throw CancellationError()
+            },
+            readAnchoredWorkoutChanges: { _, _, now in
+                let start = now.addingTimeInterval(-600)
+                return .init(workouts: [.init(uuid: UUID(), workoutType: "running", start: start, end: now,
+                                             durationSeconds: 600, activeEnergyKcal: nil, distanceMeters: nil)],
+                             deletedWorkouts: [], anchorCursorValue: fixture.anchor, windowStart: start, windowEnd: now)
+            }, reopenStorage: true
+        )
+        try background.markPendingObserverTypeCodes(["workout", "steps"])
+        let pending = try background.loadPendingObserverTypeCodeGenerations()
+        let runtime = AutomaticSyncRuntime(viewModel: vm, platform: .init(beginBackgroundOwner: { _ in {} }))
+        await runtime.runAutomaticSync(reason: .scheduledRefresh)
+        XCTAssertEqual(fixture.receiver.batches.map(\.workouts.count), [1])
+        XCTAssertEqual(try background.loadPendingObserverTypeCodeGenerations(), pending.filter { $0.key == "steps" })
+        XCTAssertEqual(vm.pendingOutboxCount, 1)
+        XCTAssertEqual(vm.directProcessingWork, .held(.oversized))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: staged.path))
+    }
+
+    func testManualDirectWorkoutPassesStagedStepsWithoutRecollectingSteps() async throws {
+        let fixture = try NutritionFixture()
+        defer { fixture.cleanup() }
+        fixture.values = [:]
+        let staged = try stageOversizedSteps(fixture, limit: BatchPayloadLimit.direct)
+        let vm = try await fixture.makeViewModel(
+            eligibleTypeCodes: [],
+            readAnchoredStepChanges: { _, _, _ in
+                XCTFail("Manual sync must not read past a staged Steps hold")
+                throw CancellationError()
+            },
+            readAnchoredWorkoutChanges: { _, _, now in
+                let start = now.addingTimeInterval(-600)
+                return .init(workouts: [.init(uuid: UUID(), workoutType: "running", start: start, end: now,
+                                             durationSeconds: 600, activeEnergyKcal: nil, distanceMeters: nil)],
+                             deletedWorkouts: [], anchorCursorValue: fixture.anchor, windowStart: start, windowEnd: now)
+            }, readWorkoutHistory: { _, _ in [] },
+            readAnchoredSleepChanges: { _, _, now in
+                .init(addedSamples: [], deletedSamples: [], anchorCursorValue: fixture.anchor, receivedAt: now)
+            }, reopenStorage: true
+        )
+        await vm.performManualSyncOpportunity { false }
+        XCTAssertEqual(fixture.receiver.batches.flatMap(\.workouts).count, 1, vm.statusMessage)
+        XCTAssertTrue(vm.statusIsError)
+        XCTAssertTrue(vm.statusMessage.contains("size limit"), vm.statusMessage)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: staged.path))
+    }
+
+    func testMailboxSplitChildrenPrecedeStagedStepsUntilBothACKs() async throws {
+        let mailbox = try NutritionMailboxFixture(nativePairing: true)
+        let fixture = mailbox.base
+        defer { fixture.cleanup() }
+        let parent = try fixture.enqueueMixed(workoutEnergy: 10)
+        let staged = try stageOversizedSteps(fixture, limit: DeliveryProtocolV1.maxPayloadBytes)
+        for supported in [false, true] {
+            try mailbox.writeCapabilities(supported: supported)
+            let reopened = try FileOutbox(directory: fixture.outbox.directoryURL)
+            let delivery = mailbox.delivery(outbox: reopened)
+            _ = try await delivery.publishPendingFIFOHead()
+            let child = try XCTUnwrap(reopened.pendingItems().first { $0.deliveryState?.phase == .providerObserved })
+            XCTAssertNotEqual(child.id, parent.id)
+            let batch = try mailbox.receiveAndAcknowledge(child)
+            XCTAssertEqual(batch.workouts.count, supported ? 0 : 1)
+            let ack = try await delivery.reconcilePendingFIFOHeadAcknowledgment(afterAcknowledgmentCheckpoint: nil)
+            XCTAssertEqual(ack.finalizedCount, 1)
+            XCTAssertTrue(try fixture.cursor("dietary_protein") == (supported ? fixture.anchor : nil))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: staged.path))
+        }
+        XCTAssertEqual(try fixture.outbox.pendingQueueSnapshot().count, 1)
+        XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty)
+    }
+
+    func testMailboxFlushReportsStagedHoldAfterEarlierACK() async throws {
+        let mailbox = try NutritionMailboxFixture(nativePairing: true)
+        let fixture = mailbox.base
+        defer { fixture.cleanup() }
+        let head = try fixture.outbox.enqueue(
+            HealthBridgeBatchEncoder().encode(ConnectionTestBatchFactory.make()), receiverIdentity: mailbox.identity.opaqueBinding
+        )
+        _ = try await mailbox.delivery().publishPendingFIFOHead()
+        let staged = try stageOversizedSteps(fixture, limit: DeliveryProtocolV1.maxPayloadBytes)
+        var authorizationAttempts = 0
+        let vm = try await fixture.makeViewModel(
+            mailbox: mailbox, eligibleTypeCodes: [],
+            requestReadAuthorization: { _ in authorizationAttempts += 1 }, reopenStorage: true
+        )
+        _ = try mailbox.receiveAndAcknowledge(head)
+        for _ in 0..<2 {
+            await vm.performManualSyncOpportunity { false }
+            XCTAssertNil(try fixture.outbox.pendingItem(id: head.id))
+            XCTAssertEqual(vm.pendingOutboxCount, 1)
+            XCTAssertTrue(vm.statusIsError, vm.statusMessage)
+            XCTAssertTrue(vm.statusMessage.contains("size limit"), vm.statusMessage)
+            XCTAssertFalse(vm.statusMessage.contains("confirmation"))
+            XCTAssertEqual(authorizationAttempts, 0, "Flush must report the hold before starting a fresh read")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: staged.path))
+        }
+        XCTAssertEqual(mailbox.envelopeNumber, 1)
+    }
+
+    func testOversizedSavedSleepOffersConfirmedRecoveryAfterHistoryChange() async throws {
+        let fixture = try NutritionFixture()
+        defer { fixture.cleanup() }
+        let (store, pending) = try seedDirectSleepJournal(fixture, childCount: 58_500)
+        let vm = try await fixture.makeViewModel(
+            readAnchoredSleepChanges: { _, _, _ in
+                XCTFail("An existing journal must not be replaced by an unconfirmed read")
+                throw CancellationError()
+            }, terminalBackgroundPayloadDrain: { true }
+        )
+        vm.setHealthHistoryDepthOption("last_30_days")
+        _ = await vm.syncRecentSleepSessions()
+        XCTAssertTrue(vm.statusIsError)
+        XCTAssertTrue(vm.statusMessage.contains("Reset Private Sync State"), vm.statusMessage)
+        XCTAssertTrue(vm.hasPendingSleepTransition)
+        XCTAssertTrue(try store.loadPendingTransition() == pending)
+        XCTAssertTrue(try store.loadManifest()?.anchorCursorValue == nil)
+        XCTAssertTrue(fixture.receiver.batches.isEmpty)
+        await vm.clearPendingOutbox()
+        XCTAssertTrue(try store.loadPendingTransition() == nil)
+        XCTAssertNil(vm.lastAcceptedTransferObservation)
     }
 
     func testColdLegacyDirectStagedSleepAllowsResetThenDisconnect() async throws {

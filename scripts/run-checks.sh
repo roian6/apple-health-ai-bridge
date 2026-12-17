@@ -229,7 +229,7 @@ run_app_tests() (
     NutritionCompatibilityTests:15 NutritionOrderingTests:10 ReceiverCapabilityResolverTests:5
   )
   local second=(
-    CompanionSyncPresentationAppTests:60 NutritionCompatibilityAppTests:27
+    CompanionSyncPresentationAppTests:65 NutritionCompatibilityAppTests:27
     MailboxForegroundLaunchCatchUpTests:49
   )
   local suites=() filters=()
