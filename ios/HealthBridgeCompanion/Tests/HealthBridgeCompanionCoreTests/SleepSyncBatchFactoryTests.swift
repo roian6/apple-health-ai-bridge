@@ -2,6 +2,58 @@ import XCTest
 @testable import HealthBridgeCompanionCore
 
 final class SleepSyncBatchFactoryTests: XCTestCase {
+    func testSameObservationSleepChildDeletionWinsBeforeSessionGrouping() throws {
+        let child = try sleepChild(
+            uuid: "30000000-0000-0000-0000-000000000001", stage: "deep",
+            start: "2026-06-14T15:00:00Z", end: "2026-06-14T22:30:00Z"
+        )
+        let reservation = SleepSyncBatchFactory.makeManifestReservation(
+            receiverSettingsGeneration: "g-test", historyDepth: .allAvailable,
+            historyStartDate: nil, baselineResetEpoch: 2
+        )
+        let transition = try XCTUnwrap(makeAnchoredSleepTransition(
+            previousManifest: reservation, changes: anchoredChanges(
+                added: [child], deletedUUIDs: [child.uuid],
+                anchor: UUID().uuidString, receivedAt: "2026-06-15T01:00:00Z"
+            )
+        ))
+        XCTAssertTrue(transition.batch.sleepSessions.isEmpty)
+        XCTAssertTrue(transition.manifest.activeChildSamples.isEmpty)
+        XCTAssertEqual(transition.manifest.baselineResetPending, true)
+        let reset = try XCTUnwrap(transition.batch.sync.cursors.first {
+            $0.cursorKind == SleepSyncBatchFactory.baselineResetCursorKind
+        })
+        XCTAssertEqual(reset.cursorValue, "v2:2")
+
+        let retry = SleepSyncBatchFactory.manifestPlan(
+            transition.manifest, receiverSettingsGeneration: "g-test",
+            historyDepth: .allAvailable, requestedHistoryStartDate: nil
+        )
+        XCTAssertNil(retry.anchorCursorValue)
+        XCTAssertTrue(retry.forceRepublishAll)
+        let next = try sleepChild(
+            uuid: "30000000-0000-0000-0000-000000000002", stage: "core",
+            start: "2026-06-15T15:00:00Z", end: "2026-06-15T22:30:00Z"
+        )
+        let republished = try XCTUnwrap(makeAnchoredSleepTransition(
+            previousManifest: retry.previousManifest,
+            changes: anchoredChanges(added: [next], anchor: UUID().uuidString, receivedAt: "2026-06-16T01:00:00Z"),
+            forceRepublishAll: retry.forceRepublishAll
+        ))
+        XCTAssertTrue(republished.batch.sync.cursors.contains(reset))
+        XCTAssertEqual(republished.batch.sleepSessions.count, 1)
+        XCTAssertNotEqual(republished.manifest.baselineResetPending, true)
+
+        let retired = try XCTUnwrap(makeAnchoredSleepTransition(
+            previousManifest: republished.manifest, changes: anchoredChanges(
+                added: [next], deletedUUIDs: [next.uuid],
+                anchor: UUID().uuidString, receivedAt: "2026-06-16T02:00:00Z"
+            )
+        ))
+        XCTAssertTrue(retired.manifest.activeChildSamples.isEmpty)
+        XCTAssertEqual(retired.batch.deletedRecords.map(\.clientRecordID), republished.batch.sleepSessions.map(\.clientRecordID))
+    }
+
     func testFactoryBuildsStableSleepSessionRecordsForReceiverContract() throws {
         let sessionID = try XCTUnwrap(UUID(uuidString: "C3E4C5B6-1111-2222-3333-444455556666"))
         let sleepSessions = [

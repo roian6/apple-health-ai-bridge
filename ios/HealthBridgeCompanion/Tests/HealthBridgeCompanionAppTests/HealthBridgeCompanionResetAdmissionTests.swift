@@ -9905,6 +9905,11 @@ final class MailboxForegroundLaunchCatchUpTests: XCTestCase {
     }
 
     func testMailboxFirstRawStepsACKWithNoPriorAnchorOpensDailyCollection() async throws {
+        try await assertFirstRawStepsACKOpensDailyCollection(deleteAddedStep: false)
+        try await assertFirstRawStepsACKOpensDailyCollection(deleteAddedStep: true)
+    }
+
+    private func assertFirstRawStepsACKOpensDailyCollection(deleteAddedStep: Bool) async throws {
         let (fixture, runtime) = try makeFixture(representation: .raw, hasPriorRawAnchor: false)
         let binding = fixture.identity.opaqueBinding
         let source = HealthBridgeAppleHealthSource.phone.sourceKey
@@ -9917,6 +9922,7 @@ final class MailboxForegroundLaunchCatchUpTests: XCTestCase {
         await runtime.bootstrap()
         await fixture.join(runtime)
         try await fixture.arm(runtime)
+        fixture.deleteAddedStep = deleteAddedStep
         let pending = try fixture.pending()
         let generation = try XCTUnwrap(pending["steps"])
         XCTAssertNil(try cursor(rawKind))
@@ -9927,6 +9933,11 @@ final class MailboxForegroundLaunchCatchUpTests: XCTestCase {
         XCTAssertEqual(fixture.reads, ["raw"])
         let raw = try XCTUnwrap(fixture.outbox.pendingItems().first)
         XCTAssertEqual(raw.deliveryState?.phase, .providerObserved)
+        if deleteAddedStep {
+            let batch = try JSONDecoder().decode(HealthBridgeBatchV1.self, from: Data(contentsOf: raw.fileURL))
+            XCTAssertTrue(batch.samples.isEmpty)
+            XCTAssertEqual(batch.deletedRecords.filter { $0.clientRecordID.hasPrefix("hk-step-sample-") }.count, 1)
+        }
         XCTAssertNil(try cursor(fallbackKind), "Publishing raw bytes is not an ACK.")
 
         await runtime.handleBackgroundRefresh()
@@ -9938,6 +9949,7 @@ final class MailboxForegroundLaunchCatchUpTests: XCTestCase {
         try await fixture.acknowledge(raw)
         XCTAssertEqual(try cursor(fallbackKind), fixture.nextAnchor)
         XCTAssertNil(try cursor(rawKind), "An automatic bounded read must not establish the shared anchor.")
+        XCTAssertFalse(fixture.proofs.hasUploadedRecords(lane: .steps, receiverBindingID: binding))
         XCTAssertEqual(try fixture.pending(), pending, "A raw ACK does not satisfy the observer's daily coverage.")
 
         await runtime.handleBackgroundRefresh()
@@ -11262,6 +11274,7 @@ private final class MailboxLaunchFixture {
     let representation: Representation
     let hasPriorRawAnchor: Bool
     var offerData = false
+    var deleteAddedStep = false
     var failRawStepsRead = false
     var failDailyStepsRead = false
     var followUpRawAnchor: String?
@@ -11551,11 +11564,13 @@ private final class MailboxLaunchFixture {
 
     func rawChanges(now: Date, hasRecords: Bool, resultAnchor: String? = nil) -> HealthKitAnchoredStepChanges {
         let start = now.addingTimeInterval(-120)
+        let id = UUID()
         return HealthKitAnchoredStepChanges(
             stepSamples: hasRecords ? [HealthKitStepSampleSummary(
-                uuid: UUID(), start: start, end: start.addingTimeInterval(60), count: 17
+                uuid: id, start: start, end: start.addingTimeInterval(60), count: 17
             )] : [],
-            deletedStepSamples: [], anchorCursorValue: hasRecords ? (resultAnchor ?? nextAnchor) : previousAnchor,
+            deletedStepSamples: hasRecords && deleteAddedStep ? [.init(uuid: id, deletedAt: now)] : [],
+            anchorCursorValue: hasRecords ? (resultAnchor ?? nextAnchor) : previousAnchor,
             windowStart: start, windowEnd: now
         )
     }

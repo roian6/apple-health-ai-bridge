@@ -3,6 +3,101 @@ import XCTest
 @testable import HealthBridgeCompanionCore
 
 final class DailyProjectionRepairTests: XCTestCase {
+    func testSameObservationQuantityDeletionWinsBeforeChunking() throws {
+        // A duplicate addition would push 500 records into two batches or
+        // put the addition two full batches ahead of its deletion.
+        for (survivors, counts) in [(0, [1]), (499, [500]), (1_000, [500, 500, 1])] {
+            let fixture = try Fixture()
+            defer { fixture.remove() }
+            let id = UUID()
+            let recordID = "hk-quantity-energy-\(id.uuidString.lowercased())"
+            let start = fixture.b.addingTimeInterval(60)
+            let end = start.addingTimeInterval(120)
+            let removed = HealthKitQuantitySampleSummary(
+                uuid: id, typeCode: "active_energy", start: start, end: end, value: 1
+            )
+            let kept = (0..<survivors).map { _ in
+                HealthKitQuantitySampleSummary(
+                    uuid: UUID(), typeCode: "energy", start: fixture.end, end: fixture.end, value: 2
+                )
+            }
+            var deletions = [HealthKitDeletedQuantitySample(uuid: id, typeCode: "energy", deletedAt: fixture.end)]
+            if let first = kept.first {
+                deletions.append(.init(uuid: first.uuid, typeCode: "weight", deletedAt: fixture.end))
+            }
+            let batches = GenericQuantitySyncBatchFactory.makeAnchoredQuantityBatches(
+                changes: .init(
+                    typeCode: "energy", samples: [removed] + kept, deletedSamples: deletions,
+                    anchorCursorValue: UUID().uuidString, windowStart: fixture.end, windowEnd: fixture.end
+                ), generatedAt: fixture.end
+            )
+            XCTAssertEqual(batches.map { $0.samples.count + $0.deletedRecords.count }, counts)
+            XCTAssertEqual(batches.flatMap(\.samples).count, survivors)
+            XCTAssertFalse(batches.flatMap(\.samples).contains { $0.clientRecordID == recordID })
+            XCTAssertEqual(batches.flatMap(\.deletedRecords).map(\.clientRecordID), [recordID])
+            XCTAssertEqual(batches.first?.exportWindow.startTime, HealthBridgeUTCFormatter.string(from: start))
+            XCTAssertTrue(batches.dropLast().allSatisfy { $0.sync.cursors.isEmpty })
+            XCTAssertEqual(batches.last?.sync.cursors.count, 1)
+
+            let order = try fixture.outbox.reserveDailyProjectionObservation()
+            let prepared = try fixture.outbox.prepareProjectionRawBatches(
+                batches, order: order, receiverBindingID: fixture.receiver, typeCode: "energy",
+                fallbackStart: fixture.a, end: fixture.end, calendar: fixture.calendar
+            )
+            XCTAssertEqual(try fixture.repairStart(type: "energy"), fixture.b)
+            // Force a second split by encoded size for the exact-limit chunk.
+            let limit = survivors == 499
+                ? try HealthBridgeBatchEncoder().encode(XCTUnwrap(prepared.first)).count - 1
+                : DirectBatchPacker.maximumBytes
+            let bytes = try prepared.flatMap { try DirectBatchPacker.encodeRawQuantity($0, byteLimit: limit) }
+            XCTAssertEqual(bytes.count, survivors == 499 ? 2 : counts.count)
+            for (index, payload) in bytes.enumerated() {
+                let part = try JSONDecoder().decode(HealthBridgeBatchV1.self, from: payload)
+                let observation = try projectionObservation(part)
+                XCTAssertEqual(observation.sequence, order.sequence)
+                let intervals = observation.rawIntervals.filter { $0.clientRecordID == recordID }
+                XCTAssertEqual(intervals, part.deletedRecords.isEmpty ? [] : [
+                    .init(clientRecordID: recordID, start: start, end: end),
+                ])
+                try exportCollision(payload, name: "\(survivors)-\(index)")
+            }
+        }
+    }
+
+    func testSameObservationStepDeletionKeepsRawAndLegacyDayRepair() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let ids = [UUID(), UUID()]
+        let batch = try fixture.prepareAnchoredSteps(
+            ids: ids, deletions: ids.map { .init(uuid: $0, deletedAt: fixture.end) }
+        )
+        let rawIDs = ids.map { "hk-step-sample-\($0.uuidString.lowercased())" }.sorted()
+        let legacyID = "hk-steps-20240310"
+        XCTAssertTrue(batch.samples.isEmpty)
+        XCTAssertEqual(batch.deletedRecords.map(\.clientRecordID), rawIDs + [legacyID])
+        XCTAssertEqual(try fixture.repairStart(type: "steps"), fixture.b)
+        let observation = try projectionObservation(batch)
+        XCTAssertEqual(observation.rawIntervals.map(\.clientRecordID), rawIDs + [legacyID])
+        XCTAssertEqual(observation.rawIntervals.last, .init(
+            clientRecordID: legacyID, start: fixture.b.addingTimeInterval(3_600), end: fixture.b.addingTimeInterval(3_720)
+        ))
+        XCTAssertEqual(try fixture.stepRetirementsForLastCompletedDay(), ["steps": 1])
+        try exportCollision(HealthBridgeBatchEncoder().encode(batch), name: "steps-0")
+    }
+
+    private func exportCollision(_ payload: Data, name: String) throws {
+        guard let directory = ProcessInfo.processInfo.environment["HEALTH_BRIDGE_SYNTHETIC_REPLAY"] else { return }
+        let url = URL(fileURLWithPath: directory).appendingPathComponent("collision-\(name).json")
+        try payload.write(to: url, options: .withoutOverwriting)
+    }
+
+    private func projectionObservation(_ batch: HealthBridgeBatchV1) throws -> DailyProjectionObservation {
+        let cursor = try XCTUnwrap(batch.sync.cursors.first {
+            $0.cursorKind.hasPrefix(DailyProjectionObservation.cursorPrefix)
+        })
+        return try JSONDecoder().decode(DailyProjectionObservation.self, from: Data(cursor.cursorValue.utf8))
+    }
+
     func testPairedLegacyStepsTombstoneStaysOnWireWithoutWideningRepair() throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
@@ -409,13 +504,15 @@ final class DailyProjectionRepairTests: XCTestCase {
             )
         }
 
-        func prepareAnchoredSteps(deletions: [HealthKitDeletedStepSample] = []) throws -> HealthBridgeBatchV1 {
-            let start = b.addingTimeInterval(3_600)
-            let sample = HealthKitStepSampleSummary(
-                uuid: UUID(), start: start, end: start.addingTimeInterval(60), count: 17
-            )
+        func prepareAnchoredSteps(
+            ids: [UUID] = [UUID()], deletions: [HealthKitDeletedStepSample] = []
+        ) throws -> HealthBridgeBatchV1 {
+            let samples = ids.enumerated().map { index, id in
+                let start = b.addingTimeInterval(3_600 + Double(index * 60))
+                return HealthKitStepSampleSummary(uuid: id, start: start, end: start.addingTimeInterval(60), count: 17)
+            }
             let batch = StepCountSyncBatchFactory.makeAnchoredStepBatch(
-                stepSamples: [sample], deletedStepSamples: deletions, anchorCursorValue: "synthetic-step-anchor",
+                stepSamples: samples, deletedStepSamples: deletions, anchorCursorValue: "synthetic-step-anchor",
                 windowStart: a, windowEnd: end, generatedAt: end
             )
             let order = try outbox.reserveDailyProjectionObservation()

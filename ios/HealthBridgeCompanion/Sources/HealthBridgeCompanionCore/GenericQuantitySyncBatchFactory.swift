@@ -533,6 +533,22 @@ public enum GenericQuantityForegroundSyncPolicy {
     }
 }
 
+// All chunks of an anchored result share one observation order. Resolve
+// deletions across the whole result using the canonical per-type record IDs.
+func removeDeletedSamples(
+    from samples: inout [HealthBridgeSample], deletions: [HealthBridgeDeletedRecord]
+) -> [String: HealthBridgeTimeWindow] {
+    guard !samples.isEmpty, !deletions.isEmpty else { return [:] }
+    let deletedIDs = Set(deletions.map(\.clientRecordID))
+    var intervals: [String: HealthBridgeTimeWindow] = [:]
+    samples.removeAll { sample in
+        guard deletedIDs.contains(sample.clientRecordID) else { return false }
+        intervals[sample.clientRecordID] = .init(startTime: sample.startTime, endTime: sample.endTime)
+        return true
+    }
+    return intervals
+}
+
 public enum GenericQuantitySyncBatchFactory {
     public static let foregroundCursorPrefix = "foreground_quantity_sync"
     public static let anchoredCursorPrefix = "healthkit_anchored_quantity"
@@ -559,7 +575,7 @@ public enum GenericQuantitySyncBatchFactory {
         let source = HealthBridgeAppleHealthSource.phone
         guard let entry = quantityEntries(for: [changes.typeCode]).first else { return [] }
         let entriesByTypeCode = [entry.typeCode: entry]
-        let sampleRecords = quantitySampleRecords(
+        var sampleRecords = quantitySampleRecords(
             from: changes.samples,
             entriesByTypeCode: entriesByTypeCode,
             source: source,
@@ -581,6 +597,7 @@ public enum GenericQuantitySyncBatchFactory {
                     deletedAt: HealthBridgeUTCFormatter.string(from: deletedSample.deletedAt)
                 )
             }
+        let intervals = removeDeletedSamples(from: &sampleRecords, deletions: deletedRecords)
         guard includeAnchorCursor || !sampleRecords.isEmpty || !deletedRecords.isEmpty else { return [] }
         let effectiveWindowStart = min(
             changes.windowStart,
@@ -627,7 +644,7 @@ public enum GenericQuantitySyncBatchFactory {
             } else {
                 []
             }
-            return HealthBridgeBatchV1(
+            var batch = HealthBridgeBatchV1(
                 generatedAt: HealthBridgeUTCFormatter.string(from: generatedAt),
                 exportWindow: window,
                 sources: [source],
@@ -638,6 +655,10 @@ public enum GenericQuantitySyncBatchFactory {
                 deletedRecords: chunk.deletions,
                 sync: HealthBridgeSyncContext(syncWindow: window, cursors: cursors)
             )
+            for deletion in chunk.deletions {
+                batch.supersededSampleIntervals[deletion.clientRecordID] = intervals[deletion.clientRecordID]
+            }
+            return batch
         }
     }
 
