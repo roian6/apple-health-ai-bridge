@@ -43,6 +43,7 @@ public enum AutomaticSyncReason: Equatable, Sendable {
     case observer(typeCode: String)
     case observerBatch(typeCodes: [String])
     case scheduledRefresh
+    case directProcessing
     case launchCatchUp
     case manualSync
 
@@ -52,7 +53,7 @@ public enum AutomaticSyncReason: Equatable, Sendable {
             return [typeCode]
         case .observerBatch(let typeCodes):
             return typeCodes
-        case .scheduledRefresh, .launchCatchUp, .manualSync:
+        case .scheduledRefresh, .directProcessing, .launchCatchUp, .manualSync:
             return []
         }
     }
@@ -66,7 +67,7 @@ public enum AutomaticSyncTriggerPolicy {
     ) -> [String] {
         let pendingTypeCodes = Array(pendingGenerations.keys)
         switch reason {
-        case .scheduledRefresh, .launchCatchUp, .observer, .observerBatch:
+        case .scheduledRefresh, .directProcessing, .launchCatchUp, .observer, .observerBatch:
             return GenericQuantityCoveragePolicy.canonicalTypeCodes(
                 for: pendingTypeCodes + selectedEligibleTypeCodes
             )
@@ -235,12 +236,15 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
         public let reason: AutomaticSyncReason
         public let diagnosticRunID: UUID
         public let bootstrapBeforeRun: Bool
+        public let processingRequestIDs: Set<UUID>
 
         fileprivate init(
             reason: AutomaticSyncReason,
             diagnosticRunID: UUID,
-            bootstrapBeforeRun: Bool
+            bootstrapBeforeRun: Bool,
+            processingRequestIDs: Set<UUID> = []
         ) {
+            self.processingRequestIDs = processingRequestIDs
             self.reason = reason
             self.diagnosticRunID = diagnosticRunID
             self.bootstrapBeforeRun = bootstrapBeforeRun
@@ -266,7 +270,8 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
             return Self(
                 reason: coalescedReason,
                 diagnosticRunID: coalescedRunID,
-                bootstrapBeforeRun: bootstrapBeforeRun || newer.bootstrapBeforeRun
+                bootstrapBeforeRun: bootstrapBeforeRun || newer.bootstrapBeforeRun,
+                processingRequestIDs: processingRequestIDs.union(newer.processingRequestIDs)
             )
         }
     }
@@ -286,6 +291,7 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
     ) throws -> [String]
 
     private let selectReads: SelectReads?
+    private let canStartAutomaticRead: @MainActor @Sendable () -> Bool
     private let pendingStore: BackgroundSyncSettingsStore
     private let processType: ProcessType
     private let performOpportunity: PerformOpportunity
@@ -364,8 +370,10 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
         processType: @escaping ProcessType,
         performOpportunity: PerformOpportunity? = nil,
         startOwner: StartOwner? = nil,
-        selectReads: SelectReads? = nil
+        selectReads: SelectReads? = nil,
+        canStartAutomaticRead: @escaping @MainActor @Sendable () -> Bool = { true }
     ) {
+        self.canStartAutomaticRead = canStartAutomaticRead
         self.selectReads = selectReads
         self.pendingStore = pendingStore
         self.processType = processType
@@ -386,12 +394,14 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
     public func requestRun(
         reason: AutomaticSyncReason,
         diagnosticRunID: UUID = UUID(),
-        bootstrapBeforeRun: Bool = false
+        bootstrapBeforeRun: Bool = false,
+        processingRequestID: UUID? = nil
     ) async throws {
         let request = requestRunTask(for: Opportunity(
             reason: reason,
             diagnosticRunID: diagnosticRunID,
-            bootstrapBeforeRun: bootstrapBeforeRun
+            bootstrapBeforeRun: bootstrapBeforeRun,
+            processingRequestIDs: processingRequestID.map { [$0] } ?? []
         ))
         guard request.ownsTask else {
             let waiter = FollowerResultWaiter()
@@ -419,12 +429,14 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
     @MainActor
     public func requestRunWithoutWaiting(
         reason: AutomaticSyncReason,
-        diagnosticRunID: UUID
+        diagnosticRunID: UUID,
+        processingRequestID: UUID? = nil
     ) {
         _ = requestRunTask(for: Opportunity(
             reason: reason,
             diagnosticRunID: diagnosticRunID,
-            bootstrapBeforeRun: false
+            bootstrapBeforeRun: false,
+            processingRequestIDs: processingRequestID.map { [$0] } ?? []
         ))
     }
 
@@ -490,7 +502,7 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
         let pending = try pendingStore.loadPendingObserverTypeCodeGenerations()
         // Scheduled refresh is already spaced by the system. Give each such
         // opportunity a turn even if an observer failed just before it.
-        let ready = reason == .manualSync || reason == .scheduledRefresh
+        let ready = reason == .manualSync || reason == .scheduledRefresh || reason == .directProcessing
             ? pending
             : pendingStore.readyGenerations(pending)
         let continuation = pendingStore.automaticSyncTypeCodesInContinuationOrder(Array(ready.keys))
@@ -505,6 +517,8 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
             try Task.checkCancellation()
             guard let generation = snapshot[typeCode] else { continue }
             if reason != .manualSync {
+                // A budget stop must leave the first unattempted lane in place.
+                guard canStartAutomaticRead() else { return false }
                 // Retain this generation, but let the next opportunity reach
                 // other types if processing consumes the remaining lifetime.
                 try pendingStore.advanceAutomaticSyncContinuation(
@@ -517,6 +531,7 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
                 .filter { snapshot[$0.key] == $0.value }
             handled.formUnion(coveredGenerations.keys)
             if reason != .manualSync {
+                if result.disposition != .deferred { pendingStore.finishDeferredTurn(typeCode) }
                 switch result.disposition {
                 case .retryableReadFailure, .unknownAvailability:
                     pendingStore.noteReadFailure(for: Array(coveredGenerations.keys))
@@ -1168,6 +1183,7 @@ public final class BackgroundSyncSettingsStore {
         static let lastTaskScheduleAttemptedAt = "healthBridge.bgTask.lastScheduleAttemptedAt"
         static let lastTaskScheduleStatus = "healthBridge.bgTask.lastScheduleStatus"
         static let lastTaskScheduleSummary = "healthBridge.bgTask.lastScheduleSummary"
+        static let directSchedule = "healthBridge.directProcessing.lastSchedule"
         static let lastWakeEnteredAt = "healthBridge.backgroundWake.lastEnteredAt"
         static let lastWakeSource = "healthBridge.backgroundWake.lastSource"
         static let lastWakeSummary = "healthBridge.backgroundWake.lastSummary"
@@ -1290,6 +1306,13 @@ public final class BackgroundSyncSettingsStore {
             status: status,
             summary: summary
         )
+    }
+
+    var lastDirectProcessingSchedule: BackgroundTaskScheduleStatus? {
+        guard let record = userDefaults.dictionary(forKey: Key.directSchedule) as? [String: String],
+              let attemptedAt = record["attemptedAt"], let status = record["status"],
+              let summary = record["summary"] else { return nil }
+        return BackgroundTaskScheduleStatus(attemptedAt: attemptedAt, status: status, summary: summary)
     }
 
     public var lastWakeEvent: BackgroundWakeEvent? {
@@ -1423,6 +1446,7 @@ public final class BackgroundSyncSettingsStore {
         static let cooldown: TimeInterval = 5 * 60
         static let staleInterval: TimeInterval = 60 * 60
         var probes: [String: Int]?
+        var deferredTurns: [String: Int]?
         var order: [String] = []
         var lastCheck: [String: Date] = [:]
         var lastFailure: [String: Date] = [:]
@@ -1449,9 +1473,10 @@ public final class BackgroundSyncSettingsStore {
         } else {
             data = userDefaults.data(forKey: Key.automaticSchedule)
         }
-        guard let data, let decoded = try? JSONDecoder().decode(Schedule.self, from: data) else {
+        guard let data, var decoded = try? JSONDecoder().decode(Schedule.self, from: data) else {
             return Schedule()
         }
+        decoded.deferredTurns = decoded.deferredTurns?.filter { (0...100).contains($0.value) }
         return decoded
     }
 
@@ -1466,6 +1491,27 @@ public final class BackgroundSyncSettingsStore {
 
     func automaticSyncTypeCodesInContinuationOrder(_ typeCodes: [String]) -> [String] {
         loadSchedule().ordered(Set(GenericQuantityCoveragePolicy.canonicalTypeCodes(for: typeCodes)))
+    }
+
+    // A speculative lane or dependency normally runs after changed data.
+    // After two missed opportunities reserve the first read for the oldest one.
+    func reserveDeferredTurn(_ ordered: [String], eligible: Set<String>) -> String? {
+        var schedule = loadSchedule()
+        var waits = (schedule.deferredTurns ?? [:]).filter { eligible.contains($0.key) }
+        let reserved = ordered.filter { waits[$0, default: 0] >= 2 }
+            .max { waits[$0, default: 0] < waits[$1, default: 0] }
+        for type in eligible {
+            waits[type] = min(99, max(0, waits[type, default: 0])) + 1
+        }
+        schedule.deferredTurns = waits
+        saveSchedule(schedule)
+        return reserved
+    }
+
+    func finishDeferredTurn(_ type: String) {
+        var schedule = loadSchedule()
+        guard schedule.deferredTurns?.removeValue(forKey: type) != nil else { return }
+        saveSchedule(schedule)
     }
 
     func advanceAutomaticSyncContinuation(after typeCode: String, in typeCodes: [String]) throws {
@@ -1694,6 +1740,14 @@ public final class BackgroundSyncSettingsStore {
         userDefaults.set(dateFormatter.string(from: attemptedAt), forKey: Key.lastRegistrationAttemptedAt)
         userDefaults.set(succeeded, forKey: Key.lastRegistrationSucceeded)
         userDefaults.set(summary, forKey: Key.lastRegistrationSummary)
+    }
+
+    func recordDirectProcessingSchedule(at attemptedAt: Date, submitted: Bool, summary: String) {
+        userDefaults.set([
+            "attemptedAt": dateFormatter.string(from: attemptedAt),
+            "status": submitted ? "submitted" : "failed",
+            "summary": summary
+        ], forKey: Key.directSchedule)
     }
 
     public func recordTaskSchedule(at attemptedAt: Date, status: String, summary: String) {

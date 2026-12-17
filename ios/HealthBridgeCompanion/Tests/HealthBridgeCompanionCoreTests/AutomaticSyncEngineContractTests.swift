@@ -4,6 +4,45 @@ import XCTest
 
 final class AutomaticSyncEngineContractTests: XCTestCase {
     @MainActor
+    func testInvalidDeferredCountIsDiscardedWithoutLosingGenerations() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = BackgroundSyncSettingsStore(userDefaults: defaults)
+        try store.markPendingObserverTypeCodes(["steps"])
+        let generations = try store.loadPendingObserverTypeCodeGenerations()
+        let key = "healthBridge.backgroundSync.schedule"
+        var hints = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(defaults.data(forKey: key))) as? [String: Any])
+        hints["deferredTurns"] = ["steps": Int.max]
+        defaults.set(try JSONSerialization.data(withJSONObject: hints), forKey: key)
+        XCTAssertNil(store.reserveDeferredTurn(["steps"], eligible: ["steps"]))
+        XCTAssertEqual(try store.loadPendingObserverTypeCodeGenerations(), generations)
+    }
+
+    @MainActor
+    func testProcessingIdentitiesBelongOnlyToTheirCoalescedOpportunity() async throws {
+        for firstSucceeded in [false, true] {
+            let fixture = try PendingGenerationFixture()
+            defer { fixture.remove() }
+            var callbacks: [Set<UUID>] = []
+            var outcomes: [UUID: Bool] = [:]
+            var first = true
+            let engine = AutomaticSyncEngine(pendingStore: fixture.store, processType: { _, _ in .blocked },
+                performOpportunity: { opportunity, _ in
+                    callbacks.append(opportunity.processingRequestIDs)
+                    for id in opportunity.processingRequestIDs { outcomes[id] = first ? firstSucceeded : !firstSucceeded }
+                    first = false
+                })
+            let ids = [UUID(), UUID()]
+            engine.requestRunWithoutWaiting(reason: .observer(typeCode: "steps"), diagnosticRunID: UUID())
+            engine.requestRunWithoutWaiting(reason: .scheduledRefresh, diagnosticRunID: UUID(), processingRequestID: ids[0])
+            try await engine.requestRun(reason: .scheduledRefresh, processingRequestID: ids[1])
+            XCTAssertEqual(callbacks, [[], Set(ids)])
+            XCTAssertEqual(outcomes, [ids[0]: !firstSucceeded, ids[1]: !firstSucceeded])
+        }
+    }
+
+    @MainActor
     func testManualReadBypassesDeadlineButSealedUnknownAndPartialCoverageStayDirty() async throws {
         let fixture = try PendingGenerationFixture()
         defer { fixture.remove() }

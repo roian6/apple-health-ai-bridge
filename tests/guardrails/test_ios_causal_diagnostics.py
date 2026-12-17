@@ -27,7 +27,7 @@ def test_local_outbox_evidence_is_not_payload_or_receiver_proof() -> None:
     enqueue_end = source.index("func stageEnqueueSequenceForTesting", enqueue_start)
     enqueue = source[enqueue_start:enqueue_end]
     assert enqueue.index("commitEnqueueTransaction(") < enqueue.index(
-        "noteDiagnosticEnqueue(items, complete: true)"
+        "noteDiagnosticEnqueue(items, complete: true, types: direct?.types ?? [])"
     )
     assert "case .published, .providerObserved:" in source
     assert "case .ackVerified, .committedFinalized:" in source

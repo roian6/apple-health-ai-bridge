@@ -70,6 +70,14 @@ public struct DirectHTTPTransport: DeliveryTransport {
     private let alreadyScheduledItemIDs: Set<String>
     private let schedule: Schedule
 
+    // Copies share one snapshot of the unproven FIFO. Once an item has
+    // been leased, the caller needs a new snapshot to deliver another.
+    private final class FIFOLease {
+        let lock = NSLock()
+        var claimed = false
+    }
+    private let lease = FIFOLease()
+
     public init(
         receiverURL: URL,
         bearerToken: String,
@@ -88,8 +96,24 @@ public struct DirectHTTPTransport: DeliveryTransport {
 
     @discardableResult
     public func deliver(_ input: DeliveryTransportInput) throws -> DeliveryTransportResult {
-        let plans = try BackgroundOutboxUploadPlanner.plan(
-            pendingItems: [input.item],
+        guard alreadyScheduledItemIDs.isEmpty, lease.lock.withLock({
+            guard !lease.claimed else { return false }
+            lease.claimed = true
+            return true
+        }) else { return .collected }
+        do {
+            _ = try publish([input.item])
+            return .published
+        } catch {
+            lease.lock.withLock { lease.claimed = false }
+            throw error
+        }
+    }
+
+    /// Items must already have passed the outbox dependency check.
+    func publish(_ independent: [FileOutboxItem]) throws -> Int {
+        let plans = try BackgroundOutboxUploadPlanner.checkedWindow(
+            pendingItems: independent,
             receiverURL: receiverURL,
             bearerToken: bearerToken,
             receiverGeneration: receiverGeneration,
@@ -99,7 +123,7 @@ public struct DirectHTTPTransport: DeliveryTransport {
         for plan in plans {
             try schedule(plan)
         }
-        return plans.isEmpty ? .collected : .published
+        return plans.count
     }
 }
 
@@ -233,7 +257,7 @@ public enum BackgroundOutboxUploadPlannerError: Error, Equatable, LocalizedError
 }
 
 public enum BackgroundOutboxUploadPlanner {
-    public static let defaultMaxTaskCount = 1
+    public static let defaultMaxTaskCount = 3
 
     public static func plan(
         pendingItems: [FileOutboxItem],
@@ -247,7 +271,20 @@ public enum BackgroundOutboxUploadPlanner {
         guard maxTaskCount > 0 else {
             throw BackgroundOutboxUploadPlannerError.invalidMaxTaskCount
         }
-        guard alreadyScheduledItemIDs.isEmpty else {
+        guard alreadyScheduledItemIDs.isEmpty else { return [] }
+        return try checkedWindow(
+            pendingItems: Array(pendingItems.prefix(1)), receiverURL: receiverURL,
+            bearerToken: bearerToken, receiverGeneration: receiverGeneration,
+            receiverBindingID: receiverBindingID, alreadyScheduledItemIDs: []
+        )
+    }
+
+    static func checkedWindow(
+        pendingItems: [FileOutboxItem], receiverURL: URL, bearerToken: String,
+        receiverGeneration: String, receiverBindingID: String, alreadyScheduledItemIDs: Set<String>
+    ) throws -> [BackgroundOutboxUploadPlan] {
+        let available = defaultMaxTaskCount - alreadyScheduledItemIDs.count
+        guard available > 0 else {
             return []
         }
 
@@ -258,7 +295,7 @@ public enum BackgroundOutboxUploadPlanner {
 
         return try pendingItems
             .filter { !alreadyScheduledItemIDs.contains($0.id) }
-            .prefix(maxTaskCount)
+            .prefix(available)
             .map { item in
                 try BackgroundOutboxUploadPlan(
                     itemID: item.id,
@@ -430,6 +467,15 @@ public final class FileBackgroundUploadTaskOwnershipStore: @unchecked Sendable {
     private let fileURL: URL
     private let fileManager: FileManager
     private let lock = NSLock()
+    private var callbacks: [Int: BackgroundUploadTaskCompletion] = [:]
+    var completionWriteProbe: ((Bool) throws -> Void)?
+    private struct PendingRemoval {
+        let owner: BackgroundUploadTaskOwnership
+        let confirmed: @Sendable () -> Void
+    }
+    private var pendingRemovals: [Int: PendingRemoval] = [:]
+    private var needsMetadataRepair = false
+    var beforeRemovalVerification: (() throws -> Void)?
 
     public init(fileURL: URL, fileManager: FileManager = .default) throws {
         self.fileURL = fileURL
@@ -451,9 +497,44 @@ public final class FileBackgroundUploadTaskOwnershipStore: @unchecked Sendable {
     }
 
     public func records() throws -> [BackgroundUploadTaskOwnership] {
+        try reconcileRemovals()
+    }
+
+    // Keep event ownership even if both hardening and its verification read
+    // fail. The next locked read can confirm the rename or retry the exact owner.
+    func removeFinalized(_ owner: BackgroundUploadTaskOwnership, confirmed: @escaping @Sendable () -> Void) throws {
+        guard owner.completion != nil else { throw BackgroundUploadTaskOwnershipStoreError.invalidManifest }
+        _ = try reconcileRemovals(adding: PendingRemoval(owner: owner, confirmed: confirmed))
+    }
+
+    private func reconcileRemovals(adding request: PendingRemoval? = nil) throws -> [BackgroundUploadTaskOwnership] {
+        var confirmed: [PendingRemoval] = []
         lock.lock()
-        defer { lock.unlock() }
-        return try loadManifest().records.sorted { $0.taskID < $1.taskID }
+        defer {
+            lock.unlock()
+            confirmed.forEach { $0.confirmed() }
+        }
+        if let request {
+            let id = request.owner.taskID
+            if let pending = pendingRemovals[id], pending.owner != request.owner {
+                throw BackgroundUploadTaskOwnershipStoreError.duplicateTaskID
+            }
+            pendingRemovals[id] = request
+        }
+        var manifest = try loadManifest()
+        if needsMetadataRepair, !manifest.records.isEmpty { try? hardenManifest() }
+        for (id, pending) in pendingRemovals {
+            if let index = manifest.records.firstIndex(where: { $0.taskID == id }) {
+                guard manifest.records[index] == pending.owner else {
+                    throw BackgroundUploadTaskOwnershipStoreError.invalidManifest
+                }
+                manifest.records.remove(at: index)
+                try persistRemoval(manifest)
+            }
+            pendingRemovals[id] = nil
+            confirmed.append(pending)
+        }
+        return manifest.records.sorted { $0.taskID < $1.taskID }
     }
 
     public func record(forTaskID taskID: Int) throws -> BackgroundUploadTaskOwnership? {
@@ -462,7 +543,8 @@ public final class FileBackgroundUploadTaskOwnershipStore: @unchecked Sendable {
 
     public func begin(_ record: BackgroundUploadTaskOwnership) throws {
         try mutate { manifest in
-            guard !manifest.records.contains(where: { $0.taskID == record.taskID }) else {
+            guard pendingRemovals[record.taskID] == nil,
+                  !manifest.records.contains(where: { $0.taskID == record.taskID }) else {
                 throw BackgroundUploadTaskOwnershipStoreError.duplicateTaskID
             }
             manifest.records.append(record)
@@ -473,17 +555,61 @@ public final class FileBackgroundUploadTaskOwnershipStore: @unchecked Sendable {
         _ completion: BackgroundUploadTaskCompletion,
         forTaskID taskID: Int
     ) throws {
-        try mutate { manifest in
-            guard let index = manifest.records.firstIndex(where: { $0.taskID == taskID }) else {
-                throw BackgroundUploadTaskOwnershipStoreError.missingTaskID
-            }
+        lock.lock()
+        defer { lock.unlock() }
+        callbacks[taskID] = completion
+        try flushCallbacksLocked()
+    }
+
+    func retryCompletions() throws {
+        lock.lock()
+        defer { lock.unlock() }
+        try flushCallbacksLocked()
+    }
+
+    private func flushCallbacksLocked() throws {
+        guard !callbacks.isEmpty else { return }
+        var manifest = try loadManifest()
+        for (taskID, completion) in callbacks {
+            guard let index = manifest.records.firstIndex(where: { $0.taskID == taskID }) else { continue }
             manifest.records[index] = manifest.records[index].recording(completion)
         }
+        try completionWriteProbe?(false)
+        try persist(manifest)
+        try completionWriteProbe?(true)
+        callbacks.removeAll()
+    }
+
+    // Compare under the same lock as delegate writes. A late callback or a
+    // reused task identifier invalidates the absence proof.
+    func releaseAbsentOwner(_ owner: BackgroundUploadTaskOwnership) throws -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        var manifest = try loadManifest()
+        guard owner.completion == nil, callbacks[owner.taskID] == nil,
+              let index = manifest.records.firstIndex(of: owner) else { return false }
+        manifest.records.remove(at: index)
+        try persistRemoval(manifest)
+        return true
     }
 
     public func remove(taskID: Int) throws {
-        try mutate { manifest in
-            manifest.records.removeAll { $0.taskID == taskID }
+        lock.lock()
+        defer { lock.unlock() }
+        var manifest = try loadManifest()
+        manifest.records.removeAll { $0.taskID == taskID }
+        try persistRemoval(manifest)
+    }
+
+    private func persistRemoval(_ manifest: Manifest) throws {
+        do {
+            try persist(manifest)
+        } catch {
+            // A post-rename protection error must not strand the completed
+            // event. Verify the entire surviving owner set under the lock.
+            needsMetadataRepair = !manifest.records.isEmpty
+            try beforeRemovalVerification?()
+            guard try loadManifest().records == manifest.records else { throw error }
         }
     }
 
@@ -521,11 +647,16 @@ public final class FileBackgroundUploadTaskOwnershipStore: @unchecked Sendable {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         try encoder.encode(manifest).write(to: fileURL, options: [.atomic])
+        try hardenManifest()
+    }
+
+    private func hardenManifest() throws {
         try Self.applySensitiveFileAttributes(
             to: fileURL,
             permissions: 0o600,
             fileManager: fileManager
         )
+        needsMetadataRepair = false
     }
 
     private static func applySensitiveFileAttributes(
@@ -616,7 +747,7 @@ public final class BackgroundEventFinalizationCoordinator<ID: Hashable>: @unchec
 
     private let lock = NSLock()
     private var pendingIDs: Set<ID> = []
-    private var eventsFinished = false
+    private var finishingIDs: Set<ID>?
     private var completionHandlers: [() -> Void] = []
     private var generation: UInt64 = 0
 
@@ -627,7 +758,7 @@ public final class BackgroundEventFinalizationCoordinator<ID: Hashable>: @unchec
         let joinsExistingCycle = !completionHandlers.isEmpty
         completionHandlers.append(handler)
         if !joinsExistingCycle {
-            eventsFinished = false
+            finishingIDs = nil
         }
         generation &+= 1
         let readyHandler = takeReadyHandlerLocked()
@@ -645,6 +776,7 @@ public final class BackgroundEventFinalizationCoordinator<ID: Hashable>: @unchec
 
     public func complete(_ id: ID) -> (() -> Void)? {
         lock.lock()
+        finishingIDs?.remove(id)
         if pendingIDs.remove(id) != nil {
             generation &+= 1
         }
@@ -674,11 +806,11 @@ public final class BackgroundEventFinalizationCoordinator<ID: Hashable>: @unchec
     public func markEventsFinished() -> (() -> Void)? {
         lock.lock()
         guard !completionHandlers.isEmpty else {
-            eventsFinished = false
+            finishingIDs = nil
             lock.unlock()
             return nil
         }
-        eventsFinished = true
+        if finishingIDs == nil { finishingIDs = pendingIDs }
         generation &+= 1
         let readyHandler = takeReadyHandlerLocked()
         lock.unlock()
@@ -686,12 +818,12 @@ public final class BackgroundEventFinalizationCoordinator<ID: Hashable>: @unchec
     }
 
     private func takeReadyHandlerLocked() -> (() -> Void)? {
-        guard eventsFinished, pendingIDs.isEmpty, !completionHandlers.isEmpty else {
+        guard finishingIDs?.isEmpty == true, !completionHandlers.isEmpty else {
             return nil
         }
         let readyHandlers = completionHandlers
         completionHandlers.removeAll()
-        eventsFinished = false
+        finishingIDs = nil
         generation &+= 1
         return {
             readyHandlers.forEach { $0() }

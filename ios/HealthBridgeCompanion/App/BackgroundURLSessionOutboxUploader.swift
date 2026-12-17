@@ -60,8 +60,10 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
     @MainActor
     func inFlightCount(binding: String?, generation: String) -> Int {
         guard let records = try? taskOwnershipStore?.records() else { return 0 }
+        let received = eventFinalizationCoordinator.pendingIDsSnapshot()
         return records.filter {
-            $0.receiverBindingID == binding && $0.receiverGeneration == generation && $0.completion == nil
+            !received.contains($0.taskID) && $0.receiverBindingID == binding
+                && $0.receiverGeneration == generation && $0.completion == nil
         }.count
     }
     private lazy var taskOwnershipStore: FileBackgroundUploadTaskOwnershipStore? = {
@@ -73,6 +75,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
         task: Task<BackgroundUploadCancellationResult, Never>
     )?
     @MainActor private var pendingCancellationFinalizationTaskIDs: Set<Int> = []
+    @MainActor private var unverifiedRemovals: [Int: BackgroundUploadTaskOwnership] = [:]
     @MainActor private var legacyCancellationFlight: (
         id: UUID,
         task: Task<BackgroundUploadCancellationResult, Never>
@@ -117,34 +120,45 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
 
     @MainActor private lazy var collecting = CollectionBarriers()
 
-    // A second wake can append behind our sole live upload without cancelling
-    // it. Any ambiguous, inherited or completed task still requires the normal drain.
+    // Freeze finalization while the collector owns its snapshot. Only live
+    // tasks for the exact connection may survive the transfer gate.
     @MainActor
-    func retainCollectingHead(
+    func retainCollectingUploads(
         outbox: FileOutbox, receiverGeneration: String, receiverBindingID: String,
         barrier: CollectionBarrier
-    ) -> Bool {
+    ) -> Set<String>? {
         guard automaticContinuationAdmissionIsOpen, cancellationFlight == nil,
               legacyCancellationFlight == nil,
               pendingCancellationFinalizationTaskIDs.isEmpty,
               pendingLegacyCancellationFinalizationTaskIDs.isEmpty,
               legacyEventFinalizationCoordinator.stateSnapshot().isIdle,
               currentOutboxDirectory() == outbox.directoryURL,
-              collecting.active.count == 1, let taskID = collecting.active.keys.first,
-              eventFinalizationCoordinator.pendingIDsSnapshot() == [taskID],
-              let records = try? taskOwnershipStore?.records(), records.count == 1,
-              let owner = records.first, owner.taskID == taskID, owner.completion == nil,
-              owner.receiverGeneration == receiverGeneration, owner.receiverBindingID == receiverBindingID,
-              let head = try? outbox.pendingItems().first, owner.itemID == head.id else { return false }
-        collecting.active[taskID] = barrier
-        return true
+              let records = try? taskOwnershipStore?.records(), !records.isEmpty,
+              eventFinalizationCoordinator.pendingIDsSnapshot().isEmpty,
+              leasedTaskIDs == Set(records.map(\.taskID)),
+              let pending = try? outbox.pendingItems(),
+              records.allSatisfy({ owner in
+                  owner.completion == nil && owner.receiverGeneration == receiverGeneration
+                      && owner.receiverBindingID == receiverBindingID
+                      && pending.contains { $0.id == owner.itemID }
+              }) else { return nil }
+        for owner in records { collecting.active[owner.taskID] = barrier }
+        return Set(records.map(\.itemID))
     }
 
+    @MainActor var exclusiveTransfer = false
+    @MainActor var flightChanged: (() -> Void)?
+    private let callbackGate = AsyncExclusiveAccessGate()
+    @MainActor private var leasedTaskIDs = Set<Int>()
+    @MainActor private var reconciling = Set<Int>()
+
     @MainActor private(set) var automaticContinuationAdmissionIsOpen = false
+    @MainActor private(set) var refillAfterEvents = false
 
     @MainActor
     func setAutomaticContinuationAdmissionOpen(_ isOpen: Bool) {
         automaticContinuationAdmissionIsOpen = isOpen
+        if !isOpen { refillAfterEvents = false }
     }
 
     @MainActor
@@ -171,7 +185,21 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
         return queue
     }()
 
+    #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+    var testConfiguration: URLSessionConfiguration?
+
+    @MainActor
+    func retainUnfinishedCancellationForTesting(taskID: Int) {
+        pendingCancellationFinalizationTaskIDs.insert(taskID)
+    }
+    #endif
+
     private lazy var session: URLSession = {
+        #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+        if let testConfiguration {
+            return URLSession(configuration: testConfiguration, delegate: self, delegateQueue: sessionDelegateQueue)
+        }
+        #endif
         let configuration = URLSessionConfiguration.background(withIdentifier: Self.sessionIdentifier)
         configuration.sessionSendsLaunchEvents = true
         configuration.waitsForConnectivity = true
@@ -208,6 +236,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
         receiverGeneration: String,
         receiverBindingID: String,
         collectionBarrier: CollectionBarrier? = nil,
+        refilling: Bool = false,
         isUploadAllowed: @escaping @MainActor () -> Bool = { true }
     ) async throws -> Int {
         rememberOutboxDirectory(outbox.directoryURL)
@@ -233,11 +262,15 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
         guard let taskOwnershipStore, let ownership = try? taskOwnershipStore.records() else { return 0 }
         let retainedIDs = Set(ownership.map(\.taskID))
         let heldSleep: (store: FileSleepSyncManifestStore, revision: SleepSyncStorageRevision)?
-        if let first = ownership.first {
+        let live = ownership.filter { $0.completion == nil }
+        let completed = ownership.filter { $0.completion != nil }
+        guard live.allSatisfy({ $0.receiverGeneration == receiverGeneration && $0.receiverBindingID == receiverBindingID })
+            else { return 0 }
+        if let first = completed.first {
             let descriptor = DirectUploadCompletionDescriptor(
                 itemID: first.itemID, receiverGeneration: receiverGeneration, receiverBindingID: receiverBindingID
             )
-            guard ownership.allSatisfy({ record in
+            guard completed.allSatisfy({ record in
                 record.itemID == first.itemID && record.receiverGeneration == receiverGeneration
                     && record.receiverBindingID == receiverBindingID && record.completion?.isAcceptedResponse == true
             }) else { return 0 }
@@ -252,7 +285,11 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
         }
         func currentEventsAllowScheduling() -> Bool {
             let state = eventFinalizationCoordinator.stateSnapshot()
-            return state.isIdle || (!state.pendingIDs.isEmpty && state.pendingIDs.isSubset(of: retainedIDs))
+            if state.pendingIDs.isEmpty {
+                if refilling, !state.isIdle { refillAfterEvents = true }
+                return state.isIdle
+            }
+            return state.pendingIDs.isSubset(of: retainedIDs)
         }
         guard cancellationFlight == nil,
               legacyCancellationFlight == nil,
@@ -282,14 +319,6 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
             ? await ReceiverClient().nutritionSupport(forBatchURL: receiverURL, bearerToken: bearerToken)
             : NutritionSupport.unknown
         guard isUploadAllowed(), !Task.isCancelled else { return 0 }
-        guard try outbox.uploadablePendingItems(for: receiverBindingID) == allPending else {
-            throw CancellationError()
-        }
-        let pendingItems = hasNutrition
-            ? try outbox.nutritionCompatibleItems(for: receiverBindingID, support: support)
-            : allPending
-        guard !pendingItems.isEmpty else { return 0 }
-        let preparedPending = try outbox.pendingItems()
         guard let scheduledItemIDs = await currentScheduledItemIDs() else {
             return 0
         }
@@ -302,8 +331,16 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
             return 0
         }
         guard isUploadAllowed(), !Task.isCancelled, try taskOwnershipStore.records() == ownership else { return 0 }
-        guard try outbox.pendingItems() == preparedPending else { throw CancellationError() }
-        if let first = ownership.first {
+        guard scheduledItemIDs == Set(live.map(\.itemID)), live.count == scheduledItemIDs.count else { return 0 }
+        guard try outbox.uploadablePendingItems(for: receiverBindingID) == allPending else { throw CancellationError() }
+        let pendingItems = hasNutrition
+            ? try outbox.nutritionCompatibleItems(for: receiverBindingID, support: support,
+                                                 protectedItemIDs: Set(ownership.map(\.itemID)),
+                                                 directGeneration: receiverGeneration)
+            : allPending
+        guard !pendingItems.isEmpty else { return 0 }
+        if let first = completed.first {
+            let preparedPending = try outbox.pendingItems()
             guard receiverSettingsStore.receiverSettingsGenerationToken == receiverGeneration,
                   receiverSettingsStore.receiverBindingID == receiverBindingID,
                   !preparedPending.contains(where: { $0.id == first.itemID }) else { return 0 }
@@ -314,9 +351,13 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
                 guard try outbox.acceptedFinalizationHold(matching: (first.itemID, receiverBindingID))?.reason == .proofMissing else { return 0 }
             }
         }
-        if try !ownership.isEmpty || outbox.acceptedFinalizationHold()?.reason == .proofMissing,
-           try outbox.preparedNutritionPayload(for: pendingItems[0])?.mayContainSleep != false {
-            return 0
+        let independent = try outbox.directUploadWindow(
+            pendingItems, generation: receiverGeneration, owned: scheduledItemIDs,
+            limit: BackgroundOutboxUploadPlanner.defaultMaxTaskCount - live.count
+        )
+        let holdsSleep = try !completed.isEmpty || outbox.acceptedFinalizationHold()?.reason == .proofMissing
+        let admitted = try independent.filter { item in
+            try !holdsSleep || outbox.preparedNutritionPayload(for: item)?.mayContainSleep == false
         }
         let directTransport = DirectHTTPTransport(
             receiverURL: receiverURL,
@@ -325,6 +366,8 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
             receiverBindingID: receiverBindingID,
             alreadyScheduledItemIDs: scheduledItemIDs
         ) { plan in
+            guard let item = admitted.first(where: { $0.id == plan.itemID }) else { throw CancellationError() }
+            _ = try outbox.payloadForDirectLease(item, generation: plan.receiverGeneration)
             let task = self.session.uploadTask(
                 with: plan.request,
                 fromFile: plan.fileURL
@@ -344,15 +387,13 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
                 throw error
             }
             self.collecting.active[task.taskIdentifier] = collectionBarrier
-            self.eventFinalizationCoordinator.begin(task.taskIdentifier)
+            self.leasedTaskIDs.insert(task.taskIdentifier)
             outbox.automaticSyncDiagnosticStore.updateStage(plan.itemID) { $0.stage = .owned }
             task.resume()
             outbox.automaticSyncDiagnosticStore.noteResume(plan.itemID, file: plan.fileURL)
         }
-        let result = try directTransport.deliver(
-            DeliveryTransportInput(item: pendingItems[0])
-        )
-        return result == .published ? 1 : 0
+        defer { flightChanged?() }
+        return try directTransport.publish(admitted)
     }
 
     @MainActor
@@ -394,11 +435,11 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
 
     @MainActor
     private func scheduleNextDirectUploadIfPossible() async {
-        guard automaticContinuationAdmissionIsOpen,
+        guard automaticContinuationAdmissionIsOpen, !exclusiveTransfer,
               let outboxDirectory = currentOutboxDirectory() else {
             return
         }
-        let settingsStore = ReceiverSettingsStore()
+        let settingsStore = receiverSettingsStore
         let receiverURLString = settingsStore.receiverURLString
         guard settingsStore.activeTransport == .directHTTP,
               let receiverURL = URL(string: receiverURLString),
@@ -416,8 +457,9 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
                 bearerToken: bearerToken,
                 receiverGeneration: generation,
                 receiverBindingID: receiverBindingID,
+                refilling: true,
                 isUploadAllowed: { [weak self] in
-                    self?.automaticContinuationAdmissionIsOpen == true
+                    self?.automaticContinuationAdmissionIsOpen == true && self?.exclusiveTransfer == false
                         && settingsStore.receiverSettingsGenerationToken == generation
                         && settingsStore.receiverBindingID == receiverBindingID
                         && settingsStore.receiverURLString == receiverURLString
@@ -462,10 +504,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
             )
         }
         pendingCancellationFinalizationTaskIDs.formUnion(ownedTaskIDs)
-        guard let sessionTasks = await tasks(
-            in: session,
-            coordinator: eventFinalizationCoordinator
-        ) else {
+        guard let sessionTasks = await tasks(in: session) else {
             return BackgroundUploadCancellationResult(
                 cancelledCount: pendingCancellationFinalizationTaskIDs.count,
                 fullyFinalized: false
@@ -487,10 +526,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
             )
         }
 
-        guard let reconciledTasks = await tasks(
-            in: session,
-            coordinator: eventFinalizationCoordinator
-        ) else {
+        guard let reconciledTasks = await tasks(in: session) else {
             return BackgroundUploadCancellationResult(
                 cancelledCount: pendingCancellationFinalizationTaskIDs.count,
                 fullyFinalized: false
@@ -533,10 +569,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
                 fullyFinalized: false
             )
         }
-        guard let finalTasks = await tasks(
-            in: session,
-            coordinator: eventFinalizationCoordinator
-        ) else {
+        guard let finalTasks = await tasks(in: session) else {
             return BackgroundUploadCancellationResult(
                 cancelledCount: pendingCancellationFinalizationTaskIDs.count,
                 fullyFinalized: false
@@ -557,10 +590,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
             .union(pendingCancellationFinalizationTaskIDs)
         await cancellationBarrier.retainCompletions(for: finalPendingIDs)
 
-        guard let postRetentionTasks = await tasks(
-            in: session,
-            coordinator: eventFinalizationCoordinator
-        ) else {
+        guard let postRetentionTasks = await tasks(in: session) else {
             return BackgroundUploadCancellationResult(
                 cancelledCount: pendingCancellationFinalizationTaskIDs.count,
                 fullyFinalized: false
@@ -641,10 +671,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
     private func performInheritedLegacyUploadCancellation() async
         -> BackgroundUploadCancellationResult
     {
-        guard let inheritedTasks = await tasks(
-            in: legacyCancellationSession,
-            coordinator: legacyEventFinalizationCoordinator
-        ) else {
+        guard let inheritedTasks = await tasks(in: legacyCancellationSession) else {
             return BackgroundUploadCancellationResult(
                 cancelledCount: pendingLegacyCancellationFinalizationTaskIDs.count,
                 fullyFinalized: false
@@ -666,10 +693,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
             )
         }
 
-        guard let reconciledTasks = await tasks(
-            in: legacyCancellationSession,
-            coordinator: legacyEventFinalizationCoordinator
-        ) else {
+        guard let reconciledTasks = await tasks(in: legacyCancellationSession) else {
             return BackgroundUploadCancellationResult(
                 cancelledCount: pendingLegacyCancellationFinalizationTaskIDs.count,
                 fullyFinalized: false
@@ -712,10 +736,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
                 fullyFinalized: false
             )
         }
-        guard let finalTasks = await tasks(
-            in: legacyCancellationSession,
-            coordinator: legacyEventFinalizationCoordinator
-        ) else {
+        guard let finalTasks = await tasks(in: legacyCancellationSession) else {
             return BackgroundUploadCancellationResult(
                 cancelledCount: pendingLegacyCancellationFinalizationTaskIDs.count,
                 fullyFinalized: false
@@ -736,10 +757,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
             .union(pendingLegacyCancellationFinalizationTaskIDs)
         await legacyCancellationBarrier.retainCompletions(for: finalPendingIDs)
 
-        guard let postRetentionTasks = await tasks(
-            in: legacyCancellationSession,
-            coordinator: legacyEventFinalizationCoordinator
-        ) else {
+        guard let postRetentionTasks = await tasks(in: legacyCancellationSession) else {
             return BackgroundUploadCancellationResult(
                 cancelledCount: pendingLegacyCancellationFinalizationTaskIDs.count,
                 fullyFinalized: false
@@ -792,9 +810,16 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
         completionHandler: @escaping () -> Void
     ) {
         if identifier == Self.sessionIdentifier {
-            Self.dispatchCompletionHandler(
-                eventFinalizationCoordinator.setCompletionHandler(completionHandler)
-            )
+            // A callback may free a slot before didFinishEvents. Give iOS
+            // its completion first, then recheck admission once for this wake.
+            Self.dispatchCompletionHandler(eventFinalizationCoordinator.setCompletionHandler { [weak self] in
+                completionHandler()
+                Task { @MainActor [weak self] in
+                    guard let self, self.refillAfterEvents else { return }
+                    self.refillAfterEvents = false
+                    await self.scheduleNextDirectUploadIfPossible()
+                }
+            })
             _ = session
             return
         }
@@ -811,7 +836,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
         completionHandler()
     }
 
-    private func currentScheduledItemIDs() async -> Set<String>? {
+    func currentScheduledItemIDs(afterSnapshot: (@Sendable () async -> Void)? = nil) async -> Set<String>? {
         let latch = BoundedAsyncValueLatch<[URLSessionTask]>()
         session.getAllTasks { tasks in
             latch.resolve(tasks)
@@ -819,9 +844,9 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
         guard let tasks = await latch.wait(timeout: Self.cancellationCompletionTimeout) else {
             return nil
         }
-        tasks.forEach { task in
-            eventFinalizationCoordinator.begin(task.taskIdentifier)
-        }
+        await afterSnapshot?()
+        // This snapshot is advisory. It may predate a completion and must
+        // never add an ID to the delegate event cycle.
         let parsedItemIDs = tasks.compactMap { task in
             BackgroundOutboxTaskDescriptor.itemID(fromTaskDescription: task.taskDescription)
         }
@@ -830,15 +855,15 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
     }
 
     private func currentLegacyTaskIDs() async -> Set<Int>? {
+        #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+        if testConfiguration != nil { return [] }
+        #endif
         let latch = BoundedAsyncValueLatch<[URLSessionTask]>()
         legacyCancellationSession.getAllTasks { tasks in
             latch.resolve(tasks)
         }
         guard let tasks = await latch.wait(timeout: Self.cancellationCompletionTimeout) else {
             return nil
-        }
-        tasks.forEach { task in
-            legacyEventFinalizationCoordinator.begin(task.taskIdentifier)
         }
         return Set(tasks.map(\.taskIdentifier))
     }
@@ -876,19 +901,13 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
         return true
     }
 
-    private func tasks(
-        in session: URLSession,
-        coordinator: BackgroundEventFinalizationCoordinator<Int>
-    ) async -> [URLSessionTask]? {
+    private func tasks(in session: URLSession) async -> [URLSessionTask]? {
         let latch = BoundedAsyncValueLatch<[URLSessionTask]>()
         session.getAllTasks { tasks in
             latch.resolve(tasks)
         }
         guard let tasks = await latch.wait(timeout: Self.cancellationCompletionTimeout) else {
             return nil
-        }
-        tasks.forEach { task in
-            coordinator.begin(task.taskIdentifier)
         }
         return tasks
     }
@@ -928,13 +947,6 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
         return directory ?? Self.defaultOutboxDirectory()
     }
 
-    private func currentOwnedTaskRecord(
-        for taskID: Int
-    ) -> BackgroundUploadTaskOwnership? {
-        guard let taskOwnershipStore else { return nil }
-        return try? taskOwnershipStore.record(forTaskID: taskID)
-    }
-
     private func currentOwnedTaskIDs() -> Set<Int>? {
         guard let taskOwnershipStore,
               let records = try? taskOwnershipStore.records() else {
@@ -944,36 +956,91 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
     }
 
     @MainActor
-    private func recoverPersistedTaskCompletions() async {
-        guard let taskOwnershipStore,
-              let records = try? taskOwnershipStore.records() else {
-            return
+    private func releaseMissingOwners(_ records: [BackgroundUploadTaskOwnership]) async {
+        // A rename can succeed while every verification read fails. Recheck
+        // the exact missing owner even if it no longer appears on disk.
+        let recordedIDs = Set(records.map(\.taskID))
+        // A visible record owns its own retry or late callback again.
+        unverifiedRemovals = unverifiedRemovals.filter { !recordedIDs.contains($0.key) }
+        let candidates = records.filter { $0.completion == nil && !leasedTaskIDs.contains($0.taskID) } + unverifiedRemovals.values
+        let before = eventFinalizationCoordinator.stateSnapshot()
+        guard !candidates.isEmpty, before.isIdle, let taskOwnershipStore,
+              let first = await tasks(in: session), await drainSessionDelegateQueue(),
+              let second = await tasks(in: session), await drainSessionDelegateQueue(),
+              before.generation == eventFinalizationCoordinator.stateSnapshot().generation,
+              Set(first.map(\.taskIdentifier)) == Set(second.map(\.taskIdentifier)) else { return }
+        let live = Set(second.map(\.taskIdentifier))
+        for owner in candidates where !live.contains(owner.taskID) {
+            guard before.generation == eventFinalizationCoordinator.stateSnapshot().generation,
+                  !leasedTaskIDs.contains(owner.taskID), !reconciling.contains(owner.taskID),
+                  let directory = currentOutboxDirectory() else { continue }
+            do {
+                if recordedIDs.contains(owner.taskID) {
+                    let outbox = try FileOutbox(directory: directory)
+                    if !outbox.terminalResetRequestIsActive {
+                        try outbox.preserveUnconfirmedParent(
+                            itemID: owner.itemID, binding: owner.receiverBindingID, generation: owner.receiverGeneration
+                        )
+                    }
+                    guard before.generation == eventFinalizationCoordinator.stateSnapshot().generation else { continue }
+                    do {
+                        guard try taskOwnershipStore.releaseAbsentOwner(owner) else { continue }
+                    } catch {
+                        unverifiedRemovals[owner.taskID] = owner
+                        guard try taskOwnershipStore.record(forTaskID: owner.taskID) == nil else { continue }
+                    }
+                } else {
+                    guard unverifiedRemovals[owner.taskID] == owner,
+                          try taskOwnershipStore.record(forTaskID: owner.taskID) == nil else { continue }
+                }
+            } catch { continue }
+            unverifiedRemovals[owner.taskID] = nil
+            pendingCancellationFinalizationTaskIDs.remove(owner.taskID)
+            await cancellationBarrier.complete(owner.taskID)
         }
+    }
+
+    @MainActor
+    func recoverPersistedTaskCompletions() async {
+        defer { flightChanged?() }
+        guard let taskOwnershipStore, (try? taskOwnershipStore.retryCompletions()) != nil,
+              let records = try? taskOwnershipStore.records() else { return }
+        await releaseMissingOwners(records)
         for record in records {
-            guard collecting.active[record.taskID] == nil, let completion = record.completion else { continue }
+            guard collecting.active[record.taskID] == nil, let completion = record.completion,
+                  (try? taskOwnershipStore.record(forTaskID: record.taskID)) == record,
+                  reconciling.insert(record.taskID).inserted else { continue }
+            defer { reconciling.remove(record.taskID) }
             let descriptor = DirectUploadCompletionDescriptor(
                 itemID: record.itemID,
                 receiverGeneration: record.receiverGeneration,
                 receiverBindingID: record.receiverBindingID
             )
             guard let finalizationOutcome = await finishCompletedUpload(
-                descriptor: descriptor,
+                taskID: record.taskID, descriptor: descriptor,
                 completion: completion
             ) else {
                 continue
             }
             await cancellationBarrier.complete(record.taskID)
+            let confirmed = removalConfirmation(taskID: record.taskID, refill: finalizationOutcome == .retired)
             do {
-                try taskOwnershipStore.remove(taskID: record.taskID)
+                try taskOwnershipStore.removeFinalized(record) { confirmed() }
+                flightChanged?()
             } catch {
-                continue
+                _ = try? taskOwnershipStore.records()
             }
-            let accepted = finalizationOutcome == .retired
-            let systemCompletionHandler = eventFinalizationCoordinator.complete(record.taskID)
-            if accepted {
-                await scheduleNextDirectUploadIfPossible()
+        }
+    }
+
+    // The store confirms removal exactly once, possibly on a later locked
+    // read. Complete the wake independently of any subsequent network work.
+    private func removalConfirmation(taskID: Int, refill: Bool) -> @Sendable () -> Void {
+        { [weak self, eventFinalizationCoordinator] in
+            Self.dispatchCompletionHandler(eventFinalizationCoordinator.complete(taskID))
+            if refill {
+                Task { @MainActor [weak self] in await self?.scheduleNextDirectUploadIfPossible() }
             }
-            Self.dispatchCompletionHandler(systemCompletionHandler)
         }
     }
 
@@ -1022,6 +1089,8 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
         dataTask: URLSessionDataTask,
         didReceive data: Data
     ) {
+        // Only an epoch conflict requires bounded transient parsing.
+        guard (dataTask.response as? HTTPURLResponse)?.statusCode == 409 else { return }
         appendResponseData(data, for: dataTask.taskIdentifier)
     }
 
@@ -1062,7 +1131,16 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
         eventFinalizationCoordinator.begin(taskID)
         let completionBarrier = cancellationBarrier
         let finalizationCoordinator = eventFinalizationCoordinator
-        let ownershipRecord = currentOwnedTaskRecord(for: taskID)
+        let ownershipRecord: BackgroundUploadTaskOwnership?
+        let needsJournal: Bool
+        do {
+            ownershipRecord = try taskOwnershipStore?.record(forTaskID: taskID)
+            needsJournal = ownershipRecord != nil
+        } catch {
+            // An unreadable ledger may still own this task.
+            ownershipRecord = nil
+            needsJournal = true
+        }
         let descriptor: DirectUploadCompletionDescriptor?
         if let parsed = BackgroundOutboxTaskDescriptor.descriptor(
             fromTaskDescription: task.taskDescription
@@ -1081,7 +1159,13 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
         } else {
             descriptor = nil
         }
-        guard let descriptor else { return }
+        guard let descriptor else {
+            Task {
+                await completionBarrier.complete(taskID)
+                Self.dispatchCompletionHandler(finalizationCoordinator.complete(taskID))
+            }
+            return
+        }
         let statusCode = (task.response as? HTTPURLResponse)?.statusCode
         let minimumResetEpoch = BackgroundOutboxUploadCompletionPolicy
             .sleepBaselineConflictMinimumResetEpoch(
@@ -1095,7 +1179,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
             sleepMinimumResetEpoch: minimumResetEpoch
         )
         let completionMetadataPersisted: Bool
-        if ownershipRecord == nil {
+        if !needsJournal {
             completionMetadataPersisted = true
         } else if let taskOwnershipStore {
             do {
@@ -1109,48 +1193,76 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
         }
         Task { @MainActor [weak self] in
             guard let self else { return }
+            self.leasedTaskIDs.remove(taskID)
+            self.flightChanged?()
+            defer { self.flightChanged?() }
+            guard self.reconciling.insert(taskID).inserted else { return }
+            defer { self.reconciling.remove(taskID) }
             AutomaticSyncDiagnosticStore().updateStage(descriptor.itemID) {
                 $0.callback(status: statusCode, metrics: timing, now: callbackDate)
             }
+            let persisted = completionMetadataPersisted || (try? self.taskOwnershipStore?.retryCompletions()) != nil
             let finalizationOutcome = await self.collecting.finalize(
-                taskID: taskID, completionMetadataPersisted: completionMetadataPersisted
+                taskID: taskID, completionMetadataPersisted: persisted
             ) {
-                await self.finishCompletedUpload(descriptor: descriptor, completion: completion, callback: callback)
+                await self.finishCompletedUpload(taskID: taskID, descriptor: descriptor, completion: completion, callback: callback)
             }
             guard let finalizationOutcome else { return }
             await completionBarrier.complete(taskID)
-            var ownershipFinalized = ownershipRecord == nil
-            if ownershipRecord != nil,
-               let taskOwnershipStore = self.taskOwnershipStore {
+            let retrySibling = finalizationOutcome == .retained && completion.sleepMinimumResetEpoch == nil
+                && (error as? URLError)?.code != .cancelled && ![401, 403].contains(statusCode ?? 0)
+            let confirmed = self.removalConfirmation(taskID: taskID, refill: finalizationOutcome == .retired || retrySibling)
+            if needsJournal {
+                guard let taskOwnershipStore = self.taskOwnershipStore else { return }
+                let owner = BackgroundUploadTaskOwnership(
+                    taskID: taskID, itemID: descriptor.itemID, receiverGeneration: descriptor.receiverGeneration,
+                    receiverBindingID: descriptor.receiverBindingID, completion: completion
+                )
                 do {
-                    try taskOwnershipStore.remove(taskID: taskID)
-                    ownershipFinalized = true
+                    try taskOwnershipStore.removeFinalized(owner) { confirmed() }
                 } catch {
-                    ownershipFinalized = false
+                    _ = try? taskOwnershipStore.records()
                 }
+            } else {
+                confirmed()
             }
-            guard ownershipFinalized else { return }
-            let accepted = finalizationOutcome == .retired
-            let systemCompletionHandler = finalizationCoordinator.complete(taskID)
-            if accepted {
-                await self.scheduleNextDirectUploadIfPossible()
-            }
-            Self.dispatchCompletionHandler(systemCompletionHandler)
         }
     }
 
     @MainActor
     private func finishCompletedUpload(
-        descriptor: DirectUploadCompletionDescriptor,
+        taskID: Int, descriptor: DirectUploadCompletionDescriptor,
         completion: BackgroundUploadTaskCompletion,
         callback: ContinuousClock.Instant? = nil
     ) async -> DirectUploadFinalizationOutcome? {
-        guard let outboxDirectory = currentOutboxDirectory() else {
-            return nil
-        }
+        // URLSession callbacks can interleave at Sleep storage awaits. Serialize
+        // only the local proof transaction, never the network requests.
+        do { try await callbackGate.acquire() } catch { return nil }
+        let outcome = await commitCompletion(taskID, descriptor, completion, callback)
+        await callbackGate.release()
+        return outcome
+    }
+
+    @MainActor
+    private func commitCompletion(
+        _ taskID: Int, _ descriptor: DirectUploadCompletionDescriptor, _ completion: BackgroundUploadTaskCompletion,
+        _ callback: ContinuousClock.Instant?
+    ) async -> DirectUploadFinalizationOutcome? {
+        guard let outboxDirectory = currentOutboxDirectory() else { return nil }
         do {
             let outbox = try FileOutbox(directory: outboxDirectory)
             let settingsStore = receiverSettingsStore
+            if outbox.terminalResetRequestIsActive, !completion.hadTransportError,
+               completion.statusCode == 409, completion.sleepMinimumResetEpoch != nil {
+                // Confirm the rejection against its persisted owner. Reset may
+                // be replacing unreadable credentials and grants no progress.
+                let expected = BackgroundUploadTaskOwnership(
+                    taskID: taskID, itemID: descriptor.itemID, receiverGeneration: descriptor.receiverGeneration,
+                    receiverBindingID: descriptor.receiverBindingID, completion: completion
+                )
+                guard try taskOwnershipStore?.record(forTaskID: taskID) == expected else { return nil }
+                return .retained
+            }
             let receiverURL = settingsStore.receiverURLString
             let validate = { @MainActor in
                 try Task.checkCancellation()
@@ -1243,6 +1355,20 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
                 }
             )
             if outcome == .retained {
+                if !outbox.terminalResetRequestIsActive, !completion.isAcceptedResponse, completion.sleepMinimumResetEpoch == nil,
+                   settingsStore.receiverSettingsGenerationToken == descriptor.receiverGeneration,
+                   settingsStore.receiverBindingID == descriptor.receiverBindingID {
+                    if cancellationFlight != nil && completion.hadTransportError {
+                        try outbox.preserveUnconfirmedParent(
+                            itemID: descriptor.itemID, binding: descriptor.receiverBindingID, generation: descriptor.receiverGeneration
+                        )
+                    } else {
+                        try outbox.recordDirectFailure(
+                            itemID: descriptor.itemID, generation: descriptor.receiverGeneration,
+                            status: completion.hadTransportError ? nil : completion.statusCode
+                        )
+                    }
+                }
                 outbox.noteDiagnosticDelivery(itemID: descriptor.itemID, outcome: .failed)
             }
             return outcome
@@ -1301,6 +1427,7 @@ final class HealthBridgeBackgroundURLSessionAppDelegate: NSObject, UIApplication
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
+        BackgroundRefreshScheduler.registerDirectProcessing(runtime: applicationRuntime.automaticSyncRuntime)
         applicationRuntime.prepareForBackgroundLaunch()
         Task { @MainActor [applicationRuntime = self.applicationRuntime] in
             await applicationRuntime.bootstrap()

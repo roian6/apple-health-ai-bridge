@@ -22,17 +22,7 @@ struct DataScopeView: View {
                 }
                 .disabled(viewModel.isRequestingHealthPermissions)
 
-                if !viewModel.healthPermissionNotice.isEmpty {
-                    InlineNotice(
-                        message: viewModel.isRequestingHealthPermissions || viewModel.healthPermissionNoticeIsError
-                            ? viewModel.healthPermissionNotice
-                            : "Access request finished.",
-                        systemImage: viewModel.healthPermissionNoticeIsError
-                            ? "exclamationmark.triangle.fill"
-                            : "info.circle.fill",
-                        tint: viewModel.healthPermissionNoticeIsError ? .orange : .blue
-                    )
-                }
+                InlineNotice.healthAccess(viewModel, on: .healthData)
 
                 DisclosureGroup("About Health access") {
                     Group {

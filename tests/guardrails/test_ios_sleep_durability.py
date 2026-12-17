@@ -291,7 +291,7 @@ def test_rejected_sleep_epoch_recovery_is_durable_before_fifo_retirement() -> No
         "await manifestStore.savePendingForSync(rejected, validate: check)"
     )
     reserve = recovery.index("epochStore.reserveEpoch")
-    retire = recovery.index("outbox.markUploaded")
+    retire = recovery.index("outbox.invalidateSleep(item, matching: rejected)")
     reset = recovery.index("manifestStore.resetSynchronizationState()")
     assert save < reserve < retire < reset
 

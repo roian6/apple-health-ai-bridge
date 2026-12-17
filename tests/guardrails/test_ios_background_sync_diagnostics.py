@@ -111,6 +111,7 @@ def test_settings_render_distinct_read_only_automatic_sync_evidence_lines() -> N
     properties = (
         "automaticSyncRegistrationLine",
         "automaticSyncScheduleLine",
+        "directProcessingScheduleLine",
         "automaticSyncWakeLine",
         "automaticSyncRunLine",
         "automaticSyncLaneDiagnosticLine",

@@ -210,8 +210,9 @@ extension FileOutbox {
         let payloadNames = Set(pending.map { $0.fileURL.lastPathComponent })
         let revision = allowingTailAppend ? nil : try nutritionStorageRevision(payloadNames: payloadNames)
         let payloads = try pending.map { item in
-            (item.id, try NutritionPayloadRevision(item.fileURL), try Data(contentsOf: item.fileURL))
+            (item.id, try NutritionPayloadRevision(item.fileURL), item.fileURL)
         }
+        let sealed = try directSealedItemIDs()
         let previous = preparedNutritionPayloads
         let observe = observeNutritionCodec
         #if !HEALTH_BRIDGE_MAILBOX_QA
@@ -223,13 +224,18 @@ extension FileOutbox {
         let sleepCursorKinds: Set<String> = []
         #endif
         let prepared = try await SleepSyncValueWork.run {
-            try Dictionary(uniqueKeysWithValues: payloads.map { id, revision, bytes in
+            try Dictionary(uniqueKeysWithValues: payloads.map { id, revision, url in
                 if let retained = previous[id], retained.revision == revision {
                     return (id, retained)
                 }
                 observe()
+                let bytes = try Data(contentsOf: url)
+                guard try NutritionPayloadRevision(url) == revision else { throw CancellationError() }
                 let batch = try JSONDecoder().decode(HealthBridgeBatchV1.self, from: bytes)
                 let contains = NutritionCompatibility.containsNutrition(batch)
+                // Direct ledgers never contain Nutrition. Do not derive new
+                // identities from substituted bytes before lease verification.
+                guard !contains || !sealed.contains(id) else { throw FileOutboxNutritionError.invalidSplit }
                 let projection = contains
                     ? try NutritionCompatibility.supportedProjection(batch).map { try JSONEncoder().encode($0) }
                     : nil
@@ -289,9 +295,11 @@ extension FileOutbox {
     }
 
     func preparedNutritionItems(
-        for receiverIdentity: String, support: NutritionSupport, admittedItemIDs: Set<String>?
+        for receiverIdentity: String, support: NutritionSupport, admittedItemIDs: Set<String>?,
+        protectedItemIDs: Set<String> = []
     ) throws -> [FileOutboxItem] {
         try requireUploadAdmission()
+        let uncertain = try uncertainDirectParents()
         var blockedCursors: Set<NutritionCursorKey> = []
         var legacyHold = false
         var selected: [FileOutboxItem] = []
@@ -305,6 +313,13 @@ extension FileOutbox {
                     selected.append(item)
                     continue
                 default: break
+                }
+                // A mixed parent can contain a cursorless workout. Only a
+                // definitive result permits a later update to pass its position.
+                if value.projection != nil, protectedItemIDs.contains(item.id) || uncertain.contains(item.id) {
+                    guard selected.isEmpty, !protectedItemIDs.contains(item.id),
+                          value.permits(support), blockedCursors.isDisjoint(with: value.cursors) else { return selected }
+                    return [item]
                 }
                 if value.projection != nil && !permitsSplit {
                     legacyHold = true
@@ -334,7 +349,8 @@ extension FileOutbox {
     /// Keep the collection owner immutable, and deliver linked children in its
     /// original position. A committed split never replays the mixed original.
     public func nutritionCompatibleItems(
-        for receiverIdentity: String, support: NutritionSupport
+        for receiverIdentity: String, support: NutritionSupport, protectedItemIDs: Set<String> = [],
+        directGeneration: String? = nil
     ) throws -> [FileOutboxItem] {
         try requireUploadAdmission()
         let pending = try pendingItems()
@@ -343,7 +359,8 @@ extension FileOutbox {
             throw ReceiverOutboxIdentityError.oldestItemBelongsToDifferentReceiver
         }
         let owned = try pendingItemsBeforeDirectSleepCleanup(pending).prefix { $0.receiverIdentity == receiverIdentity }
-        for item in owned {
+        let protected = try protectedItemIDs.union(uncertainDirectParents())
+        for item in owned where !protected.contains(item.id) {
             guard let value = try preparedNutritionPayload(for: item) else { throw CancellationError() }
             if !value.permits(support), let projection = value.projection,
                let remainder = value.remainder, item.mailboxBinding == nil {
@@ -352,6 +369,11 @@ extension FileOutbox {
                 )
             }
         }
-        return try preparedNutritionItems(for: receiverIdentity, support: support)
+        let selected = try preparedNutritionItems(for: receiverIdentity, support: support, admittedItemIDs: nil,
+                                                  protectedItemIDs: protectedItemIDs)
+        lastNutritionSelection = directGeneration.map {
+            (receiverIdentity, $0, Set(preparedNutritionPayloads.keys), support)
+        }
+        return selected
     }
 }

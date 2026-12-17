@@ -1,8 +1,6 @@
 import Foundation
 import HealthKit
 import os
-import SwiftUI
-import Vision
 import XCTest
 @testable import HealthBridgeCompanion
 
@@ -47,25 +45,22 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
         // The Sync card is visible during a repeat permission request.
         viewModel.healthPermissionsRequested = true
 
-        for (state, notice, requesting, isError, expected) in [
-            ("pending", "Opening Apple Health permissions...", true, false, "opening apple health permissions"),
-            ("finished", "Apple Health permission request completed.", false, false, "access request finished"),
-            ("error", "Apple Health permission failed.", false, true, "apple health permission failed"),
-        ] {
-            viewModel.healthPermissionNotice = notice
-            viewModel.isRequestingHealthPermissions = requesting
-            viewModel.healthPermissionNoticeIsError = isError
+        let opening = "Opening Apple Health permissions..."
+        viewModel.healthPermissionNotice = opening
+        viewModel.isRequestingHealthPermissions = true
+        XCTAssertEqual(InlineNotice.healthAccess(viewModel, on: .healthData)?.message, opening)
+        XCTAssertEqual(InlineNotice.healthAccess(viewModel, on: .syncCard)?.message, opening)
 
-            let scope = try await renderedText(
-                NavigationStack { DataScopeView(viewModel: viewModel) }, name: "health-data-\(state)"
-            )
-            let home = try await renderedText(ContentView(viewModel: viewModel), name: "sync-card-\(state)")
-            XCTAssertTrue(scope.contains(expected), "Health Data \(state): \(scope)")
-            XCTAssertTrue(home.contains(expected), "Sync card \(state): \(home)")
-            if requesting {
-                XCTAssertFalse(scope.contains("request finished"), scope)
-                XCTAssertFalse(home.contains("request finished"), home)
-            }
+        viewModel.isRequestingHealthPermissions = false
+        viewModel.healthPermissionNotice = "Apple Health permission request completed."
+        XCTAssertEqual(InlineNotice.healthAccess(viewModel, on: .healthData)?.message, "Access request finished.")
+        XCTAssertEqual(InlineNotice.healthAccess(viewModel, on: .syncCard)?.message,
+                       "Access request finished. Only data you allow in Apple Health can sync.")
+
+        viewModel.healthPermissionNoticeIsError = true
+        viewModel.healthPermissionNotice = "Apple Health permission failed."
+        for surface in [InlineNotice.HealthAccessSurface.healthData, .syncCard] {
+            XCTAssertEqual(InlineNotice.healthAccess(viewModel, on: surface)?.message, viewModel.healthPermissionNotice)
         }
     }
 
@@ -243,35 +238,6 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
         XCTAssertEqual(fixture.receiver.batches.count, 1)
         XCTAssertNil(try fixture.outbox.pendingItem(id: item.id))
         XCTAssertTrue(viewModel.activityLogMessages.contains { $0.hasSuffix("Queued uploads sent") })
-    }
-
-    private func renderedText<Screen: View>(_ screen: Screen, name: String) async throws -> String {
-        let appeared = expectation(description: "\(name) appeared")
-        let host = UIHostingController(rootView: screen.onAppear { appeared.fulfill() })
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let window = UIWindow(windowScene: scene)
-        let previousKey = scene.keyWindow
-        window.rootViewController = host
-        window.makeKeyAndVisible()
-        defer {
-            window.isHidden = true
-            previousKey?.makeKey()
-        }
-        await fulfillment(of: [appeared], timeout: 5)
-        host.view.layoutIfNeeded()
-        let image = UIGraphicsImageRenderer(bounds: host.view.bounds).image { _ in
-            XCTAssertTrue(host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true))
-        }
-        let attachment = XCTAttachment(image: image)
-        attachment.name = name
-        attachment.lifetime = .keepAlways
-        add(attachment)
-        let request = VNRecognizeTextRequest()
-        try VNImageRequestHandler(cgImage: XCTUnwrap(image.cgImage)).perform([request])
-        return try XCTUnwrap(request.results)
-            .compactMap { $0.topCandidates(1).first?.string }
-            .joined(separator: " ")
-            .lowercased()
     }
 
     func testConnectionCheckDoesNotInventAcceptedTransfer() async throws {
@@ -1074,7 +1040,7 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
             let sync = Task { @MainActor in
                 await vm.performManualSyncOpportunity(processPendingTypes: { false })
             }
-            await sync.value
+            _ = await sync.value
             XCTAssertTrue(sync.isCancelled)
         }
 
@@ -2237,7 +2203,7 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
         )
         fixture.acceptedTransferStore.record(current)
         probe.release()
-        await sync.value
+        _ = await sync.value
 
         XCTAssertFalse(probe.watchdogExpired)
         XCTAssertFalse(fixture.receiver.records.isEmpty)

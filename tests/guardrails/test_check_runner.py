@@ -14,17 +14,17 @@ if TYPE_CHECKING:
 ROOT: Final = Path(__file__).resolve().parents[2]
 RUNNER: Final = ROOT / "scripts/run-checks.sh"
 APP_CASES: Final = {
-    "BackgroundAcceptedTransferObservationAppTests": 15,
+    "BackgroundAcceptedTransferObservationAppTests": 16,
     "CompanionConnectionPresentationAppTests": 11,
     "CompanionPairingInputAppTests": 16,
     "CompanionSyncPresentationAppTests": 57,
-    "HealthBridgeCompanionResetAdmissionTests": 133,
+    "HealthBridgeCompanionResetAdmissionTests": 155,
     "MailboxForegroundLaunchCatchUpTests": 49,
     "MailboxReceiverCapabilitiesTests": 9,
     "NutritionCompatibilityAppTests": 27,
     "NutritionCompatibilityTests": 15,
     "NutritionMailboxBackgroundStoreAppTests": 1,
-    "NutritionOrderingTests": 7,
+    "NutritionOrderingTests": 10,
     "ReceiverCapabilitiesTests": 3,
     "ReceiverCapabilityResolverTests": 5,
 }
@@ -53,8 +53,24 @@ if [[ "$program" == xcrun && "$1" == simctl ]]; then
   if [[ "$2" == "$FAIL_ON" ]]; then exit 28; fi
 fi
 if [[ "$program" == swift && "$1" == test && "$FAIL_ON" != swift-missing ]]; then
+  if [[ "$FAIL_ON" != swift-no-export ]]; then
+    echo "{}" > "$HEALTH_BRIDGE_SYNTHETIC_REPLAY/single-0.json"
+    echo "{}" > "$HEALTH_BRIDGE_SYNTHETIC_REPLAY/packed-0.json"
+  fi
   echo "Test Suite 'ReceiverCapabilitiesTests' passed at 2026-01-01"
   echo 'Executed 3 tests, with 0 failures'
+fi
+if [[ "$program" == xcodebuild && " $* " == *" -showdestinations "* ]]; then
+  if [[ "$FAIL_ON" == cold-destination && ! -e "$CHECK_CALLS.cold" ]]; then
+    touch "$CHECK_CALLS.cold"
+    echo "Ineligible destinations for the scheme: { platform:iOS Simulator, id:$PHONE }"
+    exit 0
+  fi
+  echo "Available destinations: { platform:iOS Simulator, id:$PHONE, name:iPhone }"
+fi
+if [[ "$program" == uv && "$*" == *test_native_direct_packing_parity_and_retry* ]]; then
+  [[ -d "$HEALTH_BRIDGE_SYNTHETIC_REPLAY" ]] || exit 1
+  echo "1 passed"
 fi
 if [[ "$program" == xcodebuild && " $* " == *" test "* ]]; then
   total=0
@@ -264,6 +280,9 @@ def test_native_runner_preserves_both_targets_and_unsigned_sdks(
         for call in recorded
     )
     assert any(call[0] == "swift" and call[2] == "test" for call in recorded)
+    assert any(
+        "test_native_direct_packing_parity_and_retry" in call[-1] for call in recorded
+    )
     builds = [
         call
         for call in recorded
@@ -293,19 +312,23 @@ def test_hosted_shards_cover_every_suite_once_on_disposable_devices(
 ) -> None:
     environment, calls = tools
     covered: set[str] = set()
-    for shard, count in ((1, 212), (2, 133)):
+    for shard, count in ((1, 238), (2, 133)):
         _ = subprocess.run(
             ["/bin/bash", str(RUNNER), "native-builds", "full", f"shard-{shard}"],
             env=environment,
             check=True,
             timeout=10,
         )
-        _, listing, create, boot, app, delete = _calls(calls)
+        _, listing, create, boot, ready, discovery, app, delete = _calls(calls)
         calls.unlink()
         assert listing[2:] == ["simctl", "list", "devices", "available", "-j"]
         assert create[2:4] == ["simctl", "create"]
         assert create[-2:] == ["type", "com.apple.CoreSimulator.SimRuntime.iOS-18-2"]
         assert boot[2:] == ["simctl", "boot", PHONE]
+        assert ready[2:] == ["simctl", "bootstatus", PHONE, "-b"]
+        assert discovery[-1] == "-showdestinations"
+        assert discovery[:-1] == app[: app.index("-destination")]
+        assert "CODE_SIGNING_ALLOWED=NO" in discovery
         assert delete[2:] == ["simctl", "delete", PHONE]
         assert app[0] == "xcodebuild"
         assert app[-1] == "test"
@@ -330,11 +353,30 @@ def test_hosted_shards_cover_every_suite_once_on_disposable_devices(
     assert covered == set(APP_CASES) - {"ReceiverCapabilitiesTests"}
 
 
+def test_cold_destination_retries_until_the_booted_device_is_eligible(
+    tools: tuple[Mapping[str, str], Path],
+) -> None:
+    environment, calls = tools
+    _ = subprocess.run(
+        ["/bin/bash", str(RUNNER), "native-builds", "native", "shard-1"],
+        env={**environment, "FAIL_ON": "cold-destination"},
+        check=True,
+        timeout=10,
+    )
+    _, _, _, _, ready, first, retry, app, delete = _calls(calls)
+    assert ready[2:] == ["simctl", "bootstatus", PHONE, "-b"]
+    assert first == retry
+    assert first[-1] == "-showdestinations"
+    assert app[-1] == "test"
+    assert delete[2:] == ["simctl", "delete", PHONE]
+
+
 @pytest.mark.parametrize("lane", ["shard-1", "shard-2"])
 @pytest.mark.parametrize(
     "failure",
     [
         "boot",
+        "bootstatus",
         "app-zero",
         "app-partial",
         "app-skip",
@@ -355,21 +397,27 @@ def test_shard_failure_is_fatal_and_only_deletes_its_own_device(
         check=False,
         timeout=10,
     )
-    assert result.returncode == {"boot": 28, "app-failure": 27}.get(failure, 1)
+    assert result.returncode == {"app-failure": 27}.get(failure, 1)
     recorded = _calls(calls)
     assert recorded[-1][2:] == ["simctl", "delete", PHONE]
-    assert any(call[0] == "xcodebuild" for call in recorded) is (failure != "boot")
+    if failure in {"boot", "bootstatus"}:
+        assert any("-showdestinations" in call for call in recorded)
+        assert not any("test" in call for call in recorded)
 
 
-@pytest.mark.parametrize("lane", ["shard-3", "swift"])
-def test_unknown_shard_or_missing_swiftpm_only_cases_fail(
+@pytest.mark.parametrize(
+    ("lane", "failure"),
+    [("shard-3", ""), ("swift", "swift-missing"), ("swift", "swift-no-export")],
+)
+def test_unknown_shard_or_missing_swiftpm_output_fails(
     tools: tuple[Mapping[str, str], Path],
     lane: str,
+    failure: str,
 ) -> None:
     environment, _ = tools
     result = subprocess.run(
         ["/bin/bash", str(RUNNER), "native-builds", "full", lane],
-        env={**environment, "FAIL_ON": "swift-missing"},
+        env={**environment, "FAIL_ON": failure},
         check=False,
         timeout=10,
     )

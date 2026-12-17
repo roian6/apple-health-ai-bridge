@@ -183,7 +183,7 @@ def _assert_shared_engine_ack_backpressure(
         runtime, "private lazy var engine = AutomaticSyncEngine(", "    init(viewModel:"
     )
     assert "return await viewModel.processAutomaticSyncType(" in engine
-    assert "_ = await viewModel.performAutomaticSyncOpportunity(" in engine
+    assert "let diagnostic = await viewModel.performAutomaticSyncOpportunity(" in engine
     assert "self?.beginOwner(cancelOwner: cancelOwner)" in engine
     opportunity = _region(
         source,
@@ -257,7 +257,7 @@ def _assert_shared_engine_ack_backpressure(
                 r"if mailbox \{ return \.payloadEnqueued \}\s*",
                 r"guard automaticDirectPendingTypes != nil else ",
                 r"\{ return \.blocked \}\s*",
-                r"if !canProjectBehindRaw \{\s*",
+                r"if !canProjectBehindRaw \|\| !canStartDirectRead \{\s*",
                 r"automaticDirectRawStepsGeneration = pendingGeneration\s*",
                 r"return deferAutomaticDirectTypes\(pendingGenerationRetirements\)",
                 r"\s*\}",

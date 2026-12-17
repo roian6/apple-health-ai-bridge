@@ -356,15 +356,8 @@ struct ContentView: View {
             Text("Sync")
                 .font(.title3.weight(.bold))
 
-            if !viewModel.healthPermissionNotice.isEmpty {
-                InlineNotice(
-                    message: viewModel.isRequestingHealthPermissions || viewModel.healthPermissionNoticeIsError
-                        ? viewModel.healthPermissionNotice
-                        : "Access request finished. Only data you allow in Apple Health can sync.",
-                    systemImage: viewModel.healthPermissionNoticeIsError
-                        ? "exclamationmark.circle.fill" : "info.circle.fill",
-                    tint: viewModel.healthPermissionNoticeIsError ? .orange : .blue
-                )
+            if let notice = InlineNotice.healthAccess(viewModel, on: .syncCard) {
+                notice
                 HealthAccessReviewPath()
             }
 
@@ -608,6 +601,24 @@ struct InlineNotice: View {
     let message: String
     let systemImage: String
     let tint: Color
+
+    enum HealthAccessSurface { case healthData, syncCard }
+
+    static func healthAccess(
+        _ model: HealthBridgeCompanionViewModel, on surface: HealthAccessSurface
+    ) -> InlineNotice? {
+        guard !model.healthPermissionNotice.isEmpty else { return nil }
+        let failed = model.healthPermissionNoticeIsError
+        let finished = surface == .healthData
+            ? "Access request finished."
+            : "Access request finished. Only data you allow in Apple Health can sync."
+        let warning = surface == .healthData ? "exclamationmark.triangle.fill" : "exclamationmark.circle.fill"
+        return InlineNotice(
+            message: model.isRequestingHealthPermissions || failed ? model.healthPermissionNotice : finished,
+            systemImage: failed ? warning : "info.circle.fill",
+            tint: failed ? .orange : .blue
+        )
+    }
 
     var body: some View {
         Label {

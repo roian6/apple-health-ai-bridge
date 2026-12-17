@@ -276,15 +276,17 @@ public final class OutboxDeliveryCursorFinalizer: OutboxDeliveryCommitFinalizing
     public func finalizeDirectAcknowledgments(
         receiverBindingID: String
     ) throws -> Bool {
-        guard let record = try outbox.directFinalizationRecordReady(
+        var finalized = false
+        while let record = try outbox.directFinalizationRecordReady(
             receiverIdentity: receiverBindingID,
             where: { record, unchecked, intent in
                 intent == nil && (!record.isDirectSleepRecord || unchecked.isEmpty)
             }
-        ) else {
-            return false
+        ) {
+            guard try finalizeDirect(record) else { break }
+            finalized = true
         }
-        return try finalizeDirect(record)
+        return finalized
     }
 
     @discardableResult
@@ -475,7 +477,18 @@ public final class OutboxDeliveryCursorFinalizer: OutboxDeliveryCommitFinalizing
     }
 
     private func finalizeProgress(_ record: FileOutboxFinalizationRecord) throws {
-        if let checkpoint = record.cursorCheckpoint {
+        if record.cursorCheckpoints.count > 1, let fileStore = cursorStore as? FileSyncCursorStore {
+            // Only independent raw anchors are packable. A single replacement
+            // publishes all of them before matching observer generations retire.
+            try fileStore.savePackedAnchors(record.cursorCheckpoints)
+        } else {
+            try finalizeCheckpoints(record.cursorCheckpoints)
+        }
+        try retireGenerations(record.eligiblePendingGenerationRetirements)
+    }
+
+    private func finalizeCheckpoints(_ checkpoints: [FileOutboxCursorCheckpoint]) throws {
+        for checkpoint in checkpoints {
             try finalizeCursor(checkpoint)
             if let start = checkpoint.workoutHistoryStart {
                 let kind = AnchoredWorkoutSyncPolicy.historicalBackfillCursorKind
@@ -494,7 +507,9 @@ public final class OutboxDeliveryCursorFinalizer: OutboxDeliveryCommitFinalizing
                 }
             }
         }
-        let retirements = record.eligiblePendingGenerationRetirements
+    }
+
+    private func retireGenerations(_ retirements: [String: Int]) throws {
         if !retirements.isEmpty {
             guard let pendingGenerationStore else {
                 throw FileOutboxCursorCheckpointError.pendingCommit

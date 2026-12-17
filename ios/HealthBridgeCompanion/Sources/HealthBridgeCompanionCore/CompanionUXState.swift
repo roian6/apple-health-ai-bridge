@@ -108,11 +108,25 @@ public enum CompanionSyncNowCompletion {
     }
 }
 
+extension FileOutbox.DirectHold {
+    var correctiveAction: String {
+        switch self {
+        case .credentials: "Receiver authorization failed. Check the connection, then tap Sync Now."
+        case .rejected: "The receiver rejected queued uploads. Correct the receiver issue, then tap Sync Now."
+        case .legacyLedger: FileOutboxCompatibilityError.unverifiedDirectLedger.localizedDescription
+        case .sleepGeneration: "A queued Sleep upload belongs to an earlier connection. Sync is paused to protect its saved progress."
+        }
+    }
+}
+
 public enum CompanionPrimaryStatusMessage {
     public static func sanitized(from rawMessage: String, isError: Bool) -> String {
         let trimmed = rawMessage.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
 
+        if isError, let hold = FileOutbox.DirectHold.allCases.first(where: { $0.correctiveAction == trimmed }) {
+            return hold.correctiveAction
+        }
         let message = trimmed.lowercased()
         let mailboxPreflightMessages = [
             "mailbox_key_lost": "Mailbox connection key lifecycle: lost. Pairing stopped before contacting Health Bridge.",

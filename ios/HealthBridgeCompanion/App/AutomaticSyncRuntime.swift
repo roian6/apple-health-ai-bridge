@@ -55,6 +55,17 @@ final class AutomaticSyncRuntime {
     }
     #endif
 
+    private final class ProcessingRequest {
+        let generation: String?
+        var succeeded: Bool?
+
+        init(generation: String?) { self.generation = generation }
+    }
+
+    private var pendingProcessing: [UUID: ProcessingRequest] = [:]
+    private var preparingProcessingGrants = 0
+    var isPreparingProcessingGrant: Bool { preparingProcessingGrants > 0 }
+
     private lazy var engine = AutomaticSyncEngine(
         pendingStore: viewModel.automaticSyncSettingsStore,
         processType: { @MainActor [weak viewModel] typeCode, pendingGenerations in
@@ -66,17 +77,32 @@ final class AutomaticSyncRuntime {
         },
         performOpportunity: { @MainActor [weak self, weak viewModel] opportunity, processPendingTypes in
             guard let self, let viewModel else { return }
+            let startingUnlockGeneration = self.unlockGeneration
+            // Requests arriving during this await belong to the next coalesced
+            // opportunity, even when it takes another trigger's diagnostic ID.
+            let processing = opportunity.processingRequestIDs.compactMap {
+                self.pendingProcessing.removeValue(forKey: $0)
+            }
+            let succeeded: Bool
             if opportunity.reason == .manualSync {
-                await viewModel.performManualSyncOpportunity(
+                succeeded = await viewModel.performManualSyncOpportunity(processPendingTypes: processPendingTypes)
+            } else {
+                let diagnostic = await viewModel.performAutomaticSyncOpportunity(
+                    opportunity: opportunity,
                     processPendingTypes: processPendingTypes
                 )
-                return
+                let outcome = diagnostic.record.runOutcome
+                succeeded = outcome == .completed || outcome == .deferred
             }
-            let startingUnlockGeneration = self.unlockGeneration
-            _ = await viewModel.performAutomaticSyncOpportunity(
-                opportunity: opportunity,
-                processPendingTypes: processPendingTypes
-            )
+            // Settle each grant before the owner can start unrelated trailing work.
+            if !processing.isEmpty {
+                let final = viewModel.directProcessingSnapshot()
+                for request in processing {
+                    request.succeeded = succeeded && final.generation == request.generation
+                        && (final.work == .pending || final.work == .empty)
+                }
+            }
+            guard opportunity.reason != .manualSync else { return }
             // A query that was already running at unlock can report a lock error
             // afterwards. Clear its newly recorded backoff before the owner drains
             // the coalesced trailing opportunity.
@@ -91,7 +117,8 @@ final class AutomaticSyncRuntime {
         },
         selectReads: { @MainActor [weak viewModel] continuation, pending in
             try viewModel?.selectAutomaticReads(continuation, pending: pending) ?? []
-        }
+        },
+        canStartAutomaticRead: { [weak viewModel] in viewModel?.canStartDirectRead == true }
     )
 
     init(viewModel: HealthBridgeCompanionViewModel, platform: Platform? = nil) {
@@ -101,7 +128,7 @@ final class AutomaticSyncRuntime {
 
     func prepareForBackgroundLaunch() {
         guard viewModel.automaticSyncLaunchPreparationIsAllowed else { return }
-        platform.setUploadAdmission(true)
+        platform.setUploadAdmission(viewModel.automaticSyncRuntimeIsReady)
         isActivated = true
         startObservers(allowBeforeBootstrap: true)
         platform.scheduleRefresh(viewModel)
@@ -116,11 +143,16 @@ final class AutomaticSyncRuntime {
             isActivated = true
             startObservers(allowBeforeBootstrap: false)
         }
-        if scheduleOutbox {
-            viewModel.schedulePendingBackgroundOutboxUploadsIfAllowed()
-        }
         platform.scheduleRefresh(viewModel)
         runForegroundCatchUpIfNeeded()
+        // Give an admitted Direct catch-up first use of the execution window.
+        if scheduleOutbox, viewModel.usesMailboxTransport || foregroundCatchUpTask == nil {
+            viewModel.schedulePendingBackgroundOutboxUploadsIfAllowed()
+        }
+    }
+
+    func suspendUploadAdmission() {
+        platform.setUploadAdmission(false)
     }
 
     func stopAdmission() {
@@ -212,6 +244,7 @@ final class AutomaticSyncRuntime {
 
     func handleBackgroundRefresh() async {
         platform.consumeRefresh()
+        defer { BackgroundRefreshScheduler.scheduleDirectProcessingIfNeeded(viewModel: viewModel) }
         reconcileRegistrations()
         try? await engine.requestRun(
             reason: .scheduledRefresh,
@@ -219,6 +252,46 @@ final class AutomaticSyncRuntime {
         )
         platform.scheduleRefresh(viewModel)
         if Task.isCancelled { viewModel.noteAutomaticSyncExpiration() }
+    }
+
+    func handleDirectProcessing() async -> Bool {
+        BackgroundRefreshScheduler.noteProcessingRequestConsumed()
+        let initial = viewModel.directProcessingSnapshot()
+        defer {
+            BackgroundRefreshScheduler.scheduleDirectProcessingIfNeeded(
+                viewModel: viewModel, expectedGeneration: initial.generation
+            )
+        }
+        guard !Task.isCancelled else { return false }
+        if initial.work == .unavailable && initial.generation == nil { return false }
+        if !viewModel.automaticSyncRuntimeIsReady {
+            // Revalidation can activate the runtime. This grant already owns
+            // the upcoming drain, including its final backlog check.
+            preparingProcessingGrants += 1
+            defer { preparingProcessingGrants -= 1 }
+            await viewModel.bootstrap()
+        }
+        guard !Task.isCancelled, viewModel.automaticSyncRuntimeIsReady else { return false }
+        let current = viewModel.directProcessingSnapshot()
+        if let initialGeneration = initial.generation, current.generation != initialGeneration { return false }
+        switch current.work {
+        case .empty: return true
+        case .unavailable: return false
+        case .held(let reason):
+            viewModel.noteDirectHold(reason)
+            return false
+        case .pending: break
+        }
+        let request = ProcessingRequest(generation: current.generation)
+        let id = UUID()
+        pendingProcessing[id] = request
+        defer { pendingProcessing[id] = nil }
+        do {
+            try await engine.requestRun(reason: .directProcessing, processingRequestID: id)
+        } catch {
+            if request.succeeded == nil, Task.isCancelled { viewModel.noteAutomaticSyncExpiration() }
+        }
+        return request.succeeded ?? false
     }
 
     func runAutomaticSync(

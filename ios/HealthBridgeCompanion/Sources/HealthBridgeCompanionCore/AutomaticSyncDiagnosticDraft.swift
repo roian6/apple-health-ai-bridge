@@ -2,6 +2,8 @@ import Foundation
 
 public final class AutomaticSyncDiagnosticDraft {
     public let runID: UUID
+    private(set) var wasCancelled = false
+    public private(set) var firstOperationalFailure: AutomaticSyncDiagnosticFailure?
     public private(set) var firstReadFailure: AutomaticSyncDiagnosticFailure?
     private var causalChain = AutomaticSyncCausalChain(lanes: [])
     private var activeLaneIndex: Int?
@@ -63,8 +65,8 @@ public final class AutomaticSyncDiagnosticDraft {
             triggerLane = Self.triggerLane(for: typeCodes)
             triggerTypeCodes = GenericQuantityCoveragePolicy.canonicalTypeCodes(for: typeCodes)
             observerCompletionLatencyBucket = .notApplicable
-        case .scheduledRefresh:
-            wakeSource = .backgroundAppRefresh
+        case .scheduledRefresh, .directProcessing:
+            wakeSource = reason == .directProcessing ? .directProcessing : .backgroundAppRefresh
             triggerReason = .scheduledRefresh
             triggerLane = nil
             triggerTypeCodes = []
@@ -234,7 +236,24 @@ public final class AutomaticSyncDiagnosticDraft {
         }
     }
 
-    public func noteQueued(itemIDs: [UUID], complete: Bool, now: Date = Date()) {
+    private var stagedQuantities: [String: (Int, ContinuousClock.Instant?)] = [:]
+
+    func stageQuantity() {
+        guard let index = activeLaneIndex, let type = causalChain.lanes[index].typeCode else { return }
+        stagedQuantities[type] = (index, queryStart)
+    }
+
+    public func noteQueued(itemIDs: [UUID], complete: Bool, now: Date = Date(), types: Set<String> = []) {
+        let staged = types.compactMap { stagedQuantities.removeValue(forKey: $0) }
+        if staged.isEmpty {
+            noteQueued(itemIDs, complete, now, activeLaneIndex, queryStart)
+        } else {
+            for (index, start) in staged { noteQueued(itemIDs, complete, now, index, start) }
+        }
+    }
+
+    private func noteQueued(_ itemIDs: [UUID], _ complete: Bool, _ now: Date,
+                            _ activeLaneIndex: Int?, _ queryStart: ContinuousClock.Instant?) {
         guard let activeLaneIndex else { return }
         causalChain.lanes[activeLaneIndex].noteQueued(itemIDs: itemIDs, complete: complete, now: now)
         if complete, !itemIDs.isEmpty {
@@ -255,6 +274,9 @@ public final class AutomaticSyncDiagnosticDraft {
 
     public func noteLaneFailure(_ failure: AutomaticSyncDiagnosticFailure) {
         let cancelled = failure.category == .cancellation
+        if !cancelled, firstOperationalFailure == nil, failure.stage != .read || queryStarted {
+            firstOperationalFailure = failure
+        }
         if queryStarted, failure.stage == .read, !cancelled, firstReadFailure == nil {
             firstReadFailure = failure
         }
@@ -309,9 +331,24 @@ public final class AutomaticSyncDiagnosticDraft {
         defaultUnknownFailureIfNeeded(for: outcome)
     }
 
+    // A drain can send a file from an earlier opportunity. Its failure
+    // belongs to this run even when no current read lane owns the file.
+    func noteTransportFailure() {
+        if firstOperationalFailure == nil {
+            firstOperationalFailure = .classified(stage: .transport, isCancellation: false)
+        }
+    }
+
+    func preserveOperationalFailure() {
+        // Do not attribute an earlier failure to the final successful lane.
+        if let firstOperationalFailure { failure = firstOperationalFailure }
+    }
+
     public func noteFailure(_ failure: AutomaticSyncDiagnosticFailure) {
-        self.failure = failure
         noteLaneFailure(failure)
+        // Cancellation stops the run even when its first failure is stronger evidence.
+        if failure.category == .cancellation { wasCancelled = true }
+        self.failure = firstOperationalFailure ?? failure
     }
 
     func prepareDeferredPendingSnapshots(

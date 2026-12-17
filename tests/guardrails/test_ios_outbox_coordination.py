@@ -51,10 +51,17 @@ def test_background_event_completion_waits_for_persistent_finalization() -> None
         "eventFinalizationCoordinator.begin(taskID)",
         "finalizationCoordinator.complete(taskID)",
         "eventFinalizationCoordinator.markEventsFinished()",
-        "eventFinalizationCoordinator.setCompletionHandler(completionHandler)",
+        "eventFinalizationCoordinator.setCompletionHandler {",
     )
     for fragment in required_fragments:
         assert fragment in text
+
+    # A deferred refill must never hold the system wake open for network work.
+    handler = text.split("eventFinalizationCoordinator.setCompletionHandler {", 1)[1]
+    handler = handler.split("_ = session", 1)[0]
+    assert handler.index("completionHandler()") < handler.index(
+        "await self.scheduleNextDirectUploadIfPossible()"
+    )
 
 
 def test_build3_background_tasks_cancel_before_bootstrap() -> None:
@@ -149,9 +156,11 @@ def test_background_task_ownership_is_durable_from_resume_through_reconciliation
     schedule_end = uploader.index("func cancelPendingUploads()", schedule_start)
     schedule = uploader[schedule_start:schedule_end]
     ledger_begin = schedule.index("try taskOwnershipStore.begin(")
-    coordinator_begin = schedule.index("eventFinalizationCoordinator.begin(")
+    lease = schedule.index("leasedTaskIDs.insert(")
+    assert uploader.count("eventFinalizationCoordinator.begin(") == 1
+    assert "eventFinalizationCoordinator.begin(taskID)" in uploader
     resume = schedule.index("task.resume()")
-    assert ledger_begin < coordinator_begin < resume
+    assert ledger_begin < lease < resume
 
     cancel_start = uploader.index("private func performPendingUploadCancellation()")
     cancel_end = uploader.index("func cancelInheritedLegacyUploads()", cancel_start)
@@ -168,17 +177,17 @@ def test_background_task_ownership_is_durable_from_resume_through_reconciliation
     current_task_start = completion.index("Task { @MainActor")
     current_task = completion[current_task_start:]
     reconcile = current_task.index("self.finishCompletedUpload(")
-    remove = current_task.index("taskOwnershipStore.remove(taskID: taskID)")
+    remove = current_task.index("taskOwnershipStore.removeFinalized(owner)")
     barrier = current_task.index("await completionBarrier.complete(taskID)")
     assert persist < current_task_start
     assert reconcile < barrier < remove
 
-    recovery_start = uploader.index("private func recoverPersistedTaskCompletions()")
+    recovery_start = uploader.index("func recoverPersistedTaskCompletions()")
     recovery_end = uploader.index(
         "private static func dispatchCompletionHandler", recovery_start
     )
     recovery = uploader[recovery_start:recovery_end]
     reconcile = recovery.index("finishCompletedUpload(")
     barrier = recovery.index("await cancellationBarrier.complete(record.taskID)")
-    remove = recovery.index("taskOwnershipStore.remove(taskID: record.taskID)")
+    remove = recovery.index("taskOwnershipStore.removeFinalized(record)")
     assert reconcile < barrier < remove

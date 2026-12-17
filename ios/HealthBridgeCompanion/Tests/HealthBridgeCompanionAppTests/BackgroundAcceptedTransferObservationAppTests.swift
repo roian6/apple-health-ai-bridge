@@ -229,10 +229,13 @@ final class BackgroundAcceptedTransferObservationAppTests: XCTestCase {
         defer { _ = chflags(cursorURL.path, 0) }
         XCTAssertNil(vm.lastAcceptedTransferObservation)
         let acknowledged = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            !FileManager.default.fileExists(atPath: item.fileURL.path)
+            MainActor.assumeIsolated {
+                !FileManager.default.fileExists(atPath: item.fileURL.path)
+                    && vm.pendingOutboxCount == 0 && vm.backgroundInFlightCount == 0
+            }
         }, object: nil)
         let completion = try await receiveBackgroundCallback(
-            item, fixture: fixture, expectRetainedOwnership: true, reconcileRetainedCompletion: false
+            item, fixture: fixture, expectRetainedOwnership: true, reconcileRetainedCompletion: false, observe: vm
         ) {
             guard chflags(cursorURL.path, UInt32(UF_APPEND)) == 0 else {
                 throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
@@ -472,7 +475,9 @@ final class BackgroundAcceptedTransferObservationAppTests: XCTestCase {
         let debt = try background.loadPendingObserverTypeCodeGenerations()
         let bytes = try HealthBridgeBatchEncoder().encode(ConnectionTestBatchFactory.make())
         let item = try XCTUnwrap(fixture.outbox.enqueueSequence(
-            [bytes], receiverIdentity: binding, pendingGenerationRetirements: debt
+            // A payloadless task without a receipt can only be independent
+            // of a progress journal. Published missing siblings are held.
+            [bytes], receiverIdentity: binding, pendingGenerationRetirements: outboxHasReceipt ? debt : [:]
         ).first)
         let sleep = try FileSleepSyncManifestStore(fileURL: fixture.root.appendingPathComponent("sleep-sync-manifest-v1.json"))
         let pending = SleepSyncPendingTransition(payload: bytes, manifest: SleepSyncBatchFactory.makeManifestReservation(
@@ -528,6 +533,28 @@ final class BackgroundAcceptedTransferObservationAppTests: XCTestCase {
             XCTAssertTrue(reopened.terminalResetRequestIsActive)
             XCTAssertEqual(try sleep.loadPendingTransition(), pending)
         }
+    }
+
+    func testRelaunchReleasesAbsentOwnerWithoutGrantingProgress() async throws {
+        let fixture = try NutritionFixture()
+        defer { fixture.cleanup() }
+        let item = try fixture.enqueueMixed()
+        let bytes = try Data(contentsOf: item.fileURL)
+        let checkpoint = try fixture.outbox.pendingCursorCheckpoints()
+        let store = try FileBackgroundUploadTaskOwnershipStore(fileURL: fixture.root.appendingPathComponent("tasks"))
+        let binding = try XCTUnwrap(fixture.settings.receiverBindingID)
+        let generation = fixture.settings.receiverSettingsGenerationToken
+        try store.begin(.init(taskID: 321, itemID: item.id, receiverGeneration: generation, receiverBindingID: binding))
+        let uploader = BackgroundURLSessionOutboxUploader(receiverSettingsStore: fixture.settings, taskOwnershipStore: store)
+        #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+        uploader.testConfiguration = .ephemeral
+        #endif
+        await recoverWithoutScheduling(uploader, fixture: fixture)
+        XCTAssertTrue(try store.records().isEmpty)
+        XCTAssertEqual(try fixture.outbox.pendingItems(), [item])
+        XCTAssertEqual(try fixture.outbox.pendingCursorCheckpoints(), checkpoint)
+        XCTAssertEqual(try Data(contentsOf: item.fileURL), bytes)
+        XCTAssertNil(fixture.acceptedTransferStore.load(bindingID: binding, generation: generation))
     }
 
     func testPersistedCompletionReplayPreservesAcceptedObservation() async throws {
@@ -630,6 +657,7 @@ final class BackgroundAcceptedTransferObservationAppTests: XCTestCase {
         status: Int = 202,
         expectRetainedOwnership: Bool = false,
         reconcileRetainedCompletion: Bool = true,
+        observe: HealthBridgeCompanionViewModel? = nil,
         beforeResume: () throws -> Void = {}
     ) async throws -> BackgroundUploadTaskCompletion? {
         let payload = try Data(contentsOf: item.fileURL)
@@ -661,6 +689,7 @@ final class BackgroundAcceptedTransferObservationAppTests: XCTestCase {
             acceptedTransferStore: fixture.acceptedTransferStore,
             taskOwnershipStore: ownership
         )
+        observe?.observeBackgroundUploads(uploader)
         // Point the real delegate at the fixture without starting its shared scheduling session.
         await recoverWithoutScheduling(uploader, fixture: fixture)
         let plan = try XCTUnwrap(BackgroundOutboxUploadPlanner.plan(
