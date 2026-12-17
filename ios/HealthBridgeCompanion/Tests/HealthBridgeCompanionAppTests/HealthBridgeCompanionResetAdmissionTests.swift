@@ -371,6 +371,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         let oldCursor = "synthetic-old-cursor"
         try cursors.saveCursorValue(oldCursor, receiverBindingID: oldBinding, sourceKey: sourceKey, cursorKind: cursorKind)
         var replacementDrainCount = 0
+        var imported: (binding: String, generation: String)?
         var requestedFreshReadAuthorization: [[String]] = []
 
         func cursor(for binding: String) throws -> String? {
@@ -396,10 +397,10 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
                 scheduleDirectBackgroundUploads: { 0 },
                 terminalBackgroundPayloadDrain: {
                     replacementDrainCount += 1
-                    XCTAssertEqual(fixture.settings.receiverBindingID, oldBinding)
-                    XCTAssertEqual(fixture.settings.receiverSettingsGenerationToken, oldGeneration)
+                    XCTAssertEqual(fixture.settings.receiverBindingID, imported?.binding ?? oldBinding)
+                    XCTAssertEqual(fixture.settings.receiverSettingsGenerationToken, imported?.generation ?? oldGeneration)
                     XCTAssertFalse(FileManager.default.fileExists(atPath: journal.path))
-                    XCTAssertEqual(try? cursor(for: oldBinding), oldCursor)
+                    XCTAssertEqual(try? cursor(for: oldBinding), imported == nil ? oldCursor : nil)
                     return true
                 },
                 platformBackgroundPayloadDrain: { true },
@@ -460,21 +461,40 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
 
         fault.stopInterrupting()
         await replaceReceiver()
-        let newBinding = try XCTUnwrap(fixture.settings.receiverBindingID)
-        let newGeneration = fixture.settings.receiverSettingsGenerationToken
-        XCTAssertNotEqual(newBinding, oldBinding)
-        XCTAssertNotEqual(newGeneration, oldGeneration)
+        let importedBinding = try XCTUnwrap(fixture.settings.receiverBindingID)
+        let importedGeneration = fixture.settings.receiverSettingsGenerationToken
+        XCTAssertNotEqual(importedBinding, oldBinding)
+        XCTAssertNotEqual(importedGeneration, oldGeneration)
         XCTAssertEqual(replacementDrainCount, 1)
         XCTAssertFalse(FileManager.default.fileExists(atPath: journal.path))
         XCTAssertNil(try outbox.directFinalizationRecordReady(receiverIdentity: oldBinding))
-        XCTAssertNil(try cursor(for: newBinding))
+        XCTAssertNil(try cursor(for: importedBinding))
         XCTAssertEqual(observations.load(bindingID: oldBinding, generation: oldGeneration), oldObservation)
-        XCTAssertNil(observations.load(bindingID: newBinding, generation: newGeneration))
+        XCTAssertNil(observations.load(bindingID: importedBinding, generation: importedGeneration))
         XCTAssertNil(reopened.lastAcceptedTransferObservation)
         XCTAssertEqual(fixture.recorder.payloads, [oldPayload], "Replacement must not resend accepted bytes.")
         XCTAssertEqual(fixture.recorder.invocationCount, networkInvocationsAfterOldUpload)
         XCTAssertTrue(requestedFreshReadAuthorization.isEmpty)
-        guard newBinding != oldBinding else { return }
+        guard importedBinding != oldBinding else { return }
+
+        // The new owner must enroll before it can queue the next checkpoint.
+        imported = (importedBinding, importedGeneration)
+        fixture.recorder.pairingCompletion = Data("""
+            {"schema_id":"health_bridge.receiver_pairing_completion.v1","schema_version":"1.0.0",
+             "label":"Synthetic replacement","receiver_url":"http://127.0.0.1:8766/v1/batches"}
+            """.utf8)
+        let enrolled = try await open(outbox)
+        enrolled.manualPairingServer = "http://127.0.0.1:8766"
+        enrolled.manualPairingCode = "abcde fghjk mnpqr"
+        XCTAssertTrue(enrolled.canRedeemManualPairing)
+        await enrolled.redeemManualPairing()
+        let newBinding = try XCTUnwrap(fixture.settings.receiverBindingID)
+        let newGeneration = fixture.settings.receiverSettingsGenerationToken
+        XCTAssertNotEqual(newBinding, importedBinding)
+        XCTAssertNotEqual(newGeneration, importedGeneration)
+        XCTAssertEqual(replacementDrainCount, 2)
+        XCTAssertEqual(fixture.recorder.invocationCount, networkInvocationsAfterOldUpload + 1)
+        XCTAssertEqual(fixture.recorder.payloads, [oldPayload])
 
         let newPayload = try HealthBridgeBatchEncoder().encode(
             ConnectionTestBatchFactory.make(now: date.addingTimeInterval(60))
@@ -484,7 +504,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         )
         let newItems = try outbox.enqueueSequence([newPayload], receiverIdentity: newBinding, cursorCheckpoint: checkpoint)
         let newItem = try XCTUnwrap(newItems.first)
-        await reopened.performManualSyncOpportunity(processPendingTypes: { false })
+        await enrolled.performManualSyncOpportunity(processPendingTypes: { false })
 
         XCTAssertEqual(try cursor(for: newBinding), checkpoint.cursorValue)
         XCTAssertNil(try cursor(for: oldBinding))
@@ -8364,6 +8384,11 @@ private final class ResponseBarrier: @unchecked Sendable {
 
 private final class PayloadFenceNetworkRecorder: @unchecked Sendable {
     private let lock = NSLock()
+    private var pairingCompletionValue: Data?
+    var pairingCompletion: Data? {
+        get { lock.withLock { pairingCompletionValue } }
+        set { lock.withLock { pairingCompletionValue = newValue } }
+    }
     private var count = 0
     private var recordedPayloads: [Data] = []
     private var successfulPayloads: [Data] = []
@@ -8562,6 +8587,10 @@ private final class PayloadFenceURLProtocol: URLProtocol, @unchecked Sendable {
 
     override func startLoading() {
         Self.networkRecorder?.recordInvocation()
+        if request.url?.path == "/v1/pairing/redeem", let completion = Self.networkRecorder?.pairingCompletion {
+            completeLoading(with: nil, pairingCompletion: completion)
+            return
+        }
         var payload: Data?
         if let body = request.httpBody {
             payload = body
@@ -8597,7 +8626,7 @@ private final class PayloadFenceURLProtocol: URLProtocol, @unchecked Sendable {
         completeLoading(with: payload)
     }
 
-    private func completeLoading(with payload: Data?) {
+    private func completeLoading(with payload: Data?, pairingCompletion: Data? = nil) {
         let statusCode = Self.networkRecorder?.responseStatusCode(for: payload) ?? 200
         guard let url = request.url,
               let response = HTTPURLResponse(
@@ -8626,7 +8655,7 @@ private final class PayloadFenceURLProtocol: URLProtocol, @unchecked Sendable {
             : statusCode == 200 ? #"{"status":"ok"}"# : #"{"status":"synthetic_failure"}"#
         let capabilityBody = statusCode == 200 && url.path == "/v1/capabilities"
             ? Self.networkRecorder?.capabilityResponseBody : nil
-        client?.urlProtocol(self, didLoad: capabilityBody ?? Data(body.utf8))
+        client?.urlProtocol(self, didLoad: pairingCompletion ?? capabilityBody ?? Data(body.utf8))
         if statusCode == 200, let payload { Self.networkRecorder?.recordAcceptedPayload(payload) }
         client?.urlProtocolDidFinishLoading(self)
     }

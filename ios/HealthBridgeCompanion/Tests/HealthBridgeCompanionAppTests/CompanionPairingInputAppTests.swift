@@ -138,6 +138,112 @@ final class CompanionPairingInputAppTests: XCTestCase {
         }
     }
 
+    func testImportedBundleBlocksSleepObserverUntilEnrollment() async throws {
+        try await exerciseImportedConnection(type: HealthBridgeHealthType.sleepAnalysis.typeCode)
+    }
+
+    func testImportedManualBindingRoundTripsWithoutSchedulingWorkouts() async throws {
+        try await exerciseImportedConnection(type: HealthBridgeHealthType.workouts.typeCode)
+    }
+
+    private func exerciseImportedConnection(type: String) async throws {
+        let fixture = try NutritionFixture()
+        defer { fixture.cleanup() }
+        let store = BackgroundSyncSettingsStore(userDefaults: fixture.defaults)
+        try store.setEnabledDurably(true)
+        CompanionHealthPermissionRequestStore(userDefaults: fixture.defaults).recordCompletedRequest(
+            runtimeTypeCodes: HealthKitReadTypeCatalog.availableTypeCodes(
+                forTypeCodes: HealthBridgeBackgroundSync.supportedUnifiedReadTypeCodes
+            )
+        )
+        var reads = 0
+        func open(reopen: Bool) async throws -> HealthBridgeCompanionViewModel {
+            try await fixture.makeViewModel(
+                backgroundSyncStore: store, eligibleTypeCodes: [type],
+                readAnchoredWorkoutChanges: { _, start, now in
+                    reads += 1
+                    let begin = now.addingTimeInterval(-600)
+                    let workout = HealthKitWorkoutSummary(
+                        uuid: UUID(), workoutType: "walking", start: begin, end: now,
+                        durationSeconds: 600, activeEnergyKcal: nil, distanceMeters: nil
+                    )
+                    return HealthKitAnchoredWorkoutChanges(
+                        workouts: [workout], deletedWorkouts: [], anchorCursorValue: fixture.anchor,
+                        windowStart: start ?? begin, windowEnd: now
+                    )
+                },
+                readAnchoredSleepChanges: { _, _, now in
+                    reads += 1
+                    return HealthKitAnchoredSleepChanges(addedSamples: [
+                        HealthKitSleepChildSample(uuid: UUID(), stage: "core", start: now.addingTimeInterval(-3600), end: now)
+                    ], deletedSamples: [], anchorCursorValue: fixture.anchor, receivedAt: now)
+                }, terminalBackgroundPayloadDrain: { true }, reopenStorage: reopen
+            )
+        }
+        let initial = try await open(reopen: false)
+        XCTAssertTrue(initial.automaticSyncRuntimeIsReady)
+        let original = try XCTUnwrap(fixture.settings.receiverBindingID)
+        let sleep = type == HealthBridgeHealthType.sleepAnalysis.typeCode
+        if sleep {
+            initial.pairingImportText = legacySetupMaterial
+            await initial.importPairingText()
+        } else {
+            initial.receiverURLString = "http://127.0.0.1:8766/v1/batches"
+            initial.bearerToken = "synthetic-replacement"
+            await initial.saveReceiverSettings()
+        }
+        let binding = try XCTUnwrap(fixture.settings.receiverBindingID)
+        XCTAssertNotEqual(binding, original)
+        let vm = sleep ? initial : try await open(reopen: true)
+        XCTAssertTrue(vm.receiverSettingsSaved)
+        XCTAssertTrue(vm.canSendConnectionTest)
+        XCTAssertFalse(vm.canRunPrimaryAction)
+        XCTAssertNil(try fixture.settings.directProcessingConnection())
+        XCTAssertFalse(vm.automaticSyncRuntimeIsReady)
+        XCTAssertFalse(vm.canSyncSleep)
+        XCTAssertFalse(vm.canSyncWorkouts)
+        let runtime = HealthBridgeCompanionApplicationRuntime(
+            viewModel: vm, automaticSyncPlatform: .init(
+                scheduleRefresh: { _ in }, cancelRefresh: {}, consumeRefresh: {},
+                setUploadAdmission: { _ in }, beginBackgroundOwner: { _ in {} }, healthDataAvailable: { false }
+            )
+        )
+        fixture.receiver.status = 403
+        try store.markPendingObserverTypeCodes([type])
+        let pending = try store.loadPendingObserverTypeCodeGenerations()
+        await runtime.automaticSyncRuntime.runAutomaticSync(reason: .observerBatch(typeCodes: [type]))
+        await runtime.automaticSyncRuntime.cancelAndWait()
+        await vm.waitForBootstrapAndForegroundWork()
+        XCTAssertEqual(reads, 0)
+        XCTAssertEqual(try store.loadPendingObserverTypeCodeGenerations(), pending)
+        if sleep {
+            _ = await vm.syncRecentSleepSessions()
+        } else {
+            _ = await vm.syncAnchoredWorkoutChanges()
+        }
+        XCTAssertEqual(reads, 0)
+        XCTAssertTrue(fixture.receiver.batches.isEmpty)
+        XCTAssertTrue(try FileOutbox(directory: fixture.outbox.directoryURL).pendingItems().isEmpty)
+        let journal = try FileSleepSyncManifestStore(fileURL: fixture.root.appendingPathComponent("sleep.json"))
+        XCTAssertNil(try journal.loadPendingTransition())
+        let description = try BackgroundOutboxTaskDescriptor.taskDescription(
+            forItemID: "synthetic", receiverGeneration: fixture.settings.receiverSettingsGenerationToken,
+            receiverBindingID: binding
+        )
+        XCTAssertEqual(BackgroundOutboxTaskDescriptor.receiverBindingID(fromTaskDescription: description), binding)
+
+        fixture.receiver.status = 202
+        vm.pairingImportText = invitationSetupMaterial
+        XCTAssertTrue(vm.canImportPairingText)
+        await vm.importPairingText()
+        await runtime.automaticSyncRuntime.cancelAndWait()
+        await vm.waitForBootstrapAndForegroundWork()
+        XCTAssertNotEqual(fixture.settings.receiverBindingID, binding)
+        XCTAssertTrue(vm.canSyncWorkouts)
+        XCTAssertTrue(vm.canSyncSleep)
+        XCTAssertNoThrow(try FileOutbox(directory: fixture.outbox.directoryURL).reserveDailyProjectionObservation())
+    }
+
     func testInterruptedPromotionRefreshesSleepSourceInSameViewModel() async throws {
         final class Pending: ReceiverTokenStoring {
             var value = ""

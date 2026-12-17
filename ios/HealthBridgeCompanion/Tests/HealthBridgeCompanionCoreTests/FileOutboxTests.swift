@@ -4,6 +4,26 @@ import XCTest
 @testable import HealthBridgeCompanionCore
 
 final class FileOutboxTests: XCTestCase {
+    func testImportedBindingBlocksEnqueueAndDeliveryWithoutCollidingWithMailbox() throws {
+        let directory = temporaryOutboxDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let outbox = try FileOutbox(directory: directory)
+        let payload = Data("synthetic-transition".utf8)
+        let suffix = UUID().uuidString.lowercased()
+        for binding in ["imported." + suffix, "imported_" + suffix] {
+            XCTAssertThrowsError(try outbox.enqueueIfAbsent(payload, receiverIdentity: binding)) { error in
+                XCTAssertEqual(error as? ReceiverPairingStateError, .enrollmentRequired)
+            }
+            XCTAssertThrowsError(try outbox.uploadablePendingItems(for: binding)) { error in
+                XCTAssertEqual(error as? ReceiverPairingStateError, .enrollmentRequired)
+            }
+        }
+        XCTAssertTrue(try outbox.pendingItems().isEmpty)
+        let mailbox = "imported_" + String(repeating: "A", count: 34)
+        let item = try outbox.enqueue(payload, receiverIdentity: mailbox)
+        XCTAssertEqual(try outbox.uploadablePendingItems(for: mailbox).map(\.id), [item.id])
+    }
+
     func testReceiverBoundEnqueueIfAbsentReusesCrashWindowPayload() throws {
         let directory = temporaryOutboxDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }

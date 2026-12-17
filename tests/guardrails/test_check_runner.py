@@ -16,7 +16,7 @@ RUNNER: Final = ROOT / "scripts/run-checks.sh"
 APP_CASES: Final = {
     "BackgroundAcceptedTransferObservationAppTests": 16,
     "CompanionConnectionPresentationAppTests": 11,
-    "CompanionPairingInputAppTests": 18,
+    "CompanionPairingInputAppTests": 20,
     "CompanionSyncPresentationAppTests": 57,
     "HealthBridgeCompanionResetAdmissionTests": 158,
     "MailboxForegroundLaunchCatchUpTests": 49,
@@ -321,7 +321,7 @@ def test_hosted_shards_cover_every_suite_once_on_disposable_devices(
 ) -> None:
     environment, calls = tools
     covered: set[str] = set()
-    for shard, count in ((1, 243), (2, 133)):
+    for shard, count in ((1, 245), (2, 133)):
         _ = subprocess.run(
             ["/bin/bash", str(RUNNER), "native-builds", "full", f"shard-{shard}"],
             env=environment,

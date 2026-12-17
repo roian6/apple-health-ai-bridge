@@ -216,6 +216,11 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 viewModel.statusMessage = "Local bridge settings are incomplete. Connect or save settings before syncing."
                 return false
             }
+            guard viewModel.canSyncHealthData else {
+                viewModel.statusIsError = true
+                viewModel.statusMessage = viewModel.describe(ReceiverPairingStateError.enrollmentRequired)
+                return false
+            }
             do {
                 try await viewModel.preparePrivateStorageForUploadAdmission()
             } catch {
@@ -1005,6 +1010,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     private var automaticSyncEnablePrerequisitesReady: Bool {
         bootstrapCompleted
             && committedReceiverSettingsAreComplete
+            && settingsStore.healthUploadBindingID != nil
             && healthPermissionsRequested
             && outboxIdentityMigrationReady
             && privateStorageAdmissionReady
@@ -1044,7 +1050,11 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     var canChangeAutomaticSyncSetting: Bool {
         backgroundSyncRequestedEnabled
             || backgroundSyncEnabled
-            || (terminalUserActionAdmissionIsOpen && canSendConnectionTest)
+            || (terminalUserActionAdmissionIsOpen && canSyncHealthData)
+    }
+
+    private var canSyncHealthData: Bool {
+        canSendConnectionTest && settingsStore.healthUploadBindingID != nil
     }
 
     var backgroundRefreshSchedulingAdmissionIsOpen: Bool {
@@ -1158,17 +1168,9 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         MailboxKeyLifecyclePresentation.detail(mailboxKeyDiagnosticState)
     }
 
-    var canSyncStepCounts: Bool {
-        canSendConnectionTest
-    }
-
-    var canSyncWorkouts: Bool {
-        canSendConnectionTest
-    }
-
-    var canSyncSleep: Bool {
-        canSendConnectionTest
-    }
+    var canSyncStepCounts: Bool { canSyncHealthData }
+    var canSyncWorkouts: Bool { canSyncHealthData }
+    var canSyncSleep: Bool { canSyncHealthData }
 
     var setupSnapshot: CompanionSetupSnapshot {
         CompanionSetupSnapshot(
@@ -1194,7 +1196,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     var syncPresentation: CompanionSyncPresentation {
         CompanionSyncPresentation(
             snapshot: setupSnapshot,
-            canSendConnectionTest: canSendConnectionTest,
+            canSendConnectionTest: canSyncHealthData,
             isPairing: isPairing,
             hasPendingPairing: hasPendingPairing,
             hasPendingPrivateStorageRecovery: hasPendingPrivateStorageRecovery,
@@ -1262,7 +1264,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     }
 
     var canRunPrimaryAction: Bool {
-        guard terminalPayloadActionAdmissionIsOpen else { return false }
+        guard terminalPayloadActionAdmissionIsOpen, canSyncHealthData else { return false }
         switch setupState {
         case .unpaired, .syncing:
             return false
@@ -1405,7 +1407,9 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                             setupLinkReplacementFailure = nil
                         }
                         statusIsError = false
-                        statusMessage = "Saved connection on this iPhone."
+                        statusMessage = settingsStore.healthUploadBindingID == nil
+                            ? describe(ReceiverPairingStateError.enrollmentRequired)
+                            : "Saved connection on this iPhone."
                     }
                 } catch {
                     reloadCommittedReceiverSettings()
@@ -3501,7 +3505,10 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         if connectionChanged {
             reschedulePendingBackgroundOutboxUploadsAfterReceiverChange()
         }
-        if outboxIdentityMigrationReady {
+        if outboxIdentityMigrationReady, settingsStore.healthUploadBindingID == nil {
+            statusIsError = false
+            statusMessage = describe(ReceiverPairingStateError.enrollmentRequired)
+        } else if outboxIdentityMigrationReady {
             statusIsError = false
             statusMessage = usesMailbox
                 ? "Connected: \(label). Encrypted batches use this app's iCloud Public Documents mailbox; keys stay on this iPhone."
@@ -4106,7 +4113,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             backgroundSyncEnabled,
             let outbox,
             let url = URL(string: committedReceiverURLString),
-            let receiverBindingID = settingsStore.receiverBindingID,
+            let receiverBindingID = settingsStore.healthUploadBindingID,
             !committedBearerToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else {
             return
@@ -7522,7 +7529,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     // authority independently of whether the task may start more work.
     private func currentPayloadDeliveryTarget() throws -> PayloadDeliveryTarget {
         let generation = settingsStore.receiverSettingsGenerationToken
-        guard let bindingID = settingsStore.receiverBindingID else {
+        guard let bindingID = settingsStore.healthUploadBindingID else {
             throw CancellationError()
         }
         let route: PayloadDeliveryTarget.Route

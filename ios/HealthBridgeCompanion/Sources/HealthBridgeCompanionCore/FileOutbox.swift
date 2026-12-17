@@ -1416,9 +1416,7 @@ public final class FileOutbox {
         var manifest = try reconciledManifest()
         let saved = try loadObservationCheckpoint()
         if let bound = owner ?? manifest.observationOwner ?? saved?.owner {
-            guard !bound.binding.hasPrefix(ReceiverSettingsStore.importedBindingPrefix) else {
-                throw ReceiverPairingStateError.enrollmentRequired
-            }
+            try ReceiverSettingsStore.requireEnrolledBinding(bound.binding)
             guard let saved else { throw SequenceError.invalidManifest }
             var checkpoint = try observationCheckpoint(for: bound, manifest: manifest, saved: saved)
             guard checkpoint.nextSequence < UInt64.max else { throw SequenceError.exhausted }
@@ -2798,6 +2796,7 @@ public final class FileOutbox {
 
     public func uploadablePendingItems(for receiverIdentity: String) throws -> [FileOutboxItem] {
         try requireUploadAdmission()
+        try ReceiverSettingsStore.requireEnrolledBinding(receiverIdentity)
         guard !receiverIdentity.isEmpty else {
             throw ReceiverOutboxIdentityError.missingReceiverIdentity
         }
@@ -4002,6 +4001,7 @@ public final class FileOutbox {
         stagedPayloadCount: Int
     ) throws -> (transaction: EnqueueTransaction, manifest: SequenceManifest) {
         try requireUploadAdmission()
+        try ReceiverSettingsStore.requireEnrolledBinding(receiverIdentity)
         guard (0 ... payloads.count).contains(stagedPayloadCount) else {
             throw SequenceError.invalidManifest
         }
@@ -6146,7 +6146,7 @@ public enum ReceiverPairingStateError: LocalizedError, Equatable {
     public var errorDescription: String? {
         switch self {
         case .enrollmentRequired:
-            "Use a fresh pairing invitation or setup code. An imported key cannot verify this installation for ordered samples."
+            "Health sync is paused. Use a fresh pairing invitation or setup code to verify this installation."
         case .orderedSource:
             "The receiver cannot verify continuity for ordered samples. Keep the current connection to preserve corrections."
         case .outboxUnavailable:
@@ -6982,6 +6982,7 @@ public final class ReceiverSettingsStore {
         }
         guard case .paired(activeTransport: .directHTTP) = record.activation,
               !record.localScope.bindingID.isEmpty,
+              !Self.isImportedBinding(record.localScope.bindingID),
               directHTTPConfiguration(in: record)?.bearerToken.isEmpty == false else { return nil }
         return (record.localScope.bindingID, "g\(record.localScope.generation)")
     }
@@ -7106,10 +7107,27 @@ public final class ReceiverSettingsStore {
             && (explicitLegacyURL == nil || explicitLegacyURL == Self.defaultReceiverURLString)
     }
 
-    // Persist credential provenance with the random local binding so that
-    // reopening or resetting the outbox cannot turn an import into enrollment.
-    // The dot falls outside both UUID and Mailbox base64url alphabets.
-    fileprivate static let importedBindingPrefix = "imported."
+    // Persist provenance with the binding across relaunch and private reset.
+    // The descriptor-safe prefix plus UUID is 45 bytes. Direct UUIDs are 36
+    // bytes. A 43-byte Mailbox binding can start with the same prefix.
+    private static let importedBindingPrefix = "imported_"
+
+    private static func isImportedBinding(_ binding: String) -> Bool {
+        // Older imports used a dot, which is invalid in task descriptors.
+        binding.hasPrefix("imported.")
+            || (binding.hasPrefix(importedBindingPrefix) && binding.utf8.count == importedBindingPrefix.utf8.count + 36)
+    }
+
+    static func requireEnrolledBinding(_ binding: String) throws {
+        guard !isImportedBinding(binding) else { throw ReceiverPairingStateError.enrollmentRequired }
+    }
+
+    // A saved import can be checked, replaced or disconnected. Only an
+    // enrolled connection can authorize HealthKit reads and delivery.
+    var healthUploadBindingID: String? {
+        guard let binding = receiverBindingID, !Self.isImportedBinding(binding) else { return nil }
+        return binding
+    }
 
     public func saveImportedCredential(
         receiverURLString: String, bearerToken: String, expectedGeneration: String, rotateBindingID: Bool = false
