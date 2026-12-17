@@ -5737,10 +5737,14 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             statusMessage = target.uploadStatus(uploadDescription)
             failureStage = .encoding
             let data = try encoder.encode(batch)
+            // A valid step superseded by its deletion still needs a daily
+            // turn after Mailbox ACK, without proving a shared upload.
+            let hasSuppressedMailboxStep = schedulesMailboxProjection && usesAutomaticFallback
+                && !rawBatch.supersededSampleIntervals.isEmpty
             let shouldPersistAnchorCursor = CoreLaneSyncCursorPolicy.shouldPersistCursor(
                 uploadedRecords: uploadedRecords,
                 hasUploadedRecords: hasAnchorProgress
-            )
+            ) || hasSuppressedMailboxStep
             let cursorCheckpoint = shouldPersistAnchorCursor
                 ? FileOutboxCursorCheckpoint(
                     receiverIdentity: receiverBindingID,

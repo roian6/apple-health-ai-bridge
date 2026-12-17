@@ -747,8 +747,10 @@ public enum SleepSyncBatchFactory {
         let formatDate = { (date: Date) in
             HealthBridgeUTCFormatter.string(from: date, using: dateFormatter)
         }
+        // A child deleted in this observation cannot establish a new baseline.
+        let deletedIDs = Set(changes.deletedSamples.map(\.uuid))
         let validAdditions = changes.addedSamples.filter {
-            $0.start < $0.end && validSleepStages.contains($0.stage)
+            $0.start < $0.end && validSleepStages.contains($0.stage) && !deletedIDs.contains($0.uuid)
         }
         let manifestHasEstablishedState = previousManifest.map {
             $0.anchorCursorValue != nil
@@ -819,8 +821,8 @@ public enum SleepSyncBatchFactory {
         for sample in validAdditions {
             activeSamplesByID[sample.uuid] = sample
         }
-        for deletedSample in changes.deletedSamples {
-            activeSamplesByID.removeValue(forKey: deletedSample.uuid)
+        for id in deletedIDs {
+            activeSamplesByID.removeValue(forKey: id)
         }
         let activeSamples = activeSamplesByID.values.sorted(by: sleepChildSort)
         let groupedSessions = groupedSleepSessions(from: activeSamples)
