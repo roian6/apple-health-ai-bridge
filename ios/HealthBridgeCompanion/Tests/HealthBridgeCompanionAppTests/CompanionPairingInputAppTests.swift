@@ -104,6 +104,88 @@ final class CompanionPairingInputAppTests: XCTestCase {
         XCTAssertNil(fixture.settings.receiverBindingID)
     }
 
+    func testDisconnectCannotReauthorizeAnImportedDeviceToken() async throws {
+        for manual in [false, true] {
+            for sameRoute in [false, true] {
+                let fixture = try NutritionFixture()
+                defer { fixture.cleanup() }
+                let vm = try await fixture.makeViewModel(terminalBackgroundPayloadDrain: { true })
+                let route = sameRoute ? fixture.settings.receiverURLString : "http://127.0.0.1:8766/v1/batches"
+                let oldToken = try fixture.settings.loadBearerToken()
+                let installation = try fixture.pairing.existingInstallationID()
+                await vm.syncSupportedQuantityMetrics()
+                XCTAssertTrue(try fixture.outbox.hasIssuedObservation())
+                _ = await vm.disconnectReceiver()
+                XCTAssertTrue(try fixture.settings.receiverSettingsAreCleared())
+                let requests = fixture.receiver.httpRequests
+                if manual {
+                    vm.receiverURLString = route
+                    vm.bearerToken = oldToken
+                    await vm.saveReceiverSettings()
+                } else {
+                    vm.pairingImportText = legacySetupMaterial
+                        .replacingOccurrences(of: "http://127.0.0.1:8766/v1/batches", with: route)
+                        .replacingOccurrences(of: "synthetic-pairing-token", with: oldToken)
+                    await vm.importPairingText()
+                }
+                XCTAssertTrue(vm.statusIsError)
+                XCTAssertFalse(vm.receiverSettingsSaved)
+                XCTAssertTrue(try fixture.settings.receiverSettingsAreCleared())
+                XCTAssertEqual(try fixture.pairing.existingInstallationID(), installation)
+                XCTAssertThrowsError(try fixture.outbox.reserveDailyProjectionObservation())
+                XCTAssertEqual(fixture.receiver.httpRequests, requests)
+            }
+        }
+    }
+
+    func testInterruptedPromotionRefreshesSleepSourceInSameViewModel() async throws {
+        final class Pending: ReceiverTokenStoring {
+            var value = ""
+            var interrupt = true
+            func loadToken() -> String { value }
+            func saveToken(_ token: String) throws {
+                if token.isEmpty, interrupt {
+                    interrupt = false
+                    throw CocoaError(.fileWriteNoPermission)
+                }
+                value = token
+            }
+        }
+        let fixture = try NutritionFixture(directPairing: false)
+        defer { fixture.cleanup() }
+        let installation = NutritionTokenStore()
+        let oldID = UUID().uuidString.lowercased()
+        try installation.saveToken(oldID)
+        let state = ReceiverPairingStateStore(
+            pendingStore: Pending(), installationIDStore: installation, cancellationStore: NutritionTokenStore(),
+            enrollmentStore: NutritionTokenStore(), canCreateInstallation: fixture.settings.receiverSettingsAreCleared
+        )
+        let vm = try await fixture.makeViewModel(
+            pairingOverride: state, readAnchoredSleepChanges: { _, _, now in
+                HealthKitAnchoredSleepChanges(addedSamples: [
+                    HealthKitSleepChildSample(uuid: UUID(), stage: "core", start: now.addingTimeInterval(-3600), end: now)
+                ], deletedSamples: [], anchorCursorValue: fixture.anchor, receivedAt: now)
+            }, terminalBackgroundPayloadDrain: { true }
+        )
+        vm.manualPairingServer = "http://127.0.0.1:8766"
+        vm.manualPairingCode = "abcde fghjk mnpqr"
+        await vm.redeemManualPairing()
+        let staged = try XCTUnwrap(state.loadPending())
+        XCTAssertNotEqual(staged.installationID, oldID)
+        XCTAssertEqual(try fixture.settings.loadBearerToken(), staged.deviceCredential)
+        let committed = try fixture.settings.currentConnectionRecordV2()
+        await vm.retryPendingPairing()
+        XCTAssertNil(try state.loadPending())
+        XCTAssertEqual(try fixture.settings.currentConnectionRecordV2(), committed)
+        XCTAssertEqual(fixture.receiver.routes.filter { $0.hasSuffix("/v1/pairing/redeem") }.count, 1)
+        _ = await vm.syncRecentSleepSessions()
+        let batch = try XCTUnwrap(fixture.receiver.batches.last)
+        XCTAssertFalse(batch.sleepSessions.isEmpty)
+        let expected = "apple_health.phone.\(staged.installationID.lowercased())"
+        XCTAssertEqual(batch.sources.map(\.sourceKey), [expected])
+        XCTAssertTrue(batch.sleepSessions.allSatisfy { $0.sourceKey == expected })
+    }
+
     func testSuccessfulRetryClearsInputError() async throws {
         let fixture = try NutritionFixture(directPairing: false)
         defer { fixture.cleanup() }
@@ -111,7 +193,7 @@ final class CompanionPairingInputAppTests: XCTestCase {
         viewModel.pairingImportText = "not-a-link"
         await viewModel.importPairingText()
         XCTAssertEqual(viewModel.pairingInputError, .invalidJSON)
-        viewModel.pairingImportText = legacySetupMaterial
+        viewModel.pairingImportText = invitationSetupMaterial
 
         await viewModel.importPairingText()
 
@@ -158,6 +240,10 @@ final class CompanionPairingInputAppTests: XCTestCase {
         XCTAssertNil(viewModel.setupLinkReplacementFailure)
         XCTAssertTrue(viewModel.receiverSettingsSaved)
         XCTAssertNotEqual(try XCTUnwrap(fixture.settings.receiverBindingID), originalBinding)
+        let reopened = try FileOutbox(directory: fixture.outbox.directoryURL)
+        XCTAssertThrowsError(try reopened.reserveDailyProjectionObservation()) { error in
+            XCTAssertEqual(error as? ReceiverPairingStateError, .enrollmentRequired)
+        }
     }
 
     func testLegacyReplacementDoesNotPromoteSupersededCommit() async throws {
@@ -197,6 +283,7 @@ final class CompanionPairingInputAppTests: XCTestCase {
         XCTAssertEqual(fixture.settings.receiverURLString, newURL)
         XCTAssertEqual(try fixture.settings.loadBearerToken(), "synthetic-manual-change")
         XCTAssertNil(model.setupLinkReplacementFailure)
+        XCTAssertThrowsError(try fixture.outbox.reserveDailyProjectionObservation())
     }
 
     func testConfirmedPrivateResetClearsReplacementWarningAndKeepsSavedReceiver() async throws {
@@ -340,7 +427,10 @@ final class CompanionPairingInputAppTests: XCTestCase {
     }
 
     func testInvitationReplacementDoesNotPromoteSupersededCommit() async throws {
-        try await assertReplacementDoesNotPromoteSupersededCommit("""
+        try await assertReplacementDoesNotPromoteSupersededCommit(invitationSetupMaterial)
+    }
+
+    private let invitationSetupMaterial = """
         {
           "schema_id": "health_bridge.receiver_pairing_invitation.v2",
           "schema_version": "2.0.0",
@@ -350,8 +440,7 @@ final class CompanionPairingInputAppTests: XCTestCase {
           "invitation_secret": "synthetic-invitation-credential",
           "expires_at": "2099-01-01T00:00:00Z"
         }
-        """)
-    }
+        """
 
     private func assertReplacementDoesNotPromoteSupersededCommit(_ material: String) async throws {
         let fixture = try NutritionFixture()

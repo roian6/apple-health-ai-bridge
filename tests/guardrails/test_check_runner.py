@@ -16,7 +16,7 @@ RUNNER: Final = ROOT / "scripts/run-checks.sh"
 APP_CASES: Final = {
     "BackgroundAcceptedTransferObservationAppTests": 16,
     "CompanionConnectionPresentationAppTests": 11,
-    "CompanionPairingInputAppTests": 16,
+    "CompanionPairingInputAppTests": 18,
     "CompanionSyncPresentationAppTests": 57,
     "HealthBridgeCompanionResetAdmissionTests": 158,
     "MailboxForegroundLaunchCatchUpTests": 49,
@@ -72,7 +72,7 @@ if [[ "$program" == xcodebuild && " $* " == *" -showdestinations "* ]]; then
 fi
 if [[ "$program" == uv && "$*" == *test_native_direct_packing_parity_and_retry* ]]; then
   [[ -d "$HEALTH_BRIDGE_SYNTHETIC_REPLAY" ]] || exit 1
-  echo "2 passed"
+  echo "3 passed"
 fi
 if [[ "$program" == xcodebuild && " $* " == *" test "* ]]; then
   total=0
@@ -286,7 +286,10 @@ def test_native_runner_preserves_both_targets_and_unsigned_sdks(
         "test_native_direct_packing_parity_and_retry" in call[-1] for call in recorded
     )
     assert any(
-        "test_native_private_reset_preserves_tombstone_order" in call[-2]
+        call[0] == "uv"
+        and len(call) >= 3
+        and "test_native_imported_token_cannot_prove_source_continuity" in call[-3]
+        and "test_native_private_reset_preserves_tombstone_order" in call[-2]
         for call in recorded
     )
     builds = [
@@ -318,7 +321,7 @@ def test_hosted_shards_cover_every_suite_once_on_disposable_devices(
 ) -> None:
     environment, calls = tools
     covered: set[str] = set()
-    for shard, count in ((1, 241), (2, 133)):
+    for shard, count in ((1, 243), (2, 133)):
         _ = subprocess.run(
             ["/bin/bash", str(RUNNER), "native-builds", "full", f"shard-{shard}"],
             env=environment,

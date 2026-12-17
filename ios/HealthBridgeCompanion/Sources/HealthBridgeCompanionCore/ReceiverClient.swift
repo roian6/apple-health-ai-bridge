@@ -589,14 +589,10 @@ public final class ReceiverClient: @unchecked Sendable {
               ) == receiverAgreementKeyID else {
             throw ReceiverPairingRedeemError.invalidResponse
         }
-        let installationMaterial = Data(
-            "health-bridge-pairing:installation:\(pendingPairing.installationID)".utf8
-        )
-        let installationHash = Data(SHA256.hash(data: installationMaterial)).hexV1
         return MailboxConnectionIdentityV1(
             receiverID: receiverIDString,
             deviceID: deviceIDString,
-            devicePrincipal: "installation:\(installationHash)",
+            devicePrincipal: installationPrincipal(pendingPairing.installationID),
             deviceSigningKeyID: deviceIdentity.signingKeyID,
             deviceAgreementKeyID: deviceIdentity.agreementKeyID,
             receiverSigningKeyID: receiverSigningKeyID,
@@ -606,6 +602,11 @@ public final class ReceiverClient: @unchecked Sendable {
             opaqueBinding: binding,
             connectionGeneration: UInt64(generation)
         )
+    }
+
+    fileprivate static func installationPrincipal(_ installationID: String) -> String {
+        let material = Data("health-bridge-pairing:installation:\(installationID)".utf8)
+        return "installation:" + Data(SHA256.hash(data: material)).hexV1
     }
 
     private static func origin(of url: URL) -> String {
@@ -972,6 +973,7 @@ public final class ReceiverPairingCoordinator {
             throw ReceiverPairingStateError.pendingPairingConflict
         }
         if let mailboxIdentity = credential.mailboxIdentity {
+            try stateStore.recordMailboxRedemption(mailboxIdentity, for: pending)
             try settingsStore.saveMailboxPairing(
                 receiverURLString: credential.receiverURLString,
                 bearerToken: credential.bearerToken,
@@ -1029,15 +1031,38 @@ public final class ReceiverPairingCoordinator {
     }
 
     private func promotedCredential(_ pending: ReceiverPendingPairing) throws -> ReceiverPairingCredential? {
-        guard pending.transport == .direct,
-              let record = try settingsStore.currentConnectionRecordV2(),
-              case .paired(.directHTTP) = record.activation,
-              case .directHTTP(.active, let active) = record.transportConfigurations.first,
-              active.receiverURLString == pending.receiverURLString,
-              active.bearerToken == pending.deviceCredential else { return nil }
+        guard pending.mailboxBootstrap == nil, let record = try settingsStore.currentConnectionRecordV2(),
+              try stateStore.existingInstallationID() == pending.installationID else { return nil }
+        let direct = DirectHTTPConnectionConfigurationV1(
+            receiverURLString: pending.receiverURLString, bearerToken: pending.deviceCredential
+        )
+        let mailbox: MailboxConnectionIdentityV1?
+        switch (pending.transport, record.activation) {
+        case (.direct, .paired(.directHTTP)):
+            guard record.transportConfigurations == [.directHTTP(activation: .active, configuration: direct)]
+            else { return nil }
+            mailbox = nil
+        case (.mailbox, .paired(.mailbox)):
+            // URL-based Mailbox stores the redeemed credential on its inactive
+            // HTTP transport. Native URL-free pairing has separate receipts.
+            let keys = try mailboxKeyStore.publicSummary()
+            guard case .available(let identity) = record.mailboxIdentity,
+                  pending.redeemedMailboxIdentity.map({ $0 == identity }) ?? true,
+                  record.localScope.bindingID == identity.opaqueBinding,
+                  identity.devicePrincipal == ReceiverClient.installationPrincipal(pending.installationID),
+                  keys.state == .active, keys.signingKeyID == identity.deviceSigningKeyID,
+                  keys.agreementKeyID == identity.deviceAgreementKeyID,
+                  record.transportConfigurations == [
+                    .directHTTP(activation: .inactive, configuration: direct),
+                    .mailbox(activation: .active, configuration: .init())
+                  ] else { throw ReceiverPairingStateError.pendingPairingConflict }
+            mailbox = identity
+        default:
+            return nil
+        }
         return ReceiverPairingCredential(
-            label: pending.label, receiverURLString: active.receiverURLString, bearerToken: active.bearerToken,
-            tokenPrefix: String(active.bearerToken.prefix(11)), mailboxIdentity: nil
+            label: pending.label, receiverURLString: direct.receiverURLString, bearerToken: direct.bearerToken,
+            tokenPrefix: String(direct.bearerToken.prefix(11)), mailboxIdentity: mailbox
         )
     }
 

@@ -1416,6 +1416,9 @@ public final class FileOutbox {
         var manifest = try reconciledManifest()
         let saved = try loadObservationCheckpoint()
         if let bound = owner ?? manifest.observationOwner ?? saved?.owner {
+            guard !bound.binding.hasPrefix(ReceiverSettingsStore.importedBindingPrefix) else {
+                throw ReceiverPairingStateError.enrollmentRequired
+            }
             guard let saved else { throw SequenceError.invalidManifest }
             var checkpoint = try observationCheckpoint(for: bound, manifest: manifest, saved: saved)
             guard checkpoint.nextSequence < UInt64.max else { throw SequenceError.exhausted }
@@ -5931,6 +5934,7 @@ public struct ReceiverPendingPairing: Codable, Equatable, Sendable {
     // Binding verified before HTTP redemption. The empty string records
     // an unpaired enrollment. Older pending tuples have no such evidence.
     public fileprivate(set) var redemptionBinding: String?
+    fileprivate(set) var redeemedMailboxIdentity: MailboxConnectionIdentityV1?
     public let label: String
     public let receiverURLString: String
     public let redeemURLString: String
@@ -5994,7 +5998,7 @@ public struct ReceiverPendingPairing: Codable, Equatable, Sendable {
         case mailboxProtocolVersion
         case mailboxBootstrap, expiresAt, sealedRequest, nativeExpectedGeneration
         case publicationMayHaveOccurred, nativeCancellationConfirmed
-        case redemptionBinding
+        case redemptionBinding, redeemedMailboxIdentity
     }
 
     public init(from decoder: Decoder) throws {
@@ -6022,6 +6026,7 @@ public struct ReceiverPendingPairing: Codable, Equatable, Sendable {
         publicationMayHaveOccurred = try container.decodeIfPresent(Bool.self, forKey: .publicationMayHaveOccurred) ?? false
         nativeCancellationConfirmed = try container.decodeIfPresent(Bool.self, forKey: .nativeCancellationConfirmed) ?? false
         redemptionBinding = try container.decodeIfPresent(String.self, forKey: .redemptionBinding)
+        redeemedMailboxIdentity = try container.decodeIfPresent(MailboxConnectionIdentityV1.self, forKey: .redeemedMailboxIdentity)
         switch (decodedTransport, legacyMailboxProtocolVersion) {
         case (.some(.direct), nil), (nil, nil):
             transport = .direct
@@ -6049,6 +6054,7 @@ public struct ReceiverPendingPairing: Codable, Equatable, Sendable {
         try container.encode(platform, forKey: .platform)
         try container.encode(transport, forKey: .transport)
         try container.encodeIfPresent(redemptionBinding, forKey: .redemptionBinding)
+        try container.encodeIfPresent(redeemedMailboxIdentity, forKey: .redeemedMailboxIdentity)
         if mailboxBootstrap != nil {
             try container.encodeIfPresent(mailboxBootstrap, forKey: .mailboxBootstrap)
             try container.encodeIfPresent(expiresAt, forKey: .expiresAt)
@@ -6082,6 +6088,11 @@ public struct ReceiverPendingPairing: Codable, Equatable, Sendable {
     }
 
     func validateNativeState() throws {
+        if redeemedMailboxIdentity != nil {
+            guard transport == .mailbox, mailboxBootstrap == nil, redemptionBinding != nil else {
+                throw ReceiverPairingRedeemError.invalidResponse
+            }
+        }
         guard mailboxBootstrap != nil else {
             guard expiresAt == nil, sealedRequest == nil, nativeExpectedGeneration == nil,
                   !publicationMayHaveOccurred, !nativeCancellationConfirmed else {
@@ -6125,6 +6136,7 @@ public struct ReceiverPendingPairing: Codable, Equatable, Sendable {
 }
 
 public enum ReceiverPairingStateError: LocalizedError, Equatable {
+    case enrollmentRequired
     case orderedSource
     case outboxUnavailable
     case pendingPairingConflict
@@ -6133,6 +6145,8 @@ public enum ReceiverPairingStateError: LocalizedError, Equatable {
 
     public var errorDescription: String? {
         switch self {
+        case .enrollmentRequired:
+            "Use a fresh pairing invitation or setup code. An imported key cannot verify this installation for ordered samples."
         case .orderedSource:
             "The receiver cannot verify continuity for ordered samples. Keep the current connection to preserve corrections."
         case .outboxUnavailable:
@@ -6303,6 +6317,19 @@ public final class ReceiverPairingStateStore {
         verified.redemptionBinding = binding
         try persistPending(verified)
         return verified
+    }
+
+    func recordMailboxRedemption(_ identity: MailboxConnectionIdentityV1, for pending: ReceiverPendingPairing) throws {
+        guard try loadPending() == pending, try !hasPendingCancellation() else {
+            throw ReceiverPairingStateError.pendingPairingConflict
+        }
+        if let previous = pending.redeemedMailboxIdentity {
+            guard previous == identity else { throw ReceiverPairingStateError.pendingPairingConflict }
+            return
+        }
+        var redeemed = pending
+        redeemed.redeemedMailboxIdentity = identity
+        try persistPending(redeemed)
     }
 
     public func hasPendingCancellation() throws -> Bool {
@@ -7079,10 +7106,30 @@ public final class ReceiverSettingsStore {
             && (explicitLegacyURL == nil || explicitLegacyURL == Self.defaultReceiverURLString)
     }
 
+    // Persist credential provenance with the random local binding so that
+    // reopening or resetting the outbox cannot turn an import into enrollment.
+    // The dot falls outside both UUID and Mailbox base64url alphabets.
+    fileprivate static let importedBindingPrefix = "imported."
+
+    public func saveImportedCredential(
+        receiverURLString: String, bearerToken: String, expectedGeneration: String, rotateBindingID: Bool = false
+    ) throws {
+        try requireCurrentGeneration(expectedGeneration)
+        guard try !receiverSettingsAreCleared() else { throw ReceiverPairingStateError.enrollmentRequired }
+        try saveDirect(receiverURLString: receiverURLString, bearerToken: bearerToken,
+                       rotateBindingID: rotateBindingID, imported: true)
+    }
+
     public func save(
-        receiverURLString newReceiverURLString: String,
-        bearerToken newBearerToken: String,
-        rotateBindingID: Bool = false
+        receiverURLString: String, bearerToken: String, rotateBindingID: Bool = false
+    ) throws {
+        try saveDirect(receiverURLString: receiverURLString, bearerToken: bearerToken,
+                       rotateBindingID: rotateBindingID, imported: false)
+    }
+
+    private func saveDirect(
+        receiverURLString newReceiverURLString: String, bearerToken newBearerToken: String,
+        rotateBindingID: Bool, imported: Bool
     ) throws {
         let previous = try authoritativeRecordForMutation()
         if case .paired(activeTransport: .mailbox) = previous.activation {
@@ -7098,7 +7145,7 @@ public final class ReceiverSettingsStore {
                     ? try Self.nextGeneration(after: previous.localScope.generation)
                     : previous.localScope.generation,
                 bindingID: settingsChanged || previous.localScope.bindingID.isEmpty
-                ? UUID().uuidString.lowercased()
+                ? (imported ? Self.importedBindingPrefix : "") + UUID().uuidString.lowercased()
                 : previous.localScope.bindingID
             ),
             mailboxIdentity: .unavailable(.notProvisionedByLegacyHTTPPairing),

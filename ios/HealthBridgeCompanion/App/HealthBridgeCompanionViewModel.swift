@@ -1354,6 +1354,11 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 let newReceiverURLString = receiverURLString
                 let previousBindingID = settingsStore.receiverBindingID
                 let newBearerToken = bearerToken
+                guard try !settingsStore.receiverSettingsAreCleared() else {
+                    statusIsError = true
+                    statusMessage = describe(ReceiverPairingStateError.enrollmentRequired)
+                    return
+                }
                 let transition: (
                     result: Void,
                     committedGeneration: String,
@@ -1364,14 +1369,12 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                         cancelPairingOperation: true
                     ) { expectedGeneration in
                         guard let outbox = self.outbox else { throw ReceiverPairingStateError.outboxUnavailable }
-                        if try self.settingsStore.receiverSettingsAreCleared() {
-                            try self.pairingStateStore.prepareUnpairedEnrollment(settings: self.settingsStore)
-                        } else if try outbox.hasIssuedObservation(),
+                        if try outbox.hasIssuedObservation(),
                            try self.settingsStore.loadBearerToken() != newBearerToken
                             || self.settingsStore.receiverURLString != newReceiverURLString {
                             throw ReceiverPairingStateError.orderedSource
                         }
-                        try self.settingsStore.save(
+                        try self.settingsStore.saveImportedCredential(
                             receiverURLString: newReceiverURLString,
                             bearerToken: newBearerToken,
                             expectedGeneration: expectedGeneration
@@ -3386,6 +3389,9 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             if hasPendingPairing {
                 throw ReceiverPairingStateError.pendingPairingConflict
             }
+            guard try !settingsStore.receiverSettingsAreCleared() else {
+                throw ReceiverPairingStateError.enrollmentRequired
+            }
             let isReplacingConnection = receiverSettingsSaved
             let previousGeneration = settingsStore.receiverSettingsGenerationToken
             do {
@@ -3394,12 +3400,10 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                     diagnosePairingCommitBarriers: true
                 ) { expectedGeneration in
                     guard let outbox = self.outbox else { throw ReceiverPairingStateError.outboxUnavailable }
-                    if try self.settingsStore.receiverSettingsAreCleared() {
-                        try self.pairingStateStore.prepareUnpairedEnrollment(settings: self.settingsStore)
-                    } else if try outbox.hasIssuedObservation() {
+                    if try outbox.hasIssuedObservation() {
                         throw ReceiverPairingStateError.orderedSource
                     }
-                    try self.settingsStore.save(
+                    try self.settingsStore.saveImportedCredential(
                         receiverURLString: bundle.receiverURLString,
                         bearerToken: bundle.bearerToken,
                         expectedGeneration: expectedGeneration,
@@ -8018,13 +8022,11 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         guard let cursorStore else {
             throw CompanionPrivateStorageError.cursorStoreUnavailable
         }
-        if sleepSourceKey == nil {
-            let installationID = try pairingStateStore.loadOrCreateInstallationID()
-            sleepSourceKey = "apple_health.phone.\(installationID.lowercased())"
-        }
-        guard let sleepSourceKey else {
-            throw KeychainReceiverTokenStoreError.unavailable
-        }
+        // A credential can commit before pending cleanup throws. The binding
+        // may already match on retry, so refresh the source on every admission.
+        let installationID = try pairingStateStore.loadOrCreateInstallationID()
+        let sleepSourceKey = "apple_health.phone.\(installationID.lowercased())"
+        self.sleepSourceKey = sleepSourceKey
         try outbox.requireUploadAdmission()
         try pairingStateStore.prepareObservationOrder(in: outbox, binding: settingsStore.ensureAtomicConnectionRecord())
         if settingsStore.activeTransport == .directHTTP,

@@ -281,7 +281,9 @@ uv run health-bridge receiver revoke-device \
 
 ## Legacy v1 compatibility
 
-Already paired devices and existing `/v1/batches` bearer credentials continue to work. The iOS parser accepts v1 pairing material during the migration window.
+Already paired devices and existing `/v1/batches` bearer credentials continue to work. After disconnecting, pair with a fresh invitation or setup code. A pasted key or v1 bundle may still point to an earlier installation even if the server URL has changed.
+
+Before the first ordered sample, the app can still save replacement v1 or manually entered credentials on an existing connection. These imports cannot start ordered sync. Use a fresh invitation or setup code to enroll. To preserve corrections when resetting private storage, keep the existing connection.
 
 New CLI pairing defaults to invitation v2. Creating a v1 QR bundle that directly contains a long-lived bearer requires explicit expert opt-in:
 
@@ -330,7 +332,7 @@ A complete pairing test proves:
 - network loss, termination, and active-Keychain failure preserve retry state and the previous active connection;
 - successful promotion stores the final credential and clears pending pairing state;
 - re-pairing the same installation revokes its previous active v2 token in the redemption transaction;
-- v1 material still imports during the compatibility window;
+- an unpaired phone requires enrollment and rejects a pasted key or v1 bundle;
 - the app moves to Health permission or ready-to-sync state;
 - foreground sync creates new receiver-side sync runs after Health permission.
 

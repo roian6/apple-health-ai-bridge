@@ -305,6 +305,68 @@ def test_native_private_reset_preserves_tombstone_order(tmp_path: Path) -> None:
             ]
 
 
+def test_native_imported_token_cannot_prove_source_continuity(tmp_path: Path) -> None:
+    """A local ID change cannot rebind a bearer already mapped in a database."""
+    replay = os.environ.get("HEALTH_BRIDGE_SYNTHETIC_REPLAY")
+    if not replay:
+        pytest.skip("Set HEALTH_BRIDGE_SYNTHETIC_REPLAY for the Swift export")
+
+    first, second = tmp_path / "first.sqlite", tmp_path / "second.sqlite"
+    pair(first, installation_id=INSTALLATION_A, token=TOKEN_A, suffix="a")
+    pair(second, installation_id=INSTALLATION_B, token=TOKEN_A, suffix="b")
+    server = build_receiver_server(first, host="127.0.0.1", port=0)
+    thread = Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{server_port(server)}/v1/batches"
+        # Identical endpoint and imported credential, independent databases.
+        # The Swift exports share a sample UUID but use separate namespaces.
+        for db, installation, stream, counts in (
+            (first, INSTALLATION_A, "control", (0, 1)),
+            (second, INSTALLATION_B, "reset", (1, 0)),
+        ):
+            server.db_path = db
+            assert (
+                post_bytes(url, TOKEN_A, (Path(replay) / "control-0.json").read_bytes())
+                == 202
+            )
+            for index in (1, 2, 2):
+                # Simulate the prohibited import by splicing a fresh order onto
+                # the old sample. Even the lost deletion and its retry get 202.
+                body = (Path(replay) / f"{stream}-{index}.json").read_bytes()
+                assert post_bytes(url, TOKEN_A, body) == 202
+            with closing(sqlite3.connect(db)) as connection:
+                assert (
+                    connection.execute(
+                        """select (select count(*) from samples),
+                              (select count(*) from deleted_records)"""
+                    ).fetchone()
+                    == counts
+                )
+                assert connection.execute(
+                    "select source_key from sources"
+                ).fetchall() == [(canonical_source_key(installation),)]
+
+        fixture = HealthBridgeBatchV1.model_validate_json(
+            Path("fixtures/health_bridge_batch_v1.synthetic.json").read_bytes()
+        )
+        sleep = fixture.model_copy(
+            update={"samples": (), "workouts": (), "deleted_records": ()}
+        )
+        assert sleep.sleep_sessions
+        stale = with_source_key(sleep, f"apple_health.phone.{INSTALLATION_A}")
+        current = with_source_key(sleep, f"apple_health.phone.{INSTALLATION_B}")
+        with pytest.raises(HTTPError) as denied:
+            _ = post_batch(url, TOKEN_A, stale)
+        with denied.value as rejection:
+            assert rejection.code == 403
+        assert post_batch(url, TOKEN_A, current) == 202
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
 def test_native_direct_packing_parity_and_retry(tmp_path: Path) -> None:
     """Use the same empty scratch directory for the Swift exporter and this test."""
     replay = os.environ.get("HEALTH_BRIDGE_SYNTHETIC_REPLAY")

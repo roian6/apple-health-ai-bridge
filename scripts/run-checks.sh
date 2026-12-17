@@ -224,7 +224,7 @@ run_app_tests() (
   local first=(
     HealthBridgeCompanionResetAdmissionTests:158
     BackgroundAcceptedTransferObservationAppTests:16
-    CompanionConnectionPresentationAppTests:11 CompanionPairingInputAppTests:16
+    CompanionConnectionPresentationAppTests:11 CompanionPairingInputAppTests:18
     NutritionMailboxBackgroundStoreAppTests:1 MailboxReceiverCapabilitiesTests:9
     NutritionCompatibilityTests:15 NutritionOrderingTests:10 ReceiverCapabilityResolverTests:5
   )
@@ -354,10 +354,11 @@ run_native_lane() (
       cd "$root"
       mkdir "$parity/home"
       HOME="$parity/home" uv run pytest -q \
+        tests/receiver/test_receiver_source_binding.py::test_native_imported_token_cannot_prove_source_continuity \
         tests/receiver/test_receiver_source_binding.py::test_native_private_reset_preserves_tombstone_order \
         tests/receiver/test_receiver_source_binding.py::test_native_direct_packing_parity_and_retry \
         | tee "$output/receiver-replay.log"
-      grep -Eq "^2 passed" "$output/receiver-replay.log" ;;
+      grep -Eq "^3 passed" "$output/receiver-replay.log" ;;
     shipping-simulator)
       xcodebuild -project HealthBridgeCompanion.xcodeproj \
         -target HealthBridgeCompanion -sdk iphonesimulator -configuration Debug \
