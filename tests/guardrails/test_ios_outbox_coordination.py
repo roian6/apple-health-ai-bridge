@@ -149,9 +149,11 @@ def test_background_task_ownership_is_durable_from_resume_through_reconciliation
     schedule_end = uploader.index("func cancelPendingUploads()", schedule_start)
     schedule = uploader[schedule_start:schedule_end]
     ledger_begin = schedule.index("try taskOwnershipStore.begin(")
-    coordinator_begin = schedule.index("eventFinalizationCoordinator.begin(")
+    lease = schedule.index("leasedTaskIDs.insert(")
+    assert uploader.count("eventFinalizationCoordinator.begin(") == 1
+    assert "eventFinalizationCoordinator.begin(taskID)" in uploader
     resume = schedule.index("task.resume()")
-    assert ledger_begin < coordinator_begin < resume
+    assert ledger_begin < lease < resume
 
     cancel_start = uploader.index("private func performPendingUploadCancellation()")
     cancel_end = uploader.index("func cancelInheritedLegacyUploads()", cancel_start)
@@ -173,7 +175,7 @@ def test_background_task_ownership_is_durable_from_resume_through_reconciliation
     assert persist < current_task_start
     assert reconcile < barrier < remove
 
-    recovery_start = uploader.index("private func recoverPersistedTaskCompletions()")
+    recovery_start = uploader.index("func recoverPersistedTaskCompletions()")
     recovery_end = uploader.index(
         "private static func dispatchCompletionHandler", recovery_start
     )

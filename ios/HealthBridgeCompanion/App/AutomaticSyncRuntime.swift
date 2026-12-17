@@ -59,7 +59,7 @@ final class AutomaticSyncRuntime {
         var outcome: AutomaticSyncDiagnosticRunOutcome?
     }
 
-    private var pendingProcessing: [ProcessingRequest] = []
+    private var pendingProcessing: [UUID: ProcessingRequest] = [:]
 
     private lazy var engine = AutomaticSyncEngine(
         pendingStore: viewModel.automaticSyncSettingsStore,
@@ -81,8 +81,9 @@ final class AutomaticSyncRuntime {
             let startingUnlockGeneration = self.unlockGeneration
             // Requests arriving during this await belong to the next coalesced
             // opportunity, even when it takes another trigger's diagnostic ID.
-            let processing = self.pendingProcessing
-            self.pendingProcessing.removeAll()
+            let processing = opportunity.processingRequestIDs.compactMap {
+                self.pendingProcessing.removeValue(forKey: $0)
+            }
             let diagnostic = await viewModel.performAutomaticSyncOpportunity(
                 opportunity: opportunity,
                 processPendingTypes: processPendingTypes
@@ -113,7 +114,7 @@ final class AutomaticSyncRuntime {
 
     func prepareForBackgroundLaunch() {
         guard viewModel.automaticSyncLaunchPreparationIsAllowed else { return }
-        platform.setUploadAdmission(true)
+        platform.setUploadAdmission(viewModel.automaticSyncRuntimeIsReady)
         isActivated = true
         startObservers(allowBeforeBootstrap: true)
         platform.scheduleRefresh(viewModel)
@@ -134,6 +135,10 @@ final class AutomaticSyncRuntime {
         if scheduleOutbox, viewModel.usesMailboxTransport || foregroundCatchUpTask == nil {
             viewModel.schedulePendingBackgroundOutboxUploadsIfAllowed()
         }
+    }
+
+    func suspendUploadAdmission() {
+        platform.setUploadAdmission(false)
     }
 
     func stopAdmission() {
@@ -225,6 +230,7 @@ final class AutomaticSyncRuntime {
 
     func handleBackgroundRefresh() async {
         platform.consumeRefresh()
+        defer { BackgroundRefreshScheduler.scheduleDirectProcessingIfNeeded(viewModel: viewModel) }
         reconcileRegistrations()
         try? await engine.requestRun(
             reason: .scheduledRefresh,
@@ -248,13 +254,18 @@ final class AutomaticSyncRuntime {
         if !viewModel.automaticSyncRuntimeIsReady { await viewModel.bootstrap() }
         guard !Task.isCancelled, viewModel.automaticSyncRuntimeIsReady,
               viewModel.backgroundRefreshConnectionGeneration == generation else { return false }
-        guard viewModel.hasQueuedDirectUploads else { return true }
+        switch viewModel.directProcessingWork {
+        case .empty: return true
+        case .unavailable: return false
+        case .pending: break
+        }
         let request = ProcessingRequest()
-        pendingProcessing.append(request)
-        defer { pendingProcessing.removeAll { $0 === request } }
+        let id = UUID()
+        pendingProcessing[id] = request
+        defer { pendingProcessing[id] = nil }
         do {
-            try await engine.requestRun(reason: .scheduledRefresh)
-            return !Task.isCancelled && (request.outcome == .completed || request.outcome == .deferred)
+            try await engine.requestRun(reason: .scheduledRefresh, processingRequestID: id)
+            return !Task.isCancelled && viewModel.directProcessingWork != .unavailable && (request.outcome == .completed || request.outcome == .deferred)
         } catch {
             if Task.isCancelled { viewModel.noteAutomaticSyncExpiration() }
             return false

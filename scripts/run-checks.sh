@@ -222,11 +222,11 @@ run_app_tests() (
   local lane="$1" suite simulator selection device runtime total=0
   # Balance by XCTest duration. Keep storage, actor and provider tests on iOS.
   local first=(
-    HealthBridgeCompanionResetAdmissionTests:138
-    BackgroundAcceptedTransferObservationAppTests:15
+    HealthBridgeCompanionResetAdmissionTests:145
+    BackgroundAcceptedTransferObservationAppTests:16
     CompanionConnectionPresentationAppTests:11 CompanionPairingInputAppTests:16
     NutritionMailboxBackgroundStoreAppTests:1 MailboxReceiverCapabilitiesTests:9
-    NutritionCompatibilityTests:15 NutritionOrderingTests:7 ReceiverCapabilityResolverTests:5
+    NutritionCompatibilityTests:15 NutritionOrderingTests:8 ReceiverCapabilityResolverTests:5
   )
   local second=(
     CompanionSyncPresentationAppTests:57 NutritionCompatibilityAppTests:27
@@ -266,12 +266,40 @@ print(*max(phones)[1:])
     *) usage ;;
   esac
   if [[ "$lane" != all ]]; then
-    # Boot returns before the OS is ready. Xcode compiles while it starts.
     # Only ever boot or delete the disposable device created by this shard.
     simulator="$(xcrun simctl create "HealthBridge-$lane-$$" "$device" "$runtime")"
     [[ "$simulator" =~ ^[0-9A-Fa-f-]{36}$ ]] || exit 1
     trap 'xcrun simctl delete "$simulator"' EXIT
-    xcrun simctl boot "$simulator"
+    if ! xcrun simctl boot "$simulator" || ! xcrun simctl bootstatus "$simulator" -b ||
+       ! python3 -c '
+import re, subprocess, sys, time
+device = sys.argv[1]
+command = ["xcodebuild", "-project", "HealthBridgeCompanion.xcodeproj",
+           "-scheme", "HealthBridgeCompanion", "-showdestinations"]
+for attempt in range(12):
+    try:
+        listing = subprocess.run(command, text=True, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, timeout=10)
+    except subprocess.TimeoutExpired:
+        continue
+    available = listing.stdout.split("Ineligible destinations")[0]
+    if listing.returncode == 0 and re.search(r"\bid:\s*" + re.escape(device) + r"\b", available):
+        sys.exit(0)
+    time.sleep(1)
+sys.exit("Simulator missing from scheme destinations: " + device)
+' "$simulator"; then
+      xcrun simctl list runtimes >&2 || true
+      xcrun simctl list devices available >&2 || true
+      python3 -c '
+import subprocess
+try:
+    subprocess.run(["xcodebuild", "-project", "HealthBridgeCompanion.xcodeproj",
+                    "-scheme", "HealthBridgeCompanion", "-showdestinations"], timeout=10)
+except subprocess.TimeoutExpired:
+    print("Timed out listing scheme destinations")
+' >&2 || true
+      exit 1
+    fi
     filters+=(test)
   fi
   xcodebuild -project HealthBridgeCompanion.xcodeproj -scheme HealthBridgeCompanion \
@@ -303,9 +331,22 @@ run_native_lane() (
   case "$lane" in
     all|shard-1|shard-2) run_app_tests "$lane" ;;
     swift)
+      local parity
+      parity="$(mktemp -d "${TMPDIR:-/tmp}/bridge-replay.XXXXXXXX")"
+      trap 'rm -r -- "$parity"' EXIT
+      export HEALTH_BRIDGE_SYNTHETIC_REPLAY="$parity"
       swift test --scratch-path "$output/swift" --cache-path "$output/swift-cache" | tee "$output/swift.log"
       # These pure HTTP decoding cases are SwiftPM-only on hosted CI.
-      check_suite ReceiverCapabilitiesTests:3 "$output/swift.log" ;;
+      check_suite ReceiverCapabilitiesTests:3 "$output/swift.log"
+      for stream in single packed; do
+        [[ -s "$parity/$stream-0.json" ]] || { echo "Missing Swift $stream export" >&2; exit 1; }
+      done
+      cd "$root"
+      mkdir "$parity/home"
+      HOME="$parity/home" uv run pytest -q \
+        tests/receiver/test_receiver_source_binding.py::test_native_direct_packing_parity_and_retry \
+        | tee "$output/receiver-replay.log"
+      grep -Eq "^1 passed" "$output/receiver-replay.log" ;;
     shipping-simulator)
       xcodebuild -project HealthBridgeCompanion.xcodeproj \
         -target HealthBridgeCompanion -sdk iphonesimulator -configuration Debug \

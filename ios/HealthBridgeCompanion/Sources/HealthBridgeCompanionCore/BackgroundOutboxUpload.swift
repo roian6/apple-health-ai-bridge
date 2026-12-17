@@ -70,6 +70,14 @@ public struct DirectHTTPTransport: DeliveryTransport {
     private let alreadyScheduledItemIDs: Set<String>
     private let schedule: Schedule
 
+    // Copies share one snapshot of the unproven FIFO. Once an item has
+    // been leased, the caller needs a new snapshot to deliver another.
+    private final class FIFOLease {
+        let lock = NSLock()
+        var claimed = false
+    }
+    private let lease = FIFOLease()
+
     public init(
         receiverURL: URL,
         bearerToken: String,
@@ -88,12 +96,23 @@ public struct DirectHTTPTransport: DeliveryTransport {
 
     @discardableResult
     public func deliver(_ input: DeliveryTransportInput) throws -> DeliveryTransportResult {
-        try publish([input.item]) == 0 ? .collected : .published
+        guard alreadyScheduledItemIDs.isEmpty, lease.lock.withLock({
+            guard !lease.claimed else { return false }
+            lease.claimed = true
+            return true
+        }) else { return .collected }
+        do {
+            _ = try publish([input.item])
+            return .published
+        } catch {
+            lease.lock.withLock { lease.claimed = false }
+            throw error
+        }
     }
 
     /// Items must already have passed the outbox dependency check.
     func publish(_ independent: [FileOutboxItem]) throws -> Int {
-        let plans = try BackgroundOutboxUploadPlanner.plan(
+        let plans = try BackgroundOutboxUploadPlanner.checkedWindow(
             pendingItems: independent,
             receiverURL: receiverURL,
             bearerToken: bearerToken,
@@ -252,7 +271,19 @@ public enum BackgroundOutboxUploadPlanner {
         guard maxTaskCount > 0 else {
             throw BackgroundOutboxUploadPlannerError.invalidMaxTaskCount
         }
-        let available = min(defaultMaxTaskCount, maxTaskCount) - alreadyScheduledItemIDs.count
+        guard alreadyScheduledItemIDs.isEmpty else { return [] }
+        return try checkedWindow(
+            pendingItems: Array(pendingItems.prefix(1)), receiverURL: receiverURL,
+            bearerToken: bearerToken, receiverGeneration: receiverGeneration,
+            receiverBindingID: receiverBindingID, alreadyScheduledItemIDs: []
+        )
+    }
+
+    static func checkedWindow(
+        pendingItems: [FileOutboxItem], receiverURL: URL, bearerToken: String,
+        receiverGeneration: String, receiverBindingID: String, alreadyScheduledItemIDs: Set<String>
+    ) throws -> [BackgroundOutboxUploadPlan] {
+        let available = defaultMaxTaskCount - alreadyScheduledItemIDs.count
         guard available > 0 else {
             return []
         }
@@ -436,6 +467,8 @@ public final class FileBackgroundUploadTaskOwnershipStore: @unchecked Sendable {
     private let fileURL: URL
     private let fileManager: FileManager
     private let lock = NSLock()
+    private var callbacks: [Int: BackgroundUploadTaskCompletion] = [:]
+    var completionWriteProbe: ((Bool) throws -> Void)?
 
     public init(fileURL: URL, fileManager: FileManager = .default) throws {
         self.fileURL = fileURL
@@ -479,12 +512,42 @@ public final class FileBackgroundUploadTaskOwnershipStore: @unchecked Sendable {
         _ completion: BackgroundUploadTaskCompletion,
         forTaskID taskID: Int
     ) throws {
-        try mutate { manifest in
-            guard let index = manifest.records.firstIndex(where: { $0.taskID == taskID }) else {
-                throw BackgroundUploadTaskOwnershipStoreError.missingTaskID
-            }
+        lock.lock()
+        defer { lock.unlock() }
+        callbacks[taskID] = completion
+        try flushCallbacksLocked()
+    }
+
+    func retryCompletions() throws {
+        lock.lock()
+        defer { lock.unlock() }
+        try flushCallbacksLocked()
+    }
+
+    private func flushCallbacksLocked() throws {
+        guard !callbacks.isEmpty else { return }
+        var manifest = try loadManifest()
+        for (taskID, completion) in callbacks {
+            guard let index = manifest.records.firstIndex(where: { $0.taskID == taskID }) else { continue }
             manifest.records[index] = manifest.records[index].recording(completion)
         }
+        try completionWriteProbe?(false)
+        try persist(manifest)
+        try completionWriteProbe?(true)
+        callbacks.removeAll()
+    }
+
+    // Compare under the same lock as delegate writes. A late callback or a
+    // reused task identifier invalidates the absence proof.
+    func releaseAbsentOwner(_ owner: BackgroundUploadTaskOwnership) throws -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        var manifest = try loadManifest()
+        guard owner.completion == nil, callbacks[owner.taskID] == nil,
+              let index = manifest.records.firstIndex(of: owner) else { return false }
+        manifest.records.remove(at: index)
+        try persist(manifest)
+        return true
     }
 
     public func remove(taskID: Int) throws {
@@ -622,7 +685,7 @@ public final class BackgroundEventFinalizationCoordinator<ID: Hashable>: @unchec
 
     private let lock = NSLock()
     private var pendingIDs: Set<ID> = []
-    private var eventsFinished = false
+    private var finishingIDs: Set<ID>?
     private var completionHandlers: [() -> Void] = []
     private var generation: UInt64 = 0
 
@@ -633,7 +696,7 @@ public final class BackgroundEventFinalizationCoordinator<ID: Hashable>: @unchec
         let joinsExistingCycle = !completionHandlers.isEmpty
         completionHandlers.append(handler)
         if !joinsExistingCycle {
-            eventsFinished = false
+            finishingIDs = nil
         }
         generation &+= 1
         let readyHandler = takeReadyHandlerLocked()
@@ -651,6 +714,7 @@ public final class BackgroundEventFinalizationCoordinator<ID: Hashable>: @unchec
 
     public func complete(_ id: ID) -> (() -> Void)? {
         lock.lock()
+        finishingIDs?.remove(id)
         if pendingIDs.remove(id) != nil {
             generation &+= 1
         }
@@ -680,11 +744,11 @@ public final class BackgroundEventFinalizationCoordinator<ID: Hashable>: @unchec
     public func markEventsFinished() -> (() -> Void)? {
         lock.lock()
         guard !completionHandlers.isEmpty else {
-            eventsFinished = false
+            finishingIDs = nil
             lock.unlock()
             return nil
         }
-        eventsFinished = true
+        if finishingIDs == nil { finishingIDs = pendingIDs }
         generation &+= 1
         let readyHandler = takeReadyHandlerLocked()
         lock.unlock()
@@ -692,12 +756,12 @@ public final class BackgroundEventFinalizationCoordinator<ID: Hashable>: @unchec
     }
 
     private func takeReadyHandlerLocked() -> (() -> Void)? {
-        guard eventsFinished, pendingIDs.isEmpty, !completionHandlers.isEmpty else {
+        guard finishingIDs?.isEmpty == true, !completionHandlers.isEmpty else {
             return nil
         }
         let readyHandlers = completionHandlers
         completionHandlers.removeAll()
-        eventsFinished = false
+        finishingIDs = nil
         generation &+= 1
         return {
             readyHandlers.forEach { $0() }

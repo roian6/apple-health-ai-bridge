@@ -293,7 +293,8 @@ final class CompanionConnectionPresentationAppTests: XCTestCase {
         XCTAssertEqual(fixture.settings.receiverSettingsGenerationToken, generation)
         XCTAssertNotNil(try fixture.outbox.pendingItem(id: queued.id))
 
-        try fixture.outbox.markUploaded(queued)
+        let finalizer = OutboxDeliveryCursorFinalizer(outbox: fixture.outbox, cursorStore: fixture.cursors)
+        XCTAssertTrue(try finalizer.recordDirectReceiverAcceptance(itemID: queued.id, receiverBindingID: binding))
         let success = await viewModel.disconnectReceiver()
 
         XCTAssertEqual(success, .disconnected(pendingOutboxCount: 0))

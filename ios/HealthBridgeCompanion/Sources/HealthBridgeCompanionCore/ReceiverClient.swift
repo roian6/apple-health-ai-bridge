@@ -300,6 +300,7 @@ public final class ReceiverClient: @unchecked Sendable {
     private static let uploadResourceTimeout: TimeInterval = 3_600
     private let session: URLSession
     private let ownsSession: Bool
+    private let waitForDeadline: @Sendable (ContinuousClock.Instant) async throws -> Void
 
     public static func foregroundSessionConfiguration() -> URLSessionConfiguration {
         let configuration = URLSessionConfiguration.default
@@ -309,7 +310,13 @@ public final class ReceiverClient: @unchecked Sendable {
         return configuration
     }
 
-    public init(session: URLSession? = nil) {
+    public init(
+        session: URLSession? = nil,
+        waitForDeadline: @escaping @Sendable (ContinuousClock.Instant) async throws -> Void = {
+            try await ContinuousClock().sleep(until: $0)
+        }
+    ) {
+        self.waitForDeadline = waitForDeadline
         ownsSession = session == nil
         self.session = session ?? URLSession(
             configuration: Self.foregroundSessionConfiguration(),
@@ -617,8 +624,8 @@ public final class ReceiverClient: @unchecked Sendable {
                 group.addTask { [self] in
                     try await post(batchData, to: url, bearerToken: bearerToken, discardResponse: true)
                 }
-                group.addTask {
-                    try await ContinuousClock().sleep(until: deadline)
+                group.addTask { [waitForDeadline] in
+                    try await waitForDeadline(deadline)
                     throw URLError(.timedOut)
                 }
                 defer { group.cancelAll() }

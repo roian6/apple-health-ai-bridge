@@ -235,12 +235,15 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
         public let reason: AutomaticSyncReason
         public let diagnosticRunID: UUID
         public let bootstrapBeforeRun: Bool
+        public let processingRequestIDs: Set<UUID>
 
         fileprivate init(
             reason: AutomaticSyncReason,
             diagnosticRunID: UUID,
-            bootstrapBeforeRun: Bool
+            bootstrapBeforeRun: Bool,
+            processingRequestIDs: Set<UUID> = []
         ) {
+            self.processingRequestIDs = processingRequestIDs
             self.reason = reason
             self.diagnosticRunID = diagnosticRunID
             self.bootstrapBeforeRun = bootstrapBeforeRun
@@ -266,7 +269,8 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
             return Self(
                 reason: coalescedReason,
                 diagnosticRunID: coalescedRunID,
-                bootstrapBeforeRun: bootstrapBeforeRun || newer.bootstrapBeforeRun
+                bootstrapBeforeRun: bootstrapBeforeRun || newer.bootstrapBeforeRun,
+                processingRequestIDs: processingRequestIDs.union(newer.processingRequestIDs)
             )
         }
     }
@@ -389,12 +393,14 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
     public func requestRun(
         reason: AutomaticSyncReason,
         diagnosticRunID: UUID = UUID(),
-        bootstrapBeforeRun: Bool = false
+        bootstrapBeforeRun: Bool = false,
+        processingRequestID: UUID? = nil
     ) async throws {
         let request = requestRunTask(for: Opportunity(
             reason: reason,
             diagnosticRunID: diagnosticRunID,
-            bootstrapBeforeRun: bootstrapBeforeRun
+            bootstrapBeforeRun: bootstrapBeforeRun,
+            processingRequestIDs: processingRequestID.map { [$0] } ?? []
         ))
         guard request.ownsTask else {
             let waiter = FollowerResultWaiter()
@@ -422,12 +428,14 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
     @MainActor
     public func requestRunWithoutWaiting(
         reason: AutomaticSyncReason,
-        diagnosticRunID: UUID
+        diagnosticRunID: UUID,
+        processingRequestID: UUID? = nil
     ) {
         _ = requestRunTask(for: Opportunity(
             reason: reason,
             diagnosticRunID: diagnosticRunID,
-            bootstrapBeforeRun: false
+            bootstrapBeforeRun: false,
+            processingRequestIDs: processingRequestID.map { [$0] } ?? []
         ))
     }
 
@@ -522,6 +530,7 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
                 .filter { snapshot[$0.key] == $0.value }
             handled.formUnion(coveredGenerations.keys)
             if reason != .manualSync {
+                if result.disposition != .deferred { pendingStore.finishDeferredTurn(typeCode) }
                 switch result.disposition {
                 case .retryableReadFailure, .unknownAvailability:
                     pendingStore.noteReadFailure(for: Array(coveredGenerations.keys))
@@ -1428,6 +1437,7 @@ public final class BackgroundSyncSettingsStore {
         static let cooldown: TimeInterval = 5 * 60
         static let staleInterval: TimeInterval = 60 * 60
         var probes: [String: Int]?
+        var deferredTurns: [String: Int]?
         var order: [String] = []
         var lastCheck: [String: Date] = [:]
         var lastFailure: [String: Date] = [:]
@@ -1471,6 +1481,25 @@ public final class BackgroundSyncSettingsStore {
 
     func automaticSyncTypeCodesInContinuationOrder(_ typeCodes: [String]) -> [String] {
         loadSchedule().ordered(Set(GenericQuantityCoveragePolicy.canonicalTypeCodes(for: typeCodes)))
+    }
+
+    // A speculative lane or dependency normally runs after changed data.
+    // After two missed opportunities reserve the first read for the oldest one.
+    func reserveDeferredTurn(_ ordered: [String], eligible: Set<String>) -> String? {
+        var schedule = loadSchedule()
+        var waits = (schedule.deferredTurns ?? [:]).filter { eligible.contains($0.key) }
+        let reserved = ordered.filter { waits[$0, default: 0] >= 2 }
+            .max { waits[$0, default: 0] < waits[$1, default: 0] }
+        for type in eligible { waits[type] = min(100, waits[type, default: 0] + 1) }
+        schedule.deferredTurns = waits
+        saveSchedule(schedule)
+        return reserved
+    }
+
+    func finishDeferredTurn(_ type: String) {
+        var schedule = loadSchedule()
+        guard schedule.deferredTurns?.removeValue(forKey: type) != nil else { return }
+        saveSchedule(schedule)
     }
 
     func advanceAutomaticSyncContinuation(after typeCode: String, in typeCodes: [String]) throws {

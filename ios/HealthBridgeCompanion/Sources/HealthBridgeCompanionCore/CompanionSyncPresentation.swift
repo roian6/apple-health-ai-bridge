@@ -111,6 +111,15 @@ public struct CompanionSyncPresentation: Equatable, Sendable {
                 "arrow.triangle.2.circlepath", .active
             )
         case .directQueued:
+            let active = min(snapshot.pendingOutboxCount, inFlightCount)
+            if active > 0 {
+                (title, detail, symbol, tone) = (
+                    "Sending queued uploads",
+                    "\(snapshot.pendingOutboxCount - active) queued on this iPhone, \(active) in flight.",
+                    "arrow.triangle.2.circlepath", .active
+                )
+                break
+            }
             (title, detail, symbol, tone) = (
                 "Waiting to send",
                 backgroundSyncEnabled

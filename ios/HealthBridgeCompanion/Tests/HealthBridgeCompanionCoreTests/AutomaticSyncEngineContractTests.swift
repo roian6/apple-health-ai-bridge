@@ -4,6 +4,26 @@ import XCTest
 
 final class AutomaticSyncEngineContractTests: XCTestCase {
     @MainActor
+    func testProcessingIdentitiesBelongOnlyToTheirCoalescedOpportunity() async throws {
+        for firstSucceeded in [false, true] {
+            let fixture = try PendingGenerationFixture()
+            defer { fixture.remove() }
+            var outcomes: [UUID: Bool] = [:]
+            var first = true
+            let engine = AutomaticSyncEngine(pendingStore: fixture.store, processType: { _, _ in .blocked },
+                performOpportunity: { opportunity, _ in
+                    for id in opportunity.processingRequestIDs { outcomes[id] = first ? firstSucceeded : !firstSucceeded }
+                    first = false
+                })
+            let ids = [UUID(), UUID()]
+            engine.requestRunWithoutWaiting(reason: .observer(typeCode: "steps"), diagnosticRunID: UUID())
+            engine.requestRunWithoutWaiting(reason: .scheduledRefresh, diagnosticRunID: UUID(), processingRequestID: ids[0])
+            try await engine.requestRun(reason: .scheduledRefresh, processingRequestID: ids[1])
+            XCTAssertEqual(outcomes, [ids[0]: !firstSucceeded, ids[1]: !firstSucceeded])
+        }
+    }
+
+    @MainActor
     func testManualReadBypassesDeadlineButSealedUnknownAndPartialCoverageStayDirty() async throws {
         let fixture = try PendingGenerationFixture()
         defer { fixture.remove() }

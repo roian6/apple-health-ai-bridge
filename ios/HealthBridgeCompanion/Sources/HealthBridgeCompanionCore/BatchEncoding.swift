@@ -163,20 +163,60 @@ struct DirectBatchPacker {
 }
 
 extension DirectUploadLedger {
+    func validate(payloads: [Data]) throws {
+        let batches = try payloads.map { try JSONDecoder().decode(HealthBridgeBatchV1.self, from: $0) }
+        var generations: [String: Int] = [:]
+        for member in members {
+            if let generation = member.generation { generations[member.type] = generation }
+        }
+        let actual = try Self(batches: batches, generation: connection, generations: generations, checkpoints: checkpoints)
+        // A pack can order members differently from the canonical type list.
+        var remaining = actual.members
+        for member in members {
+            guard let index = remaining.firstIndex(where: {
+                $0 == member || (batches.count == 1 && members.count > 1 &&
+                    $0.type == member.type && $0.generation == member.generation && $0.coverage == member.coverage
+                    && $0.window.startTime <= member.window.startTime && $0.window.endTime >= member.window.endTime)
+            }) else {
+                throw FileOutboxCursorCheckpointError.checkpointMismatch
+            }
+            remaining.remove(at: index)
+        }
+        guard remaining.isEmpty, keys == actual.keys, probe == actual.probe,
+              let last = batches.last else { throw FileOutboxCursorCheckpointError.checkpointMismatch }
+        for checkpoint in checkpoints {
+            // The automatic Steps fallback stores the same wire anchor in a private lane.
+            let fallback = types == ["steps"] && checkpoint.cursorKind ==
+                GenericQuantitySyncBatchFactory.automaticAnchoredCursorKind(for: "steps")
+            let kind = fallback ? StepCountSyncBatchFactory.anchoredCursorKind : checkpoint.cursorKind
+            guard last.sync.cursors.contains(where: {
+                $0.sourceKey == checkpoint.sourceKey && $0.cursorKind == kind && $0.cursorValue == checkpoint.cursorValue
+            }) else { throw FileOutboxCursorCheckpointError.checkpointMismatch }
+        }
+    }
+
     init(batches: [HealthBridgeBatchV1], generation: String, generations: [String: Int],
          checkpoints: [FileOutboxCursorCheckpoint]) throws {
         var members: [Member] = []
         var keys = Set<String>()
         var probe = true
         for batch in batches {
-            guard let source = batch.sources.first, batch.sources.count == 1, !batch.healthTypes.isEmpty,
+            guard batch.schemaID == "health_bridge.batch.v1", batch.schemaVersion == "1.0.0",
+                  let source = batch.sources.first, batch.sources.count == 1, !batch.healthTypes.isEmpty,
+                  batch.deletedRecords.allSatisfy({ $0.sourceKey == source.sourceKey }),
+                  batch.workouts.allSatisfy({ $0.sourceKey == source.sourceKey }),
+                  batch.sleepSessions.allSatisfy({ $0.sourceKey == source.sourceKey }),
                   batch.sync.cursors.allSatisfy({ $0.sourceKey == source.sourceKey }),
                   batch.samples.allSatisfy({ $0.sourceKey == source.sourceKey }),
                   Set(batch.sync.cursors.map(\.cursorKind)).count == batch.sync.cursors.count else {
                 throw FileOutboxCursorCheckpointError.checkpointMismatch
             }
             let types = GenericQuantityCoveragePolicy.canonicalTypeCodes(for: batch.healthTypes.map(\.typeCode))
-            guard types.count == batch.healthTypes.count else { throw FileOutboxCursorCheckpointError.checkpointMismatch }
+            guard types.count == batch.healthTypes.count,
+                  batch.samples.allSatisfy({ types.contains(GenericQuantityCoveragePolicy.canonicalTypeCode(for: $0.typeCode)) }),
+                  batch.deletedRecords.isEmpty || types.count == 1,
+                  batch.workouts.isEmpty || types == ["workout"],
+                  batch.sleepSessions.isEmpty || types == ["sleep_analysis"] else { throw FileOutboxCursorCheckpointError.checkpointMismatch }
             var windows: [String: HealthBridgeTimeWindow] = [:]
             for cursor in batch.sync.cursors {
                 keys.insert("cursor:" + cursor.cursorKind)

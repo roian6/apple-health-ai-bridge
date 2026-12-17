@@ -561,6 +561,8 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     private var automaticDirectHandoff: (@MainActor () async -> Bool)?
     #endif
     var inlineTimeLimit: TimeInterval = 25
+    var directRetryNow: () -> Date = Date.init
+    private var reservedDirectTurn: String?
     private var inlineDeadline: ContinuousClock.Instant?
     private var inlineRemaining: Int?
     private var retainedOwners = Set<String>()
@@ -1031,20 +1033,40 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         settingsStore.receiverSettingsGenerationToken
     }
 
-    // Expiration can interrupt storage preparation. A future wake may be
-    // requested for a verified queue even then. Upload still requires full readiness.
-    var hasQueuedDirectUploads: Bool {
+    enum DirectProcessingWork { case empty, pending, unavailable }
+
+    var hasQueuedDirectUploads: Bool { directProcessingWork == .pending }
+
+    // Readiness gates delivery. A recovery request must survive interrupted
+    // bootstrap, inaccessible credentials and temporary private-store errors.
+    var directProcessingWork: DirectProcessingWork {
         guard terminalPayloadActionAdmissionIsOpen, automaticSyncLaunchPreparationIsAllowed,
-              backgroundSyncRequestedEnabled, backgroundSyncEnabled, !hasPendingPairing,
+              backgroundSyncRequestedEnabled, !hasPendingPairing,
               settingsStore.activeTransport == .directHTTP, let binding = settingsStore.receiverBindingID,
-              outboxIdentityMigrationReady, let outbox, !outbox.destructiveRecoveryIsRequested,
-              let items = try? outbox.pendingItems() else { return false }
-        if let first = items.first { return first.receiverIdentity == binding }
-        // A durable ACK may have retired the last payload before anchor
-        // publication. Only retry progress with the necessary proof.
-        return (try? outbox.directFinalizationRecordReady(receiverIdentity: binding) { record, unchecked, intent in
-            intent != nil || !record.isDirectSleepRecord || unchecked.isEmpty
-        }) != nil
+              outbox?.destructiveRecoveryIsRequested != true else { return .empty }
+        guard outboxIdentityMigrationReady, privateStorageAdmissionReady, let outbox else {
+            automaticSyncRuntime?.suspendUploadAdmission()
+            return .unavailable
+        }
+        do {
+            if let first = try outbox.pendingItems().first {
+                return first.receiverIdentity == binding ? .pending : .empty
+            }
+            let ready = try outbox.directFinalizationRecordReady(receiverIdentity: binding) { record, unchecked, intent in
+                intent != nil || !record.isDirectSleepRecord || unchecked.isEmpty
+            }
+            return ready == nil ? .empty : .pending
+        } catch {
+            privateStorageAdmissionReady = false
+            hasTransientPrivateStorageFailure = true
+            automaticSyncRuntime?.suspendUploadAdmission()
+            return .unavailable
+        }
+    }
+
+    func noteDirectProcessingScheduleFailed() {
+        backgroundSyncStatus = "Direct background processing request failed."
+        backgroundSyncStore.recordTaskSchedule(at: Date(), status: "failed", summary: backgroundSyncStatus)
     }
 
     var canImportPairingText: Bool {
@@ -4312,6 +4334,11 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             task.cancel()
         }
         trackedSyncTasks.removeValue(forKey: taskID)
+        // The transfer gate is released. Even a failed run can leave an ACK
+        // journal with no payload or a retained file with no new enqueue.
+        if expectedGeneration == backgroundRefreshConnectionGeneration {
+            BackgroundRefreshScheduler.scheduleDirectProcessingIfNeeded(viewModel: self)
+        }
         return diagnostic
     }
 
@@ -4451,9 +4478,16 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         let plan = AutomaticReadPlan(continuation: candidates, priorities: priorities, highWater: highWater)
         if selectedProbes == nil {
             selectedProbes = plan.probes
+            let deferred = Set(plan.ordered.filter { NutritionCompatibility.isNutrition($0) || $0 == "steps" })
+            reservedDirectTurn = backgroundSyncStore.reserveDeferredTurn(
+                plan.ordered, eligible: deferred.union(plan.probes).subtracting(automaticDirectPendingTypes ?? [])
+            )
             outbox.automaticSyncDiagnosticDraft?.noteSelection(
                 plan, highWater: highWater, held: automaticDirectPendingTypes ?? []
             )
+        }
+        if let reservedDirectTurn, plan.ordered.contains(reservedDirectTurn) {
+            return [reservedDirectTurn] + plan.ordered.filter { $0 != reservedDirectTurn }
         }
         return plan.ordered
     }
@@ -4575,7 +4609,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             ? plannedRetirementGenerations
             : retirementGenerations
         if automaticDirectPendingTypes != nil, automaticDirectReentryTypes == nil,
-           NutritionCompatibility.isNutrition(typeCode) {
+           NutritionCompatibility.isNutrition(typeCode), typeCode != reservedDirectTurn {
             // Receiver admission is a dependency, not part of independent collection.
             return deferAutomaticDirectTypes(exactGeneration)
         }
@@ -4782,7 +4816,10 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 try mailboxTurn.save(mailboxTurn.acknowledgedValue)
             }
             // A raw ACK from this opportunity covers only the generation that produced it.
-            if !acknowledgedMailboxTurn, automaticDirectRawStepsGeneration != pendingGeneration {
+            let hasRawTurn = try !mailbox && automaticDirectPendingTypes != nil && outbox?.hasRawStepsTurn(
+                binding: settingsStore.receiverBindingID ?? "", connection: expectedGeneration, generation: pendingGeneration
+            ) == true
+            if !acknowledgedMailboxTurn, !hasRawTurn, automaticDirectRawStepsGeneration != pendingGeneration {
                 let raw = await performRecentStepCounts(executionMode: .automatic)
                 try requireCurrentConnectionGeneration(expectedGeneration)
                 switch raw {
@@ -4820,6 +4857,11 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             }
             try requireCurrentConnectionGeneration(expectedGeneration)
 
+            if !mailbox, let binding = settingsStore.receiverBindingID, automaticDirectPendingTypes != nil {
+                try outbox?.offerDailyStepsTurn(
+                    binding: binding, connection: expectedGeneration, generation: pendingGeneration
+                )
+            }
             // The daily retirement follows the raw read. For Direct fallback
             // and background handoff, FIFO ensures the raw payload is accepted first.
             // A priority Mailbox turn repairs acknowledged work but has not read any
@@ -5211,16 +5253,45 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
            (trustedPendingOutboxCount() ?? 0) > 0 {
             await schedulePendingBackgroundOutboxUploadsAndWaitIfAllowed()
         }
-        let remaining = (try? backgroundSyncStore.loadPendingObserverTypeCodeGenerations()) ?? [:]
-        let pendingTypeCodes = remaining.keys.sorted()
-        if !statusIsError,
-           diagnostic.record.failure == nil,
-           let readFailure = diagnostic.firstReadFailure {
-            diagnostic.noteFailure(readFailure)
+        let remaining: [String: Int]
+        do {
+            remaining = try backgroundSyncStore.loadPendingObserverTypeCodeGenerations()
+        } catch {
+            remaining = observerGenerationSnapshot
+            privateStorageAdmissionReady = false
+            hasTransientPrivateStorageFailure = true
+            diagnostic.noteFailure(.classified(stage: .store, isCancellation: false))
         }
+        let pendingTypeCodes = remaining.keys.sorted()
+        diagnostic.preserveOperationalFailure()
         let failed = statusIsError || diagnostic.record.failure != nil
         let incomplete = processedAllPending == false || !pendingTypeCodes.isEmpty
-        let diagnosticOutcome: AutomaticSyncDiagnosticRunOutcome = failed
+        let waitingForCoverage = !failed && !usesMailboxTransport && !remaining.isEmpty
+            && trustedPendingOutboxCount() == 0
+            && (try? projectionPriorities(remaining).values.filter { $0 == .waitingForCoverage }.count) == remaining.count
+        let summary: String
+        if waitingForCoverage {
+            summary = "Daily coverage is incomplete. Automatic sync will check again when eligible."
+        } else if incomplete {
+            summary = "Background refresh deferred with durable work remaining; pending_outbox=\(pendingOutboxCount)."
+        } else {
+            summary = "Background refresh \(failed ? "finished with errors" : "completed"); pending_outbox=\(pendingOutboxCount)."
+        }
+        let recorded = recordBackgroundSyncRunIfAllowed(
+            startedAt: startedAt,
+            finishedAt: Date(),
+            succeeded: !failed && !incomplete,
+            summary: summary,
+            outcome: waitingForCoverage ? .waitingForCoverage : incomplete ? .interrupted : .completed
+        )
+        if !recorded {
+            diagnostic.noteFailure(.classified(stage: .store, isCancellation: false))
+        }
+        if !statusIsError, diagnostic.record.failure?.stage == .store {
+            statusIsError = true
+            statusMessage = "Automatic sync could not finish saving its progress."
+        }
+        let diagnosticOutcome: AutomaticSyncDiagnosticRunOutcome = (failed || !recorded)
             ? .failed
             : incomplete ? .deferred : .completed
         if diagnostic.defersPersistenceUntilObserverAcknowledgement {
@@ -5236,25 +5307,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 )
             )
         }
-        let waitingForCoverage = !failed && !usesMailboxTransport && !remaining.isEmpty
-            && trustedPendingOutboxCount() == 0
-            && (try? projectionPriorities(remaining).values.filter { $0 == .waitingForCoverage }.count) == remaining.count
-        let summary: String
-        if waitingForCoverage {
-            summary = "Daily coverage is incomplete. Automatic sync will check again when eligible."
-        } else if incomplete {
-            summary = "Background refresh deferred with durable work remaining; pending_outbox=\(pendingOutboxCount)."
-        } else {
-            summary = "Background refresh \(failed ? "finished with errors" : "completed"); pending_outbox=\(pendingOutboxCount)."
-        }
-        recordBackgroundSyncRunIfAllowed(
-            startedAt: startedAt,
-            finishedAt: Date(),
-            succeeded: !failed && !incomplete,
-            summary: summary,
-            outcome: waitingForCoverage ? .waitingForCoverage : incomplete ? .interrupted : .completed
-        )
-        backgroundSyncStatus = summary
+        backgroundSyncStatus = recorded ? summary : "Background refresh could not persist its outcome."
     }
 
     private func noteAutomaticSyncQueryStarted(executionMode: HealthBridgeSyncExecutionMode) {
@@ -6344,7 +6397,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                     }
                     if let itemID = pendingTransition.outboxItemID,
                        let obsoleteItem = try outbox.pendingItem(id: itemID) {
-                        try outbox.markUploaded(obsoleteItem)
+                        try outbox.invalidateSleep(obsoleteItem, matching: pendingTransition)
                         outbox.noteDiagnosticDelivery(itemID: obsoleteItem.id, outcome: .retired)
                     }
                     try sleepManifestStore.resetSynchronizationState()
@@ -7171,8 +7224,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                         packQuantity: true,
                         validateDurableEnqueue: validateMailboxProgress,
                         // Nutrition has no separate daily-activity owner; its receipt retires this generation.
-                        pendingGenerationRetirements: selectedEntries.first(where: { $0.typeCode == typeCode })?.aggregation == .sum
-                            && !NutritionCompatibility.typeCodes.contains(typeCode)
+                        pendingGenerationRetirements: usesDailyActivityProjection(typeCode)
                             ? [:] : pendingGenerationRetirements,
                         mailboxDailyProjectionWork: projectsMailboxRaw ? pendingGenerationRetirements[typeCode].map {
                             .raw(typeCode: typeCode, observerGeneration: $0, connectionGeneration: target.generation)
@@ -7931,7 +7983,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                     after: pendingTransition.manifest.baselineResetEpoch ?? 0
                 )
                 for item in matchingItems {
-                    try outbox.markUploaded(item)
+                    try outbox.invalidateSleep(item, matching: pendingTransition)
                     outbox.noteDiagnosticDelivery(itemID: item.id, outcome: .retired)
                 }
                 try sleepManifestStore.resetSynchronizationState()
@@ -8114,8 +8166,16 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
               try outbox.uploadablePendingItems(for: receiverIdentity) == allPending else {
             throw CancellationError()
         }
+        var protectedIDs = retainedOwners
+        #if os(iOS)
+        if hasNutrition {
+            for item in allPending where backgroundUploader.hasRetainedTaskOwnership(
+                itemID: item.id, receiverGeneration: expectedGeneration, receiverBindingID: receiverIdentity
+            ) { protectedIDs.insert(item.id) }
+        }
+        #endif
         var pendingItems = (hasNutrition
-            ? try outbox.nutritionCompatibleItems(for: receiverIdentity, support: support)
+            ? try outbox.nutritionCompatibleItems(for: receiverIdentity, support: support, protectedItemIDs: protectedIDs)
             : allPending)[...]
         let admittedNutritionItemIDs = hasNutrition ? Set(allPending.map(\.id)) : nil
         var attemptedCount = 0
@@ -8127,7 +8187,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             let item: FileOutboxItem
             if executionMode == .automatic {
                 guard let next = try outbox.directUploadWindow(
-                    Array(pendingItems), generation: expectedGeneration, owned: retainedOwners, limit: 1
+                    Array(pendingItems), generation: expectedGeneration, owned: protectedIDs, limit: 1, now: directRetryNow()
                 ).first else { break }
                 item = next
             } else {
@@ -8135,9 +8195,11 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             }
             try requireCurrentPayloadDeliveryTarget(target)
             try outbox.requireUploadAdmission()
+            var transportBackedOff = false
             do {
                 let prepared = try outbox.preparedNutritionPayload(for: item)
                 let payload = try Data(contentsOf: item.fileURL)
+                try outbox.verifyDirectPayload(item, bytes: payload)
                 let sleepInput: (store: any SleepSyncManifestStoring, snapshot: SleepOperationSnapshot)?
                 if prepared?.mayContainSleep != false {
                     guard let store = sleepManifestStore else {
@@ -8175,12 +8237,30 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 } catch {
                     // Keep response bytes and error descriptions out of the local timing record.
                     let status: Int?
+                    var sleepConflict = false
                     switch error {
                     case ReceiverClientError.unsuccessfulStatusCode(let code, _): status = code
-                    case ReceiverClientError.sleepBaselineResetEpochConflict: status = 409
+                    case ReceiverClientError.sleepBaselineResetEpochConflict:
+                        status = 409
+                        sleepConflict = true
                     default: status = nil
                     }
                     _ = recordCallback(status: status)
+                    if hasNutrition, status == nil, self.outbox === outbox,
+                       settingsStore.receiverSettingsGenerationToken == expectedGeneration {
+                        try outbox.preserveUnconfirmedParent(
+                            itemID: item.id, binding: receiverIdentity, generation: expectedGeneration
+                        )
+                    }
+                    if executionMode == .automatic, !Task.isCancelled, !(error is CancellationError),
+                       (error as? URLError)?.code != .cancelled,
+                       !sleepConflict {
+                        try requireCurrentPayloadDeliveryTarget(target)
+                        try outbox.recordDirectFailure(
+                            itemID: item.id, generation: expectedGeneration, status: status, now: directRetryNow()
+                        )
+                        transportBackedOff = true
+                    }
                     throw error
                 }
                 let callback = recordCallback(status: lastDirectUploadResult?.statusCode)
@@ -8268,6 +8348,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 outbox.noteDiagnosticDelivery(itemID: item.id, outcome: .failed)
                 failedItemIDs.append(item.id)
                 failedDescriptions.append(describe(error))
+                if transportBackedOff, attemptedCount < 24 { continue }
                 break
             }
             // The admitted slice excludes held files and any newly appended tail.

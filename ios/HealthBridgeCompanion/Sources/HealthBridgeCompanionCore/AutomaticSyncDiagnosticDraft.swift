@@ -2,6 +2,7 @@ import Foundation
 
 public final class AutomaticSyncDiagnosticDraft {
     public let runID: UUID
+    public private(set) var firstOperationalFailure: AutomaticSyncDiagnosticFailure?
     public private(set) var firstReadFailure: AutomaticSyncDiagnosticFailure?
     private var causalChain = AutomaticSyncCausalChain(lanes: [])
     private var activeLaneIndex: Int?
@@ -272,6 +273,9 @@ public final class AutomaticSyncDiagnosticDraft {
 
     public func noteLaneFailure(_ failure: AutomaticSyncDiagnosticFailure) {
         let cancelled = failure.category == .cancellation
+        if !cancelled, firstOperationalFailure == nil, failure.stage != .read || queryStarted {
+            firstOperationalFailure = failure
+        }
         if queryStarted, failure.stage == .read, !cancelled, firstReadFailure == nil {
             firstReadFailure = failure
         }
@@ -326,9 +330,14 @@ public final class AutomaticSyncDiagnosticDraft {
         defaultUnknownFailureIfNeeded(for: outcome)
     }
 
+    func preserveOperationalFailure() {
+        // Do not attribute an earlier failure to the final successful lane.
+        if let firstOperationalFailure { failure = firstOperationalFailure }
+    }
+
     public func noteFailure(_ failure: AutomaticSyncDiagnosticFailure) {
-        self.failure = failure
         noteLaneFailure(failure)
+        self.failure = firstOperationalFailure ?? failure
     }
 
     func prepareDeferredPendingSnapshots(

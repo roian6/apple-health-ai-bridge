@@ -334,7 +334,7 @@ extension FileOutbox {
     /// Keep the collection owner immutable, and deliver linked children in its
     /// original position. A committed split never replays the mixed original.
     public func nutritionCompatibleItems(
-        for receiverIdentity: String, support: NutritionSupport
+        for receiverIdentity: String, support: NutritionSupport, protectedItemIDs: Set<String> = []
     ) throws -> [FileOutboxItem] {
         try requireUploadAdmission()
         let pending = try pendingItems()
@@ -343,7 +343,8 @@ extension FileOutbox {
             throw ReceiverOutboxIdentityError.oldestItemBelongsToDifferentReceiver
         }
         let owned = try pendingItemsBeforeDirectSleepCleanup(pending).prefix { $0.receiverIdentity == receiverIdentity }
-        for item in owned {
+        let protected = try protectedItemIDs.union(uncertainDirectParents())
+        for item in owned where !protected.contains(item.id) {
             guard let value = try preparedNutritionPayload(for: item) else { throw CancellationError() }
             if !value.permits(support), let projection = value.projection,
                let remainder = value.remainder, item.mailboxBinding == nil {

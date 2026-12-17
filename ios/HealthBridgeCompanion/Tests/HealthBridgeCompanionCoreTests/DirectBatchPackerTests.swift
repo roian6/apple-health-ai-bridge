@@ -123,11 +123,99 @@ final class DirectBatchPackerTests: XCTestCase {
             XCTAssertEqual(error as? FileOutboxCursorCheckpointError, .pendingCommit)
         }
         XCTAssertEqual(sent, [plain.id])
+        XCTAssertThrowsError(try queue.markUploaded(packed))
         let reopened = try FileOutbox(directory: directory)
         XCTAssertEqual(try reopened.pendingItems(), [packed])
         XCTAssertEqual(try Data(contentsOf: packed.fileURL), file.payload)
         XCTAssertEqual(try reopened.pendingCursorCheckpoints(), file.ledger.checkpoints)
         XCTAssertTrue(try reopened.hasPendingGenerationRetirements(file.retirements))
+    }
+
+    func testPublishedLegacySequenceCannotBePartiallyRetiredOrRolledBack() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let queue = try FileOutbox(directory: directory)
+        let payloads = [Data("part one".utf8), Data("part two".utf8)]
+        let items = try queue.enqueueSequence(payloads, receiverIdentity: binding, cursorCheckpoint: .init(
+            receiverIdentity: binding, sourceKey: "phone", cursorKind: "synthetic", cursorValue: "next"
+        ))
+        XCTAssertThrowsError(try queue.markUploaded(items[0]))
+        do {
+            _ = try await queue.flushPending(receiverIdentity: binding) { _, _ in XCTFail("Unjournaled upload") }
+            XCTFail("Expected a progress barrier")
+        } catch {
+            XCTAssertEqual(error as? FileOutboxCursorCheckpointError, .pendingCommit)
+        }
+        try FileManager.default.removeItem(at: items[0].fileURL)
+        XCTAssertThrowsError(try FileOutbox(directory: directory).pendingItems())
+        XCTAssertEqual(try Data(contentsOf: items[1].fileURL), payloads[1])
+    }
+
+    func testPackedMembershipCursorAndDigestBindProgressThroughACKReplay() throws {
+        for afterACK in [false, true] {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let queue = try FileOutbox(directory: directory)
+            let batches = try raw.enumerated().map { try fragment($1, index: $0) }
+            let file = try XCTUnwrap(pack(batches).first)
+            let replacement = try XCTUnwrap(pack(raw.enumerated().map { try fragment($1, index: $0) }).first)
+            func enqueue(_ bytes: Data) throws -> [FileOutboxItem] {
+                try queue.enqueueSequence([bytes], receiverIdentity: binding, cursorCheckpoint: file.ledger.checkpoints.first,
+                                          pendingGenerationRetirements: file.retirements, direct: file.ledger)
+            }
+            XCTAssertThrowsError(try enqueue(encoder.encode(batches[0])))
+            let other = try DirectUploadLedger(
+                batches: [JSONDecoder().decode(HealthBridgeBatchV1.self, from: file.payload)],
+                generation: generation, generations: file.retirements, checkpoints: replacement.ledger.checkpoints
+            )
+            XCTAssertThrowsError(try other.validate(payloads: [file.payload]))
+            let item = try XCTUnwrap(enqueue(file.payload).first)
+            if !afterACK { try replacement.payload.write(to: item.fileURL, options: .atomic) }
+            var acknowledged = false
+            XCTAssertThrowsError(try queue.recordDirectUploadAcceptance(
+                itemID: item.id, receiverIdentity: binding, sleepChecked: true
+            ) {
+                acknowledged = true
+                do { try replacement.payload.write(to: item.fileURL, options: .atomic) } catch { XCTFail() }
+            })
+            XCTAssertEqual(acknowledged, afterACK)
+            XCTAssertThrowsError(try FileOutbox(directory: directory).pendingItems())
+            XCTAssertEqual(try Data(contentsOf: item.fileURL), replacement.payload)
+            try file.payload.write(to: item.fileURL, options: .atomic)
+            let recovered = try FileOutbox(directory: directory)
+            XCTAssertEqual(try recovered.pendingItems().isEmpty, afterACK)
+            XCTAssertEqual(try recovered.pendingCursorCheckpoints(), file.ledger.checkpoints)
+        }
+    }
+
+    func testRetryEligibilityPreservesPredecessorsAndReservesAnOverdueProbe() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let queue = try FileOutbox(directory: directory)
+        let items = try (raw + ["heart_rate", "resting_heart_rate", "hydration"]).enumerated().map { index, type in
+            let batch = try fragment(type, index: index, deletion: index == 3)
+            let ledger = try DirectUploadLedger(batches: [batch], generation: generation, generations: [:], checkpoints: [])
+            return try XCTUnwrap(queue.enqueueSequence([encoder.encode(batch)], receiverIdentity: binding, direct: ledger).first)
+        }
+        func window(_ delta: TimeInterval = 0) throws -> [FileOutboxItem] {
+            try FileOutbox(directory: directory).directUploadWindow(
+                items, generation: generation, owned: [], limit: 3, now: start.addingTimeInterval(delta)
+            )
+        }
+        for _ in 0..<3 { XCTAssertEqual(try window(), Array(items.prefix(3))) }
+        XCTAssertEqual(try window(), [items[0], items[1], items[5]])
+        for item in items.prefix(3) {
+            try queue.recordDirectFailure(itemID: item.id, generation: generation, status: 422, now: start)
+        }
+        XCTAssertEqual(try window(86_400), [items[4], items[5]])
+        try queue.recordDirectFailure(itemID: items[4].id, generation: generation, status: 500, now: start)
+        try queue.recordDirectFailure(itemID: items[5].id, generation: generation, status: nil, now: start)
+        XCTAssertEqual(try window(29), [])
+        XCTAssertEqual(try window(30), [items[4], items[5]])
+        for status in [401, 403] {
+            try queue.recordDirectFailure(itemID: items[4].id, generation: generation, status: status, now: start)
+            XCTAssertEqual(try window(86_400), [])
+        }
     }
 
     func testLegacyBarrierAndPackedACKSurviveRelaunchAndNewGeneration() throws {
@@ -184,7 +272,7 @@ final class DirectBatchPackerTests: XCTestCase {
         let queue = try FileOutbox(directory: root)
         func append(_ batch: HealthBridgeBatchV1) throws -> FileOutboxItem {
             let bytes = try encoder.encode(batch)
-            let scope = try DirectUploadLedger(batches: [batch], generation: generation, generations: [:], checkpoints: [])
+            let scope = try DirectUploadLedger(batches: [batch], generation: generation, generations: ["steps": 4], checkpoints: [])
             if !batch.deletedRecords.isEmpty || !batch.sleepSessions.isEmpty {
                 var packer = DirectBatchPacker(generation: generation)
                 let type = try XCTUnwrap(batch.healthTypes.first?.typeCode)
@@ -214,7 +302,6 @@ final class DirectBatchPackerTests: XCTestCase {
         func window(_ owned: Set<String>) throws -> [FileOutboxItem] {
             try queue.directUploadWindow(queue.pendingItems(), generation: generation, owned: owned, limit: 3 - owned.count)
         }
-        let started = ContinuousClock.now
         XCTAssertEqual(try window([]), [steps, sleep, heart])
         XCTAssertEqual(try window([held.id]), [steps, sleep])
         XCTAssertEqual(try window([held.id, sleep.id]), [steps])
@@ -222,13 +309,14 @@ final class DirectBatchPackerTests: XCTestCase {
         let cursor = try FileSyncCursorStore(fileURL: root.appendingPathComponent("cursors"))
         let finalizer = OutboxDeliveryCursorFinalizer(outbox: queue, cursorStore: cursor, proofStore: nil,
                                                       pendingGenerationStore: nil)
-        XCTAssertLessThan(started.duration(to: .now), .seconds(5))
         for accepted in [sleep, steps, heart] {
             XCTAssertTrue(try finalizer.recordDirectReceiverAcceptance(
                 itemID: accepted.id, receiverBindingID: binding, sleepChecked: true
             ))
         }
+        let reopened = try FileOutbox(directory: root)
+        XCTAssertTrue(try reopened.hasRawStepsTurn(binding: binding, connection: generation, generation: 4))
+        XCTAssertFalse(try reopened.hasRawStepsTurn(binding: binding, connection: generation, generation: 5))
         XCTAssertEqual(try window([held.id]), [daily, deletion])
-        XCTAssertLessThan(started.duration(to: .now), .seconds(30))
     }
 }

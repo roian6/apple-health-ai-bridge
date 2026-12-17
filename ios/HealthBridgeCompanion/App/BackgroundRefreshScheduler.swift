@@ -24,7 +24,7 @@ enum BackgroundRefreshScheduler {
     }
 
     #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
-    static var submitProcessingForTesting: ((BGProcessingTaskRequest) -> Void)?
+    static var submitProcessingForTesting: ((BGProcessingTaskRequest) throws -> Void)?
     #endif
 
     /// Ask only when a Direct backlog survives inline drain. Submission is
@@ -33,16 +33,20 @@ enum BackgroundRefreshScheduler {
         #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
         guard let submitProcessingForTesting else { return }
         #endif
-        guard viewModel.hasQueuedDirectUploads else { return }
+        guard viewModel.directProcessingWork != .empty else { return }
         let request = BGProcessingTaskRequest(identifier: processingID)
         request.requiresNetworkConnectivity = true
         request.earliestBeginDate = HealthBridgeBackgroundSync.nextEarliestBeginDate(enabled: true, now: Date())
-        try? processing.submitIfNeeded(generation: viewModel.backgroundRefreshConnectionGeneration) {
-            #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
-            submitProcessingForTesting(request)
-            #else
-            try BGTaskScheduler.shared.submit(request)
-            #endif
+        do {
+            try processing.submitIfNeeded(generation: viewModel.backgroundRefreshConnectionGeneration) {
+                #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+                try submitProcessingForTesting(request)
+                #else
+                try BGTaskScheduler.shared.submit(request)
+                #endif
+            }
+        } catch {
+            viewModel.noteDirectProcessingScheduleFailed()
         }
     }
 

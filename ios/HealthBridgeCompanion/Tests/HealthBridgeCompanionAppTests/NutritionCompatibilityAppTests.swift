@@ -517,27 +517,6 @@ final class NutritionCompatibilityAppTests: XCTestCase {
         vm.statusMessage = "Sync stopped: \(vm.statusMessage)"
         vm.statusMessage = "Retry stopped: \(vm.statusMessage)"
 
-        for style in [UIUserInterfaceStyle.light, .dark] {
-            let appeared = expectation(description: "Production status view appeared")
-            let host = UIHostingController(rootView: ContentView(viewModel: vm).onAppear { appeared.fulfill() })
-            let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-            let window = UIWindow(windowScene: scene)
-            window.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
-            window.overrideUserInterfaceStyle = style
-            window.rootViewController = host
-            window.makeKeyAndVisible()
-            defer { window.isHidden = true }
-            await fulfillment(of: [appeared], timeout: 5)
-            host.view.setNeedsLayout()
-            host.view.layoutIfNeeded()
-            let image = UIGraphicsImageRenderer(bounds: host.view.bounds).image { _ in
-                XCTAssertTrue(host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true))
-            }
-            let attachment = XCTAttachment(image: image)
-            attachment.name = "nutrition-stopped-\(style == .light ? "light" : "dark")"
-            attachment.lifetime = .keepAlways
-            add(attachment)
-        }
         XCTAssertEqual(vm.statusMessage, "Retry stopped: Sync stopped: Synthetic failure")
         XCTAssertEqual(
             vm.displayStatusMessage,

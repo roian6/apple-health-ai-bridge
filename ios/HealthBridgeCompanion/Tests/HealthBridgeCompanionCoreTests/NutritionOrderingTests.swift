@@ -8,6 +8,26 @@ import XCTest
 
 final class NutritionOrderingTests: XCTestCase {
     @MainActor
+    func testMixedParentStaysImmutableAcrossLiveLeaseAndAmbiguousFailure() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let outbox = try FileOutbox(directory: root)
+        let bytes = try makeBatch(energy: 10, includesNutrition: true)
+        let item = try outbox.enqueue(bytes, receiverIdentity: "synthetic")
+        try await outbox.prepareNutritionCompatibility()
+        XCTAssertTrue(try outbox.nutritionCompatibleItems(
+            for: "synthetic", support: .unknown, protectedItemIDs: [item.id]
+        ).isEmpty)
+        try outbox.recordDirectFailure(itemID: item.id, generation: "g1", status: nil)
+        XCTAssertTrue(try outbox.nutritionCompatibleItems(for: "synthetic", support: .unsupported).isEmpty)
+        XCTAssertEqual(try outbox.pendingItems(), [item])
+        XCTAssertEqual(try Data(contentsOf: item.fileURL), bytes)
+        try outbox.recordDirectFailure(itemID: item.id, generation: "g1", status: 422)
+        let split = try XCTUnwrap(outbox.nutritionCompatibleItems(for: "synthetic", support: .unsupported).first)
+        XCTAssertNotEqual(split.id, item.id)
+    }
+
+    @MainActor
     func testSupportedProjectionPrecedesNewerWorkoutUpdate() async throws {
         // Given an older mixed batch followed by an update to the same workout.
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -78,6 +98,7 @@ final class NutritionOrderingTests: XCTestCase {
         try await outbox.prepareNutritionCompatibility()
         let supported = try XCTUnwrap(outbox.nutritionCompatibleItems(for: "synthetic", support: .unknown).first)
 
+        XCTAssertThrowsError(try outbox.markUploaded(supported))
         XCTAssertFalse(try finalizer.recordDirectReceiverAcceptance(
             itemID: supported.id, receiverBindingID: "synthetic"
         ))
