@@ -1496,30 +1496,52 @@ public final class FileOutbox {
                 }
             }
         }
+        func noteRaw(_ id: String, startTime: String, endTime: String) throws -> ProjectionInterval {
+            guard let start = HealthBridgeUTCFormatter.date(from: startTime),
+                  let end = HealthBridgeUTCFormatter.date(from: endTime) else {
+                throw SequenceError.invalidManifest
+            }
+            let identity = key + "\n" + id
+            if let previous = index[identity] { note(previous) }
+            let interval = ProjectionInterval(start: start, end: end)
+            note(interval)
+            if tracksDaily { index[identity] = interval }
+            evidence[id] = .init(clientRecordID: id, start: start, end: end)
+            return interval
+        }
         for batch in batches {
             var legacyStepRecordIDs: Set<String> = []
             for sample in batch.samples {
-                guard let start = HealthBridgeUTCFormatter.date(from: sample.startTime),
-                      let end = HealthBridgeUTCFormatter.date(from: sample.endTime) else {
-                    throw SequenceError.invalidManifest
-                }
-                let identity = key + "\n" + sample.clientRecordID
-                if let previous = index[identity] { note(previous) }
-                let interval = ProjectionInterval(start: start, end: end)
-                note(interval)
-                if tracksDaily { index[identity] = interval }
-                evidence[sample.clientRecordID] = .init(clientRecordID: sample.clientRecordID, start: start, end: end)
+                let interval = try noteRaw(sample.clientRecordID, startTime: sample.startTime, endTime: sample.endTime)
                 if typeCode == "steps", sample.typeCode == typeCode, sample.sourceKey == source,
                    sample.metadata["sample_kind"] == "raw_quantity" {
-                    legacyStepRecordIDs.insert(StepCountSyncBatchFactory.legacyDailyStepRecordID(for: start))
+                    legacyStepRecordIDs.insert(StepCountSyncBatchFactory.legacyDailyStepRecordID(for: interval.start))
+                }
+            }
+            var deletedStepDays: [String: ProjectionInterval] = [:]
+            for (id, window) in batch.supersededSampleIntervals {
+                let interval = try noteRaw(id, startTime: window.startTime, endTime: window.endTime)
+                if typeCode == "steps" {
+                    // Without a surviving raw step the receiver cannot infer
+                    // the bounds of the paired legacy day tombstone.
+                    let day = StepCountSyncBatchFactory.legacyDailyStepRecordID(for: interval.start)
+                    let previous = deletedStepDays[day] ?? interval
+                    deletedStepDays[day] = ProjectionInterval(
+                        start: min(previous.start, interval.start), end: max(previous.end, interval.end)
+                    )
                 }
             }
             for deletion in batch.deletedRecords where deletion.recordFamily == "sample" {
+                if batch.supersededSampleIntervals[deletion.clientRecordID] != nil { continue }
                 // Keep the paired legacy aggregate tombstone on the wire. Its raw
                 // sample already provides repair evidence; it is not a raw deletion.
-                if deletion.sourceKey == source, deletion.deletedAt == batch.generatedAt,
-                   legacyStepRecordIDs.contains(deletion.clientRecordID) {
-                    continue
+                if deletion.sourceKey == source, deletion.deletedAt == batch.generatedAt {
+                    let id = deletion.clientRecordID
+                    if legacyStepRecordIDs.contains(id) { continue }
+                    if let day = deletedStepDays[id] {
+                        evidence[id] = .init(clientRecordID: id, start: day.start, end: day.end)
+                        continue
+                    }
                 }
                 let identity = key + "\n" + deletion.clientRecordID
                 if let previous = index[identity] {

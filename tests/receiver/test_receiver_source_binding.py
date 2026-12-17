@@ -410,3 +410,41 @@ def test_native_direct_packing_parity_and_retry(tmp_path: Path) -> None:
                 ).fetchone() == (count * attempt,)
                 snapshots.append(list(rows))
                 assert snapshots[-1] == snapshots[0]
+
+    # Single, byte-split, multi-chunk, and two raw Steps with a legacy day.
+    for stream, count, survivors, tombstones in (
+        ("0", 1, 0, 1),
+        ("499", 2, 499, 1),
+        ("1000", 3, 1_000, 1),
+        ("steps", 1, 0, 3),
+    ):
+        bodies = [
+            (Path(replay) / f"collision-{stream}-{index}.json").read_bytes()
+            for index in range(count)
+        ]
+        deleted = [
+            item
+            for body in bodies
+            for item in HealthBridgeBatchV1.model_validate_json(body).deleted_records
+        ]
+        assert len(deleted) == tombstones
+        db = tmp_path / f"collision-{stream}.sqlite"
+        pair(db, installation_id=INSTALLATION_A, token=TOKEN_A, suffix="a")
+        with running_receiver(db) as url, closing(sqlite3.connect(db)) as connection:
+            for _ in range(2):
+                for body in bodies:
+                    assert post_bytes(url, TOKEN_A, body) == 202
+                for item in deleted:
+                    assert connection.execute(
+                        """select
+                            (select count(*) from samples where client_record_id=?),
+                            (select count(*) from deleted_records
+                             where record_family='sample' and client_record_id=?)""",
+                        (item.client_record_id, item.client_record_id),
+                    ).fetchone() == (0, 1)
+                assert connection.execute(
+                    "select count(*) from samples"
+                ).fetchone() == (survivors,)
+                assert connection.execute(
+                    "select count(*) from daily_projection_fences where uncertain=1"
+                ).fetchone() == (0,)

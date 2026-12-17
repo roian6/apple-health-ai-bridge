@@ -13,6 +13,10 @@ public struct HealthBridgeBatchV1: Codable, Equatable, Sendable {
     public let deletedRecords: [HealthBridgeDeletedRecord]
     public let sync: HealthBridgeSyncContext
 
+    // Factory-to-outbox only. The wire format carries this evidence in the
+    // daily projection observation, never in the v1 record fields.
+    var supersededSampleIntervals: [String: HealthBridgeTimeWindow] = [:]
+
     public init(
         schemaID: String = "health_bridge.batch.v1",
         schemaVersion: String = "1.0.0",

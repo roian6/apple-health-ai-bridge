@@ -5,6 +5,23 @@ import HealthKit
 @testable import HealthBridgeCompanionCore
 
 final class WorkoutSyncBatchFactoryTests: XCTestCase {
+    func testSameObservationWorkoutDeletionWinsBeforeEncoding() throws {
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        let end = start.addingTimeInterval(60)
+        let removed = UUID()
+        let kept = UUID()
+        let batch = WorkoutSyncBatchFactory.makeAnchoredWorkoutBatch(
+            workouts: [removed, kept].map {
+                .init(uuid: $0, workoutType: "walking", start: start, end: end,
+                      durationSeconds: 60, activeEnergyKcal: nil, distanceMeters: nil)
+            },
+            deletedWorkouts: [.init(uuid: removed, deletedAt: end)],
+            anchorCursorValue: UUID().uuidString, windowStart: start, windowEnd: end
+        )
+        XCTAssertEqual(batch.workouts.map(\.clientRecordID), ["hk-workout-\(kept.uuidString.lowercased())"])
+        XCTAssertEqual(batch.deletedRecords.map(\.clientRecordID), ["hk-workout-\(removed.uuidString.lowercased())"])
+    }
+
 #if canImport(HealthKit)
     func testHealthKitActivitiesKeepTheirIdentityThroughExport() throws {
         let activities: [(HKWorkoutActivityType, String)] = [
