@@ -1265,6 +1265,87 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         await runtime?.automaticSyncRuntime.cancelAndWait()
     }
 
+    func testRetainedResetRereadAndDeletionKeepStrictObservationOrder() async throws {
+        let fixture = try AutomaticStepsFaultFixture()
+        defer { fixture.cleanUp() }
+        let runtime = try await makeIssue63Runtime(fixture)
+        func readSteps() async throws -> HealthBridgeBatchV1 {
+            let start = fixture.recorder.acceptedPayloads.count
+            _ = try fixture.admit(["steps"])
+            await runtime.automaticSyncRuntime.runAutomaticSync(reason: .observerBatch(typeCodes: ["steps"]))
+            let bytes = try XCTUnwrap(fixture.recorder.acceptedPayloads.dropFirst(start).first)
+            return try JSONDecoder().decode(HealthBridgeBatchV1.self, from: bytes)
+        }
+
+        let first = try await readSteps()
+        let sample = try XCTUnwrap(first.samples.first)
+        XCTAssertEqual(try fixture.stepCursor(), fixture.currentAnchor)
+        await runtime.viewModel.clearPendingOutbox()
+        XCTAssertFalse(runtime.viewModel.statusIsError, runtime.viewModel.statusMessage)
+        XCTAssertNil(try fixture.stepCursor())
+        let reread = try await readSteps()
+        XCTAssertEqual(reread.samples.first?.clientRecordID, sample.clientRecordID)
+        fixture.deleteRawSample = true
+        let deletion = try await readSteps()
+        XCTAssertTrue(deletion.samples.isEmpty)
+        XCTAssertEqual(deletion.deletedRecords.map(\.clientRecordID), [sample.clientRecordID])
+        let orders = try [first, reread, deletion].map(issue63Observation)
+        XCTAssertEqual(Set(orders.map(\.namespace)).count, 1)
+        XCTAssertLessThan(orders[0].sequence, orders[1].sequence)
+        XCTAssertLessThan(orders[1].sequence, orders[2].sequence)
+        await runtime.automaticSyncRuntime.cancelAndWait()
+    }
+
+    func testRetainedResetWithUnreadableOrderBlocksUntilRestored() async throws {
+        let fixture = try AutomaticStepsFaultFixture()
+        defer { fixture.cleanUp() }
+        let runtime = try await makeIssue63Runtime(fixture)
+        _ = try fixture.admit(["steps"])
+        await runtime.automaticSyncRuntime.runAutomaticSync(reason: .observerBatch(typeCodes: ["steps"]))
+        let orderFile = fixture.root.appendingPathComponent(".outbox.observation-order")
+        let saved = try Data(contentsOf: orderFile)
+        try Data("invalid".utf8).write(to: orderFile, options: .atomic)
+        await runtime.viewModel.clearPendingOutbox()
+        XCTAssertTrue(runtime.viewModel.statusIsError)
+        let queue = try FileOutbox(directory: fixture.root.appendingPathComponent("outbox"))
+        XCTAssertTrue(queue.destructiveRecoveryIsRequested)
+        XCTAssertThrowsError(try queue.reserveDailyProjectionObservation())
+        XCTAssertEqual(try fixture.stepCursor(), fixture.currentAnchor)
+
+        try saved.write(to: orderFile, options: .atomic)
+        await runtime.viewModel.retryPrivateStorage()
+        XCTAssertFalse(queue.destructiveRecoveryIsRequested, runtime.viewModel.statusMessage)
+        XCTAssertNil(try fixture.stepCursor())
+        let next = try queue.reserveDailyProjectionObservation()
+        let first = try JSONDecoder().decode(HealthBridgeBatchV1.self, from: XCTUnwrap(fixture.recorder.acceptedPayloads.first))
+        let previous = try issue63Observation(in: first)
+        XCTAssertEqual(next.namespace, previous.namespace)
+        XCTAssertGreaterThan(next.sequence, previous.sequence)
+        await runtime.automaticSyncRuntime.cancelAndWait()
+    }
+
+    func testObservationOrderRetiredAfterCommittedSwitchAndDisconnect() async throws {
+        let fixture = try AutomaticStepsFaultFixture()
+        defer { fixture.cleanUp() }
+        let runtime = try await makeIssue63Runtime(fixture)
+        let model = runtime.viewModel
+        let queue = try FileOutbox(directory: fixture.root.appendingPathComponent("outbox"))
+        let first = try queue.reserveDailyProjectionObservation()
+        model.receiverURLString = "http://127.0.0.1:8766/v1/batches"
+        model.bearerToken = "synthetic-replacement"
+        await model.saveReceiverSettings()
+        XCTAssertFalse(model.statusIsError, model.statusMessage)
+        let second = try queue.reserveDailyProjectionObservation()
+        XCTAssertNotEqual(first.namespace, second.namespace)
+        _ = await model.disconnectReceiver()
+        XCTAssertFalse(model.statusIsError, model.statusMessage)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.root.appendingPathComponent(".outbox.observation-order").path))
+        let manifest = try JSONDecoder().decode(Issue63OutboxOrderSnapshot.self,
+            from: Data(contentsOf: queue.directoryURL.appendingPathComponent(".fifo-sequence")))
+        XCTAssertNil(manifest.observationNamespace)
+        await runtime.automaticSyncRuntime.cancelAndWait()
+    }
+
     func testIssue63ObservationReservedBeforeReadAndStableAcrossRetryAndRestart() async throws {
         let fixture = try AutomaticStepsFaultFixture()
         defer { fixture.cleanUp() }
@@ -7951,6 +8032,7 @@ private final class AutomaticStepsFaultFixture {
     var failStepsDailyRead = false
     var emptyStepsDailyRead = false
     var captureObservationOrder = false
+    var deleteRawSample = false
     var completedStepsValue: Double = 4_321
     var completedBasalEnergyValue: Double = 345
     private(set) var declinedBackgroundSchedules = 0
@@ -8096,9 +8178,17 @@ private final class AutomaticStepsFaultFixture {
             throw ReadFailure.injected
         }
         readEvents.append("steps.raw.succeeded")
+        let id = try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000058"))
+        if deleteRawSample {
+            return HealthKitAnchoredStepChanges(
+                stepSamples: [], deletedStepSamples: [.init(uuid: id, deletedAt: receivedAt)],
+                anchorCursorValue: try HealthKitAnchorCursorCodec.encode(HKQueryAnchor(fromValue: 43)),
+                windowStart: sampleStart, windowEnd: receivedAt
+            )
+        }
         return HealthKitAnchoredStepChanges(
             stepSamples: anchor == currentAnchor ? [] : [HealthKitStepSampleSummary(
-                uuid: try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000058")),
+                uuid: id,
                 start: sampleStart, end: sampleStart.addingTimeInterval(60), count: 17
             )],
             deletedStepSamples: [], anchorCursorValue: currentAnchor,
@@ -9978,6 +10068,8 @@ final class MailboxForegroundLaunchCatchUpTests: XCTestCase {
             fixture.failRawStepsRead = raw == .readFailure
             let sequenceURL = fixture.outbox.directoryURL.appendingPathComponent(".fifo-sequence")
             let sequenceBytes = try Data(contentsOf: sequenceURL)
+            let orderURL = fixture.outbox.observationURL
+            let orderBytes = try Data(contentsOf: orderURL)
             if raw == .admissionFailure {
                 var sequence = try XCTUnwrap(JSONSerialization.jsonObject(with: sequenceBytes) as? [String: Any])
                 sequence["nextSequence"] = NSNumber(value: UInt64.max - 1)
@@ -9988,6 +10080,9 @@ final class MailboxForegroundLaunchCatchUpTests: XCTestCase {
             await fixture.join(runtime)
             XCTAssertEqual(fixture.reads, ["raw", "daily", "raw"])
             if raw == .admissionFailure {
+                // Undo the injected exhaustion in both durable counters. No
+                // payload using the artificial sequence was admitted.
+                try orderBytes.write(to: orderURL, options: .atomic)
                 try sequenceBytes.write(to: sequenceURL, options: .atomic)
             }
             if raw != .queued {

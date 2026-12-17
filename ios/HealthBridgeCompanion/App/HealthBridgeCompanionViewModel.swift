@@ -2151,6 +2151,13 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             }
             try settingsStore.resolveTerminalCancellationForPrivateReset()
         }
+        guard let outboxDirectoryURL else {
+            throw CompanionPrivateStorageError.outboxUnavailable
+        }
+        let owner = try settingsStore.ensureAtomicConnectionRecord().map(observationOwner)
+        if let owner {
+            try FileOutbox(directory: outboxDirectoryURL).prepareObservationReset(retaining: owner)
+        }
         try pairingStateStore.resetPrivatePairingState()
         hasPendingPairing = false
         if sleepManifestStore == nil,
@@ -2185,12 +2192,11 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         historicalBackfillStateStore.reset()
         refreshHistoricalBackfillPublishedStateIfAllowed()
         cursorStateNeedsRecovery = false
-        guard let outboxDirectoryURL else {
-            throw CompanionPrivateStorageError.outboxUnavailable
-        }
         try FileOutbox.beginDestructiveRecovery(directory: outboxDirectoryURL)
         try acceptedTransferStore.clear()
-        let recovery = try FileOutbox.completeConfirmedTerminalReset(directory: outboxDirectoryURL)
+        let recovery = try FileOutbox.completeConfirmedTerminalReset(
+            directory: outboxDirectoryURL, observationReset: owner.map { .retained($0) } ?? .unpaired
+        )
         setupLinkReplacementFailure = nil
         mailboxDeliveryDiagnosticLines = []
         return recovery
@@ -2973,6 +2979,12 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                     recoverCommittedReceiverRemoval: recoverCommittedReceiverRemoval,
                     diagnosePairingCommitBarriers: diagnosePairingCommitBarriers
                 )
+                // Pending pairing can commit before bootstrap opens upload
+                // admission. Migrate a legacy FIFO under its original binding.
+                if !recoverCommittedReceiverRemoval {
+                    let binding = try self.settingsStore.ensureAtomicConnectionRecord()
+                    try self.outbox?.prepareObservationOrder(for: binding.map(self.observationOwner))
+                }
                 // With admission closed and drained, keep this check and any
                 // preliminary generation write in the same MainActor turn.
                 let expectedGeneration: String
@@ -5669,7 +5681,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 )
             }
             guard let outbox else { throw CompanionPrivateStorageError.outboxUnavailable }
-            let observationOrder = try outbox.reserveDailyProjectionObservation()
+            let observationOrder = try outbox.reserveDailyProjectionObservation(for: observationOwner(receiverBindingID))
             failureStage = .read
             noteAutomaticSyncQueryStarted(executionMode: executionMode)
             let changes: HealthKitAnchoredStepChanges
@@ -5904,7 +5916,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 receiverBindingID: receiverBindingID, sourceKey: sourceKey, typeCodes: typeCodes
             )
             let start = min(replayStart, repairStart ?? replayStart)
-            let observationOrder = try outbox.reserveDailyProjectionObservation()
+            let observationOrder = try outbox.reserveDailyProjectionObservation(for: observationOwner(receiverBindingID))
             failureStage = .read
             noteAutomaticSyncQueryStarted(executionMode: executionMode)
             let aggregates: [HealthKitDailyActivityAggregate]
@@ -7217,7 +7229,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                     let canPersistSelectedProgress = shouldPersistSharedProgress
                         || cursorOwnership.isIndependentAutomaticFallback
 
-                    let observationOrder = try outbox.reserveDailyProjectionObservation()
+                    let observationOrder = try outbox.reserveDailyProjectionObservation(for: observationOwner(receiverBindingID))
                     failureStage = .read
                     noteAutomaticSyncQueryStarted(executionMode: mode.executionMode)
                     let changes: HealthKitAnchoredQuantityChanges
@@ -7963,6 +7975,12 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         }
     }
 
+    private func observationOwner(_ binding: String) throws -> FileOutbox.ObservationOwner {
+        try FileOutbox.ObservationOwner(
+            installationID: pairingStateStore.existingInstallationID(), receiverBindingID: binding
+        )
+    }
+
     private func preparePrivateStorageForUploadAdmission() async throws {
         privateStorageAdmissionReady = false
         try retryPrivateStoreInitialization()
@@ -7983,6 +8001,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             throw KeychainReceiverTokenStoreError.unavailable
         }
         try outbox.requireUploadAdmission()
+        try outbox.prepareObservationOrder(for: settingsStore.ensureAtomicConnectionRecord().map(observationOwner))
         if settingsStore.activeTransport == .directHTTP,
            let receiverBindingID = settingsStore.receiverBindingID {
             let recovery = try sleepOperationSnapshot(store: sleepManifestStore, outbox: outbox)

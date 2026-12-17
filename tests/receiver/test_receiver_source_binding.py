@@ -234,6 +234,27 @@ def test_unmapped_legacy_token_cannot_claim_private_phone_namespace(
     assert body == {"error": "source_principal_mismatch"}
 
 
+def test_native_private_reset_preserves_tombstone_order(tmp_path: Path) -> None:
+    replay = os.environ.get("HEALTH_BRIDGE_SYNTHETIC_REPLAY")
+    if not replay:
+        pytest.skip("Set HEALTH_BRIDGE_SYNTHETIC_REPLAY for the Swift export")
+
+    for stream in ("control", "reset"):
+        db = tmp_path / f"{stream}.sqlite"
+        pair(db, installation_id=INSTALLATION_A, token=TOKEN_A, suffix="a")
+        with running_receiver(db) as url, closing(sqlite3.connect(db)) as connection:
+            for index in range(3):
+                body = (Path(replay) / f"{stream}-{index}.json").read_bytes()
+                assert post_bytes(url, TOKEN_A, body) == 202
+                assert connection.execute(
+                    """select (select count(*) from samples),
+                              (select count(*) from deleted_records)"""
+                ).fetchone() == ((1, 0) if index < 2 else (0, 1))
+            assert connection.execute("select source_key from sources").fetchall() == [
+                (canonical_source_key(INSTALLATION_A),)
+            ]
+
+
 def test_native_direct_packing_parity_and_retry(tmp_path: Path) -> None:
     """Use the same empty scratch directory for the Swift exporter and this test."""
     replay = os.environ.get("HEALTH_BRIDGE_SYNTHETIC_REPLAY")

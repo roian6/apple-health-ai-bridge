@@ -222,7 +222,7 @@ run_app_tests() (
   local lane="$1" suite simulator selection device runtime total=0
   # Balance by XCTest duration. Keep storage, actor and provider tests on iOS.
   local first=(
-    HealthBridgeCompanionResetAdmissionTests:155
+    HealthBridgeCompanionResetAdmissionTests:158
     BackgroundAcceptedTransferObservationAppTests:16
     CompanionConnectionPresentationAppTests:11 CompanionPairingInputAppTests:16
     NutritionMailboxBackgroundStoreAppTests:1 MailboxReceiverCapabilitiesTests:9
@@ -348,15 +348,16 @@ run_native_lane() (
       swift test --scratch-path "$output/swift" --cache-path "$output/swift-cache" | tee "$output/swift.log"
       # These pure HTTP decoding cases are SwiftPM-only on hosted CI.
       check_suite ReceiverCapabilitiesTests:3 "$output/swift.log"
-      for stream in single packed; do
+      for stream in single packed control reset; do
         [[ -s "$parity/$stream-0.json" ]] || { echo "Missing Swift $stream export" >&2; exit 1; }
       done
       cd "$root"
       mkdir "$parity/home"
       HOME="$parity/home" uv run pytest -q \
+        tests/receiver/test_receiver_source_binding.py::test_native_private_reset_preserves_tombstone_order \
         tests/receiver/test_receiver_source_binding.py::test_native_direct_packing_parity_and_retry \
         | tee "$output/receiver-replay.log"
-      grep -Eq "^1 passed" "$output/receiver-replay.log" ;;
+      grep -Eq "^2 passed" "$output/receiver-replay.log" ;;
     shipping-simulator)
       xcodebuild -project HealthBridgeCompanion.xcodeproj \
         -target HealthBridgeCompanion -sdk iphonesimulator -configuration Debug \
