@@ -362,7 +362,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
         ) { plan in
             guard let item = admitted.first(where: { $0.id == plan.itemID }) else { throw CancellationError() }
             let payload = try outbox.payloadForDirectLease(item, generation: plan.receiverGeneration)
-            let expectedCounts = try ReceiverBatchCounts(payload: payload)
+            let expectation = try ReceiverBatchExpectation(payload: payload)
             let task = self.session.uploadTask(
                 with: plan.request,
                 fromFile: plan.fileURL
@@ -375,7 +375,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
                         itemID: plan.itemID,
                         receiverGeneration: plan.receiverGeneration,
                         receiverBindingID: plan.receiverBindingID,
-                        expectedCounts: expectedCounts
+                        expectation: expectation
                     )
                 )
             } catch {
@@ -1161,16 +1161,16 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
             }
             return
         }
-        let expectedCounts = ownershipRecord.flatMap { owner -> ReceiverBatchCounts? in
+        let expectation = ownershipRecord.flatMap { owner -> ReceiverBatchExpectation? in
             guard owner.itemID == descriptor.itemID,
                   owner.receiverGeneration == descriptor.receiverGeneration,
                   owner.receiverBindingID == descriptor.receiverBindingID else { return nil }
-            return owner.expectedCounts
+            return owner.expectation
         }
         let completion = BackgroundUploadTaskCompletion(
             originalRequest: task.originalRequest, currentRequest: task.currentRequest,
             redirectCount: redirectCount, response: task.response as? HTTPURLResponse,
-            responseBody: responseBody, expectedCounts: expectedCounts, error: error
+            responseBody: responseBody, expectation: expectation, error: error
         )
         let statusCode = completion.statusCode
         let completionMetadataPersisted: Bool

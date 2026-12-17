@@ -197,7 +197,8 @@ final class BackgroundOutboxUploadTests: XCTestCase {
         let cases = try [
             legacy, BatchResponseFixture.completion(originalURL: health),
             BatchResponseFixture.completion(body: zeroReceipt, posted: HealthBridgeBatchEncoder().encode(impossible)),
-            BatchResponseFixture.completion(posted: HealthBridgeBatchEncoder().encode(ConnectionTestBatchFactory.make())),
+            BatchResponseFixture.completion(body: BatchResponseFixture.receipt,
+                                            posted: HealthBridgeBatchEncoder().encode(ConnectionTestBatchFactory.make())),
             BatchResponseFixture.completion(body: BatchResponseFixture.receipt.dropLast() + Data(",}".utf8)),
             BatchResponseFixture.completion(body: BatchResponseFixture.receipt.dropLast() + Data(#","source":"receiver"}"#.utf8)),
             BatchResponseFixture.completion(status: 200, body: BatchResponseFixture.portal, contentType: "text/html"),
@@ -209,7 +210,7 @@ final class BackgroundOutboxUploadTests: XCTestCase {
             BatchResponseFixture.completion(body: BatchResponseFixture.receipt + Data(repeating: 32, count: 65_536)),
             BatchResponseFixture.completion(error: URLError(.timedOut)),
             BackgroundUploadTaskCompletion(originalRequest: nil, currentRequest: nil, redirectCount: nil,
-                                           response: nil, responseBody: nil, expectedCounts: nil, error: nil)
+                                           response: nil, responseBody: nil, expectation: nil, error: nil)
         ]
         for completion in cases {
             let journal = try JSONEncoder().encode(completion)
@@ -262,6 +263,9 @@ final class BackgroundOutboxUploadTests: XCTestCase {
         let health = try XCTUnwrap(URL(string: "https://receiver.example.test/health"))
         XCTAssertEqual(try BatchResponseFixture.conflict(200).sleepMinimumResetEpoch, 200)
         let invalid = try [
+            JSONDecoder().decode(BackgroundUploadTaskCompletion.self, from: Data(
+                #"{"statusCode":409,"hadTransportError":false,"verifiedSleepFloor":200}"#.utf8
+            )),
             BatchResponseFixture.completion(status: 500, body: body),
             BatchResponseFixture.completion(status: 409, body: body, contentType: "text/html"),
             BatchResponseFixture.completion(status: 409, body: body, originalURL: health),

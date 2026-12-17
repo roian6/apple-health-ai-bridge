@@ -34,9 +34,59 @@ public enum ReceiverClientError: Error, Equatable, LocalizedError {
     }
 }
 
-// Receiver ingest counts distinct keys in this submission, even on a replay.
-// No record identifiers or cursor values are needed after this calculation.
-public struct ReceiverBatchCounts: Codable, Equatable, Sendable {
+// The Receiver binds every claimed phone key to one paired source before
+// ingest. A legacy token can accept independent sources, but no phone keys.
+private struct ReceiverSourceBinding {
+    private let collapsePhoneAliases: Bool
+
+    init(_ batch: HealthBridgeBatchV1) throws {
+        var keys = Set(batch.sources.map(\.sourceKey))
+        keys.formUnion(batch.samples.lazy.map(\.sourceKey))
+        keys.formUnion(batch.workouts.lazy.map(\.sourceKey))
+        keys.formUnion(batch.sleepSessions.lazy.map(\.sourceKey))
+        keys.formUnion(batch.deletedRecords.lazy.map(\.sourceKey))
+        keys.formUnion(batch.sync.cursors.lazy.map(\.sourceKey))
+
+        let phone = HealthBridgeAppleHealthSource.legacyPhoneSourceKey
+        let prefix = phone + "."
+        guard keys.count > 1, keys.contains(where: { $0 == phone || $0.hasPrefix(prefix) }) else {
+            collapsePhoneAliases = false
+            return
+        }
+
+        // A successful paired request can use the legacy phone name, the
+        // installation UUID and its canonical hash. Never merge unrelated IDs.
+        var installation: String?
+        for key in keys where key != phone {
+            guard key.hasPrefix(prefix),
+                  let identity = Self.installationHash(String(key.dropFirst(prefix.count))),
+                  installation == nil || installation == identity else {
+                throw CocoaError(.coderInvalidValue)
+            }
+            installation = identity
+        }
+        collapsePhoneAliases = true
+    }
+
+    func key(_ source: String) -> String {
+        collapsePhoneAliases ? HealthBridgeAppleHealthSource.legacyPhoneSourceKey : source
+    }
+
+    private static func installationHash(_ suffix: String) -> String? {
+        if DeliveryProtocolV1.isLowercaseHex(suffix, count: 64) { return suffix }
+        // Match the Receiver's UUID normalization, including undashed claims.
+        var uuid = suffix.replacingOccurrences(of: "-", with: "")
+        guard DeliveryProtocolV1.isLowercaseHex(uuid, count: 32) else { return nil }
+        for position in [20, 16, 12, 8] {
+            uuid.insert("-", at: uuid.index(uuid.startIndex, offsetBy: position))
+        }
+        let input = Data("health-bridge-pairing:installation:\(uuid)".utf8)
+        return Data(SHA256.hash(data: input)).hexV1
+    }
+}
+
+// Receiver ingest counts distinct keys in the bound submission, even on replay.
+struct ReceiverBatchCounts: Codable, Equatable, Sendable {
     let source_count: Int
     let health_type_count: Int
     let sample_count: Int
@@ -45,19 +95,55 @@ public struct ReceiverBatchCounts: Codable, Equatable, Sendable {
     let deleted_record_count: Int
     let sync_cursor_count: Int
 
-    init(_ batch: HealthBridgeBatchV1) {
-        source_count = Set(batch.sources.map(\.sourceKey)).count
+    fileprivate init(_ batch: HealthBridgeBatchV1, binding: ReceiverSourceBinding) {
+        source_count = Set(batch.sources.map { binding.key($0.sourceKey) }).count
         health_type_count = Set(batch.healthTypes.map(\.typeCode)).count
-        sample_count = Set(batch.samples.map { [$0.sourceKey, $0.typeCode, $0.clientRecordID] }).count
-        workout_count = Set(batch.workouts.map { [$0.sourceKey, $0.clientRecordID] }).count
-        sleep_session_count = Set(batch.sleepSessions.map { [$0.sourceKey, $0.clientRecordID] }).count
-        deleted_record_count = Set(batch.deletedRecords.map { [$0.sourceKey, $0.recordFamily, $0.clientRecordID] }).count
+        sample_count = Set(batch.samples.map { [binding.key($0.sourceKey), $0.typeCode, $0.clientRecordID] }).count
+        workout_count = Set(batch.workouts.map { [binding.key($0.sourceKey), $0.clientRecordID] }).count
+        sleep_session_count = Set(batch.sleepSessions.map { [binding.key($0.sourceKey), $0.clientRecordID] }).count
+        deleted_record_count = Set(batch.deletedRecords.map {
+            [binding.key($0.sourceKey), $0.recordFamily, $0.clientRecordID]
+        }).count
         // Cursor kinds allow Unicode. Match Python's exact strings without Swift normalization.
-        sync_cursor_count = Set(batch.sync.cursors.map { [Data($0.sourceKey.utf8), Data($0.cursorKind.utf8)] }).count
+        sync_cursor_count = Set(batch.sync.cursors.map {
+            [Data(binding.key($0.sourceKey).utf8), Data($0.cursorKind.utf8)]
+        }).count
+    }
+}
+
+// Only the expected counts and optional ordered reset epoch need to survive
+// suspension. Neither the source identifiers nor the anchor bytes do.
+public struct ReceiverBatchExpectation: Codable, Equatable, Sendable {
+    let counts: ReceiverBatchCounts
+    let sleepResetEpoch: UInt64?
+
+    public init(payload: Data) throws {
+        let batch = try JSONDecoder().decode(HealthBridgeBatchV1.self, from: payload)
+        let binding = try ReceiverSourceBinding(batch)
+        counts = ReceiverBatchCounts(batch, binding: binding)
+        sleepResetEpoch = Self.resetEpoch(batch, binding: binding)
     }
 
-    init(payload: Data) throws {
-        self.init(try JSONDecoder().decode(HealthBridgeBatchV1.self, from: payload))
+    private static func resetEpoch(_ batch: HealthBridgeBatchV1, binding: ReceiverSourceBinding) -> UInt64? {
+        let resets = batch.sync.cursors.filter { $0.cursorKind == SleepSyncBatchFactory.baselineResetCursorKind }
+        guard let first = resets.first, first.cursorValue.hasPrefix("v2:"),
+              let epoch = UInt64(first.cursorValue.dropFirst(3)), epoch > 0,
+              first.cursorValue == "v2:\(epoch)" else { return nil }
+        let source = binding.key(first.sourceKey)
+        guard batch.sources.contains(where: { binding.key($0.sourceKey) == source }),
+              resets.allSatisfy({ binding.key($0.sourceKey) == source && $0.cursorValue == first.cursorValue }),
+              batch.sync.cursors.contains(where: {
+                  $0.cursorKind == SleepSyncBatchFactory.anchoredCursorKind && !$0.cursorValue.isEmpty
+                      && binding.key($0.sourceKey) == source
+              }) else { return nil }
+        return epoch
+    }
+
+    static func permitsSleepRecovery(floor: UInt64, submitted: UInt64?) -> Bool {
+        // Recovery reserves once above the floor, then the replacement
+        // baseline reserves its own epoch after the old manifest is cleared.
+        guard let submitted, submitted > 0 else { return false }
+        return submitted < floor && floor < UInt64.max - 1
     }
 }
 
@@ -611,7 +697,7 @@ public final class ReceiverClient: @unchecked Sendable {
 
     static func batchResponse(
         _ response: HTTPURLResponse, body: Data, expectedURL: URL,
-        expectedCounts: @autoclosure () -> ReceiverBatchCounts?
+        expectation: @autoclosure () -> ReceiverBatchExpectation?
     ) -> ReceiverBatchResponse {
         struct Receipt: Decodable {
             let status: String
@@ -623,19 +709,22 @@ public final class ReceiverClient: @unchecked Sendable {
               isReceiverJSON(response.value(forHTTPHeaderField: "Content-Type")),
               body.count <= maximumBatchResponseBytes, !body.contains(0),
               String(data: body, encoding: .utf8) != nil,
-              DeliveryProtocolV1.isStrictReceiptJSON(body) else { return .rejected }
+              DeliveryProtocolV1.isStrictReceiptJSON(body), let expected = expectation() else { return .rejected }
 
         let decoder = JSONDecoder()
         if response.statusCode == 409 {
             guard let conflict = try? decoder.decode(SleepBaselineEpochConflictResponse.self, from: body),
-                  conflict.error == "sleep_baseline_reset_epoch_conflict" else { return .rejected }
+                  conflict.error == "sleep_baseline_reset_epoch_conflict",
+                  ReceiverBatchExpectation.permitsSleepRecovery(
+                      floor: conflict.minimumResetEpoch, submitted: expected.sleepResetEpoch
+                  ) else { return .rejected }
             return .sleepConflict(conflict.minimumResetEpoch)
         }
         guard let receipt = try? decoder.decode(Receipt.self, from: body),
               receipt.status == "succeeded", receipt.source == "receiver",
               let counts = try? decoder.decode(ReceiverBatchCounts.self, from: body),
               counts.source_count > 0, counts.health_type_count > 0,
-              counts == expectedCounts() else { return .rejected }
+              counts == expected.counts else { return .rejected }
         return .accepted
     }
 
@@ -687,7 +776,7 @@ public final class ReceiverClient: @unchecked Sendable {
             body.append(byte)
         }
         switch Self.batchResponse(
-            http, body: body, expectedURL: url, expectedCounts: try? ReceiverBatchCounts(payload: batchData)
+            http, body: body, expectedURL: url, expectation: try? ReceiverBatchExpectation(payload: batchData)
         ) {
         case .accepted:
             return ReceiverUploadResult(statusCode: http.statusCode, responseBody: Data())

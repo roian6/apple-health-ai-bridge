@@ -723,7 +723,7 @@ final class BackgroundAcceptedTransferObservationAppTests: XCTestCase {
         let taskID = task.taskIdentifier
         try ownership.begin(BackgroundUploadTaskOwnership(
             taskID: taskID, itemID: item.id, receiverGeneration: generation, receiverBindingID: binding,
-            expectedCounts: try ReceiverBatchCounts(payload: payload)
+            expectation: try ReceiverBatchExpectation(payload: payload)
         ))
         try beforeResume()
         let callback = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in

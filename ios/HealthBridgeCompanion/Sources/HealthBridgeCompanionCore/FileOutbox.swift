@@ -5469,6 +5469,7 @@ public final class SleepResetEpochStore {
 }
 
 public enum SleepBaselineRejectionRecoveryError: Error, Equatable {
+    case invalidResetConflict
     case missingPendingTransition
     case mismatchedOutboxItem
 }
@@ -5503,7 +5504,20 @@ public enum SleepBaselineRejectionRecovery {
         if pending.outboxItemID == nil, let rejected = matching.first(where: { $0.id == itemID }) {
             pending = pending.assigningOutboxItemID(rejected.id)
         }
-        let rejected = pending.markingRejected(minimumResetEpoch: max(minimumResetEpoch, pending.rejectedMinimumResetEpoch ?? 0))
+        let floor = max(minimumResetEpoch, pending.rejectedMinimumResetEpoch ?? 0)
+        #if !HEALTH_BRIDGE_MAILBOX_QA
+        // Recheck the durable payload even when replaying a pre-upgrade rejection.
+        let payload = pending.payload
+        let submitted = try await SleepSyncValueWork.run {
+            try ReceiverBatchExpectation(payload: payload).sleepResetEpoch
+        }
+        try check()
+        guard submitted == pending.manifest.baselineResetEpoch,
+              ReceiverBatchExpectation.permitsSleepRecovery(floor: floor, submitted: submitted) else {
+            throw SleepBaselineRejectionRecoveryError.invalidResetConflict
+        }
+        #endif
+        let rejected = pending.markingRejected(minimumResetEpoch: floor)
         revision = try await manifestStore.savePendingForSync(rejected, validate: check)
         try check()
         _ = try epochStore.reserveEpoch(after: rejected.rejectedMinimumResetEpoch ?? 0)

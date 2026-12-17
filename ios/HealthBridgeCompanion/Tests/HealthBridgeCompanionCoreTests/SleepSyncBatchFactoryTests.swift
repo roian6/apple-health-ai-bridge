@@ -743,6 +743,22 @@ final class SleepSyncBatchFactoryTests: XCTestCase {
             epochFloorProvider: { 1 }
         )
 
+        let submitted = try XCTUnwrap(transition.manifest.baselineResetEpoch)
+        for invalidFloor in [0, submitted, UInt64.max - 1, UInt64.max] {
+            do {
+                try await SleepBaselineRejectionRecovery.recover(
+                    itemID: item.id, minimumResetEpoch: invalidFloor, outbox: outbox,
+                    manifestStore: store, epochStore: epochStore
+                )
+                XCTFail("An unusable floor must leave the pending transition intact")
+            } catch SleepBaselineRejectionRecoveryError.invalidResetConflict {}
+            XCTAssertEqual(try store.loadManifest(), transition.manifest)
+            XCTAssertEqual(try store.loadPendingTransition(), pending)
+            XCTAssertEqual(try outbox.pendingItems(), [item])
+            XCTAssertEqual(try Data(contentsOf: item.fileURL), payload)
+            XCTAssertTrue(tokenStore.token.isEmpty)
+        }
+
         try await SleepBaselineRejectionRecovery.recover(
             itemID: item.id,
             minimumResetEpoch: 200,

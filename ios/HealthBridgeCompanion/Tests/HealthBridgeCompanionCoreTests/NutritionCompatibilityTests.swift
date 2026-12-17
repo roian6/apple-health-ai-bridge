@@ -18,7 +18,7 @@ enum BatchResponseFixture {
 
     static func receipt(for payload: Data) throws -> Data {
         var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(
-            ReceiverBatchCounts(payload: payload)
+            ReceiverBatchExpectation(payload: payload).counts
         )) as? [String: Any])
         object["status"] = "succeeded"
         object["source"] = "receiver"
@@ -26,29 +26,54 @@ enum BatchResponseFixture {
     }
 
     static func completion(
-        status: Int = 202, body: Data = receipt, contentType: String = "application/json",
+        status: Int = 202, body: Data? = nil, contentType: String = "application/json",
         originalURL: URL? = nil, finalURL: URL? = nil, redirectCount: Int? = 0, error: Error? = nil,
         posted: Data? = nil
     ) throws -> BackgroundUploadTaskCompletion {
         let url = try XCTUnwrap(originalURL ?? URL(string: "https://receiver.example.test/mount/v1/batches"))
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
+        let payload = try posted ?? sleepPayload(resets: ["v2:1"])
         return BackgroundUploadTaskCompletion(
             originalRequest: request, currentRequest: request, redirectCount: redirectCount,
             response: try XCTUnwrap(HTTPURLResponse(
                 url: finalURL ?? url, statusCode: status, httpVersion: nil,
                 headerFields: ["Content-Type": contentType]
-            )), responseBody: body,
-            expectedCounts: try posted.map { try ReceiverBatchCounts(payload: $0) }
-                ?? JSONDecoder().decode(ReceiverBatchCounts.self, from: receipt),
+            )), responseBody: try body ?? receipt(for: payload),
+            expectation: try ReceiverBatchExpectation(payload: payload),
             error: error
         )
     }
 
+    static func sleepPayload(
+        resets: [String], source: HealthBridgeSource = HealthBridgeAppleHealthSource.phone,
+        anchorSource: String? = HealthBridgeAppleHealthSource.legacyPhoneSourceKey
+    ) throws -> Data {
+        let template = ConnectionTestBatchFactory.make(now: Date(timeIntervalSince1970: 1_700_000_000))
+        var cursors = resets.map {
+            HealthBridgeSyncCursor(sourceKey: source.sourceKey,
+                                   cursorKind: SleepSyncBatchFactory.baselineResetCursorKind, cursorValue: $0)
+        }
+        if let anchorSource {
+            cursors.append(HealthBridgeSyncCursor(
+                sourceKey: anchorSource, cursorKind: SleepSyncBatchFactory.anchoredCursorKind, cursorValue: "synthetic"
+            ))
+        }
+        return try HealthBridgeBatchEncoder().encode(HealthBridgeBatchV1(
+            generatedAt: template.generatedAt, exportWindow: template.exportWindow, sources: [source],
+            healthTypes: [.sleepAnalysis], samples: [], workouts: [], sleepSessions: [], deletedRecords: [],
+            sync: HealthBridgeSyncContext(syncWindow: template.exportWindow, cursors: cursors)
+        ))
+    }
+
+    static func conflictBody(_ floor: UInt64) -> Data {
+        Data("""
+            {"error":"sleep_baseline_reset_epoch_conflict","minimum_reset_epoch":\(floor)}
+            """.utf8)
+    }
+
     static func conflict(_ epoch: UInt64) throws -> BackgroundUploadTaskCompletion {
-        try completion(status: 409, body: Data("""
-            {"error":"sleep_baseline_reset_epoch_conflict","minimum_reset_epoch":\(epoch)}
-            """.utf8))
+        try completion(status: 409, body: conflictBody(epoch), posted: sleepPayload(resets: ["v2:1"]))
     }
 }
 

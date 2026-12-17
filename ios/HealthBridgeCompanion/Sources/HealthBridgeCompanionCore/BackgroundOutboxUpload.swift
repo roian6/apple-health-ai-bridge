@@ -330,9 +330,13 @@ public struct BackgroundUploadTaskCompletion: Codable, Equatable, Sendable {
     // contain a status or conflict floor without proof of a Receiver response.
     private let countsMatched: Bool?
     private let verifiedSleepFloor: UInt64?
+    private let submittedSleepEpoch: UInt64?
 
     public var sleepMinimumResetEpoch: UInt64? {
-        !hadTransportError && statusCode == 409 ? verifiedSleepFloor : nil
+        guard !hadTransportError, statusCode == 409, let floor = verifiedSleepFloor,
+              ReceiverBatchExpectation.permitsSleepRecovery(floor: floor, submitted: submittedSleepEpoch)
+        else { return nil }
+        return floor
     }
 
     public var isAcceptedResponse: Bool {
@@ -345,20 +349,21 @@ public struct BackgroundUploadTaskCompletion: Codable, Equatable, Sendable {
         redirectCount: Int?,
         response: HTTPURLResponse?,
         responseBody: Data?,
-        expectedCounts: ReceiverBatchCounts?,
+        expectation: ReceiverBatchExpectation?,
         error: Error?
     ) {
         statusCode = response?.statusCode
         hadTransportError = error != nil
+        submittedSleepEpoch = statusCode == 409 ? expectation?.sleepResetEpoch : nil
         guard error == nil, redirectCount == 0,
               originalRequest?.httpMethod == "POST", currentRequest?.httpMethod == "POST",
               let url = originalRequest?.url, currentRequest?.url == url,
-              let response, let responseBody, let expectedCounts else {
+              let response, let responseBody, let expectation else {
             verifiedSleepFloor = nil
             countsMatched = false
             return
         }
-        switch ReceiverClient.batchResponse(response, body: responseBody, expectedURL: url, expectedCounts: expectedCounts) {
+        switch ReceiverClient.batchResponse(response, body: responseBody, expectedURL: url, expectation: expectation) {
         case .accepted:
             countsMatched = true
             verifiedSleepFloor = nil
@@ -462,8 +467,8 @@ public struct BackgroundUploadTaskOwnership: Codable, Equatable, Sendable {
     public let itemID: String
     public let receiverGeneration: String
     public let receiverBindingID: String
-    // Keep aggregate expectations only while in flight, including across a relaunch.
-    let expectedCounts: ReceiverBatchCounts?
+    // Keep the request evidence while in flight, including across a relaunch.
+    let expectation: ReceiverBatchExpectation?
     public let completion: BackgroundUploadTaskCompletion?
 
     public init(
@@ -471,14 +476,14 @@ public struct BackgroundUploadTaskOwnership: Codable, Equatable, Sendable {
         itemID: String,
         receiverGeneration: String,
         receiverBindingID: String,
-        expectedCounts: ReceiverBatchCounts? = nil,
+        expectation: ReceiverBatchExpectation? = nil,
         completion: BackgroundUploadTaskCompletion? = nil
     ) {
         self.taskID = taskID
         self.itemID = itemID
         self.receiverGeneration = receiverGeneration
         self.receiverBindingID = receiverBindingID
-        self.expectedCounts = expectedCounts
+        self.expectation = expectation
         self.completion = completion
     }
 

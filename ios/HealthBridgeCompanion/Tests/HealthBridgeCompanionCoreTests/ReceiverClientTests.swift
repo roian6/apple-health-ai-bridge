@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Network
 #if canImport(FoundationNetworking)
@@ -196,6 +197,7 @@ final class ReceiverClientTests: XCTestCase {
         let receipt = BatchResponseFixture.receipt
         let payload = try HealthBridgeBatchEncoder().encode(Todo7SwiftCharacterizationTests.syntheticBatch)
         let jsonText = String(decoding: receipt, as: UTF8.self)
+        let sleep = try BatchResponseFixture.sleepPayload(resets: ["v2:1"])
         let conflict = Data(#"{"error":"sleep_baseline_reset_epoch_conflict","minimum_reset_epoch":2}"#.utf8)
         let cases: [(URL, Int, String?, Data)] = [
             (batch, 200, "text/html", BatchResponseFixture.portal), (batch, 200, json, receipt),
@@ -225,7 +227,7 @@ final class ReceiverClientTests: XCTestCase {
             for bounded in [false, true] {
                 do {
                     _ = try await client.upload(
-                        payload, to: batch, bearerToken: "synthetic",
+                        status == 409 ? sleep : payload, to: batch, bearerToken: "synthetic",
                         deadline: bounded ? .now.advanced(by: .seconds(5)) : nil
                     )
                     XCTFail("An invalid response must not grant batch acceptance")
@@ -598,34 +600,114 @@ final class ReceiverClientTests: XCTestCase {
         }
     }
 
-    func testUploadDecodesSleepBaselineEpochConflictFloor() async throws {
+    func testSleepConflictRequiresSubmittedOrderedResetAndUsableHigherFloor() async throws {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [MockURLProtocol.self]
-        let client = ReceiverClient(session: URLSession(configuration: configuration))
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let client = ReceiverClient(session: session)
+        let url = try XCTUnwrap(URL(string: "https://receiver.example.test/v1/batches"))
+        let response = try XCTUnwrap(HTTPURLResponse(
+            url: url, statusCode: 409, httpVersion: nil, headerFields: ["Content-Type": "application/json"]
+        ))
+        let reset = try BatchResponseFixture.sleepPayload(resets: ["v2:8"])
+        let cases: [(Data, UInt64, Bool)] = try [
+            (reset, 9, true), (reset, 200, true), (reset, 0, false), (reset, 7, false), (reset, 8, false),
+            (reset, .max, false), (reset, .max - 1, false),
+            (BatchResponseFixture.sleepPayload(resets: []), 9, false),
+            (BatchResponseFixture.sleepPayload(resets: ["v2:0"]), 9, false),
+            (BatchResponseFixture.sleepPayload(resets: ["v2:08"]), 9, false),
+            (BatchResponseFixture.sleepPayload(resets: ["v2:+8"]), 9, false),
+            (BatchResponseFixture.sleepPayload(resets: ["v2:18446744073709551616"]), 9, false),
+            (BatchResponseFixture.sleepPayload(resets: ["v2:7", "v2:8"]), 9, false),
+            (BatchResponseFixture.sleepPayload(resets: ["v2:8"], anchorSource: nil), 9, false),
+            (BatchResponseFixture.sleepPayload(resets: ["v2:8"], source: HealthBridgeAppleHealthSource.phone(sourceKey: "synthetic.first"),
+                                               anchorSource: "synthetic.other"), 9, false),
+            (BatchResponseFixture.sleepPayload(resets: ["v2:8", "v2:8"]), 9, true)
+        ]
+        for (index, entry) in cases.enumerated() {
+            let (payload, floor, valid) = entry
+            let body = BatchResponseFixture.conflictBody(floor)
+            MockURLProtocol.requestHandler = { _ in MockURLProtocolResponse(response: response, body: body) }
+            do {
+                _ = try await client.upload(payload, to: url, bearerToken: "synthetic")
+                XCTFail("Conflict accepted as success")
+            } catch let error as ReceiverClientError {
+                XCTAssertEqual(error, valid ? .sleepBaselineResetEpochConflict(minimumResetEpoch: floor)
+                    : .unsuccessfulStatusCode(statusCode: 409, responseBody: Data()), "inline case \(index)")
+            }
+            let completion = try BatchResponseFixture.completion(status: 409, body: body, posted: payload)
+            let replay = try JSONDecoder().decode(
+                BackgroundUploadTaskCompletion.self, from: JSONEncoder().encode(completion)
+            )
+            XCTAssertEqual(replay.sleepMinimumResetEpoch, valid ? floor : nil, "background case \(index)")
+            let outcome = DirectUploadFinalizer.finish(
+                descriptor: .init(itemID: "synthetic", receiverGeneration: "g1", receiverBindingID: "binding"),
+                completion: replay, currentReceiverGeneration: "g1", currentReceiverBindingID: "binding",
+                recoverSleepBaseline: { _, value in
+                    XCTAssertTrue(valid)
+                    XCTAssertEqual(value, floor)
+                },
+                retire: { _, _ in XCTFail("Conflict retired an item") }
+            )
+            XCTAssertEqual(outcome, valid ? .recovered : .retained)
+        }
+    }
 
-        MockURLProtocol.requestHandler = { request in
-            MockURLProtocolResponse(
-                response: HTTPURLResponse(
-                    url: try XCTUnwrap(request.url),
-                    statusCode: 409,
-                    httpVersion: nil,
-                    headerFields: ["Content-Type": "application/json"]
-                )!,
-                body: Data(
-                    #"{"error":"sleep_baseline_reset_epoch_conflict","minimum_reset_epoch":200}"#.utf8
-                )
+    func testPairedMixedSourceReceiptsUseBoundDistinctCounts() async throws {
+        let legacy = HealthBridgeAppleHealthSource.legacyPhoneSourceKey
+        let id = "00000000-0000-4000-8000-000000000001"
+        let installation = legacy + "." + id
+        let digest = SHA256.hash(data: Data("health-bridge-pairing:installation:\(id)".utf8))
+        let canonical = legacy + "." + Data(digest).hexV1
+        var root = URL(fileURLWithPath: #filePath)
+        for _ in 0..<5 { root.deleteLastPathComponent() }
+        let data = try Data(contentsOf: root.appendingPathComponent("fixtures/health_bridge_batch_v1.synthetic.json"))
+        var batch = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        func duplicated(_ input: Any?) throws -> [[String: Any]] {
+            try XCTUnwrap(input as? [[String: Any]]).flatMap { row in
+                [legacy, installation, canonical].map { key in row.merging(["source_key": key]) { _, new in new } }
+            }
+        }
+        for field in ["sources", "samples", "workouts", "sleep_sessions", "deleted_records"] {
+            batch[field] = try duplicated(batch[field])
+        }
+        var sync = try XCTUnwrap(batch["sync"] as? [String: Any])
+        sync["cursors"] = try duplicated(sync["cursors"])
+        batch["sync"] = sync
+        let payload = try JSONSerialization.data(withJSONObject: batch, options: [.sortedKeys])
+        let unrelated = Data(String(decoding: payload, as: UTF8.self)
+            .replacingOccurrences(of: id, with: "00000000-0000-4000-8000-000000000002").utf8)
+        XCTAssertThrowsError(try ReceiverBatchExpectation(payload: unrelated))
+        let receipt = Data("""
+            {"status":"succeeded","source":"receiver","source_count":1,"health_type_count":4,"sample_count":3,
+             "workout_count":1,"sleep_session_count":1,"deleted_record_count":1,"sync_cursor_count":1}
+            """.utf8)
+        let unbound = Data(String(decoding: receipt, as: UTF8.self)
+            .replacingOccurrences(of: "source_count\":1", with: "source_count\":3").utf8)
+        XCTAssertFalse(try BatchResponseFixture.completion(body: unbound, posted: payload).isAcceptedResponse)
+        if let directory = ProcessInfo.processInfo.environment["HEALTH_BRIDGE_SYNTHETIC_REPLAY"] {
+            let url = URL(fileURLWithPath: directory)
+            try payload.write(to: url.appendingPathComponent("mixed.json"), options: .withoutOverwriting)
+            try JSONEncoder().encode(ReceiverBatchExpectation(payload: payload).counts).write(
+                to: url.appendingPathComponent("mixed.counts.json"), options: .withoutOverwriting
             )
         }
-
-        do {
-            _ = try await client.upload(
-                Data("{}".utf8),
-                to: try XCTUnwrap(URL(string: "http://127.0.0.1:8765/v1/batches")),
-                bearerToken: "test-token"
-            )
-            XCTFail("Expected sleep epoch conflict to throw")
-        } catch ReceiverClientError.sleepBaselineResetEpochConflict(let minimumResetEpoch) {
-            XCTAssertEqual(minimumResetEpoch, 200)
+        let url = try XCTUnwrap(URL(string: "https://receiver.example.test/v1/batches"))
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [MockURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let client = ReceiverClient(session: session)
+        MockURLProtocol.requestHandler = { _ in
+            MockURLProtocolResponse(response: try XCTUnwrap(HTTPURLResponse(
+                url: url, statusCode: 202, httpVersion: nil, headerFields: ["Content-Type": "application/json"]
+            )), body: receipt)
+        }
+        for _ in 0..<2 {
+            XCTAssertTrue(try BatchResponseFixture.completion(body: receipt, posted: payload).isAcceptedResponse)
+            let result = try await client.upload(payload, to: url, bearerToken: "synthetic")
+            XCTAssertEqual(result.statusCode, 202)
         }
     }
 

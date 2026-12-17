@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from http.client import HTTPResponse
 
 from health_bridge.contract import HealthBridgeBatchV1
+from health_bridge.contract.batch_v1 import SyncCursor
 from health_bridge.receiver.invitations import (
     create_pairing_invitation,
     redeem_pairing_invitation,
@@ -243,11 +244,70 @@ def test_unmapped_legacy_token_cannot_claim_private_phone_namespace(
     assert body == {"error": "source_principal_mismatch"}
 
 
+def test_paired_sleep_conflict_only_for_older_ordered_reset(tmp_path: Path) -> None:
+    db = tmp_path / "sleep.sqlite"
+    pair(db, installation_id=INSTALLATION_A, token=TOKEN_A, suffix="a")
+    fixture = HealthBridgeBatchV1.model_validate_json(
+        Path("fixtures/health_bridge_batch_v1.synthetic.json").read_bytes()
+    )
+    source = f"apple_health.phone.{INSTALLATION_A}"
+    batch = with_source_key(fixture, source)
+
+    def submission(epoch: int | None) -> HealthBridgeBatchV1:
+        cursors = [
+            SyncCursor(
+                source_key=source,
+                cursor_kind="anchored_sleep_sync",
+                cursor_value="synthetic",
+            )
+        ]
+        if epoch is not None:
+            cursors.append(
+                SyncCursor(
+                    source_key=source,
+                    cursor_kind="anchored_sleep_baseline_reset",
+                    cursor_value=f"v2:{epoch}",
+                )
+            )
+        return batch.model_copy(
+            update={
+                "samples": (),
+                "workouts": (),
+                "deleted_records": (),
+                "sync": batch.sync.model_copy(update={"cursors": tuple(cursors)}),
+            }
+        )
+
+    with running_receiver(db) as url:
+        for stored in (8, 2**64 - 1):
+            assert post_batch(url, TOKEN_A, submission(stored)) == 202
+            assert post_batch(url, TOKEN_A, submission(stored)) == 202
+            assert post_batch(url, TOKEN_A, submission(None)) == 202
+            with pytest.raises(HTTPError) as exc:
+                _ = post_batch(url, TOKEN_A, submission(stored - 1))
+            with closing(exc.value) as rejection:
+                assert rejection.code == 409
+                assert rejection.headers.get_content_type() == "application/json"
+                assert json.loads(rejection.read()) == {
+                    "error": "sleep_baseline_reset_epoch_conflict",
+                    "minimum_reset_epoch": stored,
+                }
+
+
 def test_native_direct_packing_parity_and_retry(tmp_path: Path) -> None:
     """Use the same empty scratch directory for the Swift exporter and this test."""
     replay = os.environ.get("HEALTH_BRIDGE_SYNTHETIC_REPLAY")
     if not replay:
         pytest.skip("Set HEALTH_BRIDGE_SYNTHETIC_REPLAY for the Swift export")
+
+    # Paired aliases collapse before the Receiver computes every distinct count.
+    mixed_db = tmp_path / "mixed.sqlite"
+    pair(mixed_db, installation_id=INSTALLATION_A, token=TOKEN_A, suffix="a")
+    mixed = (Path(replay) / "mixed.json").read_bytes()
+    expected = Path(replay) / "mixed.counts.json"
+    with running_receiver(mixed_db) as url:
+        for _ in range(2):
+            assert post_bytes(url, TOKEN_A, mixed, expected_counts=expected) == 202
 
     # Exclude only surrogate row IDs and server ingestion timestamps.
     queries = (
