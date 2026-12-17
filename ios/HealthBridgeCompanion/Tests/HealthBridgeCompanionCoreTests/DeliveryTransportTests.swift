@@ -89,11 +89,7 @@ final class DeliveryTransportTests: XCTestCase {
                 receiverGeneration: "g2",
                 receiverBindingID: "binding-current"
             ),
-            completion: BackgroundUploadTaskCompletion(
-                statusCode: 202,
-                hadTransportError: false,
-                sleepMinimumResetEpoch: nil
-            ),
+            completion: try BatchResponseFixture.completion(),
             currentReceiverGeneration: "g2",
             currentReceiverBindingID: "binding-current",
             recoverSleepBaseline: { _, _ in recoveryCount += 1 },
@@ -139,11 +135,7 @@ final class DeliveryTransportTests: XCTestCase {
             directRetirementCount += 1
         }
         let recover: (String, UInt64) throws -> Void = { _, _ in recoveryCount += 1 }
-        let success = BackgroundUploadTaskCompletion(
-            statusCode: 202,
-            hadTransportError: false,
-            sleepMinimumResetEpoch: nil
-        )
+        let success = try BatchResponseFixture.completion()
         let staleOutcome = try DirectUploadFinalizer.finish(
             descriptor: DirectUploadCompletionDescriptor(
                 itemID: item.id,
@@ -174,11 +166,7 @@ final class DeliveryTransportTests: XCTestCase {
                 receiverGeneration: "g3",
                 receiverBindingID: "binding-current"
             ),
-            completion: BackgroundUploadTaskCompletion(
-                statusCode: 202,
-                hadTransportError: true,
-                sleepMinimumResetEpoch: nil
-            ),
+            completion: try BatchResponseFixture.completion(error: URLError(.cancelled)),
             currentReceiverGeneration: "g3",
             currentReceiverBindingID: "binding-current",
             recoverSleepBaseline: recover,
@@ -220,11 +208,7 @@ final class DeliveryTransportTests: XCTestCase {
                 receiverGeneration: "g4",
                 receiverBindingID: "binding-current"
             ),
-            completion: BackgroundUploadTaskCompletion(
-                statusCode: 409,
-                hadTransportError: false,
-                sleepMinimumResetEpoch: 7
-            ),
+            completion: try BatchResponseFixture.conflict(7),
             currentReceiverGeneration: "g4",
             currentReceiverBindingID: "binding-current",
             recoverSleepBaseline: { itemID, minimumResetEpoch in

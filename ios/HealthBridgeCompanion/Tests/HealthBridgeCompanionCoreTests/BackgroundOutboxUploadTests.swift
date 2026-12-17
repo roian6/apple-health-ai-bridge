@@ -170,17 +170,47 @@ final class BackgroundOutboxUploadTests: XCTestCase {
         }
     }
 
-    func testCompletionPolicyMarksUploadedOnlyForTransportSuccess2xxAndCurrentReceiverGeneration() {
-        XCTAssertTrue(BackgroundOutboxUploadCompletionPolicy.shouldMarkUploaded(error: nil, httpStatusCode: 200))
-        XCTAssertTrue(BackgroundOutboxUploadCompletionPolicy.shouldMarkUploaded(error: nil, httpStatusCode: 204))
-        XCTAssertFalse(BackgroundOutboxUploadCompletionPolicy.shouldMarkUploaded(error: nil, httpStatusCode: 199))
-        XCTAssertFalse(BackgroundOutboxUploadCompletionPolicy.shouldMarkUploaded(error: nil, httpStatusCode: 300))
-        XCTAssertFalse(BackgroundOutboxUploadCompletionPolicy.shouldMarkUploaded(error: NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut), httpStatusCode: 200))
-        XCTAssertFalse(BackgroundOutboxUploadCompletionPolicy.shouldMarkUploaded(error: nil, httpStatusCode: nil))
+    func testOnlyDirectReceiptsSurviveReplayAndRetire() throws {
+        let descriptor = DirectUploadCompletionDescriptor(
+            itemID: "file", receiverGeneration: "g1", receiverBindingID: "binding-a"
+        )
+        let legacy = try JSONDecoder().decode(
+            BackgroundUploadTaskCompletion.self,
+            from: Data(#"{"statusCode":202,"hadTransportError":false}"#.utf8)
+        )
+        let health = try XCTUnwrap(URL(string: "https://receiver.example.test/mount/health"))
+        let cases = try [
+            legacy, BatchResponseFixture.completion(status: 200, body: BatchResponseFixture.portal, contentType: "text/html"),
+            BatchResponseFixture.completion(status: 204), BatchResponseFixture.completion(status: 199),
+            BatchResponseFixture.completion(status: 300), BatchResponseFixture.completion(finalURL: health),
+            BatchResponseFixture.completion(redirectCount: 2), BatchResponseFixture.completion(redirectCount: nil),
+            BatchResponseFixture.completion(contentType: "text/html"), BatchResponseFixture.completion(body: Data()),
+            BatchResponseFixture.completion(body: Data(#"{"status":"accepted"}"#.utf8)),
+            BatchResponseFixture.completion(body: BatchResponseFixture.receipt + Data(repeating: 32, count: 65_536)),
+            BatchResponseFixture.completion(error: URLError(.timedOut)),
+            BackgroundUploadTaskCompletion(originalRequest: nil, currentRequest: nil, redirectCount: nil,
+                                           response: nil, responseBody: nil, error: nil)
+        ]
+        for completion in cases {
+            let journal = try JSONEncoder().encode(completion)
+            XCTAssertFalse(String(decoding: journal, as: UTF8.self).contains("synthetic-private-portal"))
+            XCTAssertFalse(String(decoding: journal, as: UTF8.self).contains(BatchResponseFixture.portal.base64EncodedString()))
+            let replay = try JSONDecoder().decode(BackgroundUploadTaskCompletion.self, from: journal)
+            XCTAssertFalse(replay.isAcceptedResponse)
+            XCTAssertEqual(DirectUploadFinalizer.finish(
+                descriptor: descriptor, completion: replay,
+                currentReceiverGeneration: "g1", currentReceiverBindingID: "binding-a",
+                recoverSleepBaseline: { _, _ in XCTFail("Unexpected recovery") },
+                retire: { _, _ in XCTFail("Unverified receipt retired an item") }
+            ), .retained)
+        }
+    }
+
+    func testCompletionPolicyRequiresReceiptAndCurrentReceiverGeneration() throws {
+        let completion = try BatchResponseFixture.completion()
         XCTAssertTrue(
             BackgroundOutboxUploadCompletionPolicy.shouldMarkUploaded(
-                error: nil,
-                httpStatusCode: 200,
+                completion: completion,
                 taskReceiverGeneration: "g1",
                 currentReceiverGeneration: "g1",
                 taskReceiverBindingID: "binding-a",
@@ -189,8 +219,7 @@ final class BackgroundOutboxUploadTests: XCTestCase {
         )
         XCTAssertFalse(
             BackgroundOutboxUploadCompletionPolicy.shouldMarkUploaded(
-                error: nil,
-                httpStatusCode: 200,
+                completion: completion,
                 taskReceiverGeneration: "g1",
                 currentReceiverGeneration: "g2",
                 taskReceiverBindingID: "binding-a",
@@ -199,8 +228,7 @@ final class BackgroundOutboxUploadTests: XCTestCase {
         )
         XCTAssertFalse(
             BackgroundOutboxUploadCompletionPolicy.shouldMarkUploaded(
-                error: nil,
-                httpStatusCode: 200,
+                completion: completion,
                 taskReceiverGeneration: "g1",
                 currentReceiverGeneration: "g1",
                 taskReceiverBindingID: "binding-a",
@@ -318,7 +346,7 @@ final class BackgroundOutboxUploadTests: XCTestCase {
             XCTAssertNil(events.setCompletionHandler { finished += 1 })
             events.begin(1)
             XCTAssertNil(events.markEventsFinished())
-            let response = BackgroundUploadTaskCompletion(statusCode: 202, hadTransportError: false, sleepMinimumResetEpoch: nil)
+            let response = try BatchResponseFixture.completion()
             let owner = BackgroundUploadTaskOwnership(taskID: 1, itemID: "file-1", receiverGeneration: "g1",
                                                        receiverBindingID: "synthetic", completion: response)
             if replay {
@@ -355,8 +383,7 @@ final class BackgroundOutboxUploadTests: XCTestCase {
                                                       receiverBindingID: "binding")
             let store = try FileBackgroundUploadTaskOwnershipStore(fileURL: url)
             try store.begin(owner)
-            let completion = BackgroundUploadTaskCompletion(statusCode: 202, hadTransportError: false,
-                                                            sleepMinimumResetEpoch: nil)
+            let completion = try BatchResponseFixture.completion()
             store.completionWriteProbe = { point in
                 if after == point { throw CocoaError(.fileWriteUnknown) }
             }
@@ -385,11 +412,7 @@ final class BackgroundOutboxUploadTests: XCTestCase {
 
         let reopened = try FileBackgroundUploadTaskOwnershipStore(fileURL: fileURL)
         XCTAssertEqual(try reopened.records(), [record])
-        let completion = BackgroundUploadTaskCompletion(
-            statusCode: 409,
-            hadTransportError: false,
-            sleepMinimumResetEpoch: 200
-        )
+        let completion = try BatchResponseFixture.conflict(200)
         try reopened.recordCompletion(completion, forTaskID: record.taskID)
 
         let completed = try XCTUnwrap(

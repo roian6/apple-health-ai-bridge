@@ -120,8 +120,8 @@ final class ReceiverClientTests: XCTestCase {
         }
     }
 
-    func testOnlyBatchUploadFollowsSameOriginRedirects() async throws {
-        for status in [302, 307, 308] {
+    func testReceiverRejectsSameOriginRedirects() async throws {
+        for status in [301, 302, 307, 308] {
             let ready = expectation(description: "Redirect receiver ready")
             let parameters = NWParameters.tcp
             parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
@@ -172,49 +172,60 @@ final class ReceiverClientTests: XCTestCase {
             }
             XCTAssertEqual(receiver.takePaths(), ["/handoff"])
 
-            let upload = try await client.upload(Data("{}".utf8), to: handoff, bearerToken: "synthetic")
-            XCTAssertEqual(upload.statusCode, 200)
-            XCTAssertEqual(receiver.takePaths(), ["/handoff", "/moved"])
+            do {
+                _ = try await client.upload(Data("{}".utf8), to: batch, bearerToken: "synthetic")
+                XCTFail("Batch acceptance cannot follow a redirect")
+            } catch ReceiverClientError.unsuccessfulStatusCode(let code, let body) {
+                XCTAssertEqual(code, status)
+                XCTAssertTrue(body.isEmpty)
+            }
+            XCTAssertEqual(receiver.takePaths(), ["/mount/v1/batches"])
         }
     }
 
-    func testRedirectPolicyAllowsOnlyTheConfiguredOrigin() throws {
-        let original = try XCTUnwrap(
-            URL(string: "https://health.tailnet.example:8766/v1/batches")
-        )
-
-        XCTAssertTrue(
-            ReceiverRedirectPolicy.allowsRedirect(
-                from: original,
-                to: try XCTUnwrap(
-                    URL(string: "https://health.tailnet.example:8766/v1/batches/")
-                )
-            )
-        )
-        XCTAssertFalse(
-            ReceiverRedirectPolicy.allowsRedirect(
-                from: original,
-                to: try XCTUnwrap(
-                    URL(string: "http://health.tailnet.example:8766/v1/batches")
-                )
-            )
-        )
-        XCTAssertFalse(
-            ReceiverRedirectPolicy.allowsRedirect(
-                from: original,
-                to: try XCTUnwrap(
-                    URL(string: "https://other.tailnet.example:8766/v1/batches")
-                )
-            )
-        )
-        XCTAssertFalse(
-            ReceiverRedirectPolicy.allowsRedirect(
-                from: original,
-                to: try XCTUnwrap(
-                    URL(string: "https://health.tailnet.example:9443/v1/batches")
-                )
-            )
-        )
+    func testUploadRequiresDirectReceiverReceiptAndDiscardsRejectedBodies() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [MockURLProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let client = ReceiverClient(session: session)
+        let batch = try XCTUnwrap(URL(string: "https://synthetic.example/mount/v1/batches"))
+        let health = ReceiverClient.healthURL(forBatchURL: batch)
+        let other = try XCTUnwrap(URL(string: "https://other.example/mount/v1/batches"))
+        let json = "application/json"
+        let receipt = BatchResponseFixture.receipt
+        let jsonText = String(decoding: receipt, as: UTF8.self)
+        let cases: [(URL, Int, String?, Data)] = [
+            (batch, 200, "text/html", BatchResponseFixture.portal), (batch, 200, json, receipt),
+            (batch, 204, json, receipt), (health, 202, json, receipt), (other, 202, json, receipt),
+            (batch, 202, "text/html", receipt), (batch, 202, nil, receipt),
+            (batch, 202, json, Data()), (batch, 202, json, BatchResponseFixture.portal),
+            (batch, 202, json, Data(#"{"status":"succeeded","source":"receiver"}"#.utf8)),
+            (batch, 202, json, Data(jsonText.replacingOccurrences(of: "succeeded", with: "failed").utf8)),
+            (batch, 202, json, Data(jsonText.replacingOccurrences(of: "receiver", with: "other").utf8)),
+            (batch, 202, json, try XCTUnwrap(jsonText.data(using: .utf16))),
+            (batch, 202, json, receipt + Data(repeating: 32, count: 65_536))
+        ]
+        for (url, status, mime, body) in cases {
+            MockURLProtocol.requestHandler = { _ in
+                MockURLProtocolResponse(response: try XCTUnwrap(HTTPURLResponse(
+                    url: url, statusCode: status, httpVersion: nil,
+                    headerFields: mime.map { ["Content-Type": $0] }
+                )), body: body)
+            }
+            for bounded in [false, true] {
+                do {
+                    _ = try await client.upload(
+                        Data("{}".utf8), to: batch, bearerToken: "synthetic",
+                        deadline: bounded ? .now.advanced(by: .seconds(5)) : nil
+                    )
+                    XCTFail("An invalid response must not grant batch acceptance")
+                } catch ReceiverClientError.unsuccessfulStatusCode(let code, let bytes) {
+                    XCTAssertEqual(code, status)
+                    XCTAssertTrue(bytes.isEmpty)
+                }
+            }
+        }
     }
 
     func testUploadPostsBatchWithBearerTokenAndJSONContentType() async throws {
@@ -237,7 +248,7 @@ final class ReceiverClientTests: XCTestCase {
                     httpVersion: nil,
                     headerFields: ["Content-Type": "application/json"]
                 )!,
-                body: Data("{}".utf8)
+                body: BatchResponseFixture.receipt
             )
         }
 
@@ -248,6 +259,7 @@ final class ReceiverClientTests: XCTestCase {
         )
 
         XCTAssertEqual(result.statusCode, 202)
+        XCTAssertTrue(result.responseBody.isEmpty)
     }
 
     func testHealthURLUsesReceiverOriginAndDropsBatchPathQueryAndFragment() throws {
@@ -450,7 +462,7 @@ final class ReceiverClientTests: XCTestCase {
         XCTAssertEqual(String(data: result.responseBody, encoding: .utf8), #"{"status":"ok"}"#)
     }
 
-    func testUploadRejectsUnauthorizedResponsesWithStatusAndBodyDetails() async throws {
+    func testUploadRejectsUnauthorizedResponsesWithoutRetainingBody() async throws {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [MockURLProtocol.self]
         let client = ReceiverClient(session: URLSession(configuration: configuration))
@@ -476,7 +488,7 @@ final class ReceiverClientTests: XCTestCase {
             XCTFail("Expected unauthorized response to throw")
         } catch ReceiverClientError.unsuccessfulStatusCode(let statusCode, let responseBody) {
             XCTAssertEqual(statusCode, 401)
-            XCTAssertEqual(String(data: responseBody, encoding: .utf8), #"{"detail":"bad receiver token"}"#)
+            XCTAssertTrue(responseBody.isEmpty)
             XCTAssertEqual(
                 ReceiverClientError.unsuccessfulStatusCode(statusCode: statusCode, responseBody: responseBody).localizedDescription,
                 "Receiver returned HTTP 401."
@@ -1764,7 +1776,7 @@ private final class RedirectReceiver: @unchecked Sendable {
                     }
                     let path = String(target)
                     lock.withLock { paths.append(path) }
-                    let result = path == "/moved" ? "200 OK" : "\(status) Redirect\r\nLocation: /moved"
+                    let result = path == "/health" ? "200 OK" : "\(status) Redirect\r\nLocation: /health"
                     let response = "HTTP/1.1 \(result)\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                     connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in
                         connection.cancel()

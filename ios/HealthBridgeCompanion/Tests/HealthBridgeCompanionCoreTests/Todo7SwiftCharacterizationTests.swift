@@ -55,7 +55,7 @@ final class Todo7SwiftCharacterizationTests: XCTestCase {
                     httpVersion: nil,
                     headerFields: ["Content-Type": "application/json"]
                 )!,
-                body: Data("{}".utf8)
+                body: BatchResponseFixture.receipt
             )
         }
 
@@ -116,11 +116,11 @@ final class Todo7SwiftCharacterizationTests: XCTestCase {
         )
     }
 
-    func testDirectCompletionRequiresCurrentLocalGenerationAndBinding() {
+    func testDirectCompletionRequiresCurrentLocalGenerationAndBinding() throws {
+        let completion = try BatchResponseFixture.completion()
         XCTAssertTrue(
             BackgroundOutboxUploadCompletionPolicy.shouldMarkUploaded(
-                error: nil,
-                httpStatusCode: 202,
+                completion: completion,
                 taskReceiverGeneration: "g2",
                 currentReceiverGeneration: "g2",
                 taskReceiverBindingID: "binding-current",
@@ -129,8 +129,7 @@ final class Todo7SwiftCharacterizationTests: XCTestCase {
         )
         XCTAssertFalse(
             BackgroundOutboxUploadCompletionPolicy.shouldMarkUploaded(
-                error: nil,
-                httpStatusCode: 202,
+                completion: completion,
                 taskReceiverGeneration: "g1",
                 currentReceiverGeneration: "g2",
                 taskReceiverBindingID: "binding-current",
@@ -139,8 +138,7 @@ final class Todo7SwiftCharacterizationTests: XCTestCase {
         )
         XCTAssertFalse(
             BackgroundOutboxUploadCompletionPolicy.shouldMarkUploaded(
-                error: nil,
-                httpStatusCode: 202,
+                completion: completion,
                 taskReceiverGeneration: "g2",
                 currentReceiverGeneration: "g2",
                 taskReceiverBindingID: "binding-stale",

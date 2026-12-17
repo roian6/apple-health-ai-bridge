@@ -19,18 +19,11 @@ struct BackgroundUploadCancellationResult: Equatable, Sendable {
     let fullyFinalized: Bool
 }
 
-private extension BackgroundUploadTaskCompletion {
-    var isAcceptedResponse: Bool {
-        !hadTransportError && BackgroundOutboxUploadCompletionPolicy.shouldMarkUploaded(error: nil, httpStatusCode: statusCode)
-    }
-}
-
 final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, URLSessionTaskDelegate, URLSessionDataDelegate {
     static let shared = BackgroundURLSessionOutboxUploader()
     static let sessionIdentifier = HealthBridgeAppIdentity.backgroundUploadSessionIdentifier
     static let legacySessionIdentifiers = HealthBridgeAppIdentity.legacyBackgroundUploadSessionIdentifiers
     static let cancellationCompletionTimeout: TimeInterval = 5
-    static let maximumResponseBodyBytes = 65_536
 
     private let receiverSettingsStore: ReceiverSettingsStore
     private let acceptedTransferStore: LastAcceptedTransferObservationStore
@@ -55,6 +48,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
     private let legacyEventFinalizationCoordinator = BackgroundEventFinalizationCoordinator<Int>()
     private var outboxDirectory: URL?
     private var responseBodiesByTaskID: [Int: Data] = [:]
+    private var redirectCounts: [Int: Int] = [:]
     private var networkTimings: [Int: AutomaticSyncNetworkTiming] = [:]
 
     @MainActor
@@ -1071,17 +1065,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
         newRequest request: URLRequest,
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
-        guard let originalURL = response.url ?? task.originalRequest?.url,
-              let redirectedURL = request.url,
-              ReceiverRedirectPolicy.allowsRedirect(
-                  from: originalURL,
-                  to: redirectedURL
-              )
-        else {
-            completionHandler(nil)
-            return
-        }
-        completionHandler(request)
+        completionHandler(nil)
     }
 
     func urlSession(
@@ -1089,12 +1073,20 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
         dataTask: URLSessionDataTask,
         didReceive data: Data
     ) {
-        // Only an epoch conflict requires bounded transient parsing.
-        guard (dataTask.response as? HTTPURLResponse)?.statusCode == 409 else { return }
+        guard !Self.legacySessionIdentifiers.contains(session.configuration.identifier ?? ""),
+              let response = dataTask.response as? HTTPURLResponse,
+              response.url == dataTask.originalRequest?.url,
+              response.statusCode == 202 || response.statusCode == 409 else { return }
         appendResponseData(data, for: dataTask.taskIdentifier)
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        // The background daemon follows redirects without consulting the delegate.
+        // Require evidence of a direct POST even when timing diagnostics are off.
+        guard !Self.legacySessionIdentifiers.contains(session.configuration.identifier ?? "") else { return }
+        stateLock.lock()
+        redirectCounts[task.taskIdentifier] = metrics.redirectCount
+        stateLock.unlock()
         guard session.configuration.identifier == Self.sessionIdentifier,
               UserDefaults.standard.bool(forKey: AutomaticSyncDiagnosticStore.timingPreference) else { return }
         let timing = AutomaticSyncNetworkTiming(
@@ -1112,7 +1104,6 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
         let callback = ContinuousClock.now
         let callbackDate = Date()
         let taskID = task.taskIdentifier
-        let responseBody = takeResponseBody(for: taskID)
         if let identifier = session.configuration.identifier,
            Self.legacySessionIdentifiers.contains(identifier) {
             legacyEventFinalizationCoordinator.begin(taskID)
@@ -1125,7 +1116,9 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
             return
         }
 
+        let responseBody = takeResponseBody(for: taskID)
         stateLock.lock()
+        let redirectCount = redirectCounts.removeValue(forKey: taskID)
         let timing = networkTimings.removeValue(forKey: taskID)
         stateLock.unlock()
         eventFinalizationCoordinator.begin(taskID)
@@ -1166,18 +1159,12 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
             }
             return
         }
-        let statusCode = (task.response as? HTTPURLResponse)?.statusCode
-        let minimumResetEpoch = BackgroundOutboxUploadCompletionPolicy
-            .sleepBaselineConflictMinimumResetEpoch(
-                error: error,
-                httpStatusCode: statusCode,
-                responseBody: responseBody
-            )
         let completion = BackgroundUploadTaskCompletion(
-            statusCode: statusCode,
-            hadTransportError: error != nil,
-            sleepMinimumResetEpoch: minimumResetEpoch
+            originalRequest: task.originalRequest, currentRequest: task.currentRequest,
+            redirectCount: redirectCount, response: task.response as? HTTPURLResponse,
+            responseBody: responseBody, error: error
         )
+        let statusCode = completion.statusCode
         let completionMetadataPersisted: Bool
         if !needsJournal {
             completionMetadataPersisted = true
@@ -1381,7 +1368,8 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
     private func appendResponseData(_ data: Data, for taskID: Int) {
         stateLock.lock()
         var body = responseBodiesByTaskID[taskID] ?? Data()
-        let remainingCapacity = max(0, Self.maximumResponseBodyBytes - body.count)
+        // Keep one overflow byte so a valid prefix cannot authenticate a truncated response.
+        let remainingCapacity = max(0, ReceiverClient.maximumBatchResponseBytes + 1 - body.count)
         if remainingCapacity > 0 {
             body.append(data.prefix(remainingCapacity))
             responseBodiesByTaskID[taskID] = body

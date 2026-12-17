@@ -405,7 +405,7 @@ final class DirectBatchPackerTests: XCTestCase {
         func accept(_ lease: String) throws -> DirectUploadFinalizationOutcome {
             try DirectUploadFinalizer.finish(
                 descriptor: .init(itemID: item.id, receiverGeneration: lease, receiverBindingID: binding),
-                completion: .init(statusCode: 202, hadTransportError: false, sleepMinimumResetEpoch: nil),
+                completion: try BatchResponseFixture.completion(),
                 currentReceiverGeneration: repaired, currentReceiverBindingID: binding,
                 recoverSleepBaseline: { _, _ in XCTFail() }
             ) { id, receiver in

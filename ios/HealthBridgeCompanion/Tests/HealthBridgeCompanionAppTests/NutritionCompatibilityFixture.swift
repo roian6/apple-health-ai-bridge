@@ -102,7 +102,7 @@ final class NutritionReceiver: @unchecked Sendable {
                     workoutsValue[workout.sourceKey + "\n" + workout.clientRecordID] = workout
                 }
             }
-            return (statusValue, Data(#"{"status":"accepted"}"#.utf8))
+            return (statusValue, statusValue == 200 ? BatchResponseFixture.portal : BatchResponseFixture.receipt)
         }
     }
 }
@@ -130,9 +130,11 @@ final class NutritionURLProtocol: URLProtocol, @unchecked Sendable {
             }
             let (status, data) = try receiver.respond(request, body: body)
             if body != nil { receiver.responseProbe?.record() }
+            var headers = ["Content-Type": "application/json", "Cache-Control": "no-store"]
+            if data == BatchResponseFixture.portal { headers["Content-Type"] = "text/html" }
+            if (300..<400).contains(status) { headers["Location"] = "/health" }
             let response = try XCTUnwrap(HTTPURLResponse(
-                url: try XCTUnwrap(request.url), statusCode: status, httpVersion: nil,
-                headerFields: ["Content-Type": "application/json", "Cache-Control": "no-store"]
+                url: try XCTUnwrap(request.url), statusCode: status, httpVersion: nil, headerFields: headers
             ))
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: data)

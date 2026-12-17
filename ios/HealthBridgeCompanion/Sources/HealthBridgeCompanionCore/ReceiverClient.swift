@@ -242,45 +242,6 @@ public final class ReceiverConnectionTerminalBarrier {
     }
 }
 
-public enum ReceiverRedirectPolicy {
-    public static func allowsRedirect(from originalURL: URL, to redirectedURL: URL) -> Bool {
-        origin(of: originalURL) == origin(of: redirectedURL)
-    }
-
-    private static func origin(of url: URL) -> String? {
-        guard let scheme = url.scheme?.lowercased(),
-              let host = url.host?.lowercased(),
-              ["http", "https"].contains(scheme)
-        else {
-            return nil
-        }
-        let defaultPort = scheme == "https" ? 443 : 80
-        return "\(scheme)://\(host):\(url.port ?? defaultPort)"
-    }
-}
-
-private final class ReceiverURLSessionRedirectDelegate: NSObject, URLSessionTaskDelegate {
-    func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest,
-        completionHandler: @escaping (URLRequest?) -> Void
-    ) {
-        guard let originalURL = response.url ?? task.originalRequest?.url,
-              let redirectedURL = request.url,
-              ReceiverRedirectPolicy.allowsRedirect(
-                  from: originalURL,
-                  to: redirectedURL
-              )
-        else {
-            completionHandler(nil)
-            return
-        }
-        completionHandler(request)
-    }
-}
-
 private final class RejectRedirects: NSObject, URLSessionTaskDelegate {
     func urlSession(
         _ session: URLSession,
@@ -320,7 +281,7 @@ public final class ReceiverClient: @unchecked Sendable {
         ownsSession = session == nil
         self.session = session ?? URLSession(
             configuration: Self.foregroundSessionConfiguration(),
-            delegate: ReceiverURLSessionRedirectDelegate(),
+            delegate: RejectRedirects(),
             delegateQueue: nil
         )
     }
@@ -403,7 +364,7 @@ public final class ReceiverClient: @unchecked Sendable {
             let (data, response) = try await session.data(for: request, delegate: RejectRedirects())
             guard !Task.isCancelled, let http = response as? HTTPURLResponse,
                   http.statusCode == 200, http.url == url,
-                  Self.isCapabilityJSON(http.value(forHTTPHeaderField: "Content-Type")),
+                  Self.isReceiverJSON(http.value(forHTTPHeaderField: "Content-Type")),
                   Self.hasNoStore(http.value(forHTTPHeaderField: "Cache-Control")) else { return nil }
             return ReceiverCapabilities.decodeHTTP(data)
         } catch {
@@ -412,7 +373,7 @@ public final class ReceiverClient: @unchecked Sendable {
         }
     }
 
-    private static func isCapabilityJSON(_ value: String?) -> Bool {
+    private static func isReceiverJSON(_ value: String?) -> Bool {
         let pattern = #"\A[ \t]*application/json(?:[ \t]*;[ \t]*charset[ \t]*=[ \t]*(?:utf-8|"utf-8"))?[ \t]*\z"#
         return value?.lowercased().range(of: pattern, options: .regularExpression) != nil
     }
@@ -613,6 +574,36 @@ public final class ReceiverClient: @unchecked Sendable {
         return "\(url.scheme?.lowercased() ?? "")://\(url.host?.lowercased() ?? ""):\(port)"
     }
 
+    // Receiver 1.x returns the same ingest receipt for new and replayed batches.
+    // Never pass untrusted response bytes or decoder errors to diagnostics.
+    private struct BatchReceipt: Decodable {
+        let status: String
+        let source: String
+        let source_count: UInt
+        let health_type_count: UInt
+        let sample_count: UInt
+        let workout_count: UInt
+        let sleep_session_count: UInt
+        let deleted_record_count: UInt
+        let sync_cursor_count: UInt
+    }
+
+    static let maximumBatchResponseBytes = 65_536
+
+    static func acceptsBatch(
+        response: HTTPURLResponse, body: Data, expectedURL: URL
+    ) -> Bool {
+        guard response.url == expectedURL,
+              response.statusCode == 202,
+              isReceiverJSON(response.value(forHTTPHeaderField: "Content-Type")),
+              body.count <= maximumBatchResponseBytes, !body.contains(0),
+              String(data: body, encoding: .utf8) != nil,
+              let receipt = try? JSONDecoder().decode(BatchReceipt.self, from: body) else {
+            return false
+        }
+        return receipt.status == "succeeded" && receipt.source == "receiver"
+    }
+
     public func upload(
         _ batchData: Data, to url: URL, bearerToken: String, deadline: ContinuousClock.Instant? = nil
     ) async throws -> ReceiverUploadResult {
@@ -622,7 +613,7 @@ public final class ReceiverClient: @unchecked Sendable {
             // Join cancellation before another transport can lease this file.
             return try await withThrowingTaskGroup(of: ReceiverUploadResult.self) { group in
                 group.addTask { [self] in
-                    try await post(batchData, to: url, bearerToken: bearerToken, discardResponse: true)
+                    try await post(batchData, to: url, bearerToken: bearerToken)
                 }
                 group.addTask { [waitForDeadline] in
                     try await waitForDeadline(deadline)
@@ -633,10 +624,10 @@ public final class ReceiverClient: @unchecked Sendable {
                 return result
             }
         }
-        return try await post(batchData, to: url, bearerToken: bearerToken, discardResponse: false)
+        return try await post(batchData, to: url, bearerToken: bearerToken)
     }
 
-    private func post(_ batchData: Data, to url: URL, bearerToken: String, discardResponse: Bool) async throws -> ReceiverUploadResult {
+    private func post(_ batchData: Data, to url: URL, bearerToken: String) async throws -> ReceiverUploadResult {
         let trimmedToken = bearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedToken.isEmpty else {
             throw ReceiverClientError.emptyBearerToken
@@ -649,11 +640,11 @@ public final class ReceiverClient: @unchecked Sendable {
         request.setValue("Bearer \(trimmedToken)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await session.data(for: request, delegate: RejectRedirects())
         guard let httpResponse = response as? HTTPURLResponse else {
             throw ReceiverClientError.nonHTTPResponse
         }
-        if httpResponse.statusCode == 409,
+        if httpResponse.url == url, httpResponse.statusCode == 409,
            let conflict = try? JSONDecoder().decode(
                SleepBaselineEpochConflictResponse.self,
                from: data
@@ -663,10 +654,10 @@ public final class ReceiverClient: @unchecked Sendable {
                 minimumResetEpoch: conflict.minimumResetEpoch
             )
         }
-        guard (200..<300).contains(httpResponse.statusCode) else {
-            throw ReceiverClientError.unsuccessfulStatusCode(statusCode: httpResponse.statusCode, responseBody: discardResponse ? Data() : data)
+        guard Self.acceptsBatch(response: httpResponse, body: data, expectedURL: url) else {
+            throw ReceiverClientError.unsuccessfulStatusCode(statusCode: httpResponse.statusCode, responseBody: Data())
         }
-        return ReceiverUploadResult(statusCode: httpResponse.statusCode, responseBody: discardResponse ? Data() : data)
+        return ReceiverUploadResult(statusCode: httpResponse.statusCode, responseBody: Data())
     }
 }
 

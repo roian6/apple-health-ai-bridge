@@ -7,6 +7,38 @@ import XCTest
 @testable import HealthBridgeCompanionCore
 #endif
 
+// Shared by the Swift package and the simulator upload fixtures.
+enum BatchResponseFixture {
+    static let receipt = Data("""
+        {"status":"succeeded","source":"receiver","source_count":1,"health_type_count":1,
+         "sample_count":1,"workout_count":0,"sleep_session_count":0,"deleted_record_count":0,
+         "sync_cursor_count":1}
+        """.utf8)
+    static let portal = Data("<html>synthetic-private-portal</html>".utf8)
+
+    static func completion(
+        status: Int = 202, body: Data = receipt, contentType: String = "application/json",
+        finalURL: URL? = nil, redirectCount: Int? = 0, error: Error? = nil
+    ) throws -> BackgroundUploadTaskCompletion {
+        let url = try XCTUnwrap(URL(string: "https://receiver.example.test/mount/v1/batches"))
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        return BackgroundUploadTaskCompletion(
+            originalRequest: request, currentRequest: request, redirectCount: redirectCount,
+            response: try XCTUnwrap(HTTPURLResponse(
+                url: finalURL ?? url, statusCode: status, httpVersion: nil,
+                headerFields: ["Content-Type": contentType]
+            )), responseBody: body, error: error
+        )
+    }
+
+    static func conflict(_ epoch: UInt64) throws -> BackgroundUploadTaskCompletion {
+        try completion(status: 409, body: Data("""
+            {"error":"sleep_baseline_reset_epoch_conflict","minimum_reset_epoch":\(epoch)}
+            """.utf8))
+    }
+}
+
 final class NutritionCompatibilityTests: XCTestCase {
     func testMailboxCapabilitiesGoldenPrimitivesAndUnknownFieldTamper() throws {
         struct Golden: Decodable { let document_utf8: String; let public_key_hex: String }
@@ -315,9 +347,7 @@ final class NutritionCompatibilityTests: XCTestCase {
             descriptor: DirectUploadCompletionDescriptor(
                 itemID: supported.id, receiverGeneration: "generation", receiverBindingID: "synthetic"
             ),
-            completion: BackgroundUploadTaskCompletion(
-                statusCode: 202, hadTransportError: false, sleepMinimumResetEpoch: nil
-            ),
+            completion: try BatchResponseFixture.completion(),
             currentReceiverGeneration: "generation", currentReceiverBindingID: "synthetic",
             validate: { try callbackOutbox.requireUploadAdmission() },
             recoverSleepBaseline: { _, _ in XCTFail("Unexpected reset recovery") },

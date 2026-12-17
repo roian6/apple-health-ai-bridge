@@ -947,7 +947,12 @@ def test_ios_unpaired_connection_error_is_visible_and_retryable() -> None:
         "ios/HealthBridgeCompanion/App/BackgroundURLSessionOutboxUploader.swift"
     ).read_text()
     assert "willPerformHTTPRedirection response: HTTPURLResponse" in background_uploader
-    assert "ReceiverRedirectPolicy.allowsRedirect(" in background_uploader
+    redirect = background_uploader.split("willPerformHTTPRedirection", 1)[1].split(
+        "func urlSession(", 1
+    )[0]
+    assert "completionHandler(nil)" in redirect
+    assert "completionHandler(request)" not in redirect
+    assert "metrics.redirectCount" in background_uploader
 
 
 def test_pairing_recovery_is_visible_for_failed_connection_replacement() -> None:

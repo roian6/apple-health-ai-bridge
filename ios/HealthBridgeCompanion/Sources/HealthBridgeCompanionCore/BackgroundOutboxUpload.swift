@@ -318,14 +318,35 @@ public struct BackgroundUploadTaskCompletion: Codable, Equatable, Sendable {
     public let hadTransportError: Bool
     public let sleepMinimumResetEpoch: UInt64?
 
+    // Old journals contain only HTTP status. Missing evidence must retry on replay.
+    private let verifiedBatchReceipt: Bool?
+
+    public var isAcceptedResponse: Bool {
+        !hadTransportError && statusCode == 202 && verifiedBatchReceipt == true
+    }
+
     public init(
-        statusCode: Int?,
-        hadTransportError: Bool,
-        sleepMinimumResetEpoch: UInt64?
+        originalRequest: URLRequest?,
+        currentRequest: URLRequest?,
+        redirectCount: Int?,
+        response: HTTPURLResponse?,
+        responseBody: Data?,
+        error: Error?
     ) {
-        self.statusCode = statusCode
-        self.hadTransportError = hadTransportError
-        self.sleepMinimumResetEpoch = sleepMinimumResetEpoch
+        statusCode = response?.statusCode
+        hadTransportError = error != nil
+        guard error == nil, redirectCount == 0,
+              originalRequest?.httpMethod == "POST", currentRequest?.httpMethod == "POST",
+              let url = originalRequest?.url, currentRequest?.url == url, let response, response.url == url,
+              let responseBody, responseBody.count <= ReceiverClient.maximumBatchResponseBytes else {
+            sleepMinimumResetEpoch = nil
+            verifiedBatchReceipt = false
+            return
+        }
+        sleepMinimumResetEpoch = BackgroundOutboxUploadCompletionPolicy.sleepBaselineConflictMinimumResetEpoch(
+            error: error, httpStatusCode: statusCode, responseBody: responseBody
+        )
+        verifiedBatchReceipt = ReceiverClient.acceptsBatch(response: response, body: responseBody, expectedURL: url)
     }
 }
 
@@ -406,9 +427,7 @@ public enum DirectUploadFinalizer {
             return .recovered
         }
 
-        guard !completion.hadTransportError,
-              let statusCode = completion.statusCode,
-              (200 ..< 300).contains(statusCode) else {
+        guard completion.isAcceptedResponse else {
             return .retained
         }
         try retire(descriptor.itemID, descriptor.receiverBindingID)
@@ -692,16 +711,8 @@ public enum BackgroundOutboxUploadCompletionPolicy {
         }
     }
 
-    public static func shouldMarkUploaded(error: Error?, httpStatusCode: Int?) -> Bool {
-        guard error == nil, let httpStatusCode else {
-            return false
-        }
-        return (200..<300).contains(httpStatusCode)
-    }
-
     public static func shouldMarkUploaded(
-        error: Error?,
-        httpStatusCode: Int?,
+        completion: BackgroundUploadTaskCompletion,
         taskReceiverGeneration: String?,
         currentReceiverGeneration: String,
         taskReceiverBindingID: String?,
@@ -712,7 +723,7 @@ public enum BackgroundOutboxUploadCompletionPolicy {
               taskReceiverBindingID == currentReceiverBindingID else {
             return false
         }
-        return shouldMarkUploaded(error: error, httpStatusCode: httpStatusCode)
+        return completion.isAcceptedResponse
     }
 
     public static func sleepBaselineConflictMinimumResetEpoch(

@@ -264,16 +264,24 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
     }
 
     func testFailedUploadDoesNotInventAcceptedTransfer() async throws {
-        let fixture = try NutritionFixture()
-        defer { fixture.cleanup() }
-        fixture.receiver.status = 503
-        let viewModel = try await fixture.makeViewModel()
+        for status in [503, 200, 204, 301, 302, 307, 308] {
+            let fixture = try NutritionFixture()
+            defer { fixture.cleanup() }
+            fixture.receiver.status = status
+            let item = try fixture.enqueueMixed()
+            let bytes = try Data(contentsOf: item.fileURL)
+            let viewModel = try await fixture.makeViewModel()
 
-        await viewModel.syncSupportedQuantityMetrics()
+            await viewModel.syncSupportedQuantityMetrics()
 
-        XCTAssertTrue(fixture.receiver.records.isEmpty)
-        XCTAssertFalse(try fixture.outbox.pendingItems().isEmpty)
-        XCTAssertNil(viewModel.lastAcceptedTransferObservation)
+            XCTAssertFalse(fixture.receiver.batches.isEmpty)
+            XCTAssertTrue(fixture.receiver.records.isEmpty)
+            XCTAssertNotNil(try fixture.outbox.pendingItem(id: item.id))
+            XCTAssertEqual(try Data(contentsOf: item.fileURL), bytes)
+            XCTAssertNil(try fixture.cursor("dietary_protein"))
+            XCTAssertNil(viewModel.lastAcceptedTransferObservation)
+            XCTAssertFalse(viewModel.statusMessage.contains("synthetic-private-portal"))
+        }
     }
 
     func testAcceptedDirectTransferSurvivesEmptyCheckAndViewModelRecreation() async throws {

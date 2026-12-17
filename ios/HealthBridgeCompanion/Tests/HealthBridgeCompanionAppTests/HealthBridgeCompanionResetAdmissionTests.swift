@@ -192,7 +192,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         try await barrier.joinDriver()
         let observation = barrier.observation()
         _ = try XCTUnwrap(observation.entered && observation.actionBeforeRelease ? true : nil,
-            "Fixture must change or inspect durable inputs after HTTP 200 and before local Sleep ACK.")
+            "Fixture must change or inspect durable inputs after HTTP 202 and before local Sleep ACK.")
 
         let reopenedOutbox = try FileOutbox(directory: fixture.outbox.directoryURL)
         let reopenedSleep = try FileSleepSyncManifestStore(fileURL: sleepURL)
@@ -698,7 +698,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         XCTAssertFalse(try outbox.hasPendingGenerationRetirements(generations))
         XCTAssertTrue(fixture.recorder.acceptedPayloads.isEmpty)
         XCTAssertTrue(runtime.viewModel.automaticSyncRuntimeIsReady)
-        fixture.recorder.setResponseStatusCode(200)
+        fixture.recorder.setResponseStatusCode(202)
         runtime.viewModel.directRetryNow = { Date().addingTimeInterval(60) }
         let finished = expectation(description: "Manual queued Steps retry completed")
         let action = Task { @MainActor in
@@ -1486,7 +1486,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         XCTAssertEqual(submissions, [1, 2, 2])
 
         fixture.recorder.setHeldResponseHandler { _ in false }
-        fixture.recorder.setResponseStatusCode(200)
+        fixture.recorder.setResponseStatusCode(202)
         let drained = await runtime.automaticSyncRuntime.handleDirectProcessing()
         XCTAssertTrue(drained)
         XCTAssertTrue(try queue.pendingItems().isEmpty)
@@ -2143,7 +2143,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
                 fourth.fulfill()
                 return true
             }
-            fixture.recorder.setResponseStatusCode(200)
+            fixture.recorder.setResponseStatusCode(202)
             removal.arm(ownership, survivors: 2)
             let finished = expectation(description: "Wake finishes independently of the fourth upload")
             finished.assertForOverFulfill = true
@@ -6359,7 +6359,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         let posts: (automaticFault: Int, foregroundFault: Int, recovery: Int)
         switch point {
         case .pendingSave: posts = (0, 0, 1)
-        case .manifestSave: posts = (1, 2, 3) // HTTP 200 arrives before the app can persist its ACK.
+        case .manifestSave: posts = (1, 2, 3) // HTTP 202 arrives before the app can persist its ACK.
         case .pendingClear: posts = (1, 1, 1) // The durable ACK and cleanup intent prevent another POST.
         case .rejectionPendingSave, .rejectionReset:
             XCTFail("Rejection faults are exercised separately.")
@@ -6703,7 +6703,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
     private func runIssue96CodecCase(
         _ scenario: Issue96CodecCase,
         blocking: Bool,
-        receiverStatus: Int = 200
+        receiverStatus: Int = 202
     ) async throws {
         #if !HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
         throw XCTSkip("Requires HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST for synthetic app testing.")
@@ -6769,8 +6769,8 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         XCTAssertNil(active.automaticSyncRuntime.foregroundCatchUpCompletion())
         let auditResult = audit.observation()
         let pending = try XCTUnwrap(
-            receiverStatus == 200 ? auditResult.pendingBeforeACK : fixture.sleep.loadPendingTransition())
-        if receiverStatus == 200 {
+            receiverStatus == 202 ? auditResult.pendingBeforeACK : fixture.sleep.loadPendingTransition())
+        if receiverStatus == 202 {
             XCTAssertEqual(try fixture.sleep.loadManifest(), pending.manifest)
             XCTAssertNil(try fixture.sleep.loadPendingTransition())
         } else {
@@ -6812,7 +6812,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
             XCTAssertEqual(auditResult.trackedWrites, 1)
         }
         let items = try fixture.outbox.pendingItems()
-        if receiverStatus == 200 {
+        if receiverStatus == 202 {
             XCTAssertTrue(items.isEmpty)
             let expectedPayloads = [pending.payload]
             XCTAssertTrue(fixture.recorder.acceptedPayloads == expectedPayloads)
@@ -8395,8 +8395,8 @@ private final class PayloadFenceNetworkRecorder: @unchecked Sendable {
         let failedCursors = failedCursorKinds
         let forcedStatus = forcedResponseStatusCode
         lock.unlock()
-        if let forcedStatus { return forcedStatus }
-        guard !failedKinds.isEmpty || !failedCursors.isEmpty else { return 200 }
+        if let forcedStatus { return forcedStatus == 202 && payload == nil ? 200 : forcedStatus }
+        guard !failedKinds.isEmpty || !failedCursors.isEmpty else { return payload == nil ? 200 : 202 }
         guard let payload,
               let batch = try? JSONDecoder().decode(HealthBridgeBatchV1.self, from: payload) else {
             return 500
@@ -8404,7 +8404,7 @@ private final class PayloadFenceNetworkRecorder: @unchecked Sendable {
         if batch.sync.cursors.contains(where: { failedCursors.contains($0.cursorKind) }) { return 500 }
         return batch.samples.contains {
             $0.typeCode == "steps" && failedKinds.contains($0.metadata["sample_kind"] ?? "")
-        } ? 500 : 200
+        } ? 500 : 202
     }
 
     var acceptedPayloads: [Data] {
@@ -8505,7 +8505,7 @@ private final class PayloadFenceURLProtocol: URLProtocol, @unchecked Sendable {
     }
 
     private func completeLoading(with payload: Data?) {
-        let statusCode = Self.networkRecorder?.responseStatusCode(for: payload) ?? 200
+        let statusCode = Self.networkRecorder?.responseStatusCode(for: payload) ?? (payload == nil ? 200 : 202)
         guard let url = request.url,
               let response = HTTPURLResponse(
                   url: url,
@@ -8518,7 +8518,7 @@ private final class PayloadFenceURLProtocol: URLProtocol, @unchecked Sendable {
             client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
             return
         }
-        if statusCode == 200, let payload {
+        if statusCode == 202, let payload {
             do {
                 try Self.networkRecorder?.inspectBeforeResponse(payload)
             } catch {
@@ -8533,8 +8533,8 @@ private final class PayloadFenceURLProtocol: URLProtocol, @unchecked Sendable {
             : statusCode == 200 ? #"{"status":"ok"}"# : #"{"status":"synthetic_failure"}"#
         let capabilityBody = statusCode == 200 && url.path == "/v1/capabilities"
             ? Self.networkRecorder?.capabilityResponseBody : nil
-        client?.urlProtocol(self, didLoad: capabilityBody ?? Data(body.utf8))
-        if statusCode == 200, let payload { Self.networkRecorder?.recordAcceptedPayload(payload) }
+        client?.urlProtocol(self, didLoad: statusCode == 202 ? BatchResponseFixture.receipt : capabilityBody ?? Data(body.utf8))
+        if statusCode == 202, let payload { Self.networkRecorder?.recordAcceptedPayload(payload) }
         client?.urlProtocolDidFinishLoading(self)
     }
 
@@ -12178,7 +12178,7 @@ extension HealthBridgeCompanionResetAdmissionTests {
         }
         await runtime.automaticSyncRuntime.runAutomaticSync(reason: .scheduledRefresh)
         XCTAssertEqual(try queue.pendingItems(), fences)
-        fixture.base.recorder.setResponseStatusCode(200)
+        fixture.base.recorder.setResponseStatusCode(202)
         runtime.viewModel.directRetryNow = { Date().addingTimeInterval(60) }
         await runtime.automaticSyncRuntime.runAutomaticSync(reason: .launchCatchUp)
         await runtime.automaticSyncRuntime.runAutomaticSync(reason: .observer(typeCode: "heart_rate"))
@@ -12219,7 +12219,7 @@ extension HealthBridgeCompanionResetAdmissionTests {
         let holds = try queue.pendingCursorCheckpoints()
         XCTAssertGreaterThanOrEqual(holds.count, 3)
         XCTAssertEqual(try fixture.base.pending(), generations)
-        fixture.base.recorder.setResponseStatusCode(200)
+        fixture.base.recorder.setResponseStatusCode(202)
         await runtime.automaticSyncRuntime.cancelAndWait()
         let timeout = try await makeIssue63StreamRuntime(fixture, eligible: types) { _ in
             var iterator = starts.makeAsyncIterator()
@@ -12469,7 +12469,7 @@ extension HealthBridgeCompanionResetAdmissionTests {
         XCTAssertEqual(recorder.payloads.last, newer)
         XCTAssertEqual(submissions, 1)
         XCTAssertEqual(runtime.viewModel.directProcessingWork, .pending)
-        recorder.setResponseStatusCode(200)
+        recorder.setResponseStatusCode(202)
         recorder.setCapabilitySupport(true)
         _ = await runtime.automaticSyncRuntime.handleDirectProcessing()
         XCTAssertEqual(recorder.capabilityRequestCount, 2)
@@ -12555,7 +12555,7 @@ extension HealthBridgeCompanionResetAdmissionTests {
                 // publish progress nor give the new connection a Sleep lease.
                 let owners = try FileBackgroundUploadTaskOwnershipStore(fileURL: fixture.root.appendingPathComponent("tasks"))
                 try owners.begin(.init(taskID: 321, itemID: item.id, receiverGeneration: original, receiverBindingID: binding,
-                                       completion: .init(statusCode: 202, hadTransportError: false, sleepMinimumResetEpoch: nil)))
+                                       completion: try BatchResponseFixture.completion()))
                 let uploader = BackgroundURLSessionOutboxUploader(receiverSettingsStore: fixture.settings, taskOwnershipStore: owners)
                 let configuration = URLSessionConfiguration.ephemeral
                 configuration.protocolClasses = [PayloadFenceURLProtocol.self]
@@ -12673,7 +12673,7 @@ extension HealthBridgeCompanionResetAdmissionTests {
         try ownership.begin(.init(taskID: 321, itemID: second.id, receiverGeneration: generation, receiverBindingID: binding))
         try ownership.begin(.init(
             taskID: 322, itemID: rejected.id, receiverGeneration: generation, receiverBindingID: binding,
-            completion: .init(statusCode: 409, hadTransportError: false, sleepMinimumResetEpoch: 3)
+            completion: try BatchResponseFixture.conflict(3)
         ))
         uploader.retainUnfinishedCancellationForTesting(taskID: 321)
         if damagedConnection {
@@ -12830,7 +12830,7 @@ extension HealthBridgeCompanionResetAdmissionTests {
         _ = try fixture.base.admit(types)
         let recorder = fixture.base.recorder
         recorder.setHeldResponseHandler { [weak recorder] _ in
-            recorder?.setResponseStatusCode((recorder?.payloads.count ?? 0) <= 3 ? 422 : 200)
+            recorder?.setResponseStatusCode((recorder?.payloads.count ?? 0) <= 3 ? 422 : 202)
             return false
         }
         await runtime.automaticSyncRuntime.runAutomaticSync(reason: .observerBatch(typeCodes: types))
