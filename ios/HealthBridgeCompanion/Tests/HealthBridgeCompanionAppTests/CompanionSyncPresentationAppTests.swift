@@ -2147,6 +2147,82 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
         }
     }
 
+    func testColdLegacyDirectStagedSleepAllowsResetThenDisconnect() async throws {
+        try await checkColdLegacyStagedSleep(mailbox: nil)
+    }
+
+    func testColdLegacyMailboxStagedSleepAllowsResetThenDisconnect() async throws {
+        try await checkColdLegacyStagedSleep(mailbox: NutritionMailboxFixture(nativePairing: true))
+    }
+
+    private func checkColdLegacyStagedSleep(mailbox: NutritionMailboxFixture?) async throws {
+        let fixture = try mailbox?.base ?? NutritionFixture()
+        defer { fixture.cleanup() }
+        let binding = try XCTUnwrap(fixture.settings.receiverBindingID)
+        let (store, pending) = try seedDirectSleepJournal(fixture, childCount: mailbox == nil ? 58_500 : 14_000)
+        XCTAssertGreaterThan(pending.payload.count, BatchPayloadLimit.bytes(mailbox: mailbox != nil))
+        // Recreate a pre-limit writer interrupted before its first rename.
+        try fixture.outbox.stageEnqueueSequenceForTesting([Data([1])], receiverIdentity: binding, stagedPayloadCount: 1)
+        let staged = try XCTUnwrap(FileManager.default.contentsOfDirectory(
+            at: fixture.outbox.directoryURL, includingPropertiesForKeys: nil
+        ).first { $0.pathExtension == "staged" })
+        try pending.payload.write(to: staged, options: .atomic)
+        let published = staged.deletingPathExtension().appendingPathExtension("json")
+        let installation = NutritionTokenStore()
+        try installation.saveToken(fixture.pairing.existingInstallationID())
+        let legacy = ReceiverPairingStateStore(
+            pendingStore: NutritionTokenStore(), installationIDStore: installation,
+            cancellationStore: NutritionTokenStore(), enrollmentStore: NutritionTokenStore(),
+            canCreateInstallation: fixture.settings.receiverSettingsAreCleared
+        )
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.outbox.observationURL.path))
+        try BackgroundSyncSettingsStore(userDefaults: fixture.defaults).setEnabledDurably(true)
+        CompanionHealthPermissionRequestStore(userDefaults: fixture.defaults).recordCompletedRequest(
+            runtimeTypeCodes: HealthKitReadTypeCatalog.availableTypeCodes(
+                forTypeCodes: HealthBridgeBackgroundSync.supportedUnifiedReadTypeCodes
+            )
+        )
+        let vm = try await fixture.makeViewModel(
+            mailbox: mailbox, pairingOverride: legacy, eligibleTypeCodes: [],
+            terminalBackgroundPayloadDrain: { true }, reopenStorage: true
+        )
+        if mailbox == nil { XCTAssertEqual(vm.directProcessingWork, .held(.oversized)) }
+        XCTAssertEqual(vm.pendingOutboxCount, 1)
+        guard case .rejected(_, 1, true) = await vm.disconnectReceiver() else {
+            return XCTFail("Disconnect must retain the staged file until confirmed reset")
+        }
+        XCTAssertTrue(try Data(contentsOf: staged) == pending.payload)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: published.path))
+        XCTAssertTrue(try store.loadManifest()?.anchorCursorValue == nil)
+        XCTAssertTrue(try store.loadPendingTransition() == pending)
+        await vm.clearPendingOutbox()
+        XCTAssertFalse(vm.statusIsError, vm.statusMessage)
+        XCTAssertFalse(vm.hasPendingOutboxDeletion)
+        XCTAssertEqual(vm.pendingOutboxCount, 0)
+        XCTAssertEqual(fixture.settings.receiverBindingID, binding)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staged.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: published.path))
+        XCTAssertTrue(try store.loadPendingTransition() == nil)
+        XCTAssertTrue(try store.loadManifest()?.anchorCursorValue == nil)
+        XCTAssertFalse(try fixture.outbox.hasIssuedObservation())
+        let result = await vm.disconnectReceiver()
+        if mailbox != nil, try fixture.settings.committedReceiverRemovalCancellationGeneration() != nil {
+            // A committed Mailbox removal finishes through the terminal recovery barrier on relaunch.
+            let reopened = try await fixture.makeViewModel(
+                mailbox: mailbox, pairingOverride: legacy, terminalBackgroundPayloadDrain: { true }, reopenStorage: true
+            )
+            XCTAssertFalse(reopened.hasPendingPairing)
+            XCTAssertNil(reopened.lastAcceptedTransferObservation)
+        } else {
+            XCTAssertEqual(result, .disconnected(pendingOutboxCount: 0), vm.statusMessage)
+        }
+        XCTAssertTrue(try fixture.settings.receiverSettingsAreCleared())
+        XCTAssertNil(fixture.settings.terminalCancellationExpectedGeneration)
+        XCTAssertNil(vm.lastAcceptedTransferObservation)
+        XCTAssertTrue(fixture.receiver.batches.isEmpty)
+        XCTAssertEqual(mailbox?.envelopeNumber ?? 0, 0)
+    }
+
     private func checkSleepRetryAfterReset(interruptedReset: Bool) async throws {
         let files = InterruptSleepRename()
         let fixture = try NutritionFixture(outboxFileManager: files)

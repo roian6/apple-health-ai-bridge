@@ -1400,9 +1400,61 @@ public final class FileOutbox {
         }
         for url in try fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
             where ["json", "staged"].contains(url.pathExtension) {
-            try verifyPayload(Data(contentsOf: url), binding: bindings[url.deletingPathExtension().lastPathComponent])
+            let binding = bindings[payloadID(for: url)]
+            if let owner, binding != owner.binding { throw SequenceError.invalidManifest }
+            try verifyPayload(Data(contentsOf: url), binding: binding)
         }
         guard witnessed == (namespace != nil) else { throw SequenceError.invalidManifest }
+    }
+
+    // A pre-limit writer persisted its journal before advancing the FIFO.
+    // Count complete unpublished sequences for migration only. A reset can
+    // reopen the journal before normal recovery has classified oversized work.
+    private func legacyNextSequence(_ manifest: SequenceManifest, owner: ObservationOwner) throws -> UInt64 {
+        let published = Dictionary(uniqueKeysWithValues: manifest.entries.map { ($0.id, $0) })
+        var next = manifest.nextSequence
+        for transaction in try loadEnqueueTransactions() {
+            // Published transactions can remain in the journal awaiting ACK.
+            if transaction.entries.allSatisfy({ entry in
+                published[entry.id].map { Self.hasSameCollectionIdentity($0, entry) } == true
+            }) { continue }
+            guard transaction.directAcknowledgedIDs.isEmpty, transaction.invalidatedSleepDigest == nil,
+                  transaction.mailboxDailyProjectionWork == nil, transaction.stepsRawAndDailyCoverage != true,
+                  transaction.checkpoints.allSatisfy({ $0.receiverIdentity == owner.binding }) else {
+                throw SequenceError.invalidManifest
+            }
+            var sawStaged = false
+            for entry in transaction.entries {
+                guard entry.receiverIdentity == owner.binding, published[entry.id] == nil,
+                      entry.sequence == next, next < UInt64.max, Self.isSafeItemID(entry.id),
+                      entry.id.hasPrefix(String(format: "%020llu-", next)),
+                      entry.mailboxBinding == nil, entry.deliveryState == nil, entry.dailyProjectionGrant == nil else {
+                    throw SequenceError.invalidManifest
+                }
+                // A crash can leave a renamed prefix followed by staged files.
+                let staged = stagedPayloadURL(for: entry.id)
+                let final = finalPayloadURL(for: entry.id)
+                let isStaged = fileManager.fileExists(atPath: staged.path)
+                let url = isStaged ? staged : final
+                guard isStaged != fileManager.fileExists(atPath: final.path), !sawStaged || isStaged,
+                      try fileManager.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType == .typeRegular else {
+                    throw SequenceError.invalidManifest
+                }
+                if transaction.direct != nil { _ = try verifiedDirectBytes(url, entry: entry, transaction: transaction) }
+                sawStaged = isStaged
+                next += 1
+            }
+        }
+        if manifest.entries.isEmpty, next == manifest.nextSequence { throw MissingObservationOrder() }
+        // Validated FIFO sequences are unique, positive and below nextSequence.
+        // A missing slot could be an earlier observation reservation.
+        guard manifest.nextSequence == UInt64(manifest.entries.count) + 1,
+              manifest.rawStepsTurn == nil, manifest.offeredDailyTurn == nil,
+              manifest.mailboxDailyProjectionTurns?.isEmpty != false,
+              manifest.entries.allSatisfy({ $0.receiverIdentity == owner.binding }) else {
+            throw SequenceError.invalidManifest
+        }
+        return next
     }
 
     private func observationCheckpoint(
@@ -1421,17 +1473,9 @@ public final class FileOutbox {
         // Only an intact pre-migration FIFO can establish a checkpoint. Once
         // marked, losing the external file must never mint a replacement.
         guard let manifest, manifest.observationOwner == nil else { throw SequenceError.invalidManifest }
+        var nextSequence = manifest.nextSequence
         if manifest.observationNamespace == nil {
-            if !freshInstallation, manifest.entries.isEmpty {
-                // An unused legacy installation and a lost app container look
-                // identical. Neither can start a new order while still paired.
-                throw MissingObservationOrder()
-            }
-            // Validated entry sequences are unique, positive, and below
-            // nextSequence. A gapless legacy queue accounts for every slot,
-            // proving that no observation was ever reserved before this reset.
-            let accountedFor = !manifest.entries.isEmpty && manifest.nextSequence == UInt64(manifest.entries.count) + 1
-                && manifest.entries.allSatisfy { $0.receiverIdentity == owner.binding }
+            if !freshInstallation { nextSequence = try legacyNextSequence(manifest, owner: owner) }
             // A Direct Workout ACK can persist empty projection tables. Only
             // proven fresh enrollment may treat these as absent. Any key,
             // even one with no intervals, remains evidence of a prior order.
@@ -1439,8 +1483,7 @@ public final class FileOutbox {
                 guard let table else { return true }
                 return freshInstallation && table.isEmpty
             }
-            guard freshInstallation || accountedFor,
-                  absent(manifest.projectionIntervals), absent(manifest.projectionRepairs),
+            guard absent(manifest.projectionIntervals), absent(manifest.projectionRepairs),
                   absent(manifest.projectionHistory), absent(manifest.projectionCompleted)
             else { throw SequenceError.invalidManifest }
             #if !HEALTH_BRIDGE_MAILBOX_QA
@@ -1451,7 +1494,7 @@ public final class FileOutbox {
         let namespace = manifest.observationNamespace ?? UUID().uuidString.lowercased()
         guard UUID(uuidString: namespace) != nil,
               manifest.observationNamespace == nil || manifest.nextSequence > 1 else { throw SequenceError.invalidManifest }
-        return ObservationCheckpoint(owner: owner, namespace: namespace, nextSequence: manifest.nextSequence,
+        return ObservationCheckpoint(owner: owner, namespace: namespace, nextSequence: nextSequence,
                                      issued: manifest.observationNamespace != nil)
     }
 

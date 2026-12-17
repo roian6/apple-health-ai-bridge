@@ -528,6 +528,76 @@ final class DailyProjectionRepairTests: XCTestCase {
         }
     }
 
+    func testInterruptedLegacyResetAccountsForRenamedPrefixAndStagedTailWithoutPublication() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let owner = try FileOutbox.ObservationOwner(installationID: "synthetic", receiverBindingID: fixture.receiver)
+        let bytes = try HealthBridgeBatchEncoder().encode(ConnectionTestBatchFactory.make())
+        let large = bytes + Data(repeating: 32, count: DeliveryProtocolV1.maxPayloadBytes)
+        try fixture.outbox.stageEnqueueSequenceForTesting(
+            [bytes, large], receiverIdentity: fixture.receiver, stagedPayloadCount: 2
+        )
+        let staged = try FileManager.default.contentsOfDirectory(at: fixture.directory, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "staged" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+        let first = try XCTUnwrap(staged.first)
+        let last = try XCTUnwrap(staged.last)
+        try FileManager.default.moveItem(at: first, to: first.deletingPathExtension().appendingPathExtension("json"))
+        try FileOutbox.beginTerminalResetRequest(directory: fixture.directory)
+        try fixture.reopen()
+        try fixture.outbox.prepareObservationReset(retaining: owner)
+        XCTAssertFalse(try fixture.outbox.hasIssuedObservation())
+        XCTAssertEqual(try fixture.manifest()["nextSequence"] as? Int, 1)
+        XCTAssertTrue(try Data(contentsOf: last) == large)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: last.deletingPathExtension().appendingPathExtension("json").path))
+        try FileOutbox.beginDestructiveRecovery(directory: fixture.directory)
+        let reset = try FileOutbox.completeConfirmedTerminalReset(directory: fixture.directory, observationReset: .retained(owner))
+        XCTAssertTrue(try reset.outbox.pendingItems().isEmpty)
+        XCTAssertEqual(try reset.outbox.reserveDailyProjectionObservation(for: owner).sequence, 3)
+    }
+
+    func testLegacyResetRejectsAmbiguousStagedEvidence() throws {
+        enum Damage: CaseIterable { case foreign, gap, missing, duplicate, reversed, orphan, observation, turn, malformed }
+        for damage in Damage.allCases {
+            let fixture = try Fixture()
+            defer { fixture.remove() }
+            let owner = try FileOutbox.ObservationOwner(installationID: "synthetic", receiverBindingID: fixture.receiver)
+            if damage == .gap {
+                _ = try fixture.outbox.reserveDailyProjectionObservation()
+                var manifest = try fixture.manifest()
+                manifest.removeValue(forKey: "observationNamespace")
+                try fixture.writeManifest(manifest)
+            }
+            let batch = try fixture.batch([])
+            let observed = try DailyProjectionObservation(
+                order: .init(namespace: UUID().uuidString.lowercased(), sequence: 1),
+                typeCode: fixture.type, statisticsWindow: batch.exportWindow
+            ).appending(to: batch)
+            let bytes = try HealthBridgeBatchEncoder().encode(damage == .observation ? observed : batch)
+            try fixture.outbox.stageEnqueueSequenceForTesting(
+                [bytes, damage == .malformed ? Data([1]) : bytes],
+                receiverIdentity: damage == .foreign ? "different" : fixture.receiver,
+                stagedPayloadCount: damage == .missing ? 1 : 2
+            )
+            if damage == .turn {
+                var manifest = try fixture.manifest()
+                manifest["rawStepsTurn"] = ["binding": fixture.receiver, "connection": "legacy", "generation": 1] as [String: Any]
+                try fixture.writeManifest(manifest)
+            }
+            if damage == .orphan { try bytes.write(to: fixture.directory.appendingPathComponent("orphan.staged")) }
+            let files = try FileManager.default.contentsOfDirectory(at: fixture.directory, includingPropertiesForKeys: nil)
+                .filter { $0.pathExtension == "staged" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+            let last = try XCTUnwrap(files.last)
+            let final = last.deletingPathExtension().appendingPathExtension("json")
+            if damage == .duplicate { try FileManager.default.copyItem(at: last, to: final) }
+            if damage == .reversed { try FileManager.default.moveItem(at: last, to: final) }
+            try FileOutbox.beginTerminalResetRequest(directory: fixture.directory)
+            try fixture.reopen()
+            XCTAssertThrowsError(try fixture.outbox.prepareObservationReset(retaining: owner), "\(damage)")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.outbox.observationURL.path), "\(damage)")
+            XCTAssertTrue(fixture.outbox.destructiveRecoveryIsRequested)
+        }
+    }
+
     func testMissingLegacyNamespaceCannotHideQueuedStagedOrSplitObservations() throws {
         for location in ["queued", "staged", "split"] {
             let fixture = try Fixture()
