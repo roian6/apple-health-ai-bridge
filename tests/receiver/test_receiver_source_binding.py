@@ -17,6 +17,7 @@ if TYPE_CHECKING:
     from http.client import HTTPResponse
 
 from health_bridge.contract import HealthBridgeBatchV1
+from health_bridge.contract.batch_v1 import SyncCursor
 from health_bridge.queries import get_daily_summary
 from health_bridge.receiver.invitations import (
     create_pairing_invitation,
@@ -111,7 +112,14 @@ def post_batch(url: str, token: str, batch: HealthBridgeBatchV1) -> int:
     return post_bytes(url, token, batch.model_dump_json().encode())
 
 
-def post_bytes(url: str, token: str, data: bytes, *, timeout: int = 5) -> int:
+def post_bytes(
+    url: str,
+    token: str,
+    data: bytes,
+    *,
+    timeout: int = 5,
+    expected_counts: Path | None = None,
+) -> int:
     request = Request(
         url,
         data=data,
@@ -122,7 +130,14 @@ def post_bytes(url: str, token: str, data: bytes, *, timeout: int = 5) -> int:
         method="POST",
     )
     with cast("HTTPResponse", urlopen(request, timeout=timeout)) as response:
-        _ = response.read()
+        body = response.read()
+        if expected_counts is not None:
+            assert response.headers.get_content_type() == "application/json"
+            counts = TypeAdapter(dict[str, int]).validate_json(
+                expected_counts.read_bytes()
+            )
+            receipt = TypeAdapter(dict[str, int | str]).validate_json(body, strict=True)
+            assert receipt == {"status": "succeeded", "source": "receiver", **counts}
         return int(response.status)
 
 
@@ -368,11 +383,116 @@ def test_native_imported_token_cannot_prove_source_continuity(tmp_path: Path) ->
         thread.join(timeout=5)
 
 
+def test_paired_sleep_conflict_only_for_older_ordered_reset(tmp_path: Path) -> None:
+    db = tmp_path / "sleep.sqlite"
+    pair(db, installation_id=INSTALLATION_A, token=TOKEN_A, suffix="a")
+    fixture = HealthBridgeBatchV1.model_validate_json(
+        Path("fixtures/health_bridge_batch_v1.synthetic.json").read_bytes()
+    )
+    source = f"apple_health.phone.{INSTALLATION_A}"
+    batch = with_source_key(fixture, source)
+
+    def submission(epoch: int | None) -> HealthBridgeBatchV1:
+        cursors = [
+            SyncCursor(
+                source_key=source,
+                cursor_kind="anchored_sleep_sync",
+                cursor_value="synthetic",
+            )
+        ]
+        if epoch is not None:
+            cursors.append(
+                SyncCursor(
+                    source_key=source,
+                    cursor_kind="anchored_sleep_baseline_reset",
+                    cursor_value=f"v2:{epoch}",
+                )
+            )
+        return batch.model_copy(
+            update={
+                "samples": (),
+                "workouts": (),
+                "deleted_records": (),
+                "sync": batch.sync.model_copy(update={"cursors": tuple(cursors)}),
+            }
+        )
+
+    with running_receiver(db) as url, closing(sqlite3.connect(db)) as connection:
+        for stored in (8, 2**64 - 3, 2**64 - 1):
+            assert post_batch(url, TOKEN_A, submission(stored)) == 202
+            assert post_batch(url, TOKEN_A, submission(stored)) == 202
+            assert post_batch(url, TOKEN_A, submission(None)) == 202
+            with pytest.raises(HTTPError) as exc:
+                _ = post_batch(url, TOKEN_A, submission(7 if stored == 8 else 8))
+            with closing(exc.value) as rejection:
+                assert rejection.code == 409
+                assert rejection.headers.get_content_type() == "application/json"
+                assert json.loads(rejection.read()) == {
+                    "error": "sleep_baseline_reset_epoch_conflict",
+                    "minimum_reset_epoch": stored,
+                }
+            assert connection.execute(
+                """select cursor_value from sync_cursors
+                   where cursor_kind='anchored_sleep_baseline_reset'"""
+            ).fetchall() == [(f"v2:{stored}",)]
+
+
+def _assert_mixed_source_replay(tmp_path: Path, replay: Path) -> None:
+    # Paired aliases collapse before the Receiver computes every distinct count.
+    mixed_db = tmp_path / "mixed.sqlite"
+    pair(mixed_db, installation_id=INSTALLATION_A, token=TOKEN_A, suffix="a")
+    expected = replay / "mixed.counts.json"
+    with (
+        running_receiver(mixed_db) as url,
+        closing(sqlite3.connect(mixed_db)) as mixed_db_connection,
+    ):
+        for name in (
+            "mixed",
+            "mixed-hex-prefix",
+            "mixed-underscore",
+            "mixed-no-metadata",
+            "mixed-blood_respiratory",
+            "mixed-environmental",
+            "mixed-fitness",
+            "mixed-other",
+            "mixed-provider_specific",
+        ):
+            mixed = (replay / f"{name}.json").read_bytes()
+            if name in {"mixed-hex-prefix", "mixed-underscore"}:
+                suffix = (
+                    b"0x000000000040008000000000000001"
+                    if name == "mixed-hex-prefix"
+                    else b"0000000_000040008000000000000001"
+                )
+                assert suffix in mixed
+                foreign = mixed.replace(suffix, suffix[:-1] + b"2")
+                with pytest.raises(HTTPError) as exc:
+                    _ = post_bytes(url, TOKEN_A, foreign)
+                with closing(exc.value) as rejection:
+                    assert rejection.code == 403
+                    assert json.loads(rejection.read()) == {
+                        "error": "source_principal_mismatch"
+                    }
+            for _ in range(2):
+                assert post_bytes(url, TOKEN_A, mixed, expected_counts=expected) == 202
+                assert mixed_db_connection.execute(
+                    """select (select count(*) from sources),
+                              (select count(*) from health_types),
+                              (select count(*) from samples),
+                              (select count(*) from workouts),
+                              (select count(*) from sleep_sessions),
+                              (select count(*) from deleted_records),
+                              (select count(*) from sync_cursors)"""
+                ).fetchone() == (1, 4, 3, 1, 1, 1, 1)
+
+
 def test_native_direct_packing_parity_and_retry(tmp_path: Path) -> None:
     """Use the same empty scratch directory for the Swift exporter and this test."""
     replay = os.environ.get("HEALTH_BRIDGE_SYNTHETIC_REPLAY")
     if not replay:
         pytest.skip("Set HEALTH_BRIDGE_SYNTHETIC_REPLAY for the Swift export")
+
+    _assert_mixed_source_replay(tmp_path, Path(replay))
 
     # Exclude only surrogate row IDs and server ingestion timestamps.
     queries = (
@@ -399,8 +519,9 @@ def test_native_direct_packing_parity_and_retry(tmp_path: Path) -> None:
         ]
         with running_receiver(db) as url, closing(sqlite3.connect(db)) as connection:
             for attempt in (1, 2):
-                for body in bodies:
-                    assert post_bytes(url, TOKEN_A, body) == 202
+                for index, body in enumerate(bodies):
+                    counts = Path(replay) / f"{stream}-{index}.counts.json"
+                    assert post_bytes(url, TOKEN_A, body, expected_counts=counts) == 202
                 rows = [connection.execute(sql).fetchall() for sql in queries]
                 assert [len(table) for table in rows[:7]] == [1, 13, 3, 3, 13, 3, 13]
                 assert connection.execute(

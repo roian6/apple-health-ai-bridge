@@ -34,6 +34,161 @@ public enum ReceiverClientError: Error, Equatable, LocalizedError {
     }
 }
 
+// Project only the submitted keys that affect a Direct receipt or Sleep
+// conflict. Receiver v1 permits categories and optional fields outside the
+// companion's narrower HealthKit export model.
+private struct SubmittedBatchKeys: Decodable {
+    struct Source: Decodable { let source_key: String }
+    struct HealthType: Decodable { let type_code: String }
+    struct Sample: Decodable {
+        let source_key: String
+        let type_code: String
+        let client_record_id: String
+    }
+    struct Record: Decodable {
+        let source_key: String
+        let client_record_id: String
+    }
+    struct Deletion: Decodable {
+        let source_key: String
+        let record_family: String
+        let client_record_id: String
+    }
+    struct Sync: Decodable { let cursors: [HealthBridgeSyncCursor] }
+
+    let sources: [Source]
+    let health_types: [HealthType]
+    let samples: [Sample]
+    let workouts: [Record]
+    let sleep_sessions: [Record]
+    let deleted_records: [Deletion]
+    let sync: Sync
+}
+
+// The Receiver binds every claimed phone key to one paired source before
+// ingest. A legacy token can accept independent sources, but no phone keys.
+private struct ReceiverSourceBinding {
+    private let collapsePhoneAliases: Bool
+
+    init(_ batch: SubmittedBatchKeys) throws {
+        var keys = Set(batch.sources.map(\.source_key))
+        keys.formUnion(batch.samples.lazy.map(\.source_key))
+        keys.formUnion(batch.workouts.lazy.map(\.source_key))
+        keys.formUnion(batch.sleep_sessions.lazy.map(\.source_key))
+        keys.formUnion(batch.deleted_records.lazy.map(\.source_key))
+        keys.formUnion(batch.sync.cursors.lazy.map(\.sourceKey))
+
+        let phone = HealthBridgeAppleHealthSource.legacyPhoneSourceKey
+        let prefix = phone + "."
+        guard keys.count > 1, keys.contains(where: { $0 == phone || $0.hasPrefix(prefix) }) else {
+            collapsePhoneAliases = false
+            return
+        }
+
+        // A successful paired request can use the legacy phone name, the
+        // installation UUID and its canonical hash. Never merge unrelated IDs.
+        var installation: String?
+        for key in keys where key != phone {
+            guard key.hasPrefix(prefix),
+                  let identity = Self.installationHash(String(key.dropFirst(prefix.count))),
+                  installation == nil || installation == identity else {
+                throw CocoaError(.coderInvalidValue)
+            }
+            installation = identity
+        }
+        collapsePhoneAliases = true
+    }
+
+    func key(_ source: String) -> String {
+        collapsePhoneAliases ? HealthBridgeAppleHealthSource.legacyPhoneSourceKey : source
+    }
+
+    private static func installationHash(_ suffix: String) -> String? {
+        if DeliveryProtocolV1.isLowercaseHex(suffix, count: 64) { return suffix }
+        // Python UUID checks the length after removing dashes, then parses
+        // base 16 (including a 0x prefix and single digit separators).
+        let compact = suffix.replacingOccurrences(of: "-", with: "")
+        guard compact.utf8.count == 32,
+              compact.range(of: #"\A(?:0x_?)?[0-9a-f](?:_?[0-9a-f])*\z"#, options: .regularExpression) != nil
+        else { return nil }
+        let digits = compact.dropFirst(compact.hasPrefix("0x") ? 2 : 0).replacingOccurrences(of: "_", with: "")
+        var uuid = String(repeating: "0", count: 32 - digits.utf8.count) + digits
+        for position in [20, 16, 12, 8] {
+            uuid.insert("-", at: uuid.index(uuid.startIndex, offsetBy: position))
+        }
+        let input = Data("health-bridge-pairing:installation:\(uuid)".utf8)
+        return Data(SHA256.hash(data: input)).hexV1
+    }
+}
+
+// Receiver ingest counts distinct keys in the bound submission, even on replay.
+struct ReceiverBatchCounts: Codable, Equatable, Sendable {
+    let source_count: Int
+    let health_type_count: Int
+    let sample_count: Int
+    let workout_count: Int
+    let sleep_session_count: Int
+    let deleted_record_count: Int
+    let sync_cursor_count: Int
+
+    fileprivate init(_ batch: SubmittedBatchKeys, binding: ReceiverSourceBinding) {
+        source_count = Set(batch.sources.map { binding.key($0.source_key) }).count
+        health_type_count = Set(batch.health_types.map(\.type_code)).count
+        sample_count = Set(batch.samples.map { [binding.key($0.source_key), $0.type_code, $0.client_record_id] }).count
+        workout_count = Set(batch.workouts.map { [binding.key($0.source_key), $0.client_record_id] }).count
+        sleep_session_count = Set(batch.sleep_sessions.map { [binding.key($0.source_key), $0.client_record_id] }).count
+        deleted_record_count = Set(batch.deleted_records.map {
+            [binding.key($0.source_key), $0.record_family, $0.client_record_id]
+        }).count
+        // Cursor kinds allow Unicode. Match Python's exact strings without Swift normalization.
+        sync_cursor_count = Set(batch.sync.cursors.map {
+            [Data(binding.key($0.sourceKey).utf8), Data($0.cursorKind.utf8)]
+        }).count
+    }
+}
+
+// Only the expected counts and optional ordered reset epoch need to survive
+// suspension. Neither the source identifiers nor the anchor bytes do.
+public struct ReceiverBatchExpectation: Codable, Equatable, Sendable {
+    let counts: ReceiverBatchCounts
+    let sleepResetEpoch: UInt64?
+
+    public init(payload: Data) throws {
+        let batch = try JSONDecoder().decode(SubmittedBatchKeys.self, from: payload)
+        let binding = try ReceiverSourceBinding(batch)
+        counts = ReceiverBatchCounts(batch, binding: binding)
+        sleepResetEpoch = Self.resetEpoch(batch, binding: binding)
+    }
+
+    private static func resetEpoch(_ batch: SubmittedBatchKeys, binding: ReceiverSourceBinding) -> UInt64? {
+        let resets = batch.sync.cursors.filter { $0.cursorKind == SleepSyncBatchFactory.baselineResetCursorKind }
+        guard let first = resets.first, first.cursorValue.hasPrefix("v2:"),
+              let epoch = UInt64(first.cursorValue.dropFirst(3)), epoch > 0,
+              first.cursorValue == "v2:\(epoch)" else { return nil }
+        let source = binding.key(first.sourceKey)
+        guard batch.sources.contains(where: { binding.key($0.source_key) == source }),
+              resets.allSatisfy({ binding.key($0.sourceKey) == source && $0.cursorValue == first.cursorValue }),
+              batch.sync.cursors.contains(where: {
+                  $0.cursorKind == SleepSyncBatchFactory.anchoredCursorKind && !$0.cursorValue.isEmpty
+                      && binding.key($0.sourceKey) == source
+              }) else { return nil }
+        return epoch
+    }
+
+    static func permitsSleepRecovery(floor: UInt64, submitted: UInt64?) -> Bool {
+        // Recovery reserves once above the floor, then the replacement
+        // baseline reserves its own epoch after the old manifest is cleared.
+        guard let submitted, submitted > 0 else { return false }
+        return submitted < floor && floor < UInt64.max - 1
+    }
+}
+
+enum ReceiverBatchResponse {
+    case accepted
+    case sleepConflict(UInt64)
+    case rejected
+}
+
 private struct SleepBaselineEpochConflictResponse: Decodable {
     let error: String
     let minimumResetEpoch: UInt64
@@ -242,45 +397,6 @@ public final class ReceiverConnectionTerminalBarrier {
     }
 }
 
-public enum ReceiverRedirectPolicy {
-    public static func allowsRedirect(from originalURL: URL, to redirectedURL: URL) -> Bool {
-        origin(of: originalURL) == origin(of: redirectedURL)
-    }
-
-    private static func origin(of url: URL) -> String? {
-        guard let scheme = url.scheme?.lowercased(),
-              let host = url.host?.lowercased(),
-              ["http", "https"].contains(scheme)
-        else {
-            return nil
-        }
-        let defaultPort = scheme == "https" ? 443 : 80
-        return "\(scheme)://\(host):\(url.port ?? defaultPort)"
-    }
-}
-
-private final class ReceiverURLSessionRedirectDelegate: NSObject, URLSessionTaskDelegate {
-    func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest,
-        completionHandler: @escaping (URLRequest?) -> Void
-    ) {
-        guard let originalURL = response.url ?? task.originalRequest?.url,
-              let redirectedURL = request.url,
-              ReceiverRedirectPolicy.allowsRedirect(
-                  from: originalURL,
-                  to: redirectedURL
-              )
-        else {
-            completionHandler(nil)
-            return
-        }
-        completionHandler(request)
-    }
-}
-
 private final class RejectRedirects: NSObject, URLSessionTaskDelegate {
     func urlSession(
         _ session: URLSession,
@@ -320,7 +436,7 @@ public final class ReceiverClient: @unchecked Sendable {
         ownsSession = session == nil
         self.session = session ?? URLSession(
             configuration: Self.foregroundSessionConfiguration(),
-            delegate: ReceiverURLSessionRedirectDelegate(),
+            delegate: RejectRedirects(),
             delegateQueue: nil
         )
     }
@@ -403,7 +519,7 @@ public final class ReceiverClient: @unchecked Sendable {
             let (data, response) = try await session.data(for: request, delegate: RejectRedirects())
             guard !Task.isCancelled, let http = response as? HTTPURLResponse,
                   http.statusCode == 200, http.url == url,
-                  Self.isCapabilityJSON(http.value(forHTTPHeaderField: "Content-Type")),
+                  Self.isReceiverJSON(http.value(forHTTPHeaderField: "Content-Type")),
                   Self.hasNoStore(http.value(forHTTPHeaderField: "Cache-Control")) else { return nil }
             return ReceiverCapabilities.decodeHTTP(data)
         } catch {
@@ -412,7 +528,7 @@ public final class ReceiverClient: @unchecked Sendable {
         }
     }
 
-    private static func isCapabilityJSON(_ value: String?) -> Bool {
+    private static func isReceiverJSON(_ value: String?) -> Bool {
         let pattern = #"\A[ \t]*application/json(?:[ \t]*;[ \t]*charset[ \t]*=[ \t]*(?:utf-8|"utf-8"))?[ \t]*\z"#
         return value?.lowercased().range(of: pattern, options: .regularExpression) != nil
     }
@@ -614,6 +730,41 @@ public final class ReceiverClient: @unchecked Sendable {
         return "\(url.scheme?.lowercased() ?? "")://\(url.host?.lowercased() ?? ""):\(port)"
     }
 
+    static let maximumBatchResponseBytes = 65_536
+
+    static func batchResponse(
+        _ response: HTTPURLResponse, body: Data, expectedURL: URL,
+        expectation: ReceiverBatchExpectation
+    ) -> ReceiverBatchResponse {
+        struct Receipt: Decodable {
+            let status: String
+            let source: String
+        }
+
+        guard ReceiverUploadRequestFactory.isBatchURL(expectedURL), response.url == expectedURL,
+              response.statusCode == 202 || response.statusCode == 409,
+              isReceiverJSON(response.value(forHTTPHeaderField: "Content-Type")),
+              body.count <= maximumBatchResponseBytes, !body.contains(0),
+              String(data: body, encoding: .utf8) != nil,
+              DeliveryProtocolV1.isStrictReceiptJSON(body) else { return .rejected }
+
+        let decoder = JSONDecoder()
+        if response.statusCode == 409 {
+            guard let conflict = try? decoder.decode(SleepBaselineEpochConflictResponse.self, from: body),
+                  conflict.error == "sleep_baseline_reset_epoch_conflict",
+                  ReceiverBatchExpectation.permitsSleepRecovery(
+                      floor: conflict.minimumResetEpoch, submitted: expectation.sleepResetEpoch
+                  ) else { return .rejected }
+            return .sleepConflict(conflict.minimumResetEpoch)
+        }
+        guard let receipt = try? decoder.decode(Receipt.self, from: body),
+              receipt.status == "succeeded", receipt.source == "receiver",
+              let counts = try? decoder.decode(ReceiverBatchCounts.self, from: body),
+              counts.source_count > 0, counts.health_type_count > 0,
+              counts == expectation.counts else { return .rejected }
+        return .accepted
+    }
+
     public func upload(
         _ batchData: Data, to url: URL, bearerToken: String, deadline: ContinuousClock.Instant? = nil
     ) async throws -> ReceiverUploadResult {
@@ -623,7 +774,7 @@ public final class ReceiverClient: @unchecked Sendable {
             // Join cancellation before another transport can lease this file.
             return try await withThrowingTaskGroup(of: ReceiverUploadResult.self) { group in
                 group.addTask { [self] in
-                    try await post(batchData, to: url, bearerToken: bearerToken, discardResponse: true)
+                    try await post(batchData, to: url, bearerToken: bearerToken)
                 }
                 group.addTask { [waitForDeadline] in
                     try await waitForDeadline(deadline)
@@ -634,40 +785,47 @@ public final class ReceiverClient: @unchecked Sendable {
                 return result
             }
         }
-        return try await post(batchData, to: url, bearerToken: bearerToken, discardResponse: false)
+        return try await post(batchData, to: url, bearerToken: bearerToken)
     }
 
-    private func post(_ batchData: Data, to url: URL, bearerToken: String, discardResponse: Bool) async throws -> ReceiverUploadResult {
-        let trimmedToken = bearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedToken.isEmpty else {
+    private func post(_ batchData: Data, to url: URL, bearerToken: String) async throws -> ReceiverUploadResult {
+        var request: URLRequest
+        do {
+            request = try ReceiverUploadRequestFactory.makeJSONPostRequest(url: url, bearerToken: bearerToken)
+        } catch ReceiverUploadRequestFactoryError.emptyBearerToken {
             throw ReceiverClientError.emptyBearerToken
         }
-
-        var request = URLRequest(url: url)
+        // As with background uploads, establish what can acknowledge these
+        // exact bytes before sending them. Keep decoding details local.
+        guard let expectation = try? ReceiverBatchExpectation(payload: batchData) else {
+            throw CocoaError(.coderInvalidValue)
+        }
+        try Task.checkCancellation()
         request.timeoutInterval = Self.uploadStallTimeout
-        request.httpMethod = "POST"
         request.httpBody = batchData
-        request.setValue("Bearer \(trimmedToken)", forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
-        let (data, response) = try await session.data(for: request)
-        guard let httpResponse = response as? HTTPURLResponse else {
+        let (bytes, response) = try await session.bytes(for: request, delegate: RejectRedirects())
+        guard let http = response as? HTTPURLResponse else {
+            bytes.task.cancel()
             throw ReceiverClientError.nonHTTPResponse
         }
-        if httpResponse.statusCode == 409,
-           let conflict = try? JSONDecoder().decode(
-               SleepBaselineEpochConflictResponse.self,
-               from: data
-           ),
-           conflict.error == "sleep_baseline_reset_epoch_conflict" {
-            throw ReceiverClientError.sleepBaselineResetEpochConflict(
-                minimumResetEpoch: conflict.minimumResetEpoch
-            )
+        let rejected = ReceiverClientError.unsuccessfulStatusCode(statusCode: http.statusCode, responseBody: Data())
+        var body = Data()
+        for try await byte in bytes {
+            guard body.count < Self.maximumBatchResponseBytes else {
+                bytes.task.cancel()
+                throw rejected
+            }
+            body.append(byte)
         }
-        guard (200..<300).contains(httpResponse.statusCode) else {
-            throw ReceiverClientError.unsuccessfulStatusCode(statusCode: httpResponse.statusCode, responseBody: discardResponse ? Data() : data)
+        switch Self.batchResponse(http, body: body, expectedURL: url, expectation: expectation) {
+        case .accepted:
+            return ReceiverUploadResult(statusCode: http.statusCode, responseBody: Data())
+        case .sleepConflict(let minimumResetEpoch):
+            throw ReceiverClientError.sleepBaselineResetEpochConflict(minimumResetEpoch: minimumResetEpoch)
+        case .rejected:
+            throw rejected
         }
-        return ReceiverUploadResult(statusCode: httpResponse.statusCode, responseBody: discardResponse ? Data() : data)
     }
 }
 

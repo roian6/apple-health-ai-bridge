@@ -7,6 +7,76 @@ import XCTest
 @testable import HealthBridgeCompanionCore
 #endif
 
+// Shared by the Swift package and the simulator upload fixtures.
+enum BatchResponseFixture {
+    static let receipt = Data("""
+        {"status":"succeeded","source":"receiver","source_count":1,"health_type_count":1,
+         "sample_count":1,"workout_count":0,"sleep_session_count":0,"deleted_record_count":0,
+         "sync_cursor_count":1}
+        """.utf8)
+    static let portal = Data("<html>synthetic-private-portal</html>".utf8)
+
+    static func receipt(for payload: Data) throws -> Data {
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(
+            ReceiverBatchExpectation(payload: payload).counts
+        )) as? [String: Any])
+        object["status"] = "succeeded"
+        object["source"] = "receiver"
+        return try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+    }
+
+    static func completion(
+        status: Int = 202, body: Data? = nil, contentType: String = "application/json",
+        originalURL: URL? = nil, finalURL: URL? = nil, redirectCount: Int? = 0, error: Error? = nil,
+        posted: Data? = nil
+    ) throws -> BackgroundUploadTaskCompletion {
+        let url = try XCTUnwrap(originalURL ?? URL(string: "https://receiver.example.test/mount/v1/batches"))
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        let payload = try posted ?? sleepPayload(resets: ["v2:1"])
+        return BackgroundUploadTaskCompletion(
+            originalRequest: request, currentRequest: request, redirectCount: redirectCount,
+            response: try XCTUnwrap(HTTPURLResponse(
+                url: finalURL ?? url, statusCode: status, httpVersion: nil,
+                headerFields: ["Content-Type": contentType]
+            )), responseBody: try body ?? receipt(for: payload),
+            expectation: try ReceiverBatchExpectation(payload: payload),
+            error: error
+        )
+    }
+
+    static func sleepPayload(
+        resets: [String], source: HealthBridgeSource = HealthBridgeAppleHealthSource.phone,
+        anchorSource: String? = HealthBridgeAppleHealthSource.legacyPhoneSourceKey
+    ) throws -> Data {
+        let template = ConnectionTestBatchFactory.make(now: Date(timeIntervalSince1970: 1_700_000_000))
+        var cursors = resets.map {
+            HealthBridgeSyncCursor(sourceKey: source.sourceKey,
+                                   cursorKind: SleepSyncBatchFactory.baselineResetCursorKind, cursorValue: $0)
+        }
+        if let anchorSource {
+            cursors.append(HealthBridgeSyncCursor(
+                sourceKey: anchorSource, cursorKind: SleepSyncBatchFactory.anchoredCursorKind, cursorValue: "synthetic"
+            ))
+        }
+        return try HealthBridgeBatchEncoder().encode(HealthBridgeBatchV1(
+            generatedAt: template.generatedAt, exportWindow: template.exportWindow, sources: [source],
+            healthTypes: [.sleepAnalysis], samples: [], workouts: [], sleepSessions: [], deletedRecords: [],
+            sync: HealthBridgeSyncContext(syncWindow: template.exportWindow, cursors: cursors)
+        ))
+    }
+
+    static func conflictBody(_ floor: UInt64) -> Data {
+        Data("""
+            {"error":"sleep_baseline_reset_epoch_conflict","minimum_reset_epoch":\(floor)}
+            """.utf8)
+    }
+
+    static func conflict(_ epoch: UInt64) throws -> BackgroundUploadTaskCompletion {
+        try completion(status: 409, body: conflictBody(epoch), posted: sleepPayload(resets: ["v2:1"]))
+    }
+}
+
 final class NutritionCompatibilityTests: XCTestCase {
     func testMailboxCapabilitiesGoldenPrimitivesAndUnknownFieldTamper() throws {
         struct Golden: Decodable { let document_utf8: String; let public_key_hex: String }
@@ -315,9 +385,7 @@ final class NutritionCompatibilityTests: XCTestCase {
             descriptor: DirectUploadCompletionDescriptor(
                 itemID: supported.id, receiverGeneration: "generation", receiverBindingID: "synthetic"
             ),
-            completion: BackgroundUploadTaskCompletion(
-                statusCode: 202, hadTransportError: false, sleepMinimumResetEpoch: nil
-            ),
+            completion: try BatchResponseFixture.completion(),
             currentReceiverGeneration: "generation", currentReceiverBindingID: "synthetic",
             validate: { try callbackOutbox.requireUploadAdmission() },
             recoverSleepBaseline: { _, _ in XCTFail("Unexpected reset recovery") },

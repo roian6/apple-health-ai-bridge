@@ -321,7 +321,15 @@ def test_background_sleep_conflict_body_is_recovered_before_task_finalization() 
     current_task = completion[current_task_start:]
     finish = current_task.index("self.finishCompletedUpload(")
     barrier = current_task.index("await completionBarrier.complete(taskID)")
-    parse = completion.index("sleepBaselineConflictMinimumResetEpoch(")
+    parse = completion.index("let completion = BackgroundUploadTaskCompletion(")
+    policy = CORE.with_name("BackgroundOutboxUpload.swift").read_text(encoding="utf-8")
+    initializer = policy.split("public struct BackgroundUploadTaskCompletion:", 1)[
+        1
+    ].split("\n}", 1)[0]
+    assert "ReceiverClient.batchResponse(" in initializer
+    assert "case .sleepConflict(let floor):" in initializer
+    assert "verifiedSleepFloor = floor" in initializer
+    assert "responseBody: responseBody" in completion[parse:current_task_start]
     persist = completion.index("taskOwnershipStore.recordCompletion(")
     helper_start = completion.index("private func finishCompletedUpload(")
     helper = completion[helper_start:]

@@ -179,15 +179,32 @@ final class BackgroundAcceptedTransferObservationAppTests: XCTestCase {
     }
 
     func testRejectedBackgroundResponseDoesNotProjectConfirmation() async throws {
-        let fixture = try NutritionFixture()
-        defer { fixture.cleanup() }
-        let vm = try await fixture.makeViewModel()
-        let item = try enqueueSteps(fixture)
+        for status in [503, 200, 204, 301, 302, 307, 308] {
+            let fixture = try NutritionFixture()
+            defer { fixture.cleanup() }
+            let vm = try await fixture.makeViewModel()
+            let binding = try XCTUnwrap(fixture.settings.receiverBindingID)
+            let checkpoint = FileOutboxCursorCheckpoint(
+                receiverIdentity: binding, sourceKey: HealthBridgeAppleHealthSource.phone.sourceKey,
+                cursorKind: "synthetic_collection", cursorValue: fixture.anchor
+            )
+            let bytes = try stepsPayload()
+            let item = try XCTUnwrap(fixture.outbox.enqueueSequence(
+                [bytes], receiverIdentity: binding, cursorCheckpoint: checkpoint
+            ).first)
 
-        _ = try await receiveBackgroundCallback(item, fixture: fixture, status: 503)
+            _ = try await receiveBackgroundCallback(item, fixture: fixture, status: status)
 
-        XCTAssertEqual(try fixture.outbox.pendingItems().map(\.id), [item.id])
-        XCTAssertNil(vm.lastAcceptedTransferObservation)
+            let reopened = try FileOutbox(directory: fixture.outbox.directoryURL)
+            XCTAssertEqual(try reopened.pendingItems().map(\.id), [item.id])
+            XCTAssertEqual(try Data(contentsOf: item.fileURL), bytes)
+            XCTAssertNil(try reopened.directFinalizationRecordReady(receiverIdentity: binding))
+            let cursors = try FileSyncCursorStore(fileURL: fixture.root.appendingPathComponent("sync-cursors.json"))
+            XCTAssertNil(try cursors.cursorValue(
+                receiverBindingID: binding, sourceKey: checkpoint.sourceKey, cursorKind: checkpoint.cursorKind
+            ))
+            XCTAssertNil(vm.lastAcceptedTransferObservation)
+        }
     }
 
     func testBackgroundSuccessWithFailedOutboxDurabilityDoesNotProjectConfirmation() async throws {
@@ -441,9 +458,7 @@ final class BackgroundAcceptedTransferObservationAppTests: XCTestCase {
         ), onNewAcceptance: {})
         let ownership = try FileBackgroundUploadTaskOwnershipStore(fileURL: fixture.root.appendingPathComponent("tasks.json"))
         try ownership.begin(.init(taskID: 42, itemID: item.id, receiverGeneration: generation,
-                                  receiverBindingID: binding, completion: .init(
-                                      statusCode: 202, hadTransportError: false, sleepMinimumResetEpoch: nil
-                                  )))
+                                  receiverBindingID: binding, completion: try BatchResponseFixture.completion()))
         let uploader = BackgroundURLSessionOutboxUploader(receiverSettingsStore: fixture.settings,
             acceptedTransferStore: fixture.acceptedTransferStore, taskOwnershipStore: ownership)
         try FileOutbox.beginTerminalResetRequest(directory: fixture.outbox.directoryURL)
@@ -493,7 +508,7 @@ final class BackgroundAcceptedTransferObservationAppTests: XCTestCase {
         let ownership = try FileBackgroundUploadTaskOwnershipStore(fileURL: fixture.root.appendingPathComponent("tasks.json"))
         try ownership.begin(BackgroundUploadTaskOwnership(
             taskID: 42, itemID: item.id, receiverGeneration: generation, receiverBindingID: binding,
-            completion: .init(statusCode: 202, hadTransportError: false, sleepMinimumResetEpoch: nil)
+            completion: try BatchResponseFixture.completion()
         ))
         let uploader = BackgroundURLSessionOutboxUploader(
             receiverSettingsStore: fixture.settings, acceptedTransferStore: fixture.acceptedTransferStore,
@@ -569,9 +584,7 @@ final class BackgroundAcceptedTransferObservationAppTests: XCTestCase {
         let completed = BackgroundUploadTaskOwnership(
             taskID: 42, itemID: item.id, receiverGeneration: generation,
             receiverBindingID: binding,
-            completion: BackgroundUploadTaskCompletion(
-                statusCode: 202, hadTransportError: false, sleepMinimumResetEpoch: nil
-            )
+            completion: try BatchResponseFixture.completion()
         )
         let uploader = BackgroundURLSessionOutboxUploader(
             receiverSettingsStore: fixture.settings,
@@ -709,7 +722,8 @@ final class BackgroundAcceptedTransferObservationAppTests: XCTestCase {
         task.taskDescription = plan.taskDescription
         let taskID = task.taskIdentifier
         try ownership.begin(BackgroundUploadTaskOwnership(
-            taskID: taskID, itemID: item.id, receiverGeneration: generation, receiverBindingID: binding
+            taskID: taskID, itemID: item.id, receiverGeneration: generation, receiverBindingID: binding,
+            expectation: try ReceiverBatchExpectation(payload: payload)
         ))
         try beforeResume()
         let callback = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
@@ -737,12 +751,35 @@ final class BackgroundAcceptedTransferObservationAppTests: XCTestCase {
     ) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { data, _, end, error in
             let bytes = partial + (data ?? Data())
+            if bytes.starts(with: Data("GET /health ".utf8)) || bytes.starts(with: Data("POST /health ".utf8)) {
+                // The system daemon may follow before reporting metrics. The queue
+                // and checkpoint assertions must hold even if the target replies.
+                #if targetEnvironment(simulator)
+                XCTFail("The in-process delegate must refuse the redirect")
+                #endif
+                let health = Data("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+                connection.send(content: health, completion: .contentProcessed { _ in connection.cancel() })
+                return
+            }
             if let separator = bytes.range(of: Data("\r\n\r\n".utf8)),
                bytes.endIndex - separator.upperBound >= payload.count {
                 XCTAssertTrue(bytes.starts(with: Data("POST /v1/batches HTTP/1.1\r\n".utf8)))
                 XCTAssertEqual(Data(bytes[separator.upperBound...]), payload)
-                let reason = status == 202 ? "Accepted" : "Service Unavailable"
-                let response = Data("HTTP/1.1 \(status) \(reason)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+                let body: Data
+                if status == 202 {
+                    guard let receipt = try? BatchResponseFixture.receipt(for: payload) else {
+                        connection.cancel()
+                        return XCTFail("Invalid synthetic batch")
+                    }
+                    body = receipt
+                } else {
+                    body = status == 200 ? BatchResponseFixture.portal : Data()
+                }
+                let type = status == 200 ? "text/html" : "application/json"
+                let location = (300..<400).contains(status) ? "Location: /health\r\n" : ""
+                let header = "HTTP/1.1 \(status) Response\r\n\(location)Content-Type: \(type)\r\n"
+                    + "Content-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+                let response = Data(header.utf8) + body
                 connection.send(content: response, completion: .contentProcessed { error in
                     XCTAssertNil(error)
                     received.fulfill()
