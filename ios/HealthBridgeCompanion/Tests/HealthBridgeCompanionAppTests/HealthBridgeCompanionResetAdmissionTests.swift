@@ -321,7 +321,29 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         model.receiverURLString = committedURL
         await model.performManualSyncOpportunity(processPendingTypes: { false })
         XCTAssertEqual(fixture.recorder.acceptedPayloads, [bytes])
+        try await checkInlineQueueAfterEachAcceptance(model, fixture: fixture, bytes: bytes, binding: binding)
         #endif
+    }
+
+    private func checkInlineQueueAfterEachAcceptance(
+        _ model: HealthBridgeCompanionViewModel, fixture: DirectSleepPreparationFixture, bytes: Data, binding: String
+    ) async throws {
+        let replies = (0..<5).map { _ in HeldFirstProtocolResponse() }
+        _ = try fixture.outbox.enqueueSequence(Array(repeating: bytes, count: replies.count), receiverIdentity: binding)
+        fixture.recorder.setHeldResponseHandler(forPayload: bytes) { resume in
+            replies.contains { $0.holdFirst(resume) }
+        }
+        let drain = Task { await model.performManualSyncOpportunity(processPendingTypes: { false }) }
+        for (index, reply) in replies.enumerated() {
+            await fulfillment(of: [reply.held], timeout: 5)
+            let remaining = replies.count - index
+            XCTAssertEqual(model.pendingOutboxCount, remaining)
+            XCTAssertEqual(model.syncPresentation.detail, "\(remaining - 1) queued on this iPhone, 1 in flight.")
+            XCTAssertTrue(reply.release())
+        }
+        await drain.value
+        XCTAssertEqual(model.pendingOutboxCount, 0)
+        XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty)
     }
 
     func testReceiverReplacementRequiresOldOwnerToUnlinkRetiredPlainACKBeforeNewCheckpoint() async throws {
@@ -2296,6 +2318,8 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         let fixture = try AutomaticStepsFaultFixture()
         defer { fixture.cleanUp() }
         fixture.recorder.setFailedStepsSampleKinds(["raw_quantity"])
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: fixture.suiteName))
+        defaults.set(true, forKey: AutomaticSyncDiagnosticStore.timingPreference)
         var runtime: HealthBridgeCompanionApplicationRuntime? = try await makeStepsFaultRuntime(fixture)
         let original = try fixture.admit(["steps"])
         let schedulesBeforeFailure = fixture.declinedBackgroundSchedules
@@ -2307,6 +2331,16 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         XCTAssertEqual(try fixture.pending(), original)
         XCTAssertFalse(try FileOutbox(directory: fixture.root.appendingPathComponent("outbox")).pendingItems().isEmpty)
         XCTAssertGreaterThan(fixture.declinedBackgroundSchedules, schedulesBeforeFailure)
+        let file = fixture.root.appendingPathComponent("diagnostics.json")
+        let diagnostics = AutomaticSyncDiagnosticStore(fileURL: file, preferences: defaults)
+        let lane = try XCTUnwrap(diagnostics.latestRecord?.causalChain?.lanes.first { $0.delivery == .failed })
+        XCTAssertEqual(lane.timing?.stage, .callback)
+        XCTAssertEqual(lane.timing?.response, .serverError)
+        XCTAssertNotNil(lane.timing?.resumeToCallbackMS)
+        XCTAssertNil(lane.timing?.callbackToAcceptanceMS)
+        let stored = String(decoding: try Data(contentsOf: file), as: UTF8.self)
+        XCTAssertFalse(stored.contains("synthetic_failure"))
+        XCTAssertFalse(stored.contains("responseBody"))
         await runtime?.automaticSyncRuntime.cancelAndWait()
         runtime = nil
 
@@ -2441,7 +2475,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
             outbox: try FileOutbox(directory: fixture.root.appendingPathComponent("outbox")),
             receiverClient: ReceiverClient(session: session),
             automaticSyncDiagnosticStore: AutomaticSyncDiagnosticStore(
-                fileURL: fixture.root.appendingPathComponent("diagnostics.json")
+                fileURL: fixture.root.appendingPathComponent("diagnostics.json"), preferences: defaults
             ),
             readAnchoredStepChanges: { anchor, start, receivedAt in
                 await fixture.beforeRawRead?()

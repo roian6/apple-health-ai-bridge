@@ -41,6 +41,7 @@ struct AutomaticSyncStageTiming: Codable, Equatable, Sendable {
     var resumeToNetworkMS: UInt32?
     var networkToResponseMS: UInt32?
     var responseToCallbackMS: UInt32?
+    var resumeToCallbackMS: UInt32?
     var callbackToAcceptanceMS: UInt32?
     var callbackToFinalizeMS: UInt32?
     var response: Response?
@@ -56,8 +57,11 @@ struct AutomaticSyncStageTiming: Codable, Equatable, Sendable {
         return milliseconds(Double(duration.seconds) + Double(duration.attoseconds) / 1e18)
     }
 
-    mutating func callback(status: Int?, metrics: AutomaticSyncNetworkTiming?, now: Date) {
+    mutating func callback(
+        status: Int?, metrics: AutomaticSyncNetworkTiming?, now: Date, resumeToCallbackMS: UInt32? = nil
+    ) {
         stage = .callback
+        self.resumeToCallbackMS = resumeToCallbackMS
         switch status ?? 0 {
         case 200..<300: response = .success
         case 400..<500: response = .clientError

@@ -7968,15 +7968,33 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 if !taskUIPublicationIsSuppressed { inlineUploadActive = true }
                 defer { inlineUploadActive = false }
                 outbox.automaticSyncDiagnosticStore.noteResume(item.id, file: item.fileURL)
-                lastDirectUploadResult = try await receiverClient.upload(
-                    payload,
-                    to: url,
-                    bearerToken: uploadBearerToken
-                )
-                let callback = ContinuousClock.now
-                outbox.automaticSyncDiagnosticStore.updateStage(item.id) {
-                    $0.callback(status: lastDirectUploadResult?.statusCode, metrics: nil, now: Date())
+                let started = ContinuousClock.now
+                func recordCallback(status: Int?) -> ContinuousClock.Instant {
+                    let instant = ContinuousClock.now
+                    outbox.automaticSyncDiagnosticStore.updateStage(item.id) {
+                        $0.callback(status: status, metrics: nil, now: Date(),
+                                    resumeToCallbackMS: AutomaticSyncStageTiming.elapsed(since: started, until: instant))
+                    }
+                    return instant
                 }
+                do {
+                    lastDirectUploadResult = try await receiverClient.upload(
+                        payload,
+                        to: url,
+                        bearerToken: uploadBearerToken
+                    )
+                } catch {
+                    // Keep response bytes and error descriptions out of the local timing record.
+                    let status: Int?
+                    switch error {
+                    case ReceiverClientError.unsuccessfulStatusCode(let code, _): status = code
+                    case ReceiverClientError.sleepBaselineResetEpochConflict: status = 409
+                    default: status = nil
+                    }
+                    _ = recordCallback(status: status)
+                    throw error
+                }
+                let callback = recordCallback(status: lastDirectUploadResult?.statusCode)
                 let validateAcceptedPayload = { @MainActor in
                     guard try outbox.preparedNutritionPayload(for: item)?.revision == prepared?.revision,
                           try Data(contentsOf: item.fileURL) == payload else {
@@ -8062,6 +8080,11 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 failedItemIDs.append(item.id)
                 failedDescriptions.append(describe(error))
                 break
+            }
+            // The admitted slice excludes held files and any newly appended tail.
+            // Refresh just the displayed total after acceptance, before the next request.
+            if !taskUIPublicationIsSuppressed, self.outbox === outbox, let count = trustedPendingOutboxCount() {
+                pendingOutboxCount = count
             }
             if let admittedNutritionItemIDs {
                 // The first selection prepared these owners. Re-evaluate their
