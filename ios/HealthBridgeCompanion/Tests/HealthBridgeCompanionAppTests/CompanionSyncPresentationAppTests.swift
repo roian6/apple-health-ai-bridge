@@ -336,7 +336,9 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
         let fixture = try NutritionFixture()
         defer { fixture.cleanup() }
         let viewModel = try await fixture.makeViewModel()
-        await viewModel.syncSupportedQuantityMetrics()
+        // Use an accepted transfer without an issued observation. Replacing
+        // an ordered source requires a verified renewal.
+        await viewModel.sendConnectionTestBatch()
         _ = try XCTUnwrap(viewModel.lastAcceptedTransferObservation)
         viewModel.receiverURLString = "http://127.0.0.1:8766/v1/batches"
         viewModel.bearerToken = "synthetic-replacement"

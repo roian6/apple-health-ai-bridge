@@ -194,6 +194,7 @@ final class NutritionFixture {
 
     func makeViewModel(
         mailbox: NutritionMailboxFixture? = nil,
+        pairingOverride: ReceiverPairingStateStore? = nil,
         backgroundSyncStore: BackgroundSyncSettingsStore? = nil,
         eligibleTypeCodes: [String]? = nil,
         readDailyActivityAggregates: (@MainActor (
@@ -225,7 +226,7 @@ final class NutritionFixture {
         let backgroundSyncStore = backgroundSyncStore ?? BackgroundSyncSettingsStore(userDefaults: defaults)
         let vm = HealthBridgeCompanionViewModel(
             receiverClient: client, settingsStore: settings,
-            pairingStateStore: pairing,
+            pairingStateStore: pairingOverride ?? pairing,
             backgroundSyncStore: backgroundSyncStore,
             automaticSyncDiagnosticStore: AutomaticSyncDiagnosticStore(fileURL: root.appendingPathComponent("diagnostics.json")),
             healthPermissionRequestStore: CompanionHealthPermissionRequestStore(userDefaults: defaults),

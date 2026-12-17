@@ -705,14 +705,10 @@ public final class ReceiverClient: @unchecked Sendable {
               ) == receiverAgreementKeyID else {
             throw ReceiverPairingRedeemError.invalidResponse
         }
-        let installationMaterial = Data(
-            "health-bridge-pairing:installation:\(pendingPairing.installationID)".utf8
-        )
-        let installationHash = Data(SHA256.hash(data: installationMaterial)).hexV1
         return MailboxConnectionIdentityV1(
             receiverID: receiverIDString,
             deviceID: deviceIDString,
-            devicePrincipal: "installation:\(installationHash)",
+            devicePrincipal: installationPrincipal(pendingPairing.installationID),
             deviceSigningKeyID: deviceIdentity.signingKeyID,
             deviceAgreementKeyID: deviceIdentity.agreementKeyID,
             receiverSigningKeyID: receiverSigningKeyID,
@@ -722,6 +718,11 @@ public final class ReceiverClient: @unchecked Sendable {
             opaqueBinding: binding,
             connectionGeneration: UInt64(generation)
         )
+    }
+
+    fileprivate static func installationPrincipal(_ installationID: String) -> String {
+        let material = Data("health-bridge-pairing:installation:\(installationID)".utf8)
+        return "installation:" + Data(SHA256.hash(data: material)).hexV1
     }
 
     private static func origin(of url: URL) -> String {
@@ -866,6 +867,7 @@ public struct NativeMailboxPairingIO {
 
 @MainActor
 public final class ReceiverPairingCoordinator {
+    private let observationOutbox: @MainActor () -> FileOutbox?
     private let client: ReceiverClient
     private let stateStore: ReceiverPairingStateStore
     private let settingsStore: ReceiverSettingsStore
@@ -876,6 +878,7 @@ public final class ReceiverPairingCoordinator {
         client: ReceiverClient,
         stateStore: ReceiverPairingStateStore,
         settingsStore: ReceiverSettingsStore,
+        observationOutbox: @escaping @MainActor () -> FileOutbox? = { nil },
         mailboxKeyStore: MailboxKeyStore = MailboxKeyStore(
             service: HealthBridgeAppIdentity.mailboxKeychainServiceName
         ),
@@ -883,6 +886,7 @@ public final class ReceiverPairingCoordinator {
     ) {
         self.client = client
         self.stateStore = stateStore
+        self.observationOutbox = observationOutbox
         self.settingsStore = settingsStore
         self.mailboxKeyStore = mailboxKeyStore
         self.nativeMailboxIO = nativeMailboxIO
@@ -893,6 +897,7 @@ public final class ReceiverPairingCoordinator {
         expectedGeneration: String? = nil
     ) async throws -> ReceiverPairingCredential {
         let expectedGeneration = expectedGeneration ?? settingsStore.receiverSettingsGenerationToken
+        try preflightNewPairing(expectedGeneration: expectedGeneration)
         return try await complete(
             stateStore.stage(invitation: invitation),
             expectedGeneration: expectedGeneration
@@ -904,6 +909,7 @@ public final class ReceiverPairingCoordinator {
         expectedGeneration: String? = nil
     ) async throws -> ReceiverPairingCredential {
         let expectedGeneration = expectedGeneration ?? settingsStore.receiverSettingsGenerationToken
+        try preflightNewPairing(expectedGeneration: expectedGeneration)
         return try await complete(
             stateStore.stage(manualPairing: manualPairing),
             expectedGeneration: expectedGeneration
@@ -940,6 +946,21 @@ public final class ReceiverPairingCoordinator {
     public func hasPendingCancellationRecovery() throws -> Bool {
         try stateStore.hasPendingCancellation()
             || settingsStore.terminalCancellationExpectedGeneration != nil
+    }
+
+    // A crash can leave just one marker. Every surviving marker must name
+    // the current Direct generation before recovery can bypass order adoption.
+    func isCancellingDirectConnection(expectedGeneration: String) throws -> Bool {
+        guard let record = try settingsStore.currentConnectionRecordV2(),
+              record.activation == .paired(activeTransport: .directHTTP),
+              "g\(record.localScope.generation)" == expectedGeneration,
+              try stateStore.loadPending()?.mailboxBootstrap == nil else { return false }
+        let intent = settingsStore.terminalCancellationExpectedGeneration
+        guard intent == nil || intent == expectedGeneration else { return false }
+        if try stateStore.hasPendingCancellation() {
+            return try stateStore.pendingCancellationExpectedGeneration() == expectedGeneration
+        }
+        return intent != nil
     }
 
     public func pendingPairingMatches(_ invitation: ReceiverPairingInvitation) throws -> Bool {
@@ -1068,12 +1089,27 @@ public final class ReceiverPairingCoordinator {
     }
 
     private func complete(
-        _ pending: ReceiverPendingPairing,
+        _ staged: ReceiverPendingPairing,
         expectedGeneration: String
     ) async throws -> ReceiverPairingCredential {
-        if pending.mailboxBootstrap != nil {
-            return try await completeNative(pending, expectedGeneration: expectedGeneration)
+        try Task.checkCancellation()
+        let queue = try currentOutbox()
+        guard try stateStore.loadPending() == staged,
+              try stateStore.existingInstallationID() == staged.installationID else {
+            throw ReceiverPairingStateError.pendingPairingConflict
         }
+        if staged.mailboxBootstrap != nil {
+            return try await completeNative(staged, expectedGeneration: expectedGeneration)
+        }
+        if let promoted = try promotedCredential(staged) {
+            guard settingsStore.receiverSettingsGenerationToken == expectedGeneration,
+                  settingsStore.terminalCancellationExpectedGeneration == nil,
+                  try !stateStore.hasPendingCancellation() else { throw ReceiverSettingsGenerationError.staleGeneration }
+            try stateStore.clearPending()
+            return promoted
+        }
+        let binding = try eligibleBinding(in: queue, expectedGeneration: expectedGeneration)
+        let pending = try stateStore.markRedemptionReady(staged, binding: binding)
         let credential: ReceiverPairingCredential
         do {
             let mailboxIdentity: MailboxPublicIdentity?
@@ -1104,7 +1140,13 @@ public final class ReceiverPairingCoordinator {
             throw error
         }
         try Task.checkCancellation()
+        guard try currentOutbox() === queue, try stateStore.loadPending() == pending,
+              try stateStore.existingInstallationID() == pending.installationID,
+              try eligibleBinding(in: queue, expectedGeneration: expectedGeneration) == binding else {
+            throw ReceiverPairingStateError.pendingPairingConflict
+        }
         if let mailboxIdentity = credential.mailboxIdentity {
+            try stateStore.recordMailboxRedemption(mailboxIdentity, for: pending)
             try settingsStore.saveMailboxPairing(
                 receiverURLString: credential.receiverURLString,
                 bearerToken: credential.bearerToken,
@@ -1121,6 +1163,80 @@ public final class ReceiverPairingCoordinator {
         }
         try stateStore.clearPending()
         return credential
+    }
+
+    private func currentOutbox() throws -> FileOutbox {
+        guard let queue = observationOutbox() else { throw ReceiverPairingStateError.outboxUnavailable }
+        try queue.requireUploadAdmission()
+        guard try queue.pendingItems().isEmpty, try queue.acceptedFinalizationHold() == nil else {
+            throw ReceiverOutboxIdentityError.receiverTransitionRequiresEmptyOutbox
+        }
+        return queue
+    }
+
+    private func preflightNewPairing(expectedGeneration: String) throws {
+        try Task.checkCancellation()
+        let queue = try currentOutbox()
+        guard try stateStore.loadPending() == nil else { return }
+        let binding = try eligibleBinding(in: queue, expectedGeneration: expectedGeneration)
+        if binding.isEmpty { try stateStore.prepareUnpairedEnrollment(settings: settingsStore) }
+    }
+
+    private func eligibleBinding(in queue: FileOutbox, expectedGeneration: String) throws -> String {
+        let binding = try settingsStore.ensureAtomicConnectionRecord()
+        guard settingsStore.receiverSettingsGenerationToken == expectedGeneration,
+              settingsStore.terminalCancellationExpectedGeneration == nil,
+              try !stateStore.hasPendingCancellation() else { throw ReceiverSettingsGenerationError.staleGeneration }
+        if let binding {
+            try stateStore.prepareObservationOrder(in: queue, binding: binding)
+            // Receiver 1.3 exposes no database identity. A new credential
+            // cannot inherit an issued order, even at the same endpoint.
+            guard try !queue.hasIssuedObservation() else { throw ReceiverPairingStateError.orderedSource }
+            return binding
+        }
+        guard try settingsStore.receiverSettingsAreCleared() else { throw ReceiverSettingsRecordError.invalidRecord }
+        return ""
+    }
+
+    public func pendingCredentialIsPromoted() throws -> Bool {
+        guard let pending = try stateStore.loadPending() else { return false }
+        return try promotedCredential(pending) != nil
+    }
+
+    private func promotedCredential(_ pending: ReceiverPendingPairing) throws -> ReceiverPairingCredential? {
+        guard pending.mailboxBootstrap == nil, let record = try settingsStore.currentConnectionRecordV2(),
+              try stateStore.existingInstallationID() == pending.installationID else { return nil }
+        let direct = DirectHTTPConnectionConfigurationV1(
+            receiverURLString: pending.receiverURLString, bearerToken: pending.deviceCredential
+        )
+        let mailbox: MailboxConnectionIdentityV1?
+        switch (pending.transport, record.activation) {
+        case (.direct, .paired(.directHTTP)):
+            guard record.transportConfigurations == [.directHTTP(activation: .active, configuration: direct)]
+            else { return nil }
+            mailbox = nil
+        case (.mailbox, .paired(.mailbox)):
+            // URL-based Mailbox stores the redeemed credential on its inactive
+            // HTTP transport. Native URL-free pairing has separate receipts.
+            let keys = try mailboxKeyStore.publicSummary()
+            guard case .available(let identity) = record.mailboxIdentity,
+                  pending.redeemedMailboxIdentity.map({ $0 == identity }) ?? true,
+                  record.localScope.bindingID == identity.opaqueBinding,
+                  identity.devicePrincipal == ReceiverClient.installationPrincipal(pending.installationID),
+                  keys.state == .active, keys.signingKeyID == identity.deviceSigningKeyID,
+                  keys.agreementKeyID == identity.deviceAgreementKeyID,
+                  record.transportConfigurations == [
+                    .directHTTP(activation: .inactive, configuration: direct),
+                    .mailbox(activation: .active, configuration: .init())
+                  ] else { throw ReceiverPairingStateError.pendingPairingConflict }
+            mailbox = identity
+        default:
+            return nil
+        }
+        return ReceiverPairingCredential(
+            label: pending.label, receiverURLString: direct.receiverURLString, bearerToken: direct.bearerToken,
+            tokenPrefix: String(direct.bearerToken.prefix(11)), mailboxIdentity: mailbox
+        )
     }
 
     private func completeNative(_ initial: ReceiverPendingPairing, expectedGeneration: String) async throws -> ReceiverPairingCredential {

@@ -16,9 +16,9 @@ RUNNER: Final = ROOT / "scripts/run-checks.sh"
 APP_CASES: Final = {
     "BackgroundAcceptedTransferObservationAppTests": 16,
     "CompanionConnectionPresentationAppTests": 11,
-    "CompanionPairingInputAppTests": 16,
+    "CompanionPairingInputAppTests": 25,
     "CompanionSyncPresentationAppTests": 57,
-    "HealthBridgeCompanionResetAdmissionTests": 155,
+    "HealthBridgeCompanionResetAdmissionTests": 158,
     "MailboxForegroundLaunchCatchUpTests": 49,
     "MailboxReceiverCapabilitiesTests": 9,
     "NutritionCompatibilityAppTests": 27,
@@ -56,6 +56,8 @@ if [[ "$program" == swift && "$1" == test && "$FAIL_ON" != swift-missing ]]; the
   if [[ "$FAIL_ON" != swift-no-export ]]; then
     echo "{}" > "$HEALTH_BRIDGE_SYNTHETIC_REPLAY/single-0.json"
     echo "{}" > "$HEALTH_BRIDGE_SYNTHETIC_REPLAY/packed-0.json"
+    echo "{}" > "$HEALTH_BRIDGE_SYNTHETIC_REPLAY/control-0.json"
+    echo "{}" > "$HEALTH_BRIDGE_SYNTHETIC_REPLAY/reset-0.json"
   fi
   echo "Test Suite 'ReceiverCapabilitiesTests' passed at 2026-01-01"
   echo 'Executed 3 tests, with 0 failures'
@@ -70,7 +72,7 @@ if [[ "$program" == xcodebuild && " $* " == *" -showdestinations "* ]]; then
 fi
 if [[ "$program" == uv && "$*" == *test_native_direct_packing_parity_and_retry* ]]; then
   [[ -d "$HEALTH_BRIDGE_SYNTHETIC_REPLAY" ]] || exit 1
-  echo "1 passed"
+  echo "3 passed"
 fi
 if [[ "$program" == xcodebuild && " $* " == *" test "* ]]; then
   total=0
@@ -283,6 +285,13 @@ def test_native_runner_preserves_both_targets_and_unsigned_sdks(
     assert any(
         "test_native_direct_packing_parity_and_retry" in call[-1] for call in recorded
     )
+    assert any(
+        call[0] == "uv"
+        and len(call) >= 3
+        and "test_native_imported_token_cannot_prove_source_continuity" in call[-3]
+        and "test_native_private_reset_preserves_tombstone_order" in call[-2]
+        for call in recorded
+    )
     builds = [
         call
         for call in recorded
@@ -312,7 +321,7 @@ def test_hosted_shards_cover_every_suite_once_on_disposable_devices(
 ) -> None:
     environment, calls = tools
     covered: set[str] = set()
-    for shard, count in ((1, 238), (2, 133)):
+    for shard, count in ((1, 250), (2, 133)):
         _ = subprocess.run(
             ["/bin/bash", str(RUNNER), "native-builds", "full", f"shard-{shard}"],
             env=environment,
