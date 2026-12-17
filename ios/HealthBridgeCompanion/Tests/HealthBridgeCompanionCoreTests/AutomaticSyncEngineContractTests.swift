@@ -4,6 +4,30 @@ import XCTest
 
 final class AutomaticSyncEngineContractTests: XCTestCase {
     @MainActor
+    func testManualReadBypassesDeadlineButSealedUnknownAndPartialCoverageStayDirty() async throws {
+        let fixture = try PendingGenerationFixture()
+        defer { fixture.remove() }
+        try fixture.store.markPendingObserverTypeCodes(["steps"])
+        var reads = 0
+        let engine = AutomaticSyncEngine(pendingStore: fixture.store, processType: { _, pending in
+            reads += 1
+            let result = AutomaticSyncTypeResult.sealedObservation(
+                pending, hasRecords: reads == 2, eligible: false
+            )
+            XCTAssertEqual(result.query, reads == 2 ? .completed : .ambiguous)
+            XCTAssertEqual(result.upload, .sealed)
+            XCTAssertEqual(result.coverage, .unresolved)
+            return result
+        }, selectReads: { _, _ in [] })
+        try await engine.requestRun(reason: .scheduledRefresh)
+        XCTAssertEqual(reads, 0)
+        try await engine.requestRun(reason: .manualSync)
+        try await engine.requestRun(reason: .manualSync)
+        XCTAssertEqual(reads, 2)
+        XCTAssertEqual(try fixture.store.loadPendingObserverTypeCodeGenerations(), ["steps": 1])
+    }
+
+    @MainActor
     func testCancelAndWaitCancelsCurrentOwnerAndDropsTrailingOpportunity() async throws {
         let fixture = try PendingGenerationFixture()
         defer { fixture.remove() }

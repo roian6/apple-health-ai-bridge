@@ -249,6 +249,52 @@ final class DailyProjectionRepairTests: XCTestCase {
         XCTAssertNil(try fixture.repairStart())
     }
 
+    func testOnlyAcknowledgedAmbiguityDelaysTheSameScopeAndDeadlineSurvivesRestart() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        var now = fixture.end
+        func priority(
+            at date: Date, generation: Int = 1, history: HealthHistoryDepth = .allAvailable,
+            calendar: Calendar? = nil, unlockedAt: Date? = nil,
+            binding: String? = nil, source: String? = nil
+        ) throws -> AutomaticReadPriority? {
+            try fixture.outbox.projectionProbePriorities(
+                receiverBindingID: binding ?? fixture.receiver, sourceKey: source ?? fixture.source.sourceKey,
+                pending: [fixture.type: generation], history: history, now: date,
+                calendar: calendar ?? fixture.calendar, unlockedAt: unlockedAt
+            )[fixture.type]
+        }
+
+        for delay: TimeInterval in [900, 3600, 21600, 21600] {
+            let fence = try fixture.queue([], end: now)
+            XCTAssertTrue(fence.retirements.isEmpty)
+            XCTAssertNotEqual(try priority(at: now), .waitingForCoverage)
+            try fixture.accept(fence)
+            try fixture.reopen()
+            let before = now.addingTimeInterval(delay - 1)
+            XCTAssertEqual(try priority(at: before), .waitingForCoverage)
+            XCTAssertNil(try priority(at: before, generation: 2))
+            XCTAssertNil(try priority(at: before, binding: "other"))
+            XCTAssertNil(try priority(at: before, source: "other"))
+            XCTAssertEqual(try priority(at: before, history: .lastDays(7)), .changed)
+            XCTAssertEqual(try priority(at: before, unlockedAt: before), .changed)
+            XCTAssertEqual(try priority(at: now.addingTimeInterval(86400)), .changed)
+            var other = fixture.calendar
+            other.timeZone = try XCTUnwrap(TimeZone(identifier: "America/New_York"))
+            XCTAssertEqual(try priority(at: before, calendar: other), .changed)
+            XCTAssertEqual(try fixture.repairStart(), fixture.a)
+            now = now.addingTimeInterval(delay)
+            XCTAssertEqual(try priority(at: now), .probe)
+        }
+
+        let zero = try fixture.queue([(fixture.a, 0), (fixture.b, 0)], end: now)
+        XCTAssertEqual(zero.retirements, [fixture.type: 1])
+        try fixture.accept(zero)
+        try fixture.reopen()
+        XCTAssertNil(try priority(at: now))
+        XCTAssertNil(try fixture.repairStart())
+    }
+
     private final class Fixture {
         let directory: URL
         var outbox: FileOutbox
@@ -321,7 +367,8 @@ final class DailyProjectionRepairTests: XCTestCase {
         ) throws {
             try outbox.noteProjectionStatisticsWindow(
                 batch: batch, order: order, receiverBindingID: receiver ?? self.receiver,
-                typeCodes: [type ?? self.type], start: start ?? a, end: end ?? self.end, calendar: calendar
+                typeCodes: [type ?? self.type], start: start ?? a, end: end ?? self.end, calendar: calendar,
+                directGenerations: [type ?? self.type: 1]
             )
         }
 

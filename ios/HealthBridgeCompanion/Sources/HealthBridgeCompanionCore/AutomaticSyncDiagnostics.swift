@@ -1,5 +1,92 @@
 import Foundation
 
+// All timings are local durations. The bounded run UUID and existing temporary
+// FIFO references provide correlation without any additional persisted identity.
+struct AutomaticSyncOpportunityTiming: Codable, Equatable, Sendable {
+    enum AppState: String, Codable { case active, inactive, background, unknown }
+
+    let app: AppState
+    let protectedDataAvailable: Bool
+    let budgetSeconds: UInt32?
+    let queued: Int
+    let inFlight: Int
+    let oldestRead: AutomaticSyncPendingAgeBucket
+    let oldestSealed: AutomaticSyncPendingAgeBucket
+    var eligible = 0
+    var waitingForCoverage = 0
+    var backpressure = 0
+    var probeLimit = 0
+    var dependency = 0
+    var locked = 0
+
+    static func age(_ date: Date?, now: Date, count: Int) -> AutomaticSyncPendingAgeBucket {
+        guard count > 0 else { return .none }
+        guard let date, date <= now, now.timeIntervalSince(date).isFinite else { return .unknown }
+        return .bucket(for: now.timeIntervalSince(date))
+    }
+}
+
+struct AutomaticSyncStageTiming: Codable, Equatable, Sendable {
+    enum Stage: String, Codable {
+        case querying, queried, waitingForCoverage, locked, interrupted, sealed, owned, resumed
+        case callback, accepted, finalized
+    }
+    enum Response: String, Codable { case success, clientError, serverError, other, unavailable }
+
+    var stage: Stage
+    var queryMS: UInt32?
+    var queryToSealMS: UInt32?
+    var sealToResumeMS: UInt32?
+    var finalizeToResumeMS: UInt32?
+    var resumeToNetworkMS: UInt32?
+    var networkToResponseMS: UInt32?
+    var responseToCallbackMS: UInt32?
+    var callbackToAcceptanceMS: UInt32?
+    var callbackToFinalizeMS: UInt32?
+    var response: Response?
+
+    static func milliseconds(_ seconds: TimeInterval) -> UInt32? {
+        guard seconds.isFinite, seconds >= 0, seconds <= 30 * 86400 else { return nil }
+        return UInt32((seconds * 1000).rounded())
+    }
+
+    static func elapsed(since start: ContinuousClock.Instant?, until end: ContinuousClock.Instant = .now) -> UInt32? {
+        guard let start else { return nil }
+        let duration = start.duration(to: end).components
+        return milliseconds(Double(duration.seconds) + Double(duration.attoseconds) / 1e18)
+    }
+
+    mutating func callback(status: Int?, metrics: AutomaticSyncNetworkTiming?, now: Date) {
+        stage = .callback
+        switch status ?? 0 {
+        case 200..<300: response = .success
+        case 400..<500: response = .clientError
+        case 500..<600: response = .serverError
+        case 0: response = .unavailable
+        default: response = .other
+        }
+        resumeToNetworkMS = metrics?.resumeToNetworkMS
+        networkToResponseMS = metrics?.networkToResponseMS
+        responseToCallbackMS = metrics?.responseEnd.flatMap { Self.milliseconds(now.timeIntervalSince($0)) }
+    }
+}
+
+// Discard task metrics at the delegate boundary. Only these intervals and
+// the transient system response time cross to the local recorder.
+struct AutomaticSyncNetworkTiming: Sendable {
+    let resumeToNetworkMS: UInt32?
+    let networkToResponseMS: UInt32?
+    let responseEnd: Date?
+
+    init(resume: Date, network: Date?, responseEnd: Date?) {
+        resumeToNetworkMS = network.flatMap { AutomaticSyncStageTiming.milliseconds($0.timeIntervalSince(resume)) }
+        networkToResponseMS = network.flatMap { start in
+            responseEnd.flatMap { AutomaticSyncStageTiming.milliseconds($0.timeIntervalSince(start)) }
+        }
+        self.responseEnd = responseEnd
+    }
+}
+
 public enum AutomaticSyncDiagnosticLane: String, Codable, Equatable, Hashable, Sendable {
     case steps
     case dailyActivity = "daily_activity"

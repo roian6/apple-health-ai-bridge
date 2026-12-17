@@ -88,6 +88,9 @@ final class AutomaticSyncRuntime {
         },
         startOwner: { @MainActor [weak self] cancelOwner in
             self?.beginOwner(cancelOwner: cancelOwner) ?? {}
+        },
+        selectReads: { @MainActor [weak viewModel] continuation, pending in
+            try viewModel?.selectAutomaticReads(continuation, pending: pending) ?? []
         }
     )
 
@@ -157,6 +160,7 @@ final class AutomaticSyncRuntime {
     func protectedDataDidBecomeAvailable() {
         guard viewModel.automaticSyncLaunchPreparationIsAllowed else { return }
         unlockGeneration &+= 1
+        viewModel.noteProtectedDataUnlock()
         guard viewModel.automaticSyncRuntimeIsReady else {
             // Protected storage may have prevented launch bootstrap. Rejoin its
             // single flight and let normal activation check all prerequisites.

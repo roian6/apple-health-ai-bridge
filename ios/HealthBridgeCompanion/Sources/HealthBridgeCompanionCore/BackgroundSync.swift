@@ -86,7 +86,40 @@ public enum AutomaticSyncTriggerPolicy {
     }
 }
 
+enum AutomaticReadPriority {
+    case changed, probe, waitingForCoverage
+}
+
+struct AutomaticReadPlan {
+    static let maximumProbes = 2
+    let ordered: [String]
+    let probes: Set<String>
+    let waitingForCoverage: Set<String>
+    let deferredProbes: Int
+
+    static func highWater(files: Int, bytes: Int) -> Bool {
+        files >= 4 || bytes >= 8_000_000
+    }
+
+    init(continuation: [String], priorities: [String: AutomaticReadPriority], highWater: Bool) {
+        let changed = continuation.filter { priorities[$0, default: .changed] == .changed }
+        let candidates = continuation.filter { priorities[$0] == .probe }
+        let selected = candidates.prefix(highWater ? 0 : Self.maximumProbes)
+        ordered = changed + selected
+        probes = Set(selected)
+        waitingForCoverage = Set(continuation.filter { priorities[$0] == .waitingForCoverage })
+        deferredProbes = candidates.count - selected.count
+    }
+}
+
 public struct AutomaticSyncTypeResult: Equatable, Sendable {
+    enum Query: Equatable, Sendable { case notRun, completed, ambiguous, failed }
+    enum Upload: Equatable, Sendable { case none, sealed }
+    enum Coverage: Equatable, Sendable { case unresolved, eligible, awaitingProof }
+
+    let query: Query
+    let upload: Upload
+    let coverage: Coverage
     fileprivate enum Disposition: Equatable, Sendable {
         case noPayload
         case retryableReadFailure
@@ -103,8 +136,20 @@ public struct AutomaticSyncTypeResult: Equatable, Sendable {
     private init(
         disposition: Disposition,
         coveredGenerations: [String: Int]? = nil,
-        clearedGenerations: [String: Int]? = nil
+        clearedGenerations: [String: Int]? = nil,
+        query: Query? = nil, upload: Upload? = nil, coverage: Coverage? = nil
     ) {
+        self.query = query ?? {
+            switch disposition {
+            case .noPayload, .payloadEnqueued: return .completed
+            case .unknownAvailability: return .ambiguous
+            case .retryableReadFailure: return .failed
+            case .blocked, .deferred: return .notRun
+            }
+        }()
+        self.upload = upload ?? (disposition == .payloadEnqueued ? .sealed : .none)
+        self.coverage = coverage ?? (disposition == .noPayload ? .eligible :
+            disposition == .payloadEnqueued ? .awaitingProof : .unresolved)
         self.disposition = disposition
         self.coveredGenerations = coveredGenerations
         self.clearedGenerations = clearedGenerations
@@ -140,6 +185,12 @@ public struct AutomaticSyncTypeResult: Equatable, Sendable {
 
     public static func unknownAvailabilityCovering(_ generations: [String: Int]) -> Self {
         Self(disposition: .unknownAvailability, coveredGenerations: generations)
+    }
+
+    static func sealedObservation(_ generations: [String: Int], hasRecords: Bool, eligible: Bool) -> Self {
+        Self(disposition: .payloadEnqueued, coveredGenerations: generations,
+             query: hasRecords ? .completed : .ambiguous, upload: .sealed,
+             coverage: eligible ? .awaitingProof : .unresolved)
     }
 
     public static func payloadEnqueuedCovering(_ generations: [String: Int]) -> Self {
@@ -230,6 +281,11 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
         _ processPendingTypes: @escaping ProcessPendingTypes
     ) async throws -> Void
 
+    public typealias SelectReads = @MainActor @Sendable (
+        _ continuation: [String], _ generations: [String: Int]
+    ) throws -> [String]
+
+    private let selectReads: SelectReads?
     private let pendingStore: BackgroundSyncSettingsStore
     private let processType: ProcessType
     private let performOpportunity: PerformOpportunity
@@ -307,8 +363,10 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
         pendingStore: BackgroundSyncSettingsStore,
         processType: @escaping ProcessType,
         performOpportunity: PerformOpportunity? = nil,
-        startOwner: StartOwner? = nil
+        startOwner: StartOwner? = nil,
+        selectReads: SelectReads? = nil
     ) {
+        self.selectReads = selectReads
         self.pendingStore = pendingStore
         self.processType = processType
         self.performOpportunity = performOpportunity ?? { _, processPendingTypes in
@@ -432,14 +490,17 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
         let pending = try pendingStore.loadPendingObserverTypeCodeGenerations()
         // Scheduled refresh is already spaced by the system. Give each such
         // opportunity a turn even if an observer failed just before it.
-        let snapshot = reason == .manualSync || reason == .scheduledRefresh
+        let ready = reason == .manualSync || reason == .scheduledRefresh
             ? pending
             : pendingStore.readyGenerations(pending)
+        let continuation = pendingStore.automaticSyncTypeCodesInContinuationOrder(Array(ready.keys))
         let typeCodes = reason == .manualSync
-            ? snapshot.keys.sorted()
-            : pendingStore.automaticSyncTypeCodesInContinuationOrder(Array(snapshot.keys))
+            ? ready.keys.sorted()
+            : try selectReads?(continuation, ready) ?? continuation
+        let selected = Set(typeCodes)
+        let snapshot = ready.filter { selected.contains($0.key) }
         var handled: Set<String> = []
-        var allAvailable = true
+        var allAvailable = ready.count == snapshot.count
         for typeCode in typeCodes where !handled.contains(typeCode) {
             try Task.checkCancellation()
             guard let generation = snapshot[typeCode] else { continue }
@@ -467,13 +528,17 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
             }
             let clearedGenerations = (
                 result.clearedGenerations
-                    ?? (result.disposition == .noPayload ? coveredGenerations : [:])
+                    ?? (result.coverage == .eligible ? coveredGenerations : [:])
             ).filter { snapshot[$0.key] == $0.value }
             if !clearedGenerations.isEmpty {
                 try pendingStore.clearPendingObserverTypeCodes(
                     matching: clearedGenerations,
                     typeCodes: clearedGenerations.keys.sorted()
                 )
+            }
+            if result.coverage == .unresolved && result.upload == .sealed {
+                // A sealed fence still needs a future read. Never clear on ACK.
+                allAvailable = false
             }
             switch result.disposition {
             case .noPayload:
@@ -743,6 +808,7 @@ public enum AutomaticSyncDisableCoordinator {
 }
 
 public enum BackgroundSyncRunOutcome: String, Equatable, Sendable {
+    case waitingForCoverage
     case accepted
     case skipped
     case interrupted
@@ -772,6 +838,8 @@ public struct BackgroundSyncLastRun: Equatable {
 
     public var userVisibleSummary: String {
         switch outcome {
+        case .waitingForCoverage:
+            return "Waiting for a later check of incomplete daily coverage."
         case .accepted:
             return "Last background sync started but did not finish."
         case .skipped:
@@ -915,6 +983,8 @@ public final class FileBackgroundObserverDirtinessStore:
         let version: Int
         let generations: [String: Int]
         let retiredGenerations: [String: Int]?
+        var probes: [String: Int]?
+        var pendingSince: [String: Date]?
     }
 
     public let fileURL: URL
@@ -969,7 +1039,9 @@ public final class FileBackgroundObserverDirtinessStore:
         try saveGenerations(pending, retired: retired)
     }
 
-    fileprivate func saveGenerations(_ generations: [String: Int], retired: [String: Int]) throws {
+    fileprivate func saveGenerations(
+        _ generations: [String: Int], retired: [String: Int], probes: Set<String> = [], now: Date = Date()
+    ) throws {
         if generations.isEmpty && retired.isEmpty {
             guard fileManager.fileExists(atPath: fileURL.path) else { return }
             try fileManager.removeItem(at: fileURL)
@@ -977,8 +1049,15 @@ public final class FileBackgroundObserverDirtinessStore:
         }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
+        let previous = try loadSnapshot()
+        var reserved = (previous.probes ?? [:]).filter { generations[$0.key] == $0.value }
+        for type in probes { reserved[type] = generations[type] }
+        let since = Dictionary(uniqueKeysWithValues: generations.keys.map {
+            ($0, previous.pendingSince?[$0] ?? now)
+        })
         let data = try encoder.encode(
-            Snapshot(version: 1, generations: generations, retiredGenerations: retired.isEmpty ? nil : retired)
+            Snapshot(version: 1, generations: generations, retiredGenerations: retired.isEmpty ? nil : retired,
+                     probes: reserved.isEmpty ? nil : reserved, pendingSince: since)
         )
         try writePrivateData(data, to: fileURL)
     }
@@ -1295,6 +1374,10 @@ public final class BackgroundSyncSettingsStore {
     }
 
     public func markPendingObserverTypeCodes(_ typeCodes: [String]) throws {
+        try markPending(typeCodes, speculative: false, now: Date())
+    }
+
+    private func markPending(_ typeCodes: [String], speculative: Bool, now: Date) throws {
         var state = try observerGenerationState()
         let previous = Set(state.pending.keys)
         for typeCode in GenericQuantityCoveragePolicy.canonicalTypeCodes(for: typeCodes) {
@@ -1302,8 +1385,16 @@ public final class BackgroundSyncSettingsStore {
             guard current < Int.max else { throw BackgroundSyncSettingsStoreError.persistenceFailed }
             state.pending[typeCode] = current + 1
         }
-        try saveObserverGenerationState(state.pending, retired: state.retired)
+        try saveObserverGenerationState(state.pending, retired: state.retired,
+                                        probes: speculative ? Set(typeCodes) : [], now: now)
         var schedule = loadSchedule()
+        for type in GenericQuantityCoveragePolicy.canonicalTypeCodes(for: typeCodes) {
+            schedule.retryAfter[type] = nil
+            schedule.lastFailure[type] = nil
+            if !observerDirtinessUsesUserDefaults { continue }
+            if schedule.probes == nil { schedule.probes = [:] }
+            schedule.probes?[type] = speculative ? state.pending[type] : nil
+        }
         schedule.order = schedule.ordered(previous) + Set(state.pending.keys).subtracting(previous).sorted()
         saveSchedule(schedule)
     }
@@ -1331,8 +1422,7 @@ public final class BackgroundSyncSettingsStore {
     private struct Schedule: Codable {
         static let cooldown: TimeInterval = 5 * 60
         static let staleInterval: TimeInterval = 60 * 60
-        static let maximumProbes = 2
-
+        var probes: [String: Int]?
         var order: [String] = []
         var lastCheck: [String: Date] = [:]
         var lastFailure: [String: Date] = [:]
@@ -1462,9 +1552,9 @@ public final class BackgroundSyncSettingsStore {
             if let last = schedule.lastProbe, (lhs > last) != (rhs > last) { return lhs > last }
             return lhs < rhs
         }
-        let probes = Array(ordered.prefix(Schedule.maximumProbes))
+        let probes = Array(ordered.prefix(AutomaticReadPlan.maximumProbes))
         guard let last = probes.last else { return }
-        try markPendingObserverTypeCodes(probes)
+        try markPending(probes, speculative: true, now: now)
         schedule = loadSchedule()
         schedule.order = schedule.ordered(Set(pending.keys)) + probes
         schedule.lastSweep = now
@@ -1472,9 +1562,22 @@ public final class BackgroundSyncSettingsStore {
         saveSchedule(schedule)
     }
 
-    private func saveObserverGenerationState(_ pending: [String: Int], retired: [String: Int]) throws {
+    func speculativeReads(_ pending: [String: Int]) throws -> [String: AutomaticReadPriority] {
+        let file = observerDirtinessStore as? FileBackgroundObserverDirtinessStore
+        let probes = try file.map { try $0.loadSnapshot().probes ?? [:] } ?? loadSchedule().probes ?? [:]
+        return pending.filter { probes[$0.key] == $0.value }.mapValues { _ in .probe }
+    }
+
+    func oldestPendingRead() throws -> Date? {
+        try (observerDirtinessStore as? FileBackgroundObserverDirtinessStore)?
+            .loadSnapshot().pendingSince?.values.min()
+    }
+
+    private func saveObserverGenerationState(
+        _ pending: [String: Int], retired: [String: Int], probes: Set<String> = [], now: Date = Date()
+    ) throws {
         if let file = observerDirtinessStore as? FileBackgroundObserverDirtinessStore {
-            try file.saveGenerations(pending, retired: retired)
+            try file.saveGenerations(pending, retired: retired, probes: probes, now: now)
             userDefaults.removeObject(forKey: Key.retiredObserverGenerations)
         } else {
             if !retired.isEmpty {

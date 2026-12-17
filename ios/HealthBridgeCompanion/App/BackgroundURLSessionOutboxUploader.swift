@@ -55,6 +55,15 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
     private let legacyEventFinalizationCoordinator = BackgroundEventFinalizationCoordinator<Int>()
     private var outboxDirectory: URL?
     private var responseBodiesByTaskID: [Int: Data] = [:]
+    private var networkTimings: [Int: AutomaticSyncNetworkTiming] = [:]
+
+    @MainActor
+    func inFlightCount(binding: String?, generation: String) -> Int {
+        guard let records = try? taskOwnershipStore?.records() else { return 0 }
+        return records.filter {
+            $0.receiverBindingID == binding && $0.receiverGeneration == generation && $0.completion == nil
+        }.count
+    }
     private lazy var taskOwnershipStore: FileBackgroundUploadTaskOwnershipStore? = {
         guard let fileURL = Self.defaultTaskOwnershipFileURL() else { return nil }
         return try? FileBackgroundUploadTaskOwnershipStore(fileURL: fileURL)
@@ -336,7 +345,9 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
             }
             self.collecting.active[task.taskIdentifier] = collectionBarrier
             self.eventFinalizationCoordinator.begin(task.taskIdentifier)
+            outbox.automaticSyncDiagnosticStore.updateStage(plan.itemID) { $0.stage = .owned }
             task.resume()
+            outbox.automaticSyncDiagnosticStore.noteResume(plan.itemID, file: plan.fileURL)
         }
         let result = try directTransport.deliver(
             DeliveryTransportInput(item: pendingItems[0])
@@ -1014,7 +1025,23 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
         appendResponseData(data, for: dataTask.taskIdentifier)
     }
 
+    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        guard session.configuration.identifier == Self.sessionIdentifier,
+              UserDefaults.standard.bool(forKey: AutomaticSyncDiagnosticStore.timingPreference) else { return }
+        let timing = AutomaticSyncNetworkTiming(
+            resume: metrics.taskInterval.start,
+            network: metrics.transactionMetrics.first?.fetchStartDate,
+            responseEnd: metrics.transactionMetrics.last?.responseEndDate
+        )
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        if networkTimings.count >= 32 { networkTimings.removeAll() }
+        networkTimings[task.taskIdentifier] = timing
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let callback = ContinuousClock.now
+        let callbackDate = Date()
         let taskID = task.taskIdentifier
         let responseBody = takeResponseBody(for: taskID)
         if let identifier = session.configuration.identifier,
@@ -1029,6 +1056,9 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
             return
         }
 
+        stateLock.lock()
+        let timing = networkTimings.removeValue(forKey: taskID)
+        stateLock.unlock()
         eventFinalizationCoordinator.begin(taskID)
         let completionBarrier = cancellationBarrier
         let finalizationCoordinator = eventFinalizationCoordinator
@@ -1079,10 +1109,13 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
         }
         Task { @MainActor [weak self] in
             guard let self else { return }
+            AutomaticSyncDiagnosticStore().updateStage(descriptor.itemID) {
+                $0.callback(status: statusCode, metrics: timing, now: callbackDate)
+            }
             let finalizationOutcome = await self.collecting.finalize(
                 taskID: taskID, completionMetadataPersisted: completionMetadataPersisted
             ) {
-                await self.finishCompletedUpload(descriptor: descriptor, completion: completion)
+                await self.finishCompletedUpload(descriptor: descriptor, completion: completion, callback: callback)
             }
             guard let finalizationOutcome else { return }
             await completionBarrier.complete(taskID)
@@ -1109,7 +1142,8 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
     @MainActor
     private func finishCompletedUpload(
         descriptor: DirectUploadCompletionDescriptor,
-        completion: BackgroundUploadTaskCompletion
+        completion: BackgroundUploadTaskCompletion,
+        callback: ContinuousClock.Instant? = nil
     ) async -> DirectUploadFinalizationOutcome? {
         guard let outboxDirectory = currentOutboxDirectory() else {
             return nil
@@ -1191,6 +1225,10 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
                             onNewAcceptance: {
                                 guard settingsStore.receiverSettingsGenerationToken == descriptor.receiverGeneration,
                                       settingsStore.receiverBindingID == descriptor.receiverBindingID else { return }
+                                outbox.automaticSyncDiagnosticStore.updateStage(itemID) {
+                                    $0.stage = .accepted
+                                    $0.callbackToAcceptanceMS = AutomaticSyncStageTiming.elapsed(since: callback)
+                                }
                                 self.acceptedTransferStore.record(LastAcceptedTransferObservation(
                                     bindingID: descriptor.receiverBindingID,
                                     generation: descriptor.receiverGeneration,
@@ -1200,6 +1238,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
                             }
                         )
                     // A replayed successful callback may follow durable payload retirement.
+                    outbox.noteDiagnosticFinalization(itemID, callback: callback)
                     outbox.noteDiagnosticDelivery(itemID: itemID, outcome: .accepted)
                 }
             )

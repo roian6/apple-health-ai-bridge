@@ -661,6 +661,9 @@ public final class FileOutbox {
         var projectionRepairs: [String: [ProjectionRepair]]? = nil
         var projectionHistory: [String: Date]? = nil
         var projectionCompleted: [String: [ProjectionRepair]]? = nil
+        #if !HEALTH_BRIDGE_MAILBOX_QA
+        var projectionProbes: [String: ProjectionProbeState]? = nil
+        #endif
         var mailboxDailyProjectionTurns: [MailboxDailyProjectionTurn]? = nil
         var nutritionSplits: [NutritionSplit]? = nil
 
@@ -853,8 +856,20 @@ public final class FileOutbox {
     public func noteDiagnosticEnqueue(_ items: [FileOutboxItem], complete: Bool) {
         guard let draft = automaticSyncDiagnosticDraft else { return }
         if complete, !items.isEmpty { automaticSyncDiagnosticStore.noteEvent(.enqueue) }
-        draft.noteQueued(itemIDs: items.compactMap { UUID(uuidString: String($0.id.suffix(36))) }, complete: complete)
+        let ids = items.compactMap { UUID(uuidString: String($0.id.suffix(36))) }
+        if complete { automaticSyncDiagnosticStore.noteSealed(ids) }
+        draft.noteQueued(itemIDs: ids, complete: complete)
         draft.checkpoint(using: automaticSyncDiagnosticStore)
+    }
+
+    @MainActor
+    func noteDiagnosticFinalization(_ itemID: String, callback: ContinuousClock.Instant?) {
+        // The first ACK in a chunked sequence may still be awaiting a sibling.
+        // Inspect only the existing journal, without triggering reconciliation.
+        guard automaticSyncDiagnosticStore.timingEnabled,
+              let transactions = try? loadEnqueueTransactions(),
+              !transactions.contains(where: { $0.entries.contains(where: { $0.id == itemID }) }) else { return }
+        automaticSyncDiagnosticStore.noteFinalized(itemID, callback: callback)
     }
 
     public func noteDiagnosticDelivery(itemID: String, outcome: AutomaticSyncDeliveryOutcome) {
@@ -1139,6 +1154,49 @@ public final class FileOutbox {
         }
     }
 
+    // Local scheduling metadata only. The existing observation order binds an
+    // attempt to the exact FIFO payload without changing its transaction or wire.
+    struct ProjectionProbe: Codable, Equatable {
+        let sequence: UInt64
+        let generation: Int
+        let history: HealthHistoryDepth
+        let zone: String
+        let day: Date
+        let start: Date
+        let end: Date
+        let retry: Int
+        let nextProbe: Date?
+    }
+
+    private struct ProjectionProbeState: Codable, Equatable {
+        var outstanding: ProjectionProbe?
+        var acknowledged: ProjectionProbe?
+    }
+
+    func projectionProbePriorities(
+        receiverBindingID: String, sourceKey: String, pending: [String: Int],
+        history: HealthHistoryDepth, now: Date, calendar: Calendar, unlockedAt: Date?
+    ) throws -> [String: AutomaticReadPriority] {
+        let manifest = try loadManifest()
+        var result: [String: AutomaticReadPriority] = [:]
+        for (type, generation) in pending {
+            let key = receiverBindingID + "\n" + sourceKey + "\n" + type
+            guard let scope = manifest?.projectionProbes?[key]?.acknowledged,
+                  scope.generation == generation, let due = scope.nextProbe else { continue }
+            // A changed scope or a later raw invalidation must be read immediately.
+            guard scope.day == calendar.startOfDay(for: now),
+                  scope.zone == calendar.timeZone.identifier, scope.history == history,
+                  scope.end <= now, (unlockedAt ?? .distantPast) <= scope.end,
+                  manifest?.projectionRepairs?[key]?.contains(where: { $0.sequence > scope.sequence }) != true
+            else {
+                result[type] = .changed
+                continue
+            }
+            result[type] = due <= now ? .probe : .waitingForCoverage
+        }
+        return result
+    }
+
     public func projectionRetirementsCovered(
         _ retirements: [String: Int], batch: HealthBridgeBatchV1,
         order: DailyProjectionObservationOrder, receiverBindingID: String
@@ -1160,10 +1218,11 @@ public final class FileOutbox {
 
     public func noteProjectionStatisticsWindow(
         batch: HealthBridgeBatchV1, order: DailyProjectionObservationOrder,
-        receiverBindingID: String, typeCodes: [String], start: Date, end: Date, calendar: Calendar
+        receiverBindingID: String, typeCodes: [String], start: Date, end: Date, calendar: Calendar,
+        directGenerations: [String: Int] = [:], history: HealthHistoryDepth = .allAvailable
     ) throws {
         let last = calendar.startOfDay(for: end)
-        guard start < last else { return }
+        guard start < last || !directGenerations.isEmpty else { return }
         var manifest = try reconciledManifest()
         guard order.sequence > 0, manifest.observationNamespace == order.namespace,
               order.sequence < manifest.nextSequence else { throw SequenceError.invalidManifest }
@@ -1200,6 +1259,25 @@ public final class FileOutbox {
                     repairs[key, default: []].append(repair)
                 }
             }
+            if let generation = directGenerations[type] {
+                var state = manifest.projectionProbes?[key] ?? ProjectionProbeState()
+                let ambiguous = completed.isEmpty || !subtractProjectionCoverage(
+                    repairs[key] ?? [], samples: completed, sequence: order.sequence
+                ).isEmpty
+                let previous = state.acknowledged
+                let repeating = previous?.nextProbe != nil && previous?.generation == generation
+                    && previous?.day == last && previous?.zone == calendar.timeZone.identifier
+                    && previous?.history == history && previous?.start == start
+                let retry = repeating ? min(2, (previous?.retry ?? 0) + 1) : 0
+                let delay: TimeInterval = [900, 3600, 21600][retry]
+                state.outstanding = ProjectionProbe(
+                    sequence: order.sequence, generation: generation, history: history,
+                    zone: calendar.timeZone.identifier, day: last, start: start, end: end,
+                    retry: retry, nextProbe: ambiguous ? end.addingTimeInterval(delay) : nil
+                )
+                if manifest.projectionProbes == nil { manifest.projectionProbes = [:] }
+                manifest.projectionProbes?[key] = state
+            }
         }
         manifest.projectionRepairs = repairs
         try persistManifest(manifest)
@@ -1227,6 +1305,19 @@ public final class FileOutbox {
                 start: start, end: end, calendar: .current
             )
             let key = receiverBindingID + "\n" + cursor.sourceKey + "\n" + observation.typeCode
+            // Only a proven ACK can activate backoff. A failed seal leaves no
+            // read suppression, and replay cannot move the deadline forward.
+            if var state = manifest.projectionProbes?[key],
+               observation.sequence > (state.acknowledged?.sequence ?? 0) {
+                if let attempt = state.outstanding, attempt.sequence == observation.sequence {
+                    state.acknowledged = attempt
+                    state.outstanding = nil
+                } else {
+                    // A newer foreground observation supersedes the old scope.
+                    state.acknowledged = nil
+                }
+                manifest.projectionProbes?[key] = state
+            }
             repairs[key] = subtractProjectionCoverage(repairs[key] ?? [], samples: samples, sequence: observation.sequence)
             for sample in samples {
                 guard let dayStart = HealthBridgeUTCFormatter.date(from: sample.startTime),
@@ -3878,6 +3969,9 @@ public final class FileOutbox {
             manifest.projectionRepairs = acknowledged.projectionRepairs
             manifest.projectionHistory = acknowledged.projectionHistory
             manifest.projectionCompleted = acknowledged.projectionCompleted
+            #if !HEALTH_BRIDGE_MAILBOX_QA
+            manifest.projectionProbes = acknowledged.projectionProbes
+            #endif
         }
         let payloadURLs = try payloadFileURLs()
         let payloadIDs = Set(payloadURLs.map(payloadID))
