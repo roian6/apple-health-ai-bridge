@@ -606,7 +606,30 @@ public final class ReceiverClient: @unchecked Sendable {
         return "\(url.scheme?.lowercased() ?? "")://\(url.host?.lowercased() ?? ""):\(port)"
     }
 
-    public func upload(_ batchData: Data, to url: URL, bearerToken: String) async throws -> ReceiverUploadResult {
+    public func upload(
+        _ batchData: Data, to url: URL, bearerToken: String, deadline: ContinuousClock.Instant? = nil
+    ) async throws -> ReceiverUploadResult {
+        if let deadline {
+            guard deadline > .now else { throw URLError(.timedOut) }
+            // A request inactivity timeout cannot bound a trickling response.
+            // Join cancellation before another transport can lease this file.
+            return try await withThrowingTaskGroup(of: ReceiverUploadResult.self) { group in
+                group.addTask { [self] in
+                    try await post(batchData, to: url, bearerToken: bearerToken, discardResponse: true)
+                }
+                group.addTask {
+                    try await ContinuousClock().sleep(until: deadline)
+                    throw URLError(.timedOut)
+                }
+                defer { group.cancelAll() }
+                guard let result = try await group.next() else { throw CancellationError() }
+                return result
+            }
+        }
+        return try await post(batchData, to: url, bearerToken: bearerToken, discardResponse: false)
+    }
+
+    private func post(_ batchData: Data, to url: URL, bearerToken: String, discardResponse: Bool) async throws -> ReceiverUploadResult {
         let trimmedToken = bearerToken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedToken.isEmpty else {
             throw ReceiverClientError.emptyBearerToken
@@ -634,9 +657,9 @@ public final class ReceiverClient: @unchecked Sendable {
             )
         }
         guard (200..<300).contains(httpResponse.statusCode) else {
-            throw ReceiverClientError.unsuccessfulStatusCode(statusCode: httpResponse.statusCode, responseBody: data)
+            throw ReceiverClientError.unsuccessfulStatusCode(statusCode: httpResponse.statusCode, responseBody: discardResponse ? Data() : data)
         }
-        return ReceiverUploadResult(statusCode: httpResponse.statusCode, responseBody: data)
+        return ReceiverUploadResult(statusCode: httpResponse.statusCode, responseBody: discardResponse ? Data() : data)
     }
 }
 

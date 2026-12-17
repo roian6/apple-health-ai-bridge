@@ -37,3 +37,170 @@ public enum HealthBridgeUTCFormatter {
         makeFormatter().date(from: string)
     }
 }
+
+
+/// Only unleased, single-type results from one automatic Direct pass enter here.
+/// The observer generation stays dirty until the sealed transaction is accepted.
+struct DirectBatchPacker {
+    enum PackingError: Error { case indivisiblePayloadTooLarge }
+    static let maximumBytes = 4_000_000
+    static let maximumRecords = 500
+
+    struct File {
+        let payload: Data
+        let ledger: DirectUploadLedger
+        let retirements: [String: Int]
+        fileprivate let batch: HealthBridgeBatchV1
+    }
+
+    private(set) var files: [File] = []
+    private(set) var count = 0
+    let generation: String
+    var byteLimit = maximumBytes
+    var recordLimit = maximumRecords
+
+    init(generation: String) {
+        self.generation = generation
+    }
+
+    /// Preserve factory chunk and special-lane boundaries. A shared daily cursor
+    /// belongs to the whole statistics query and can't be merged with another.
+    mutating func append(
+        _ bytes: Data, checkpoint: FileOutboxCursorCheckpoint?,
+        generations: [String: Int], retirements: [String: Int]
+    ) throws -> Bool {
+        let batch = try JSONDecoder().decode(HealthBridgeBatchV1.self, from: bytes)
+        guard batch.schemaID == "health_bridge.batch.v1", batch.schemaVersion == "1.0.0",
+              batch.sources == [HealthBridgeAppleHealthSource.phone],
+              batch.healthTypes.count == 1, let type = batch.healthTypes.first?.typeCode,
+              type == GenericQuantityCoveragePolicy.canonicalTypeCode(for: type),
+              generations[type] != nil, let entry = HealthKitTypeCatalog.entry(for: type),
+              entry.objectKind == .quantity, !entry.usesDedicatedSyncLane,
+              !NutritionCompatibility.containsNutrition(batch), batch.deletedRecords.isEmpty,
+              batch.workouts.isEmpty, batch.sleepSessions.isEmpty,
+              checkpoint?.coreLaneUploadProof == nil, checkpoint?.workoutHistoryStart == nil,
+              batch.samples.allSatisfy({ $0.typeCode == type && $0.metadata["sample_kind"] != "daily_aggregate" }),
+              !batch.sync.cursors.contains(where: { $0.cursorKind == DailyActivityAggregateSyncPolicy.cursorKind }),
+              batch.samples.count <= recordLimit, bytes.count <= byteLimit else { return false }
+        let ledger = try DirectUploadLedger(
+            batches: [batch], generation: generation, generations: generations,
+            checkpoints: [checkpoint].compactMap { $0 }
+        )
+        guard Set(retirements.keys).isSubset(of: [type]),
+              !files.contains(where: { $0.ledger.types.contains(type) }) else {
+            throw FileOutboxCursorCheckpointError.checkpointMismatch
+        }
+        count += 1
+        // Keep probes separate so a background lease can reserve changed-data slots.
+        if let index = files.lastIndex(where: { $0.ledger.probe == ledger.probe }) {
+            let previous = files[index]
+            let first = previous.batch
+            if first.samples.count + batch.samples.count <= recordLimit,
+               previous.ledger.isIndependent(of: ledger) {
+                let combined = HealthBridgeBatchV1(
+                    generatedAt: max(first.generatedAt, batch.generatedAt),
+                    exportWindow: Self.enclosing(first.exportWindow, batch.exportWindow),
+                    sources: first.sources, healthTypes: first.healthTypes + batch.healthTypes,
+                    samples: first.samples + batch.samples, workouts: [], sleepSessions: [], deletedRecords: [],
+                    sync: HealthBridgeSyncContext(
+                        syncWindow: Self.enclosing(first.sync.syncWindow, batch.sync.syncWindow),
+                        cursors: first.sync.cursors + batch.sync.cursors
+                    )
+                )
+                let encoded = try HealthBridgeBatchEncoder().encode(combined)
+                if encoded.count <= byteLimit {
+                    files[index] = File(
+                        payload: encoded, ledger: previous.ledger.merging(ledger),
+                        retirements: previous.retirements.merging(retirements) { current, _ in current },
+                        batch: combined
+                    )
+                    return true
+                }
+            }
+        }
+        files.append(File(payload: bytes, ledger: ledger, retirements: retirements, batch: batch))
+        return true
+    }
+
+    /// Split a factory chunk only before enqueue. Keep the same observation
+    /// order, restrict evidence to that piece and give only the last piece
+    /// the ordinary cursor. Enqueue all pieces as one required sequence.
+    static func encodeRawQuantity(_ batch: HealthBridgeBatchV1, byteLimit: Int = maximumBytes) throws -> [Data] {
+        let bytes = try HealthBridgeBatchEncoder().encode(batch)
+        let total = batch.samples.count + batch.deletedRecords.count
+        if bytes.count <= byteLimit && total <= maximumRecords { return [bytes] }
+        guard total > 1, batch.healthTypes.count == 1, batch.sleepSessions.isEmpty, batch.workouts.isEmpty,
+              let cursor = batch.sync.cursors.first(where: { $0.cursorKind.hasPrefix(DailyProjectionObservation.cursorPrefix) })
+        else { throw PackingError.indivisiblePayloadTooLarge }
+        let observation = try JSONDecoder().decode(DailyProjectionObservation.self, from: Data(cursor.cursorValue.utf8))
+        let order = DailyProjectionObservationOrder(namespace: observation.namespace, sequence: observation.sequence)
+        let pivot = total / 2
+        let sampleCount = min(pivot, batch.samples.count)
+        return try [false, true].flatMap { last -> [Data] in
+            let samples = last ? batch.samples.dropFirst(sampleCount) : batch.samples.prefix(sampleCount)
+            let deletions = last ? batch.deletedRecords.dropFirst(pivot - sampleCount)
+                                 : batch.deletedRecords.prefix(pivot - sampleCount)
+            let ids = Set(samples.map(\.clientRecordID) + deletions.map(\.clientRecordID))
+            let part = HealthBridgeBatchV1(
+                generatedAt: batch.generatedAt, exportWindow: batch.exportWindow, sources: batch.sources,
+                healthTypes: batch.healthTypes, samples: Array(samples), workouts: [], sleepSessions: [],
+                deletedRecords: Array(deletions), sync: HealthBridgeSyncContext(
+                    syncWindow: batch.sync.syncWindow, cursors: last ? batch.sync.cursors.filter { $0 != cursor } : []
+                )
+            )
+            let evidence = DailyProjectionObservation(
+                order: order, typeCode: observation.typeCode,
+                rawIntervals: observation.rawIntervals.filter { ids.contains($0.clientRecordID) }
+            )
+            return try encodeRawQuantity(evidence.appending(to: part), byteLimit: byteLimit)
+        }
+    }
+
+    // Factory clocks are fixed-width UTC. Never widen a member observation.
+    private static func enclosing(_ left: HealthBridgeTimeWindow, _ right: HealthBridgeTimeWindow) -> HealthBridgeTimeWindow {
+        HealthBridgeTimeWindow(startTime: min(left.startTime, right.startTime), endTime: max(left.endTime, right.endTime))
+    }
+}
+
+extension DirectUploadLedger {
+    init(batches: [HealthBridgeBatchV1], generation: String, generations: [String: Int],
+         checkpoints: [FileOutboxCursorCheckpoint]) throws {
+        var members: [Member] = []
+        var keys = Set<String>()
+        var probe = true
+        for batch in batches {
+            guard let source = batch.sources.first, batch.sources.count == 1, !batch.healthTypes.isEmpty,
+                  batch.sync.cursors.allSatisfy({ $0.sourceKey == source.sourceKey }),
+                  batch.samples.allSatisfy({ $0.sourceKey == source.sourceKey }),
+                  Set(batch.sync.cursors.map(\.cursorKind)).count == batch.sync.cursors.count else {
+                throw FileOutboxCursorCheckpointError.checkpointMismatch
+            }
+            let types = GenericQuantityCoveragePolicy.canonicalTypeCodes(for: batch.healthTypes.map(\.typeCode))
+            guard types.count == batch.healthTypes.count else { throw FileOutboxCursorCheckpointError.checkpointMismatch }
+            var windows: [String: HealthBridgeTimeWindow] = [:]
+            for cursor in batch.sync.cursors {
+                keys.insert("cursor:" + cursor.cursorKind)
+                if cursor.cursorKind.hasPrefix(DailyProjectionObservation.cursorPrefix) {
+                    let observation = try JSONDecoder().decode(DailyProjectionObservation.self, from: Data(cursor.cursorValue.utf8))
+                    guard types.contains(observation.typeCode),
+                          cursor.cursorKind == DailyProjectionObservation.cursorPrefix + observation.typeCode else {
+                        throw FileOutboxCursorCheckpointError.checkpointMismatch
+                    }
+                    windows[observation.typeCode] = observation.statisticsWindow
+                }
+            }
+            for type in types {
+                keys.insert("type:" + type)
+                members.append(Member(type: type, generation: generations[type], window: batch.sync.syncWindow,
+                                      coverage: windows[type]))
+            }
+            for id in batch.samples.map(\.clientRecordID) + batch.deletedRecords.map(\.clientRecordID) {
+                keys.insert(Self.recordKey(id))
+            }
+            if windows.isEmpty || !batch.samples.isEmpty || !batch.deletedRecords.isEmpty
+                || !batch.sleepSessions.isEmpty || !batch.workouts.isEmpty { probe = false }
+        }
+        for checkpoint in checkpoints { keys.insert("cursor:" + checkpoint.cursorKind) }
+        self.init(connection: generation, members: members, keys: keys, checkpoints: checkpoints, probe: probe)
+    }
+}

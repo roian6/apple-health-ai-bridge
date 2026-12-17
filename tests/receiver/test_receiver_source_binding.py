@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import sqlite3
 from collections.abc import Generator
 from contextlib import closing, contextmanager
@@ -9,6 +10,7 @@ from typing import TYPE_CHECKING, cast
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+import pytest
 from pydantic import TypeAdapter
 
 if TYPE_CHECKING:
@@ -105,9 +107,13 @@ def with_source_key(batch: HealthBridgeBatchV1, source_key: str) -> HealthBridge
 
 
 def post_batch(url: str, token: str, batch: HealthBridgeBatchV1) -> int:
+    return post_bytes(url, token, batch.model_dump_json().encode())
+
+
+def post_bytes(url: str, token: str, data: bytes) -> int:
     request = Request(
         url,
-        data=batch.model_dump_json().encode(),
+        data=data,
         headers={
             "Authorization": f"Bearer {token}",
             "Content-Type": "application/json",
@@ -226,3 +232,48 @@ def test_unmapped_legacy_token_cannot_claim_private_phone_namespace(
 
     assert status == 403
     assert body == {"error": "source_principal_mismatch"}
+
+
+def test_native_direct_packing_parity_and_retry(tmp_path: Path) -> None:
+    """Use the same empty scratch directory for the Swift exporter and this test."""
+    replay = os.environ.get("HEALTH_BRIDGE_SYNTHETIC_REPLAY")
+    if not replay:
+        pytest.skip("Set HEALTH_BRIDGE_SYNTHETIC_REPLAY for the Swift export")
+
+    # Exclude only surrogate row IDs and server ingestion timestamps.
+    queries = (
+        "select source_key, name, kind, bundle_id, device_model from sources",
+        """select type_code, display_name, category, default_unit,
+                  sensitivity from health_types order by type_code""",
+        """select source_id, type_code, client_record_id, start_time,
+                  end_time, value, unit, metadata_json
+           from samples order by type_code""",
+        """select source_id, cursor_kind, cursor_value
+           from sync_cursors order by cursor_kind""",
+        "select * from daily_projection_owners order by type_code",
+        "select * from daily_projection_records order by type_code, client_record_id",
+        "select * from daily_projection_fences order by type_code, fingerprint",
+        "select * from daily_projection_replays order by fingerprint",
+    )
+    snapshots: list[list[object]] = []
+    for stream, count in (("single", 13), ("packed", 2)):
+        db = tmp_path / f"{stream}.sqlite"
+        pair(db, installation_id=INSTALLATION_A, token=TOKEN_A, suffix="a")
+        bodies = [
+            (Path(replay) / f"{stream}-{index}.json").read_bytes()
+            for index in range(count)
+        ]
+        with running_receiver(db) as url, closing(sqlite3.connect(db)) as connection:
+            for attempt in (1, 2):
+                for body in bodies:
+                    assert post_bytes(url, TOKEN_A, body) == 202
+                rows = [connection.execute(sql).fetchall() for sql in queries]
+                assert [len(table) for table in rows[:7]] == [1, 13, 3, 3, 13, 3, 13]
+                assert connection.execute(
+                    "select count(*) from daily_projection_fences where uncertain=1"
+                ).fetchone() == (10,)
+                assert connection.execute(
+                    "select count(*) from sync_runs where status='succeeded'"
+                ).fetchone() == (count * attempt,)
+                snapshots.append(list(rows))
+                assert snapshots[-1] == snapshots[0]

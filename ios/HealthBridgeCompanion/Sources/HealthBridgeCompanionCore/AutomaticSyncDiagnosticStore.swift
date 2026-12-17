@@ -25,11 +25,15 @@ public final class AutomaticSyncDiagnosticStore {
         guard timingEnabled, let id = UUID(uuidString: String(itemID.suffix(36))) else { return false }
         var snapshot = recoveringSnapshot()
         for index in snapshot.records.indices.reversed() {
-            guard var chain = snapshot.records[index].causalChain,
-                  let lane = chain.lanes.firstIndex(where: { $0.pendingItems.contains(id) }),
-                  var timing = chain.lanes[lane].timing else { continue }
-            update(&timing)
-            chain.lanes[lane].timing = timing
+            guard var chain = snapshot.records[index].causalChain else { continue }
+            var matched = false
+            for lane in chain.lanes.indices where chain.lanes[lane].pendingItems.contains(id) {
+                guard var timing = chain.lanes[lane].timing else { continue }
+                update(&timing)
+                chain.lanes[lane].timing = timing
+                matched = true
+            }
+            guard matched else { continue }
             snapshot.records[index].causalChain = chain
             return persistFailOpen(snapshot)
         }

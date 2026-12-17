@@ -234,7 +234,24 @@ public final class AutomaticSyncDiagnosticDraft {
         }
     }
 
-    public func noteQueued(itemIDs: [UUID], complete: Bool, now: Date = Date()) {
+    private var stagedQuantities: [String: (Int, ContinuousClock.Instant?)] = [:]
+
+    func stageQuantity() {
+        guard let index = activeLaneIndex, let type = causalChain.lanes[index].typeCode else { return }
+        stagedQuantities[type] = (index, queryStart)
+    }
+
+    public func noteQueued(itemIDs: [UUID], complete: Bool, now: Date = Date(), types: Set<String> = []) {
+        let staged = types.compactMap { stagedQuantities.removeValue(forKey: $0) }
+        if staged.isEmpty {
+            noteQueued(itemIDs, complete, now, activeLaneIndex, queryStart)
+        } else {
+            for (index, start) in staged { noteQueued(itemIDs, complete, now, index, start) }
+        }
+    }
+
+    private func noteQueued(_ itemIDs: [UUID], _ complete: Bool, _ now: Date,
+                            _ activeLaneIndex: Int?, _ queryStart: ContinuousClock.Instant?) {
         guard let activeLaneIndex else { return }
         causalChain.lanes[activeLaneIndex].noteQueued(itemIDs: itemIDs, complete: complete, now: now)
         if complete, !itemIDs.isEmpty {

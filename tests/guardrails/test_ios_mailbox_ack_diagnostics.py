@@ -257,7 +257,7 @@ def _assert_shared_engine_ack_backpressure(
                 r"if mailbox \{ return \.payloadEnqueued \}\s*",
                 r"guard automaticDirectPendingTypes != nil else ",
                 r"\{ return \.blocked \}\s*",
-                r"if !canProjectBehindRaw \{\s*",
+                r"if !canProjectBehindRaw \|\| !canStartDirectRead \{\s*",
                 r"automaticDirectRawStepsGeneration = pendingGeneration\s*",
                 r"return deferAutomaticDirectTypes\(pendingGenerationRetirements\)",
                 r"\s*\}",

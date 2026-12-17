@@ -116,11 +116,12 @@ final class AutomaticSyncRuntime {
             isActivated = true
             startObservers(allowBeforeBootstrap: false)
         }
-        if scheduleOutbox {
-            viewModel.schedulePendingBackgroundOutboxUploadsIfAllowed()
-        }
         platform.scheduleRefresh(viewModel)
         runForegroundCatchUpIfNeeded()
+        // Give an admitted Direct catch-up first use of the execution window.
+        if scheduleOutbox, viewModel.usesMailboxTransport || foregroundCatchUpTask == nil {
+            viewModel.schedulePendingBackgroundOutboxUploadsIfAllowed()
+        }
     }
 
     func stopAdmission() {

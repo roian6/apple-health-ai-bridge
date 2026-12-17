@@ -88,8 +88,13 @@ public struct DirectHTTPTransport: DeliveryTransport {
 
     @discardableResult
     public func deliver(_ input: DeliveryTransportInput) throws -> DeliveryTransportResult {
+        try publish([input.item]) == 0 ? .collected : .published
+    }
+
+    /// Items must already have passed the outbox dependency check.
+    func publish(_ independent: [FileOutboxItem]) throws -> Int {
         let plans = try BackgroundOutboxUploadPlanner.plan(
-            pendingItems: [input.item],
+            pendingItems: independent,
             receiverURL: receiverURL,
             bearerToken: bearerToken,
             receiverGeneration: receiverGeneration,
@@ -99,7 +104,7 @@ public struct DirectHTTPTransport: DeliveryTransport {
         for plan in plans {
             try schedule(plan)
         }
-        return plans.isEmpty ? .collected : .published
+        return plans.count
     }
 }
 
@@ -233,7 +238,7 @@ public enum BackgroundOutboxUploadPlannerError: Error, Equatable, LocalizedError
 }
 
 public enum BackgroundOutboxUploadPlanner {
-    public static let defaultMaxTaskCount = 1
+    public static let defaultMaxTaskCount = 3
 
     public static func plan(
         pendingItems: [FileOutboxItem],
@@ -247,7 +252,8 @@ public enum BackgroundOutboxUploadPlanner {
         guard maxTaskCount > 0 else {
             throw BackgroundOutboxUploadPlannerError.invalidMaxTaskCount
         }
-        guard alreadyScheduledItemIDs.isEmpty else {
+        let available = min(defaultMaxTaskCount, maxTaskCount) - alreadyScheduledItemIDs.count
+        guard available > 0 else {
             return []
         }
 
@@ -258,7 +264,7 @@ public enum BackgroundOutboxUploadPlanner {
 
         return try pendingItems
             .filter { !alreadyScheduledItemIDs.contains($0.id) }
-            .prefix(maxTaskCount)
+            .prefix(available)
             .map { item in
                 try BackgroundOutboxUploadPlan(
                     itemID: item.id,

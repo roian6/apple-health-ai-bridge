@@ -54,7 +54,11 @@ The current receiver is a **single-user store**. Every active paired device cred
 
 Uploads enter a private ordered outbox. Direct is the default transport. Encrypted iCloud Mailbox is an explicit opt-in, Mac-only Beta, and a Direct failure never causes an automatic transport fallback.
 
-For Direct, a successful HTTP response is required before the corresponding committed progress advances. For mailbox delivery, the app applies application-layer encryption and a sender signature before publishing to the user's iCloud container. The user-owned receiver decrypts and commits accepted batches before publishing an encrypted, receiver-signed ACK; the app advances committed progress only after validating a committed ACK. Failed or interrupted deliveries remain queued and retry in order on their selected transport.
+Automatic Direct sync combines independent quantity changes and groups empty coverage observations into separate batch v1 files. Each file preserves the original observation windows and carries a private ledger of the progress it can commit. A successful HTTP response commits the group. Incomplete coverage stays pending until a later read provides evidence.
+
+The app sends ready files during a bounded execution window. It can also schedule up to three independent file uploads with iOS. Updates to the same type or cursor wait for earlier work, including raw Steps before daily totals. Sleep transitions, Workouts, deletions and Nutrition keep their own delivery boundaries. Older queued files retain their original order. Actual delivery time depends on iOS execution opportunities and receiver availability.
+
+For mailbox delivery, the app applies application-layer encryption and a sender signature before publishing to the user's iCloud container. The user-owned receiver decrypts and commits accepted batches before publishing an encrypted, receiver-signed ACK. The app advances committed progress only after validating a committed ACK. Failed or interrupted deliveries remain queued and retry in order on their selected transport.
 
 Cursorless automatic reads may send a bounded recent window but do not silently consume the wider foreground backfill. Status surfaces expose cursor metadata and sync outcomes without exposing opaque cursor values.
 

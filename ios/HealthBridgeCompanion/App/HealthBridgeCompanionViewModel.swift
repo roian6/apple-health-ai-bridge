@@ -378,19 +378,18 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     }
     @Published private var publishedPendingOutboxCount = 0
     @Published private var inlineUploadActive = false
-    @Published private var backgroundInFlightCount = 0
+    @Published private(set) var backgroundInFlightCount = 0
 
     var automaticSyncTimingSummary: String { automaticSyncDiagnosticStore.timingSummary }
 
     private var inFlightCount: Int {
         if usesMailboxTransport { return hasPublishedMailboxItem ? 1 : 0 }
-        return inlineUploadActive ? 1 : backgroundInFlightCount
+        return backgroundInFlightCount + (inlineUploadActive ? 1 : 0)
     }
 
     private func refreshInFlightCount() {
         #if os(iOS)
-        guard !taskUIPublicationIsSuppressed else { return }
-        backgroundInFlightCount = BackgroundURLSessionOutboxUploader.shared.inFlightCount(
+        backgroundInFlightCount = backgroundUploader.inFlightCount(
             binding: settingsStore.receiverBindingID, generation: settingsStore.receiverSettingsGenerationToken
         )
         #endif
@@ -544,11 +543,36 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     private var trackedSyncTasks: [UUID: Task<Void, Never>] = [:]
     private var directOutboxTransferRequestCount = 0
     #if os(iOS)
+    private var backgroundUploader = BackgroundURLSessionOutboxUploader.shared
+
+    func observeBackgroundUploads(_ uploader: BackgroundURLSessionOutboxUploader) {
+        backgroundUploader = uploader
+        uploader.flightChanged = { [weak self] in
+            guard let self else { return }
+            self.refreshInFlightCount()
+            if let count = self.trustedPendingOutboxCount() { self.pendingOutboxCount = count }
+        }
+        refreshInFlightCount()
+    }
+
     var prefersBackgroundHandoff: @MainActor () -> Bool = {
-        UIApplication.shared.applicationState == .background
+        UIApplication.shared.applicationState == .background && UIApplication.shared.backgroundTimeRemaining <= 3
     }
     private var automaticDirectHandoff: (@MainActor () async -> Bool)?
     #endif
+    var inlineTimeLimit: TimeInterval = 25
+    private var inlineDeadline: ContinuousClock.Instant?
+    private var inlineRemaining: Int?
+    private var retainedOwners = Set<String>()
+    private var directPacker: DirectBatchPacker?
+    private var sealedThisOpportunity = 0
+    private var canStartDirectRead: Bool {
+        guard let directPacker else { return true }
+        // Admit complete factory sequences. Never truncate a chunked
+        // transaction to fit the ordinary four-file collection budget.
+        return sealedThisOpportunity + directPacker.files.count < 4
+    }
+    private var collectingGenerations: [String: Int] = [:]
     private var automaticDirectPendingTypes: Set<String>?
     private var automaticDirectReentryTypes: Set<String>?
     private var automaticDirectDeferredTypes: Set<String> = []
@@ -929,6 +953,9 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             self.statusMessage = "Loaded saved connection from this iPhone."
         }
         appendActivityLog(statusMessage, isError: statusIsError)
+        #if os(iOS)
+        observeBackgroundUploads(.shared)
+        #endif
     }
 
     private var committedMailboxBindingID: String? {
@@ -1598,6 +1625,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         do {
             #if os(iOS)
             await cancelBackgroundOutboxSchedulingIfNeeded()
+            BackgroundURLSessionOutboxUploader.shared.exclusiveTransfer = true
             let retained = retainBackgroundHead()
             if !retained, let platformBackgroundPayloadDrain {
                 guard await platformBackgroundPayloadDrain() else {
@@ -1629,6 +1657,9 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     }
 
     private func finishExclusiveDirectOutboxTransfer(reschedulePendingUploads: Bool) async {
+        #if os(iOS)
+        BackgroundURLSessionOutboxUploader.shared.exclusiveTransfer = false
+        #endif
         await directOutboxTransferGate.release()
         directOutboxTransferRequestCount -= 1
         if reschedulePendingUploads, directOutboxTransferRequestCount == 0 {
@@ -1659,19 +1690,23 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         var handedOff = false
         #if os(iOS)
         let barrier = BackgroundURLSessionOutboxUploader.CollectionBarrier()
-        defer { barrier.release() }
+        defer {
+            retainedOwners.removeAll()
+            barrier.release()
+        }
         #endif
         return try await runWithExclusiveDirectOutboxTransfer(
             reschedulePendingUploads: false,
             retainBackgroundHead: {
                 #if os(iOS)
-                guard self.prefersBackgroundHandoff(), self.automaticSyncRuntimeIsReady,
+                guard self.automaticSyncRuntimeIsReady,
                       let target = try? self.capturePayloadDeliveryTarget(),
                       case .directHTTP = target.route, let outbox = self.outbox else { return false }
-                handedOff = BackgroundURLSessionOutboxUploader.shared.retainCollectingHead(
+                self.retainedOwners = BackgroundURLSessionOutboxUploader.shared.retainCollectingUploads(
                     outbox: outbox, receiverGeneration: target.generation,
                     receiverBindingID: target.bindingID, barrier: barrier
-                )
+                ) ?? []
+                handedOff = !self.retainedOwners.isEmpty
                 #endif
                 return handedOff
             }
@@ -1703,11 +1738,14 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             guard self.outbox === outbox, try outbox.pendingItems() == items else {
                 throw CancellationError()
             }
+            self.directPacker = DirectBatchPacker(generation: target.generation)
             self.automaticDirectPendingTypes = pendingTypes
             self.automaticDirectReentryTypes = reentryTypes
             self.automaticDirectDeferredTypes = []
             self.automaticDirectRawStepsGeneration = acknowledgedRawStepsGeneration
             defer {
+                self.directPacker = nil
+                self.collectingGenerations = [:]
                 self.automaticDirectPendingTypes = nil
                 self.automaticDirectReentryTypes = nil
                 self.automaticDirectDeferredTypes = []
@@ -1731,6 +1769,22 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             do {
                 try self.requireCurrentPayloadDeliveryTarget(target)
                 let processed = try await processPendingTypes()
+                // Reads are still dirty until a file and its whole ledger are
+                // durable. A cancelled owner must never publish after reset.
+                try self.requireCurrentPayloadDeliveryTarget(target)
+                guard self.outbox === outbox else { throw CancellationError() }
+                for file in self.directPacker?.files ?? [] {
+                    try self.enqueuePayloads(
+                        [file.payload], into: outbox, expectedGeneration: target.generation,
+                        cursorCheckpoint: file.ledger.checkpoints.first,
+                        pendingGenerationRetirements: file.retirements, direct: file.ledger
+                    )
+                }
+                self.directPacker = DirectBatchPacker(generation: target.generation)
+                self.refreshPendingOutboxCount()
+                #if os(iOS)
+                _ = await self.automaticDirectHandoff?()
+                #endif
                 if handedOff, reentryTypes == nil {
                     // URLSession owns delivery and cannot resume HealthKit collection.
                     // Check receiver support once independent reads are safely queued.
@@ -1747,6 +1801,13 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             } catch {
                 processing = .failure(error)
             }
+            #if os(iOS)
+            if case .success = processing, !self.retainedOwners.isEmpty, !self.prefersBackgroundHandoff() {
+                // Existing owners remain leased through the barrier. Send only
+                // disjoint files, without cancelling the unresolved transfers.
+                _ = await self.flushPendingOutbox(executionMode: .automatic)
+            }
+            #endif
             // Account for durable work inside the gate even if a later lane throws.
             let previousIDs = Set(items.map(\.id))
             let enqueuedPayloads = Result {
@@ -4344,12 +4405,14 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     private func directHighWater() throws -> Bool {
         guard let outbox else { throw CompanionPrivateStorageError.outboxUnavailable }
         let items = try outbox.pendingItems()
-        if AutomaticReadPlan.highWater(files: items.count, bytes: 0) { return true }
-        var bytes = 0
+        let staged = directPacker?.files ?? []
+        let count = items.count + staged.count
+        var bytes = staged.reduce(0) { $0 + $1.payload.count }
+        if AutomaticReadPlan.highWater(files: count, bytes: bytes) { return true }
         for item in items {
             guard let size = try item.fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize else { return true }
             bytes += size
-            if AutomaticReadPlan.highWater(files: items.count, bytes: bytes) { return true }
+            if AutomaticReadPlan.highWater(files: count, bytes: bytes) { return true }
         }
         return false
     }
@@ -4392,6 +4455,9 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
            (try? directHighWater()) != false, let generation = pendingGenerations[typeCode] {
             return .deferredCovering([typeCode: generation])
         }
+        // Stop this snapshot without clearing the unattempted generations.
+        guard canStartDirectRead else { return .blocked }
+        if directPacker != nil { collectingGenerations = pendingGenerations }
         let result = await collectAutomaticSyncType(typeCode, pendingGenerations: pendingGenerations)
         #if os(iOS)
         _ = await automaticDirectHandoff?()
@@ -4508,7 +4574,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         backgroundAutomaticSyncFailure = nil
         backgroundAutomaticSyncQuerySucceeded = false
         backgroundAutomaticSyncUnknownStatistics = false
-        let pendingBefore = trustedPendingOutboxCount()
+        let pendingBefore = trustedPendingOutboxCount().map { $0 + (directPacker?.count ?? 0) }
         var enqueuedMailboxWork = false
         switch typeCode {
         case HealthBridgeHealthType.steps.typeCode:
@@ -4581,7 +4647,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             return .blocked
         }
         guard !statusIsError else { return .blocked }
-        let pendingAfter = trustedPendingOutboxCount()
+        let pendingAfter = trustedPendingOutboxCount().map { $0 + (directPacker?.count ?? 0) }
         if automaticDirectPendingTypes != nil, usesDailyActivityProjection(typeCode),
            (pendingAfter ?? 0) > (pendingBefore ?? 0) {
             // The raw changes have been sealed. Query statistics only after
@@ -4720,7 +4786,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 case .queued(_, let canProjectBehindRaw):
                     if mailbox { return .payloadEnqueued }
                     guard automaticDirectPendingTypes != nil else { return .blocked }
-                    if !canProjectBehindRaw {
+                    if !canProjectBehindRaw || !canStartDirectRead {
                         automaticDirectRawStepsGeneration = pendingGeneration
                         return deferAutomaticDirectTypes(pendingGenerationRetirements)
                     }
@@ -5068,6 +5134,10 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                || currentMailboxDeliveryFailures.contains(where: { $0.itemOwnership != nil }) {
             _ = await reconcileMailboxDeliveryIfNeeded(at: .beforePayloadGeneration)
         }
+        sealedThisOpportunity = 0
+        inlineRemaining = 24
+        inlineDeadline = nil
+        defer { inlineDeadline = nil; inlineRemaining = nil }
         var processedAllPending: Bool?
         var collectedNewPayloads = false
         var finishedDirectCollection = false
@@ -5124,7 +5194,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 isCancellation: cancelled
             ))
         }
-        if !handedOff, collectedNewPayloads || (finishedDirectCollection && !statusIsError),
+        if (!handedOff || scheduleDirectBackgroundUploads == nil), collectedNewPayloads || (finishedDirectCollection && !statusIsError),
            settingsStore.receiverSettingsGenerationToken == expectedGeneration,
            (trustedPendingOutboxCount() ?? 0) > 0 {
             await schedulePendingBackgroundOutboxUploadsAndWaitIfAllowed()
@@ -5764,6 +5834,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 to: target,
                 cursorCheckpoint: cursorCheckpoint,
                 executionMode: executionMode,
+                packQuantity: true,
                 validateDurableEnqueue: validateDurableEnqueue,
                 pendingGenerationRetirements: coveredRetirements,
                 stepsRawAndDailyCoverage: stepsRawAndDailyCoverage,
@@ -6598,7 +6669,11 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             let enqueueResult = try outbox.enqueueIfAbsent(
                 trackedTransition.payload,
                 receiverIdentity: trackedTransition.receiverBindingID,
-                pendingGenerationRetirements: pendingGenerationRetirements
+                pendingGenerationRetirements: pendingGenerationRetirements,
+                direct: directPacker == nil ? nil : try DirectUploadLedger(
+                    batches: [JSONDecoder().decode(HealthBridgeBatchV1.self, from: trackedTransition.payload)],
+                    generation: target.generation, generations: pendingGenerationRetirements, checkpoints: []
+                )
             )
             snapshot.fifo = try outbox.pendingItems()
             trackedTransition = trackedTransition.assigningOutboxItemID(enqueueResult.item.id)
@@ -6607,7 +6682,10 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             }
             try validate()
             refreshPendingOutboxCount()
-            if enqueueResult.wasInserted { schedulePendingBackgroundOutboxUploadsIfAllowed() }
+            if enqueueResult.wasInserted {
+                if directPacker != nil { sealedThisOpportunity += 1 }
+                schedulePendingBackgroundOutboxUploadsIfAllowed()
+            }
         }
         try validate()
         guard let outboxItemID = trackedTransition.outboxItemID else { throw CocoaError(.fileWriteUnknown) }
@@ -7050,7 +7128,12 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                     }
 
                     failureStage = .encoding
-                    let payloads = try batches.map { try encoder.encode($0) }
+                    let payloads = try batches.flatMap { batch -> [Data] in
+                        if directPacker != nil, !NutritionCompatibility.containsNutrition(batch) {
+                            return try DirectBatchPacker.encodeRawQuantity(batch)
+                        }
+                        return [try encoder.encode(batch)]
+                    }
                     let cursorCheckpoint = shouldIncludeAnchor
                         ? FileOutboxCursorCheckpoint(
                             receiverIdentity: receiverBindingID,
@@ -7072,6 +7155,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                         // Daily activity retains its raw-before-projection acceptance.
                         deferDirectDelivery: mode == .background
                             && !HealthBridgeBackgroundSync.dailyActivityTypeCodes.contains(typeCode),
+                        packQuantity: true,
                         validateDurableEnqueue: validateMailboxProgress,
                         // Nutrition has no separate daily-activity owner; its receipt retires this generation.
                         pendingGenerationRetirements: selectedEntries.first(where: { $0.typeCode == typeCode })?.aggregation == .sum
@@ -7361,6 +7445,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         cursorCheckpoint: FileOutboxCursorCheckpoint? = nil,
         executionMode: HealthBridgeSyncExecutionMode = .foreground,
         deferDirectDelivery: Bool = false,
+        packQuantity: Bool = false,
         validateDurableEnqueue: () throws -> Void = {},
         pendingGenerationRetirements: [String: Int] = [:],
         stepsRawAndDailyCoverage: Bool? = nil,
@@ -7382,6 +7467,24 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         guard let outbox else {
             throw CompanionPrivateStorageError.outboxUnavailable
         }
+        var direct: DirectUploadLedger?
+        if executionMode == .automatic, case .directHTTP = target.route, directPacker != nil {
+            try validateDurableEnqueue()
+            if packQuantity, payloads.count == 1,
+               try directPacker?.append(payloads[0], checkpoint: cursorCheckpoint,
+                                        generations: collectingGenerations,
+                                        retirements: pendingGenerationRetirements) == true {
+                outbox.automaticSyncDiagnosticDraft?.stageQuantity()
+                return PayloadDelivery(directUpload: nil, connectionGeneration: expectedGeneration)
+            }
+            let batches = try payloads.map { try JSONDecoder().decode(HealthBridgeBatchV1.self, from: $0) }
+            if !batches.contains(where: NutritionCompatibility.containsNutrition) {
+                direct = try DirectUploadLedger(
+                    batches: batches, generation: expectedGeneration, generations: collectingGenerations,
+                    checkpoints: [cursorCheckpoint].compactMap { $0 }
+                )
+            }
+        }
         let initialItemIDs = Set(try outbox.pendingItems().map(\.id))
         try requireCurrentPayloadDeliveryTarget(target)
         try enqueuePayloads(
@@ -7392,7 +7495,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             validateDurableEnqueue: validateDurableEnqueue,
             pendingGenerationRetirements: pendingGenerationRetirements,
             stepsRawAndDailyCoverage: stepsRawAndDailyCoverage,
-            mailboxDailyProjectionWork: mailboxDailyProjectionWork
+            mailboxDailyProjectionWork: mailboxDailyProjectionWork, direct: direct
         )
         try onDurableEnqueue()
         let enqueuedItemIDs = Set(try outbox.pendingItems().map(\.id))
@@ -7453,7 +7556,8 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         validateDurableEnqueue: () throws -> Void = {},
         pendingGenerationRetirements: [String: Int],
         stepsRawAndDailyCoverage: Bool? = nil,
-        mailboxDailyProjectionWork: MailboxDailyProjectionWork? = nil
+        mailboxDailyProjectionWork: MailboxDailyProjectionWork? = nil,
+        direct: DirectUploadLedger? = nil
     ) throws {
         guard terminalPayloadActionAdmissionIsOpen, !Task.isCancelled else {
             throw CancellationError()
@@ -7478,8 +7582,9 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 cursorCheckpoint: cursorCheckpoint,
                 pendingGenerationRetirements: pendingGenerationRetirements,
                 stepsRawAndDailyCoverage: stepsRawAndDailyCoverage,
-                mailboxDailyProjectionWork: mailboxDailyProjectionWork
+                mailboxDailyProjectionWork: mailboxDailyProjectionWork, direct: direct
             ).count
+            if directPacker != nil { sealedThisOpportunity += successfulEnqueueCount }
         } catch {
             let finalItems = try? outbox.pendingItems()
             let finalItemIDs = finalItems.map { Set($0.map(\.id)) }
@@ -7835,6 +7940,26 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         refreshPendingOutboxCount()
     }
 
+    /// Share the deadline across raw and post-ACK collection. Keep a margin
+    /// for URLSession ownership persistence if UIKit shortens the lease.
+    private func nextInlineDeadline() -> ContinuousClock.Instant? {
+        guard let remaining = inlineRemaining, remaining > 0 else { return nil }
+        let now = ContinuousClock.now
+        var seconds = inlineTimeLimit
+        #if os(iOS)
+        if UIApplication.shared.applicationState == .background {
+            seconds = min(seconds, 8, UIApplication.shared.backgroundTimeRemaining - 2)
+        }
+        #endif
+        guard seconds >= 1 else { return nil }
+        let limit = now.advanced(by: .seconds(seconds))
+        let deadline = min(inlineDeadline ?? limit, limit)
+        guard deadline > now.advanced(by: .milliseconds(500)) else { return nil }
+        inlineDeadline = deadline
+        inlineRemaining = remaining - 1
+        return deadline
+    }
+
     private func uploadPendingOutbox(
         _ outbox: FileOutbox,
         to target: PayloadDeliveryTarget,
@@ -7945,10 +8070,18 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         var failedItemIDs: [String] = []
         var failedDescriptions: [String] = []
         var lastDirectUploadResult: ReceiverUploadResult?
-        while let item = pendingItems.first {
+        while !pendingItems.isEmpty {
+            let item: FileOutboxItem
+            if executionMode == .automatic {
+                guard let next = try outbox.directUploadWindow(
+                    Array(pendingItems), generation: expectedGeneration, owned: retainedOwners, limit: 1
+                ).first else { break }
+                item = next
+            } else {
+                item = pendingItems[pendingItems.startIndex]
+            }
             try requireCurrentPayloadDeliveryTarget(target)
             try outbox.requireUploadAdmission()
-            attemptedCount += 1
             do {
                 let prepared = try outbox.preparedNutritionPayload(for: item)
                 let payload = try Data(contentsOf: item.fileURL)
@@ -7965,6 +8098,9 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 } else {
                     sleepInput = nil
                 }
+                let deadline = executionMode == .automatic ? nextInlineDeadline() : nil
+                if executionMode == .automatic, inlineRemaining != nil, deadline == nil { break }
+                attemptedCount += 1
                 if !taskUIPublicationIsSuppressed { inlineUploadActive = true }
                 defer { inlineUploadActive = false }
                 outbox.automaticSyncDiagnosticStore.noteResume(item.id, file: item.fileURL)
@@ -7981,7 +8117,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                     lastDirectUploadResult = try await receiverClient.upload(
                         payload,
                         to: url,
-                        bearerToken: uploadBearerToken
+                        bearerToken: uploadBearerToken, deadline: deadline
                     )
                 } catch {
                     // Keep response bytes and error descriptions out of the local timing record.
@@ -8093,7 +8229,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                     for: receiverIdentity, support: support, admittedItemIDs: admittedNutritionItemIDs
                 )[...]
             } else {
-                pendingItems = pendingItems.dropFirst()
+                pendingItems.removeAll { $0.id == item.id }
             }
         }
         try requireCurrentPayloadDeliveryTarget(target)
