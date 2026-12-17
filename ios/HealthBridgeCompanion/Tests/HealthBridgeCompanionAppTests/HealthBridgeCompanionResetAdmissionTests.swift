@@ -371,6 +371,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         let oldCursor = "synthetic-old-cursor"
         try cursors.saveCursorValue(oldCursor, receiverBindingID: oldBinding, sourceKey: sourceKey, cursorKind: cursorKind)
         var replacementDrainCount = 0
+        var imported: (binding: String, generation: String)?
         var requestedFreshReadAuthorization: [[String]] = []
 
         func cursor(for binding: String) throws -> String? {
@@ -396,10 +397,10 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
                 scheduleDirectBackgroundUploads: { 0 },
                 terminalBackgroundPayloadDrain: {
                     replacementDrainCount += 1
-                    XCTAssertEqual(fixture.settings.receiverBindingID, oldBinding)
-                    XCTAssertEqual(fixture.settings.receiverSettingsGenerationToken, oldGeneration)
+                    XCTAssertEqual(fixture.settings.receiverBindingID, imported?.binding ?? oldBinding)
+                    XCTAssertEqual(fixture.settings.receiverSettingsGenerationToken, imported?.generation ?? oldGeneration)
                     XCTAssertFalse(FileManager.default.fileExists(atPath: journal.path))
-                    XCTAssertEqual(try? cursor(for: oldBinding), oldCursor)
+                    XCTAssertEqual(try? cursor(for: oldBinding), imported == nil ? oldCursor : nil)
                     return true
                 },
                 platformBackgroundPayloadDrain: { true },
@@ -460,21 +461,40 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
 
         fault.stopInterrupting()
         await replaceReceiver()
-        let newBinding = try XCTUnwrap(fixture.settings.receiverBindingID)
-        let newGeneration = fixture.settings.receiverSettingsGenerationToken
-        XCTAssertNotEqual(newBinding, oldBinding)
-        XCTAssertNotEqual(newGeneration, oldGeneration)
+        let importedBinding = try XCTUnwrap(fixture.settings.receiverBindingID)
+        let importedGeneration = fixture.settings.receiverSettingsGenerationToken
+        XCTAssertNotEqual(importedBinding, oldBinding)
+        XCTAssertNotEqual(importedGeneration, oldGeneration)
         XCTAssertEqual(replacementDrainCount, 1)
         XCTAssertFalse(FileManager.default.fileExists(atPath: journal.path))
         XCTAssertNil(try outbox.directFinalizationRecordReady(receiverIdentity: oldBinding))
-        XCTAssertNil(try cursor(for: newBinding))
+        XCTAssertNil(try cursor(for: importedBinding))
         XCTAssertEqual(observations.load(bindingID: oldBinding, generation: oldGeneration), oldObservation)
-        XCTAssertNil(observations.load(bindingID: newBinding, generation: newGeneration))
+        XCTAssertNil(observations.load(bindingID: importedBinding, generation: importedGeneration))
         XCTAssertNil(reopened.lastAcceptedTransferObservation)
         XCTAssertEqual(fixture.recorder.payloads, [oldPayload], "Replacement must not resend accepted bytes.")
         XCTAssertEqual(fixture.recorder.invocationCount, networkInvocationsAfterOldUpload)
         XCTAssertTrue(requestedFreshReadAuthorization.isEmpty)
-        guard newBinding != oldBinding else { return }
+        guard importedBinding != oldBinding else { return }
+
+        // The new owner must enroll before it can queue the next checkpoint.
+        imported = (importedBinding, importedGeneration)
+        fixture.recorder.pairingCompletion = Data("""
+            {"schema_id":"health_bridge.receiver_pairing_completion.v1","schema_version":"1.0.0",
+             "label":"Synthetic replacement","receiver_url":"http://127.0.0.1:8766/v1/batches"}
+            """.utf8)
+        let enrolled = try await open(outbox)
+        enrolled.manualPairingServer = "http://127.0.0.1:8766"
+        enrolled.manualPairingCode = "abcde fghjk mnpqr"
+        XCTAssertTrue(enrolled.canRedeemManualPairing)
+        await enrolled.redeemManualPairing()
+        let newBinding = try XCTUnwrap(fixture.settings.receiverBindingID)
+        let newGeneration = fixture.settings.receiverSettingsGenerationToken
+        XCTAssertNotEqual(newBinding, importedBinding)
+        XCTAssertNotEqual(newGeneration, importedGeneration)
+        XCTAssertEqual(replacementDrainCount, 2)
+        XCTAssertEqual(fixture.recorder.invocationCount, networkInvocationsAfterOldUpload + 1)
+        XCTAssertEqual(fixture.recorder.payloads, [oldPayload])
 
         let newPayload = try HealthBridgeBatchEncoder().encode(
             ConnectionTestBatchFactory.make(now: date.addingTimeInterval(60))
@@ -484,7 +504,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         )
         let newItems = try outbox.enqueueSequence([newPayload], receiverIdentity: newBinding, cursorCheckpoint: checkpoint)
         let newItem = try XCTUnwrap(newItems.first)
-        await reopened.performManualSyncOpportunity(processPendingTypes: { false })
+        await enrolled.performManualSyncOpportunity(processPendingTypes: { false })
 
         XCTAssertEqual(try cursor(for: newBinding), checkpoint.cursorValue)
         XCTAssertNil(try cursor(for: oldBinding))
@@ -1263,6 +1283,88 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         XCTAssertEqual(try fixture.pending(), changed)
         XCTAssertTrue(try fixture.acceptedSamples(kind: "daily_aggregate").isEmpty, "Never synthesize zero from an empty read.")
         await runtime?.automaticSyncRuntime.cancelAndWait()
+    }
+
+    func testRetainedResetRereadAndDeletionKeepStrictObservationOrder() async throws {
+        let fixture = try AutomaticStepsFaultFixture()
+        defer { fixture.cleanUp() }
+        let runtime = try await makeIssue63Runtime(fixture)
+        func readSteps() async throws -> HealthBridgeBatchV1 {
+            let start = fixture.recorder.acceptedPayloads.count
+            _ = try fixture.admit(["steps"])
+            await runtime.automaticSyncRuntime.runAutomaticSync(reason: .observerBatch(typeCodes: ["steps"]))
+            let bytes = try XCTUnwrap(fixture.recorder.acceptedPayloads.dropFirst(start).first)
+            return try JSONDecoder().decode(HealthBridgeBatchV1.self, from: bytes)
+        }
+
+        let first = try await readSteps()
+        let sample = try XCTUnwrap(first.samples.first)
+        XCTAssertEqual(try fixture.stepCursor(), fixture.currentAnchor)
+        await runtime.viewModel.clearPendingOutbox()
+        XCTAssertFalse(runtime.viewModel.statusIsError, runtime.viewModel.statusMessage)
+        XCTAssertNil(try fixture.stepCursor())
+        let reread = try await readSteps()
+        XCTAssertEqual(reread.samples.first?.clientRecordID, sample.clientRecordID)
+        fixture.deleteRawSample = true
+        let deletion = try await readSteps()
+        XCTAssertTrue(deletion.samples.isEmpty)
+        XCTAssertEqual(deletion.deletedRecords.map(\.clientRecordID), [sample.clientRecordID])
+        let orders = try [first, reread, deletion].map(issue63Observation)
+        XCTAssertEqual(Set(orders.map(\.namespace)).count, 1)
+        XCTAssertLessThan(orders[0].sequence, orders[1].sequence)
+        XCTAssertLessThan(orders[1].sequence, orders[2].sequence)
+        await runtime.automaticSyncRuntime.cancelAndWait()
+    }
+
+    func testRetainedResetWithUnreadableOrderBlocksUntilRestored() async throws {
+        let fixture = try AutomaticStepsFaultFixture()
+        defer { fixture.cleanUp() }
+        let runtime = try await makeIssue63Runtime(fixture)
+        _ = try fixture.admit(["steps"])
+        await runtime.automaticSyncRuntime.runAutomaticSync(reason: .observerBatch(typeCodes: ["steps"]))
+        let orderFile = fixture.root.appendingPathComponent(".outbox.observation-order/checkpoint")
+        let saved = try Data(contentsOf: orderFile)
+        try Data("invalid".utf8).write(to: orderFile, options: .atomic)
+        await runtime.viewModel.clearPendingOutbox()
+        XCTAssertTrue(runtime.viewModel.statusIsError)
+        let queue = try FileOutbox(directory: fixture.root.appendingPathComponent("outbox"))
+        XCTAssertTrue(queue.destructiveRecoveryIsRequested)
+        XCTAssertThrowsError(try queue.reserveDailyProjectionObservation())
+        XCTAssertEqual(try fixture.stepCursor(), fixture.currentAnchor)
+
+        try saved.write(to: orderFile, options: .atomic)
+        await runtime.viewModel.retryPrivateStorage()
+        XCTAssertFalse(queue.destructiveRecoveryIsRequested, runtime.viewModel.statusMessage)
+        XCTAssertNil(try fixture.stepCursor())
+        let next = try queue.reserveDailyProjectionObservation()
+        let first = try JSONDecoder().decode(HealthBridgeBatchV1.self, from: XCTUnwrap(fixture.recorder.acceptedPayloads.first))
+        let previous = try issue63Observation(in: first)
+        XCTAssertEqual(next.namespace, previous.namespace)
+        XCTAssertGreaterThan(next.sequence, previous.sequence)
+        await runtime.automaticSyncRuntime.cancelAndWait()
+    }
+
+    func testAmbiguousReplacementCannotReuseObservationOrderEvenAfterDisconnect() async throws {
+        let fixture = try AutomaticStepsFaultFixture()
+        defer { fixture.cleanUp() }
+        let runtime = try await makeIssue63Runtime(fixture)
+        let model = runtime.viewModel
+        let queue = try FileOutbox(directory: fixture.root.appendingPathComponent("outbox"))
+        let first = try queue.reserveDailyProjectionObservation()
+        model.receiverURLString = "http://127.0.0.1:8766/v1/batches"
+        model.bearerToken = "synthetic-replacement"
+        await model.saveReceiverSettings()
+        XCTAssertTrue(model.statusIsError)
+        let second = try queue.reserveDailyProjectionObservation()
+        XCTAssertEqual(first.namespace, second.namespace)
+        XCTAssertGreaterThan(second.sequence, first.sequence)
+        _ = await model.disconnectReceiver()
+        XCTAssertFalse(model.statusIsError, model.statusMessage)
+        XCTAssertThrowsError(try queue.reserveDailyProjectionObservation())
+        let manifest = try JSONDecoder().decode(Issue63OutboxOrderSnapshot.self,
+            from: Data(contentsOf: queue.directoryURL.appendingPathComponent(".fifo-sequence")))
+        XCTAssertNil(manifest.observationNamespace)
+        await runtime.automaticSyncRuntime.cancelAndWait()
     }
 
     func testIssue63ObservationReservedBeforeReadAndStableAcrossRetryAndRestart() async throws {
@@ -4492,7 +4594,9 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         receiverBindingID: String
     ) throws {
         for sequence in 0..<count {
-            let payload = Data("{\"schema_id\":\"synthetic.reset-test\",\"sequence\":\(sequence)}".utf8)
+            let payload = try HealthBridgeBatchEncoder().encode(ConnectionTestBatchFactory.make(
+                now: Date(timeIntervalSince1970: 1_700_000_000 + Double(sequence))
+            ))
             _ = try outbox.enqueue(payload, receiverIdentity: receiverBindingID)
         }
     }
@@ -4512,7 +4616,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
             pendingStore: MemoryReceiverTokenStore(), installationIDStore: MemoryReceiverTokenStore(),
             cancellationStore: MemoryReceiverTokenStore()
         )
-        let pending = try state.stage(invitation: syntheticInvitation())
+        let pending = try state.markRedemptionReady(state.stage(invitation: syntheticInvitation()), binding: "")
         XCTAssertNil(pending.mailboxBootstrap)
         let recorder = PayloadFenceNetworkRecorder()
         PayloadFenceURLProtocol.networkRecorder = recorder
@@ -7951,6 +8055,7 @@ private final class AutomaticStepsFaultFixture {
     var failStepsDailyRead = false
     var emptyStepsDailyRead = false
     var captureObservationOrder = false
+    var deleteRawSample = false
     var completedStepsValue: Double = 4_321
     var completedBasalEnergyValue: Double = 345
     private(set) var declinedBackgroundSchedules = 0
@@ -8096,9 +8201,17 @@ private final class AutomaticStepsFaultFixture {
             throw ReadFailure.injected
         }
         readEvents.append("steps.raw.succeeded")
+        let id = try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000058"))
+        if deleteRawSample {
+            return HealthKitAnchoredStepChanges(
+                stepSamples: [], deletedStepSamples: [.init(uuid: id, deletedAt: receivedAt)],
+                anchorCursorValue: try HealthKitAnchorCursorCodec.encode(HKQueryAnchor(fromValue: 43)),
+                windowStart: sampleStart, windowEnd: receivedAt
+            )
+        }
         return HealthKitAnchoredStepChanges(
             stepSamples: anchor == currentAnchor ? [] : [HealthKitStepSampleSummary(
-                uuid: try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000058")),
+                uuid: id,
                 start: sampleStart, end: sampleStart.addingTimeInterval(60), count: 17
             )],
             deletedStepSamples: [], anchorCursorValue: currentAnchor,
@@ -8271,6 +8384,11 @@ private final class ResponseBarrier: @unchecked Sendable {
 
 private final class PayloadFenceNetworkRecorder: @unchecked Sendable {
     private let lock = NSLock()
+    private var pairingCompletionValue: Data?
+    var pairingCompletion: Data? {
+        get { lock.withLock { pairingCompletionValue } }
+        set { lock.withLock { pairingCompletionValue = newValue } }
+    }
     private var count = 0
     private var recordedPayloads: [Data] = []
     private var successfulPayloads: [Data] = []
@@ -8469,6 +8587,10 @@ private final class PayloadFenceURLProtocol: URLProtocol, @unchecked Sendable {
 
     override func startLoading() {
         Self.networkRecorder?.recordInvocation()
+        if request.url?.path == "/v1/pairing/redeem", let completion = Self.networkRecorder?.pairingCompletion {
+            completeLoading(with: nil, pairingCompletion: completion)
+            return
+        }
         var payload: Data?
         if let body = request.httpBody {
             payload = body
@@ -8504,7 +8626,7 @@ private final class PayloadFenceURLProtocol: URLProtocol, @unchecked Sendable {
         completeLoading(with: payload)
     }
 
-    private func completeLoading(with payload: Data?) {
+    private func completeLoading(with payload: Data?, pairingCompletion: Data? = nil) {
         let statusCode = Self.networkRecorder?.responseStatusCode(for: payload) ?? 200
         guard let url = request.url,
               let response = HTTPURLResponse(
@@ -8533,7 +8655,7 @@ private final class PayloadFenceURLProtocol: URLProtocol, @unchecked Sendable {
             : statusCode == 200 ? #"{"status":"ok"}"# : #"{"status":"synthetic_failure"}"#
         let capabilityBody = statusCode == 200 && url.path == "/v1/capabilities"
             ? Self.networkRecorder?.capabilityResponseBody : nil
-        client?.urlProtocol(self, didLoad: capabilityBody ?? Data(body.utf8))
+        client?.urlProtocol(self, didLoad: pairingCompletion ?? capabilityBody ?? Data(body.utf8))
         if statusCode == 200, let payload { Self.networkRecorder?.recordAcceptedPayload(payload) }
         client?.urlProtocolDidFinishLoading(self)
     }
@@ -9990,6 +10112,8 @@ final class MailboxForegroundLaunchCatchUpTests: XCTestCase {
             fixture.failRawStepsRead = raw == .readFailure
             let sequenceURL = fixture.outbox.directoryURL.appendingPathComponent(".fifo-sequence")
             let sequenceBytes = try Data(contentsOf: sequenceURL)
+            let orderURL = fixture.outbox.observationURL
+            let orderBytes = try Data(contentsOf: orderURL)
             if raw == .admissionFailure {
                 var sequence = try XCTUnwrap(JSONSerialization.jsonObject(with: sequenceBytes) as? [String: Any])
                 sequence["nextSequence"] = NSNumber(value: UInt64.max - 1)
@@ -10000,6 +10124,9 @@ final class MailboxForegroundLaunchCatchUpTests: XCTestCase {
             await fixture.join(runtime)
             XCTAssertEqual(fixture.reads, ["raw", "daily", "raw"])
             if raw == .admissionFailure {
+                // Undo the injected exhaustion in both durable counters. No
+                // payload using the artificial sequence was admitted.
+                try orderBytes.write(to: orderURL, options: .atomic)
                 try sequenceBytes.write(to: sequenceURL, options: .atomic)
             }
             if raw != .queued {

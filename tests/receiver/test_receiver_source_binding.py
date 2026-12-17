@@ -234,6 +234,139 @@ def test_unmapped_legacy_token_cannot_claim_private_phone_namespace(
     assert body == {"error": "source_principal_mismatch"}
 
 
+def test_capability_statuses_cannot_prove_database_continuity(tmp_path: Path) -> None:
+    first, second = tmp_path / "first.sqlite", tmp_path / "second.sqlite"
+    pair(first, installation_id=INSTALLATION_A, token=TOKEN_A, suffix="a")
+    server = build_receiver_server(first, host="127.0.0.1", port=0)
+    thread = Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{server_port(server)}/v1/capabilities"
+        old = Request(url, headers={"Authorization": f"Bearer {TOKEN_A}"})
+        new = Request(url, headers={"Authorization": f"Bearer {TOKEN_B}"})
+        with cast("HTTPResponse", urlopen(old, timeout=5)) as reply:
+            assert reply.status == 200
+            original = reply.read()
+        server.db_path = second
+        pair(second, installation_id=INSTALLATION_A, token=TOKEN_B, suffix="b")
+        with cast("HTTPResponse", urlopen(new, timeout=5)) as reply:
+            assert reply.status == 200
+            assert reply.read() == original
+        with pytest.raises(HTTPError) as denied:
+            _ = cast("HTTPResponse", urlopen(old, timeout=5))
+        with denied.value as rejection:
+            assert rejection.code == 401
+        server.db_path = first
+        with cast("HTTPResponse", urlopen(old, timeout=5)) as reply:
+            assert reply.status == 200
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_native_private_reset_preserves_tombstone_order(tmp_path: Path) -> None:
+    replay = os.environ.get("HEALTH_BRIDGE_SYNTHETIC_REPLAY")
+    if not replay:
+        pytest.skip("Set HEALTH_BRIDGE_SYNTHETIC_REPLAY for the Swift export")
+
+    for stream in ("control", "reset", "renew"):
+        db = tmp_path / f"{stream}.sqlite"
+        pair(db, installation_id=INSTALLATION_A, token=TOKEN_A, suffix="a")
+        with running_receiver(db) as url, closing(sqlite3.connect(db)) as connection:
+            token = TOKEN_A
+            for index in (0, 1, 2, 2):
+                if index == 1 and stream == "renew":
+                    capabilities = url.removesuffix("batches") + "capabilities"
+                    previous = Request(
+                        capabilities, headers={"Authorization": f"Bearer {token}"}
+                    )
+                    with cast("HTTPResponse", urlopen(previous, timeout=5)) as reply:
+                        assert reply.status == 200
+                    pair(db, installation_id=INSTALLATION_A, token=TOKEN_B, suffix="b")
+                    token = TOKEN_B
+                    with pytest.raises(HTTPError) as denied:
+                        _ = cast("HTTPResponse", urlopen(previous, timeout=5))
+                    with denied.value as rejection:
+                        assert rejection.code == 401
+                        assert rejection.headers["WWW-Authenticate"] == "Bearer"
+                        assert json.loads(rejection.read()) == {"error": "unauthorized"}
+                # Only this test controls the database across both redemptions.
+                # The phone cannot infer that fact from HTTP responses.
+                source = "control" if stream == "renew" else stream
+                body = (Path(replay) / f"{source}-{index}.json").read_bytes()
+                assert post_bytes(url, token, body) == 202
+                assert connection.execute(
+                    """select (select count(*) from samples),
+                              (select count(*) from deleted_records)"""
+                ).fetchone() == ((1, 0) if index < 2 else (0, 1))
+            assert connection.execute("select source_key from sources").fetchall() == [
+                (canonical_source_key(INSTALLATION_A),)
+            ]
+
+
+def test_native_imported_token_cannot_prove_source_continuity(tmp_path: Path) -> None:
+    """A local ID change cannot rebind a bearer already mapped in a database."""
+    replay = os.environ.get("HEALTH_BRIDGE_SYNTHETIC_REPLAY")
+    if not replay:
+        pytest.skip("Set HEALTH_BRIDGE_SYNTHETIC_REPLAY for the Swift export")
+
+    first, second = tmp_path / "first.sqlite", tmp_path / "second.sqlite"
+    pair(first, installation_id=INSTALLATION_A, token=TOKEN_A, suffix="a")
+    pair(second, installation_id=INSTALLATION_B, token=TOKEN_A, suffix="b")
+    server = build_receiver_server(first, host="127.0.0.1", port=0)
+    thread = Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{server_port(server)}/v1/batches"
+        # Identical endpoint and imported credential, independent databases.
+        # The Swift exports share a sample UUID but use separate namespaces.
+        for db, installation, stream, counts in (
+            (first, INSTALLATION_A, "control", (0, 1)),
+            (second, INSTALLATION_B, "reset", (1, 0)),
+        ):
+            server.db_path = db
+            assert (
+                post_bytes(url, TOKEN_A, (Path(replay) / "control-0.json").read_bytes())
+                == 202
+            )
+            for index in (1, 2, 2):
+                # Simulate the prohibited import by splicing a fresh order onto
+                # the old sample. Even the lost deletion and its retry get 202.
+                body = (Path(replay) / f"{stream}-{index}.json").read_bytes()
+                assert post_bytes(url, TOKEN_A, body) == 202
+            with closing(sqlite3.connect(db)) as connection:
+                assert (
+                    connection.execute(
+                        """select (select count(*) from samples),
+                              (select count(*) from deleted_records)"""
+                    ).fetchone()
+                    == counts
+                )
+                assert connection.execute(
+                    "select source_key from sources"
+                ).fetchall() == [(canonical_source_key(installation),)]
+
+        fixture = HealthBridgeBatchV1.model_validate_json(
+            Path("fixtures/health_bridge_batch_v1.synthetic.json").read_bytes()
+        )
+        sleep = fixture.model_copy(
+            update={"samples": (), "workouts": (), "deleted_records": ()}
+        )
+        assert sleep.sleep_sessions
+        stale = with_source_key(sleep, f"apple_health.phone.{INSTALLATION_A}")
+        current = with_source_key(sleep, f"apple_health.phone.{INSTALLATION_B}")
+        with pytest.raises(HTTPError) as denied:
+            _ = post_batch(url, TOKEN_A, stale)
+        with denied.value as rejection:
+            assert rejection.code == 403
+        assert post_batch(url, TOKEN_A, current) == 202
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
 def test_native_direct_packing_parity_and_retry(tmp_path: Path) -> None:
     """Use the same empty scratch directory for the Swift exporter and this test."""
     replay = os.environ.get("HEALTH_BRIDGE_SYNTHETIC_REPLAY")

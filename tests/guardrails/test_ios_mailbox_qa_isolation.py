@@ -179,6 +179,25 @@ def test_qa_target_compiles_exact_healthkit_free_mailbox_harness_closure() -> No
     assert "HealthBridgeCompanionApp.swift" not in members
 
 
+def test_shared_outbox_keeps_receiver_settings_out_of_mailbox_qa() -> None:
+    outbox = IOS_ROOT / "Sources/HealthBridgeCompanionCore/FileOutbox.swift"
+    # Both QA targets share the outbox, but exclude the app's settings store.
+    # Check references as well as the declaration, including nested branches.
+    guards: list[str] = []
+    for line in outbox.read_text(encoding="utf-8").splitlines():
+        directive = line.strip()
+        if directive.startswith("#if "):
+            guards.append(directive.removeprefix("#if "))
+        elif directive == "#else":
+            guards[-1] = f"!{guards[-1]}"
+        elif directive.startswith("#elseif "):
+            guards[-1] = directive.removeprefix("#elseif ")
+        elif directive == "#endif":
+            _ = guards.pop()
+        elif "ReceiverSettingsStore" in line:
+            assert "!HEALTH_BRIDGE_MAILBOX_QA" in guards, directive
+
+
 def test_qa_entitlements_and_outbox_never_fall_back_to_production() -> None:
     # Given: QA and production entitlement/configuration files.
     qa_entitlements = (

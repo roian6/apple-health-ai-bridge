@@ -112,6 +112,335 @@ final class DailyProjectionRepairTests: XCTestCase {
         XCTAssertEqual(try fixture.stepRetirementsForLastCompletedDay(), ["steps": 1])
     }
 
+    func testPrivateResetPreservesObservationOrderForLaterTombstone() throws {
+        let id = UUID()
+        for stream in ["control", "reset"] {
+            let fixture = try Fixture()
+            defer { fixture.remove() }
+            let owner = try FileOutbox.ObservationOwner(installationID: "synthetic", receiverBindingID: fixture.receiver)
+            try fixture.outbox.prepareObservationOrder(for: owner, freshInstallation: true)
+            var orders: [DailyProjectionObservationOrder] = []
+            for index in 0...2 {
+                if index == 1, stream == "reset" {
+                    try FileOutbox.beginTerminalResetRequest(directory: fixture.directory)
+                    try FileOutbox.beginDestructiveRecovery(directory: fixture.directory)
+                    _ = try FileOutbox.completeConfirmedTerminalReset(directory: fixture.directory, observationReset: .retained(owner))
+                    try fixture.reopen()
+                    XCTAssertNil(try fixture.repairStart())
+                }
+                let order = try fixture.outbox.reserveDailyProjectionObservation(for: owner)
+                orders.append(order)
+                let type = fixture.type
+                let changes = HealthKitAnchoredQuantityChanges(
+                    typeCode: type, samples: index == 2 ? [] : [
+                        .init(uuid: id, typeCode: type, start: fixture.a, end: fixture.b, value: 1)
+                    ], deletedSamples: index == 2 ? [.init(uuid: id, typeCode: type, deletedAt: fixture.end)] : [],
+                    anchorCursorValue: UUID().uuidString, windowStart: fixture.a, windowEnd: fixture.end
+                )
+                let batches = GenericQuantitySyncBatchFactory.makeAnchoredQuantityBatches(
+                    changes: changes, generatedAt: fixture.end
+                )
+                let observed = try XCTUnwrap(fixture.outbox.prepareProjectionRawBatches(
+                    batches, order: order, receiverBindingID: fixture.receiver, typeCode: type,
+                    fallbackStart: fixture.a, end: fixture.end, calendar: fixture.calendar
+                ).first)
+                XCTAssertEqual(observed.deletedRecords.count, index == 2 ? 1 : 0)
+                XCTAssertEqual(observed.samples.count, index == 2 ? 0 : 1)
+                if let directory = ProcessInfo.processInfo.environment["HEALTH_BRIDGE_SYNTHETIC_REPLAY"] {
+                    let file = URL(fileURLWithPath: directory).appendingPathComponent("\(stream)-\(index).json")
+                    try HealthBridgeBatchEncoder().encode(observed).write(to: file, options: .withoutOverwriting)
+                }
+            }
+            XCTAssertEqual(Set(orders.map(\.namespace)).count, 1)
+            XCTAssertLessThan(orders[0].sequence, orders[1].sequence)
+            XCTAssertLessThan(orders[1].sequence, orders[2].sequence)
+        }
+    }
+
+    func testMigrationPreservesLegacyFIFOHighWaterAcrossInterruptedReset() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let legacy = try fixture.outbox.reserveDailyProjectionObservation()
+        _ = try fixture.queue([(fixture.a, 6)], order: legacy)
+        let next = try XCTUnwrap(try fixture.manifest()["nextSequence"] as? UInt64)
+        XCTAssertGreaterThan(next, legacy.sequence + 1)
+        let owner = try FileOutbox.ObservationOwner(installationID: "synthetic", receiverBindingID: fixture.receiver)
+        try FileOutbox.beginTerminalResetRequest(directory: fixture.directory)
+        try fixture.outbox.prepareObservationReset(retaining: owner)
+        let file = fixture.outbox.observationURL
+        let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+        XCTAssertEqual(attributes[.posixPermissions] as? Int, 0o600)
+        XCTAssertEqual(try file.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
+        try FileOutbox.beginDestructiveRecovery(directory: fixture.directory)
+        try FileManager.default.removeItem(at: fixture.directory.appendingPathComponent(".fifo-sequence"))
+        try fixture.reopen()
+        XCTAssertThrowsError(try fixture.outbox.reserveDailyProjectionObservation(for: owner))
+        let result = try FileOutbox.completeConfirmedTerminalReset(directory: fixture.directory, observationReset: .retained(owner))
+        XCTAssertEqual(result.removedPayloadCount, 1)
+        let first = try result.outbox.reserveDailyProjectionObservation(for: owner)
+        XCTAssertEqual(first.namespace, legacy.namespace)
+        XCTAssertEqual(first.sequence, next)
+    }
+
+    func testLegacyResetWithoutNamespaceRequiresEverySequenceAccountedFor() throws {
+        for missingOrder in [false, true] {
+            let fixture = try Fixture()
+            defer { fixture.remove() }
+            let owner = try FileOutbox.ObservationOwner(installationID: "synthetic", receiverBindingID: fixture.receiver)
+            _ = try fixture.outbox.enqueue(HealthBridgeBatchEncoder().encode(ConnectionTestBatchFactory.make()),
+                                           receiverIdentity: fixture.receiver)
+            if missingOrder {
+                _ = try fixture.outbox.reserveDailyProjectionObservation()
+                var damaged = try fixture.manifest()
+                damaged.removeValue(forKey: "observationNamespace")
+                try fixture.writeManifest(damaged)
+            }
+            try FileOutbox.beginDestructiveRecovery(directory: fixture.directory)
+            if missingOrder {
+                XCTAssertThrowsError(try fixture.outbox.prepareObservationReset(retaining: owner))
+                XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.outbox.observationURL.path))
+                XCTAssertTrue(fixture.outbox.destructiveRecoveryIsRequested)
+            } else {
+                let reset = try FileOutbox.completeConfirmedTerminalReset(
+                    directory: fixture.directory, observationReset: .retained(owner)
+                )
+                XCTAssertEqual(try reset.outbox.reserveDailyProjectionObservation(for: owner).sequence, 2)
+            }
+        }
+    }
+
+    func testMissingLegacyNamespaceCannotHideQueuedStagedOrSplitObservations() throws {
+        for location in ["queued", "staged", "split"] {
+            let fixture = try Fixture()
+            defer { fixture.remove() }
+            let owner = try FileOutbox.ObservationOwner(installationID: "synthetic", receiverBindingID: fixture.receiver)
+            let plain = try fixture.batch([(fixture.a, 6)])
+            let observed = try DailyProjectionObservation(
+                order: .init(namespace: UUID().uuidString.lowercased(), sequence: 50),
+                typeCode: fixture.type, statisticsWindow: plain.exportWindow
+            ).appending(to: plain)
+            let encoder = HealthBridgeBatchEncoder()
+            let payload = try encoder.encode(observed)
+            let parent = try fixture.outbox.enqueue(encoder.encode(plain), receiverIdentity: fixture.receiver)
+            if location == "split" {
+                let children = try fixture.outbox.enqueueSequence(
+                    [encoder.encode(plain), encoder.encode(plain)], receiverIdentity: fixture.receiver
+                )
+                var manifest = try fixture.manifest()
+                let digest = String(repeating: "a", count: 64)
+                manifest["version"] = 5
+                manifest["nutritionSplits"] = [[
+                    "parentID": parent.id, "receiverIdentity": fixture.receiver,
+                    "supportedID": children[0].id, "remainderID": children[1].id,
+                    "parentSHA256": digest, "supportedSHA256": digest, "remainderSHA256": digest,
+                    "cursors": [], "supportedAccepted": false, "remainderAccepted": false, "retiringParent": false,
+                    "supportedPayload": payload.base64EncodedString(),
+                    "remainderPayload": try encoder.encode(plain).base64EncodedString()
+                ] as [String: Any]]
+                try fixture.writeManifest(manifest)
+            } else {
+                let destination = location == "queued" ? parent.fileURL
+                    : parent.fileURL.deletingPathExtension().appendingPathExtension("staged")
+                try payload.write(to: destination, options: .atomic)
+            }
+            if location != "split" {
+                XCTAssertThrowsError(try fixture.outbox.reserveDailyProjectionObservation(), location)
+            }
+            try FileOutbox.beginTerminalResetRequest(directory: fixture.directory)
+            XCTAssertNoThrow(try fixture.outbox.pendingItems(), location)
+            XCTAssertThrowsError(try fixture.outbox.prepareObservationReset(retaining: owner), location)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.outbox.observationURL.path))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: parent.fileURL.path))
+        }
+    }
+
+    func testMissingOrderingStateDoesNotBecomeAFreshInstallation() throws {
+        let owner = try FileOutbox.ObservationOwner(installationID: "synthetic", receiverBindingID: "synthetic-receiver")
+        for marker in ["clear", "terminal", "none"] {
+            let fixture = try Fixture()
+            defer { fixture.remove() }
+            let fifo = fixture.directory.appendingPathComponent(".fifo-sequence")
+            try FileManager.default.removeItem(at: fifo)
+            switch marker {
+            case "clear": try FileOutbox.beginDestructiveRecovery(directory: fixture.directory)
+            case "terminal": try FileOutbox.beginTerminalResetRequest(directory: fixture.directory)
+            default: break
+            }
+            try fixture.reopen()
+            _ = try fixture.outbox.pendingItems()
+            if marker != "none" {
+                XCTAssertFalse(FileManager.default.fileExists(atPath: fifo.path))
+                XCTAssertThrowsError(try fixture.outbox.prepareObservationReset(retaining: owner))
+                XCTAssertTrue(fixture.outbox.destructiveRecoveryIsRequested)
+            } else {
+                XCTAssertThrowsError(try fixture.outbox.prepareObservationOrder(for: owner))
+                XCTAssertThrowsError(try fixture.outbox.reserveDailyProjectionObservation(for: owner))
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.outbox.observationURL.path))
+        }
+    }
+
+    func testLegacyNamespaceWithoutUnambiguousMatchingBindingStaysPrivate() throws {
+        for evidence in ["none", "foreign", "mixed"] {
+            let fixture = try Fixture()
+            defer { fixture.remove() }
+            let owner = try FileOutbox.ObservationOwner(installationID: "synthetic", receiverBindingID: fixture.receiver)
+            let order = try fixture.outbox.reserveDailyProjectionObservation()
+            if evidence != "none" {
+                try fixture.note(try fixture.batch([]), order: order, receiver: "previous-binding")
+            }
+            if evidence == "mixed" { try fixture.note(try fixture.batch([]), order: order) }
+            XCTAssertThrowsError(try fixture.outbox.prepareObservationOrder(for: owner))
+            try FileOutbox.beginTerminalResetRequest(directory: fixture.directory)
+            XCTAssertThrowsError(try fixture.outbox.prepareObservationReset(retaining: owner))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.outbox.observationURL.path))
+        }
+    }
+
+    func testOnlyFreshEnrollmentAcceptsEmptyLegacyProjectionTables() throws {
+        for hasEvidence in [false, true] {
+            let fixture = try Fixture()
+            defer { fixture.remove() }
+            let owner = try FileOutbox.ObservationOwner(installationID: "new-installation", receiverBindingID: fixture.receiver)
+            var manifest = try fixture.manifest()
+            manifest["nextSequence"] = 2
+            for field in ["projectionIntervals", "projectionHistory", "projectionRepairs", "projectionCompleted", "projectionProbes"] {
+                manifest[field] = [String: Any]()
+            }
+            if hasEvidence {
+                let key = [fixture.receiver, "apple_health.phone", fixture.type].joined(separator: "\n")
+                manifest["projectionHistory"] = [key: fixture.a.timeIntervalSinceReferenceDate]
+            }
+            try fixture.writeManifest(manifest)
+            XCTAssertThrowsError(try fixture.outbox.prepareObservationOrder(for: owner))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.outbox.observationURL.path))
+            if hasEvidence {
+                XCTAssertThrowsError(try fixture.outbox.prepareObservationOrder(for: owner, freshInstallation: true))
+                XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.outbox.observationURL.path))
+            } else {
+                XCTAssertNoThrow(try fixture.outbox.prepareObservationOrder(for: owner, freshInstallation: true))
+                XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.outbox.observationURL.path))
+                try fixture.reopen()
+                XCTAssertEqual(try fixture.outbox.reserveDailyProjectionObservation(for: owner).sequence, 2)
+            }
+        }
+    }
+
+    func testLegacyCounterMustExceedAllProjectionEvidence() throws {
+        for field in ["projectionRepairs", "projectionCompleted", "outstanding", "acknowledged", "queued"] {
+            let fixture = try Fixture()
+            defer { fixture.remove() }
+            let owner = try FileOutbox.ObservationOwner(installationID: "synthetic", receiverBindingID: fixture.receiver)
+            var manifest = try fixture.manifest()
+            manifest["nextSequence"] = 50
+            try fixture.writeManifest(manifest)
+            if field == "queued" {
+                let delivery = try fixture.queue([(fixture.a, 6)])
+                let observed = try DailyProjectionObservation(
+                    order: .init(namespace: delivery.order.namespace, sequence: 52), typeCode: fixture.type,
+                    statisticsWindow: fixture.batch([]).exportWindow
+                ).appending(to: fixture.batch([(fixture.a, 6)]))
+                try JSONEncoder().encode(observed).write(to: delivery.item.fileURL, options: .atomic)
+            } else {
+                if field == "outstanding" || field == "projectionRepairs" {
+                    try fixture.noteEmpty(start: fixture.a, end: fixture.end)
+                } else {
+                    try fixture.accept(fixture.queue([(fixture.a, 6)]))
+                }
+                manifest = try fixture.manifest()
+                if field == "acknowledged" || field == "outstanding" {
+                    manifest.removeValue(forKey: "projectionRepairs")
+                    manifest.removeValue(forKey: "projectionCompleted")
+                    let probes = try XCTUnwrap(manifest["projectionProbes"] as? [String: [String: Any]])
+                    XCTAssertNotNil(probes.values.first?[field])
+                } else {
+                    manifest.removeValue(forKey: "projectionProbes")
+                    XCTAssertNotNil(manifest[field])
+                }
+                manifest["nextSequence"] = 2
+                try fixture.writeManifest(manifest)
+            }
+            XCTAssertThrowsError(try fixture.outbox.prepareObservationOrder(for: owner), field)
+            try FileOutbox.beginDestructiveRecovery(directory: fixture.directory)
+            XCTAssertThrowsError(try fixture.outbox.prepareObservationReset(retaining: owner), field)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.outbox.observationURL.path))
+        }
+    }
+
+    func testStagedCheckpointHardeningFailureCannotReplacePublishedOrder() throws {
+        final class Fault: FileManager, @unchecked Sendable {
+            override func attributesOfItem(atPath path: String) throws -> [FileAttributeKey: Any] {
+                if path.hasSuffix(".staged") { throw CocoaError(.fileWriteNoPermission) }
+                return try super.attributesOfItem(atPath: path)
+            }
+        }
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let owner = try FileOutbox.ObservationOwner(installationID: "synthetic", receiverBindingID: fixture.receiver)
+        try fixture.outbox.prepareObservationOrder(for: owner, freshInstallation: true)
+        let url = fixture.outbox.observationURL
+        let before = try Data(contentsOf: url)
+        let parent = url.deletingLastPathComponent()
+        XCTAssertEqual(try parent.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
+        let failing = try FileOutbox(directory: fixture.directory, fileManager: Fault())
+        XCTAssertThrowsError(try failing.reserveDailyProjectionObservation(for: owner))
+        XCTAssertEqual(try Data(contentsOf: url), before)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: parent.path), [url.lastPathComponent])
+    }
+
+    func testResetRejectsMissingCorruptAndForeignObservationState() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let owner = try FileOutbox.ObservationOwner(installationID: "synthetic", receiverBindingID: fixture.receiver)
+        try fixture.outbox.prepareObservationOrder(for: owner, freshInstallation: true)
+        let first = try fixture.outbox.reserveDailyProjectionObservation(for: owner)
+        let file = fixture.outbox.observationURL
+        let saved = try Data(contentsOf: file)
+        let item = try fixture.outbox.enqueue(Data("synthetic".utf8), receiverIdentity: fixture.receiver)
+        try FileOutbox.beginDestructiveRecovery(directory: fixture.directory)
+        for other in [
+            try FileOutbox.ObservationOwner(installationID: "different", receiverBindingID: fixture.receiver),
+            try FileOutbox.ObservationOwner(installationID: "synthetic", receiverBindingID: "other")
+        ] {
+            XCTAssertThrowsError(try FileOutbox.completeConfirmedTerminalReset(directory: fixture.directory, observationReset: .retained(other)))
+        }
+        try FileManager.default.removeItem(at: file)
+        XCTAssertThrowsError(try FileOutbox.completeConfirmedTerminalReset(directory: fixture.directory, observationReset: .retained(owner)))
+        var damaged = saved
+        damaged[0] ^= 1
+        try damaged.write(to: file)
+        XCTAssertThrowsError(try FileOutbox.completeConfirmedTerminalReset(directory: fixture.directory, observationReset: .retained(owner)))
+        XCTAssertTrue(fixture.outbox.clearIntentIsActive)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: item.fileURL.path))
+        try saved.write(to: file)
+        let restored = try FileOutbox.completeConfirmedTerminalReset(directory: fixture.directory, observationReset: .retained(owner))
+        let next = try restored.outbox.reserveDailyProjectionObservation(for: owner)
+        XCTAssertEqual(next.namespace, first.namespace)
+        XCTAssertGreaterThan(next.sequence, first.sequence)
+    }
+
+    func testReopenedFIFOBehindCheckpointCannotReuseReservationOrChangeInstallation() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let owner = try FileOutbox.ObservationOwner(installationID: "synthetic", receiverBindingID: fixture.receiver)
+        try fixture.outbox.prepareObservationOrder(for: owner, freshInstallation: true)
+        let old = try fixture.manifest()
+        let first = try fixture.outbox.reserveDailyProjectionObservation(for: owner)
+        try fixture.writeManifest(old)
+        try fixture.reopen()
+        let next = try fixture.outbox.reserveDailyProjectionObservation(for: owner)
+        XCTAssertEqual(next.namespace, first.namespace)
+        XCTAssertGreaterThan(next.sequence, first.sequence)
+        let changed = try FileOutbox.ObservationOwner(installationID: "changed", receiverBindingID: fixture.receiver)
+        XCTAssertThrowsError(try fixture.outbox.prepareObservationOrder(for: changed))
+        XCTAssertThrowsError(try fixture.outbox.reserveDailyProjectionObservation(for: changed))
+        let replacement = try FileOutbox.ObservationOwner(installationID: "changed", receiverBindingID: "other")
+        try fixture.outbox.prepareObservationOrder(for: replacement, freshInstallation: true)
+        XCTAssertThrowsError(try fixture.outbox.reserveDailyProjectionObservation(for: owner))
+        let other = try fixture.outbox.reserveDailyProjectionObservation(for: replacement)
+        XCTAssertNotEqual(other.namespace, first.namespace)
+    }
+
     func testUnknownRawStepsDeletionStillWidensRepairWithPairedLegacyTombstone() throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
@@ -423,7 +752,10 @@ final class DailyProjectionRepairTests: XCTestCase {
             end = last
         }
 
-        func remove() { try? FileManager.default.removeItem(at: directory) }
+        func remove() {
+            try? FileManager.default.removeItem(at: outbox.observationURL.deletingLastPathComponent())
+            try? FileManager.default.removeItem(at: directory)
+        }
         func reopen() throws { outbox = try FileOutbox(directory: directory) }
 
         func batch(
