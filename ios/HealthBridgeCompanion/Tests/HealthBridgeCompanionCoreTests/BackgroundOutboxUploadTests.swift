@@ -307,31 +307,43 @@ final class BackgroundOutboxUploadTests: XCTestCase {
                 repaired = true
             }
         }
-        let directory = try temporaryDirectory()
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let files = Fault()
-        let url = directory.appendingPathComponent("owners")
-        let store = try FileBackgroundUploadTaskOwnershipStore(fileURL: url, fileManager: files)
-        let events = BackgroundEventFinalizationCoordinator<Int>()
-        var finished = 0
-        XCTAssertNil(events.setCompletionHandler { finished += 1 })
-        events.begin(1)
-        XCTAssertNil(events.markEventsFinished())
-        for id in 1...2 {
-            try store.begin(.init(taskID: id, itemID: "file-\(id)", receiverGeneration: "g1", receiverBindingID: "synthetic"))
+        for replay in [false, true] {
+            let directory = try temporaryDirectory()
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let files = Fault()
+            let url = directory.appendingPathComponent("owners")
+            let store = try FileBackgroundUploadTaskOwnershipStore(fileURL: url, fileManager: files)
+            let events = BackgroundEventFinalizationCoordinator<Int>()
+            var finished = 0
+            XCTAssertNil(events.setCompletionHandler { finished += 1 })
+            events.begin(1)
+            XCTAssertNil(events.markEventsFinished())
+            let response = BackgroundUploadTaskCompletion(statusCode: 202, hadTransportError: false, sleepMinimumResetEpoch: nil)
+            let owner = BackgroundUploadTaskOwnership(taskID: 1, itemID: "file-1", receiverGeneration: "g1",
+                                                       receiverBindingID: "synthetic", completion: response)
+            if replay {
+                try store.begin(owner)
+            } else {
+                try store.begin(.init(taskID: 1, itemID: "file-1", receiverGeneration: "g1", receiverBindingID: "synthetic"))
+                try store.recordCompletion(response, forTaskID: 1)
+            }
+            try store.begin(.init(taskID: 2, itemID: "file-2", receiverGeneration: "g1", receiverBindingID: "synthetic"))
+            let finalized = replay ? try XCTUnwrap(store.record(forTaskID: 1)) : owner
+            files.fail = true
+            store.beforeRemovalVerification = { throw CocoaError(.fileReadUnknown) }
+            XCTAssertThrowsError(try store.removeFinalized(finalized) { events.complete(1)?() })
+            XCTAssertFalse(files.fail)
+            XCTAssertFalse(files.repaired)
+            XCTAssertEqual(finished, 0)
+            XCTAssertEqual(events.pendingIDsSnapshot(), [1])
+            store.beforeRemovalVerification = nil
+            XCTAssertEqual(try store.records().map(\.taskID), [2])
+            XCTAssertTrue(files.repaired)
+            XCTAssertEqual(try store.records().map(\.taskID), [2])
+            XCTAssertEqual(finished, 1)
+            XCTAssertTrue(events.stateSnapshot().isIdle)
+            XCTAssertEqual(try FileBackgroundUploadTaskOwnershipStore(fileURL: url).records().map(\.taskID), [2])
         }
-        try store.recordCompletion(.init(statusCode: 202, hadTransportError: false, sleepMinimumResetEpoch: nil), forTaskID: 1)
-        files.fail = true
-        try store.remove(taskID: 1)
-        XCTAssertFalse(files.fail)
-        XCTAssertFalse(files.repaired)
-        events.complete(1)?()
-        events.complete(1)?()
-        XCTAssertEqual(finished, 1)
-        XCTAssertTrue(events.stateSnapshot().isIdle)
-        XCTAssertEqual(try store.records().map(\.taskID), [2])
-        XCTAssertTrue(files.repaired)
-        XCTAssertEqual(try FileBackgroundUploadTaskOwnershipStore(fileURL: url).records().map(\.taskID), [2])
     }
 
     func testCompletionWriteRetriesAcrossBothSidesOfAtomicReplacement() throws {

@@ -194,6 +194,40 @@ final class DirectBatchPackerTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testSubstitutedMixedBodyCannotEscapeSealedLedgerAsNutritionChildren() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = try XCTUnwrap(pack(raw.enumerated().map { try fragment($1, index: $0) }).first)
+        let queue = try FileOutbox(directory: root)
+        let item = try XCTUnwrap(queue.enqueueSequence(
+            [file.payload], receiverIdentity: binding, cursorCheckpoint: file.ledger.checkpoints.first,
+            pendingGenerationRetirements: file.retirements, direct: file.ledger
+        ).first)
+        let manifest = root.appendingPathComponent(".fifo-sequence")
+        let original = try Data(contentsOf: manifest)
+        let mixed = try NutritionOrderingTests.workoutBatch(energy: 10, includesNutrition: true,
+                                                            source: HealthBridgeAppleHealthSource.phone)
+        try mixed.write(to: item.fileURL, options: .atomic)
+        let reopened = try FileOutbox(directory: root)
+        var requests = 0
+        do {
+            try await reopened.prepareNutritionCompatibility()
+            let pending = try reopened.nutritionCompatibleItems(for: binding, support: .unsupported)
+            for candidate in try reopened.directUploadWindow(pending, generation: generation, owned: [], limit: 3) {
+                _ = try reopened.payloadForDirectLease(candidate)
+                requests += 1
+            }
+            XCTFail("A substituted body must never produce a projection")
+        } catch FileOutboxNutritionError.invalidSplit {}
+        XCTAssertEqual(requests, 0)
+        XCTAssertEqual(try Data(contentsOf: manifest), original)
+        XCTAssertEqual(try reopened.pendingItems(), [item])
+        XCTAssertEqual(try reopened.pendingCursorCheckpoints(), file.ledger.checkpoints)
+        XCTAssertTrue(try reopened.hasPendingGenerationRetirements(file.retirements))
+        XCTAssertNil(try reopened.directFinalizationRecordReady(receiverIdentity: binding))
+    }
+
     func testTamperedSecondCheckpointCannotPublishBeforeOrAfterPayloadRetirement() throws {
         for acknowledged in [false, true] {
             let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

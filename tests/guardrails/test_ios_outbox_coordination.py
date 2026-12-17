@@ -170,7 +170,7 @@ def test_background_task_ownership_is_durable_from_resume_through_reconciliation
     current_task_start = completion.index("Task { @MainActor")
     current_task = completion[current_task_start:]
     reconcile = current_task.index("self.finishCompletedUpload(")
-    remove = current_task.index("taskOwnershipStore.remove(taskID: taskID)")
+    remove = current_task.index("taskOwnershipStore.removeFinalized(owner)")
     barrier = current_task.index("await completionBarrier.complete(taskID)")
     assert persist < current_task_start
     assert reconcile < barrier < remove
@@ -182,5 +182,5 @@ def test_background_task_ownership_is_durable_from_resume_through_reconciliation
     recovery = uploader[recovery_start:recovery_end]
     reconcile = recovery.index("finishCompletedUpload(")
     barrier = recovery.index("await cancellationBarrier.complete(record.taskID)")
-    remove = recovery.index("taskOwnershipStore.remove(taskID: record.taskID)")
+    remove = recovery.index("taskOwnershipStore.removeFinalized(record)")
     assert reconcile < barrier < remove

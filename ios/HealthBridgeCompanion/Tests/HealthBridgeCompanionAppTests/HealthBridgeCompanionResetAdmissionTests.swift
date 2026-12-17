@@ -2079,7 +2079,10 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         let generation = settings.receiverSettingsGenerationToken
         let binding = try XCTUnwrap(settings.receiverBindingID)
         let queue = try FileOutbox(directory: fixture.root.appendingPathComponent("outbox"))
-        let ownership = try FileBackgroundUploadTaskOwnershipStore(fileURL: fixture.root.appendingPathComponent("tasks"))
+        let removal = OwnerRemovalFault()
+        let ownership = try FileBackgroundUploadTaskOwnershipStore(
+            fileURL: fixture.root.appendingPathComponent("tasks"), fileManager: removal
+        )
         let uploader = BackgroundURLSessionOutboxUploader(receiverSettingsStore: settings, taskOwnershipStore: ownership)
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [PayloadFenceURLProtocol.self]
@@ -2133,6 +2136,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
                 }
             }
             await fulfillment(of: [enumerated], timeout: 30)
+            removal.arm(ownership, survivors: 2)
             barrier.release()
             responses.resumeOne()
             let retired = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
@@ -2144,6 +2148,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
             XCTAssertEqual(ids?.count, 3)
             uploader.urlSessionDidFinishEvents(forBackgroundURLSession: URLSession.shared)
             await fulfillment(of: [finished], timeout: 30)
+            XCTAssertTrue(removal.verificationFailed)
             XCTAssertEqual(runtime.viewModel.backgroundInFlightCount, 2)
             responses.release()
         } else {
@@ -11895,6 +11900,12 @@ private final class MemoryMailboxKeychain: MailboxKeychainClient {
 private final class RejectingStartMarkerDefaults: UserDefaults, @unchecked Sendable {
     var reject = false
     var rejectedOutcome = "accepted"
+    var onGenerationRead: (() -> Void)?
+
+    override func object(forKey defaultName: String) -> Any? {
+        if defaultName == "healthBridge.backgroundSync.retiredObserverGenerations" { onGenerationRead?() }
+        return super.object(forKey: defaultName)
+    }
 
     override func synchronize() -> Bool {
         if reject, string(forKey: "healthBridge.backgroundSync.lastOutcome") == rejectedOutcome {
@@ -11902,6 +11913,29 @@ private final class RejectingStartMarkerDefaults: UserDefaults, @unchecked Senda
             return false
         }
         return super.synchronize()
+    }
+}
+
+private final class OwnerRemovalFault: FileManager, @unchecked Sendable {
+    private var survivors: Int?
+    private(set) var verificationFailed = false
+
+    func arm(_ store: FileBackgroundUploadTaskOwnershipStore, survivors: Int) {
+        self.survivors = survivors
+        store.beforeRemovalVerification = { [weak self] in
+            self?.verificationFailed = true
+            throw CocoaError(.fileReadUnknown)
+        }
+    }
+
+    override func setAttributes(_ attributes: [FileAttributeKey: Any], ofItemAtPath path: String) throws {
+        if let survivors, let state = try JSONSerialization.jsonObject(
+            with: Data(contentsOf: URL(fileURLWithPath: path))
+        ) as? [String: Any], (state["records"] as? [Any])?.count == survivors {
+            self.survivors = nil
+            throw CocoaError(.fileWriteUnknown)
+        }
+        try super.setAttributes(attributes, ofItemAtPath: path)
     }
 }
 
@@ -12193,7 +12227,6 @@ extension HealthBridgeCompanionResetAdmissionTests {
             BackgroundRefreshScheduler.noteProcessingRequestConsumed()
             fixture.base.cleanUp()
         }
-        let runtime = try await makeIssue63StreamRuntime(fixture, eligible: [])
         let queue = try FileOutbox(directory: fixture.base.root.appendingPathComponent("outbox"))
         let bytes = try HealthBridgeBatchEncoder().encode(ConnectionTestBatchFactory.make())
         let item = try queue.enqueue(bytes, receiverIdentity: fixture.base.receiverBindingID)
@@ -12202,7 +12235,9 @@ extension HealthBridgeCompanionResetAdmissionTests {
             XCTAssertNotNil(request.earliestBeginDate)
             submissions += 1
         }
+        fixture.base.pairingPendingStore.locked = true
         fixture.base.tokenStore.locked = true
+        let runtime = try await makeIssue63StreamRuntime(fixture, eligible: [], cold: true)
         let locked = await runtime.automaticSyncRuntime.handleDirectProcessing()
         XCTAssertFalse(locked)
         let snapshot = runtime.viewModel.directProcessingSnapshot()
@@ -12214,6 +12249,8 @@ extension HealthBridgeCompanionResetAdmissionTests {
         BackgroundRefreshScheduler.scheduleDirectProcessingIfNeeded(viewModel: runtime.viewModel)
         XCTAssertEqual(submissions, 1)
         fixture.base.tokenStore.locked = false
+        XCTAssertEqual(runtime.viewModel.directProcessingWork, .unavailable)
+        fixture.base.pairingPendingStore.locked = false
         let recovered = await runtime.automaticSyncRuntime.handleDirectProcessing()
         XCTAssertTrue(recovered)
         XCTAssertEqual(fixture.base.recorder.acceptedPayloads, [bytes])
@@ -12242,7 +12279,15 @@ extension HealthBridgeCompanionResetAdmissionTests {
         }
         XCTAssertEqual(runtime.viewModel.directProcessingWork, .held(.rejected))
         XCTAssertTrue(runtime.viewModel.statusIsError)
-        XCTAssertTrue(runtime.viewModel.statusMessage.contains("Sync Now"))
+        let vm = runtime.viewModel
+        XCTAssertEqual(vm.syncPresentation.phase, .needsAttention)
+        XCTAssertEqual(vm.displayStatusMessage, "The receiver rejected queued uploads. Correct the receiver issue, then tap Sync Now.")
+        vm.noteDirectHold(.credentials)
+        XCTAssertEqual(vm.displayStatusMessage, "Receiver authorization failed. Check the connection, then tap Sync Now.")
+        vm.noteDirectHold(.legacyLedger)
+        XCTAssertEqual(vm.displayStatusMessage, FileOutboxCompatibilityError.unverifiedDirectLedger.localizedDescription)
+        vm.statusMessage += " private-error-marker"
+        XCTAssertFalse(vm.displayStatusMessage.contains("private-error-marker"))
         XCTAssertTrue(try fixture.base.pending().isEmpty)
         XCTAssertEqual(try queue.pendingItems(), [item])
         XCTAssertEqual(fixture.base.recorder.payloads, [bytes])
@@ -12296,7 +12341,10 @@ extension HealthBridgeCompanionResetAdmissionTests {
         let settings = fixture.makeSettingsStore(defaults: try XCTUnwrap(UserDefaults(suiteName: fixture.suiteName)))
         let generation = settings.receiverSettingsGenerationToken
         let binding = try XCTUnwrap(settings.receiverBindingID)
-        let ownership = try FileBackgroundUploadTaskOwnershipStore(fileURL: fixture.root.appendingPathComponent("tasks"))
+        let removal = OwnerRemovalFault()
+        let ownership = try FileBackgroundUploadTaskOwnershipStore(
+            fileURL: fixture.root.appendingPathComponent("tasks"), fileManager: removal
+        )
         let uploader = BackgroundURLSessionOutboxUploader(receiverSettingsStore: settings, taskOwnershipStore: ownership)
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [PayloadFenceURLProtocol.self]
@@ -12311,6 +12359,7 @@ extension HealthBridgeCompanionResetAdmissionTests {
         let bytes = try HealthBridgeBatchEncoder().encode(ConnectionTestBatchFactory.make())
         _ = try queue.enqueue(bytes, receiverIdentity: binding)
         let second = try queue.enqueue(bytes, receiverIdentity: binding)
+        let rejected = try queue.enqueue(bytes, receiverIdentity: binding)
         let started = expectation(description: "Live upload held during confirmed reset")
         fixture.recorder.setHeldResponseHandler { _ in started.fulfill(); return true }
         let leased = try await uploader.schedulePendingUploads(
@@ -12320,8 +12369,16 @@ extension HealthBridgeCompanionResetAdmissionTests {
         XCTAssertEqual(leased, 1)
         await fulfillment(of: [started], timeout: 30)
         try ownership.begin(.init(taskID: 321, itemID: second.id, receiverGeneration: generation, receiverBindingID: binding))
+        try ownership.begin(.init(
+            taskID: 322, itemID: rejected.id, receiverGeneration: generation, receiverBindingID: binding,
+            completion: .init(statusCode: 409, hadTransportError: false, sleepMinimumResetEpoch: 3)
+        ))
         try Data("{".utf8).write(to: queue.directoryURL.appendingPathComponent(".fifo-sequence"), options: .atomic)
+        // Missing-owner release leaves two owners. Replaying the rejected
+        // Sleep callback leaves only the live request to cancel.
+        removal.arm(ownership, survivors: 1)
         await runtime.viewModel.clearPendingOutbox()
+        XCTAssertTrue(removal.verificationFailed)
         XCTAssertTrue(try ownership.records().isEmpty)
         XCTAssertFalse(queue.terminalResetRequestIsActive)
         XCTAssertTrue(try FileOutbox(directory: queue.directoryURL).pendingItems().isEmpty)
@@ -12364,6 +12421,32 @@ extension HealthBridgeCompanionResetAdmissionTests {
         XCTAssertEqual(try queue.pendingItems(), [item])
         XCTAssertEqual(fixture.base.recorder.payloads.count, 1)
         #endif
+    }
+
+    func testFailedFinalConnectionProbeRecordsStoreFailureAfterCleanDrain() async throws {
+        let fixture = try Issue63StreamFixture()
+        defer { fixture.base.cleanUp() }
+        let defaults = try XCTUnwrap(RejectingStartMarkerDefaults(suiteName: fixture.base.suiteName))
+        let runtime = try await makeIssue63StreamRuntime(fixture, eligible: [], runDefaults: defaults)
+        let queue = try FileOutbox(directory: fixture.base.root.appendingPathComponent("outbox"))
+        let bytes = try HealthBridgeBatchEncoder().encode(ConnectionTestBatchFactory.make())
+        _ = try queue.enqueue(bytes, receiverIdentity: fixture.base.receiverBindingID)
+        // The final generation read follows the inline ACK and precedes the last work probe.
+        defaults.onGenerationRead = {
+            if fixture.base.recorder.acceptedPayloads == [bytes], (try? queue.pendingItems().isEmpty) == true {
+                fixture.base.tokenStore.locked = true
+            }
+        }
+        let succeeded = await runtime.automaticSyncRuntime.handleDirectProcessing()
+        defaults.onGenerationRead = nil
+        XCTAssertTrue(fixture.base.tokenStore.locked)
+        XCTAssertFalse(succeeded)
+        XCTAssertEqual(fixture.base.recorder.acceptedPayloads, [bytes])
+        XCTAssertTrue(try queue.pendingItems().isEmpty)
+        let store = AutomaticSyncDiagnosticStore(fileURL: fixture.base.root.appendingPathComponent("diagnostics.json"))
+        XCTAssertEqual(store.latestRecord?.runOutcome, .failed)
+        XCTAssertEqual(store.latestRecord?.failure?.stage, .store)
+        XCTAssertEqual(runtime.viewModel.automaticSyncSettingsStore.lastRun?.succeeded, false)
     }
 
     func testProcessingRejectsFailedFinalLifecycleWriteAfterSuccessfulFlush() async throws {
@@ -12447,14 +12530,34 @@ extension HealthBridgeCompanionResetAdmissionTests {
     }
 
     func testTenBusyTurnsServeDeferredNutritionDailyStepsAndSpeculativeRead() async throws {
+        for held in [false, true] { try await exerciseTenBusyTurns(held: held) }
+    }
+
+    private func exerciseTenBusyTurns(held: Bool) async throws {
         let fixture = try Issue63StreamFixture()
         defer { fixture.base.cleanUp() }
         fixture.deleteQuantities = true
         fixture.advancingSteps = true
         fixture.base.recorder.setCapabilitySupport(true)
         let busy = ["heart_rate", "weight", "respiratory_rate", "resting_heart_rate"]
-        let types = busy + ["steps", "dietary_protein"]
-        let runtime = try await makeIssue63StreamRuntime(fixture, eligible: types + ["body_mass_index"])
+        let types = busy + (held ? ["steps"] : ["steps", "dietary_protein"])
+        let eligible = held ? types : types + ["body_mass_index"]
+        let runtime = try await makeIssue63StreamRuntime(fixture, eligible: eligible)
+        let queue = try FileOutbox(directory: fixture.base.root.appendingPathComponent("outbox"))
+        var hydration: FileOutboxItem?
+        if held {
+            let now = Date()
+            let batch = try XCTUnwrap(GenericQuantitySyncBatchFactory.makeAnchoredQuantityBatches(
+                changes: .init(typeCode: "hydration", samples: [
+                    .init(uuid: UUID(), typeCode: "hydration", start: now, end: now, value: 1)
+                ], deletedSamples: [], anchorCursorValue: UUID().uuidString, windowStart: now, windowEnd: now)
+            ).first)
+            let connection = runtime.viewModel.automaticSyncConnectionGeneration
+            let ledger = try DirectUploadLedger(batches: [batch], generation: connection, generations: [:], checkpoints: [])
+            hydration = try XCTUnwrap(queue.enqueueSequence([HealthBridgeBatchEncoder().encode(batch)],
+                receiverIdentity: fixture.base.receiverBindingID, direct: ledger).first)
+            try queue.recordDirectFailure(itemID: XCTUnwrap(hydration).id, generation: connection, status: 422)
+        }
         _ = try fixture.base.admit(types)
         let store = runtime.viewModel.automaticSyncSettingsStore
         for turn in 0..<10 {
@@ -12465,9 +12568,14 @@ extension HealthBridgeCompanionResetAdmissionTests {
         }
         let batches = try fixture.base.recorder.acceptedPayloads.map { try JSONDecoder().decode(HealthBridgeBatchV1.self, from: $0) }
         let sent = Set(batches.flatMap(\.healthTypes).map(\.typeCode))
-        XCTAssertEqual(sent, Set(types + ["body_mass_index"]))
-        XCTAssertTrue(fixture.readOrder.contains("body_mass_index"))
-        XCTAssertTrue(fixture.readOrder.contains("dietary_protein"))
+        XCTAssertEqual(sent, Set(eligible))
+        XCTAssertEqual(fixture.readOrder.contains("body_mass_index"), !held)
+        XCTAssertEqual(fixture.readOrder.contains("dietary_protein"), !held)
+        XCTAssertEqual(try queue.pendingItems(), [hydration].compactMap { $0 })
+        if held {
+            XCTAssertEqual(runtime.viewModel.directProcessingWork, .held(.rejected))
+            XCTAssertTrue(runtime.viewModel.statusIsError)
+        }
         XCTAssertGreaterThanOrEqual(fixture.rawTurns, 5)
         XCTAssertGreaterThanOrEqual(fixture.base.dailyRequests.count, 2)
         XCTAssertGreaterThanOrEqual(try fixture.base.acceptedSamples(kind: "daily_aggregate").count, 2)
@@ -12680,7 +12788,7 @@ extension HealthBridgeCompanionResetAdmissionTests {
     }
 
     private func makeIssue63StreamRuntime(_ fixture: Issue63StreamFixture,
-        eligible: [String] = ["steps"], runDefaults: UserDefaults? = nil, files: FileManager = .default,
+        eligible: [String] = ["steps"], runDefaults: UserDefaults? = nil, files: FileManager = .default, cold: Bool = false,
         deadline: @escaping @Sendable (ContinuousClock.Instant) async throws -> Void = {
             try await ContinuousClock().sleep(until: $0)
         }
@@ -12729,8 +12837,10 @@ extension HealthBridgeCompanionResetAdmissionTests {
             terminalBackgroundPayloadDrain: { true }, platformBackgroundPayloadDrain: { true },
             readAnchoredQuantityChanges: { try fixture.quantity(type: $0, anchor: $1, start: $2, now: $3) }
         )
-        await viewModel.bootstrap()
-        XCTAssertFalse(viewModel.statusIsError, viewModel.statusMessage)
+        if !cold {
+            await viewModel.bootstrap()
+            XCTAssertFalse(viewModel.statusIsError, viewModel.statusMessage)
+        }
         let coordinator = HealthKitBackgroundDeliveryCoordinator(healthDataAvailable: { false },
             executeQuery: { _ in XCTFail("Unexpected native HealthKit query") }, stopQuery: { _ in },
             enableDelivery: { _, completion in completion(false, nil) }, disableDelivery: { _ in })

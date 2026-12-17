@@ -212,6 +212,7 @@ extension FileOutbox {
         let payloads = try pending.map { item in
             (item.id, try NutritionPayloadRevision(item.fileURL), item.fileURL)
         }
+        let sealed = try directSealedItemIDs()
         let previous = preparedNutritionPayloads
         let observe = observeNutritionCodec
         #if !HEALTH_BRIDGE_MAILBOX_QA
@@ -232,6 +233,9 @@ extension FileOutbox {
                 guard try NutritionPayloadRevision(url) == revision else { throw CancellationError() }
                 let batch = try JSONDecoder().decode(HealthBridgeBatchV1.self, from: bytes)
                 let contains = NutritionCompatibility.containsNutrition(batch)
+                // Direct ledgers never contain Nutrition. Do not derive new
+                // identities from substituted bytes before lease verification.
+                guard !contains || !sealed.contains(id) else { throw FileOutboxNutritionError.invalidSplit }
                 let projection = contains
                     ? try NutritionCompatibility.supportedProjection(batch).map { try JSONEncoder().encode($0) }
                     : nil
@@ -364,7 +368,9 @@ extension FileOutbox {
                 )
             }
         }
-        return try preparedNutritionItems(for: receiverIdentity, support: support, admittedItemIDs: nil,
-                                          protectedItemIDs: protectedItemIDs)
+        let selected = try preparedNutritionItems(for: receiverIdentity, support: support, admittedItemIDs: nil,
+                                                  protectedItemIDs: protectedItemIDs)
+        lastNutritionSelection = (receiverIdentity, support)
+        return selected
     }
 }

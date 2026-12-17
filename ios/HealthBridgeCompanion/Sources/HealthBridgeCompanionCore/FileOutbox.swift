@@ -963,6 +963,7 @@ public final class FileOutbox {
     private var decodedManifest: (bytes: Data, value: SequenceManifest)?
     var observeNutritionCodec: @Sendable () -> Void = {}
     var preparedNutritionPayloads: [String: PreparedNutritionPayload] = [:]
+    var lastNutritionSelection: (binding: String, support: NutritionSupport)?
     var nutritionSplitFault: (NutritionSplitBoundary) throws -> Void = { _ in }
 
     #if !HEALTH_BRIDGE_MAILBOX_QA
@@ -2362,7 +2363,7 @@ public final class FileOutbox {
         Set(try loadManifest()?.directRetries?.compactMap { $0.value.uncertain || $0.value.auth ? $0.key : nil } ?? [])
     }
 
-    enum DirectHold: Equatable { case credentials, rejected, legacyLedger }
+    enum DirectHold: Equatable, CaseIterable { case credentials, rejected, legacyLedger }
 
     // Inspect eventual eligibility without consuming a probe turn. Temporary
     // cooldowns still need a wake. Permanent holds require corrective action.
@@ -2371,9 +2372,23 @@ public final class FileOutbox {
         let held = retries.filter { $0.value.connection == generation && $0.value.eligibleAfter == nil }
         guard !held.isEmpty else { return nil }
         if held.values.contains(where: \.auth) { return .credentials }
-        let splits = manifest.nutritionSplits ?? []
-        let parents = Set(splits.map(\.parentID))
-        let candidates = items.filter { !parents.contains($0.id) }
+        let candidates: [FileOutboxItem]
+        if let binding = items.first?.receiverIdentity,
+           manifest.nutritionSplits?.contains(where: { $0.receiverIdentity == binding }) == true {
+            // Children occupy the parent's logical FIFO position. A cold
+            // queue can request discovery until the capability is known.
+            let selection = lastNutritionSelection
+            let support = selection?.binding == binding ? selection?.support : nil
+            do {
+                candidates = try preparedNutritionItems(for: binding, support: support ?? .supported,
+                                                        admittedItemIDs: Set(items.map(\.id)))
+            } catch is CancellationError {
+                // No current codec snapshot. Allow preparation on the next grant.
+                return nil
+            }
+        } else {
+            candidates = items
+        }
         let eventual = try directUploadWindow(
             candidates, generation: generation, owned: [], limit: 1, now: .distantFuture, accountForProbe: false
         )
@@ -2485,6 +2500,10 @@ public final class FileOutbox {
         return Array(items.prefix { earlierIDs.contains($0.id) })
     }
 
+    func directSealedItemIDs() throws -> Set<String> {
+        Set(try loadEnqueueTransactions().filter { $0.direct != nil }.flatMap { $0.entries.map(\.id) })
+    }
+
     func prepareNutritionProjection(
         for item: FileOutboxItem, payloads: (Data, Data), cursors: Set<NutritionCursorKey>
     ) throws {
@@ -2496,7 +2515,8 @@ public final class FileOutbox {
         guard !(manifest.nutritionSplits ?? []).contains(where: { $0.parentID == item.id }),
               entry.nutritionOrderingVersion == 1,
               entry.nutritionProjectionPrepared != true else { return }
-        guard entry.mailboxBinding == nil,
+        guard entry.directPayloadSHA256 == nil, try !directSealedItemIDs().contains(item.id),
+              entry.mailboxBinding == nil,
               entry.deliveryState == nil || entry.deliveryState?.phase == .collected,
               !(try hasEnvelopeArtifact(for: item.id)),
               try loadMailboxEnvelopeFinalizationIntent() == nil else {
@@ -2653,6 +2673,8 @@ public final class FileOutbox {
         guard var manifest = try loadManifest(),
               var splits = manifest.nutritionSplits, !splits.isEmpty else { return }
         let transactions = try loadEnqueueTransactions()
+        let sealed = Set(transactions.filter { $0.direct != nil }.flatMap { $0.entries.map(\.id) })
+        guard splits.allSatisfy({ !sealed.contains($0.parentID) }) else { throw FileOutboxNutritionError.invalidSplit }
         for index in splits.indices {
             var split = splits[index]
             if manifest.entries.first(where: { $0.id == split.supportedID })?.deliveryState?.phase == .committedFinalized {
@@ -4447,7 +4469,7 @@ public final class FileOutbox {
         let payloadIDs = Set(payloadURLs.map(payloadID))
         let sealed = manifest.entries.filter { $0.directPayloadSHA256 != nil }
         if !sealed.isEmpty {
-            let journalIDs = Set(try loadEnqueueTransactions().filter { $0.direct != nil }.flatMap { $0.entries.map(\.id) })
+            let journalIDs = try directSealedItemIDs()
             guard sealed.allSatisfy({ journalIDs.contains($0.id) }) else { throw SequenceError.invalidManifest }
         }
 
@@ -4589,7 +4611,7 @@ public final class FileOutbox {
                   isSHA256(split.parentSHA256), isSHA256(split.supportedSHA256),
                   isSHA256(split.remainderSHA256),
                   split.retiringParent ? split.completed : parent?.receiverIdentity == split.receiverIdentity,
-                  parent?.mailboxBinding == nil,
+                  parent?.directPayloadSHA256 == nil, parent?.mailboxBinding == nil,
                   parent?.deliveryState == nil || parent?.deliveryState?.phase == .collected,
                   (split.supportedPayload == nil) == (split.remainderPayload == nil),
                   split.supportedPayload == nil || (!split.supportedAccepted && !split.remainderAccepted),
@@ -4601,7 +4623,7 @@ public final class FileOutbox {
                 (split.remainderID, split.remainderSHA256, split.remainderAccepted),
             ] {
                 let child = manifest.entries.first { $0.id == id }
-                guard isSafeItemID(id),
+                guard isSafeItemID(id), child?.directPayloadSHA256 == nil,
                       child?.receiverIdentity == split.receiverIdentity || (accepted && child == nil),
                       child?.mailboxBinding?.payloadSHA256 == nil || child?.mailboxBinding?.payloadSHA256 == digest else {
                     throw FileOutboxNutritionError.invalidSplit

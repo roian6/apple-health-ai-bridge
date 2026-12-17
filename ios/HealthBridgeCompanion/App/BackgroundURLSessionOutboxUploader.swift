@@ -986,12 +986,14 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
             }
             await cancellationBarrier.complete(record.taskID)
             do {
-                try taskOwnershipStore.remove(taskID: record.taskID)
+                try taskOwnershipStore.removeFinalized(record) { [eventFinalizationCoordinator] in
+                    Self.dispatchCompletionHandler(eventFinalizationCoordinator.complete(record.taskID))
+                }
                 flightChanged?()
             } catch {
+                _ = try? taskOwnershipStore.records()
                 continue
             }
-            Self.dispatchCompletionHandler(eventFinalizationCoordinator.complete(record.taskID))
             if finalizationOutcome == .retired {
                 await scheduleNextDirectUploadIfPossible()
             }
@@ -1163,21 +1165,25 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
             }
             guard let finalizationOutcome else { return }
             await completionBarrier.complete(taskID)
-            var ownershipFinalized = !needsJournal
-            if needsJournal,
-               let taskOwnershipStore = self.taskOwnershipStore {
+            if needsJournal {
+                guard let taskOwnershipStore = self.taskOwnershipStore else { return }
+                let owner = BackgroundUploadTaskOwnership(
+                    taskID: taskID, itemID: descriptor.itemID, receiverGeneration: descriptor.receiverGeneration,
+                    receiverBindingID: descriptor.receiverBindingID, completion: completion
+                )
                 do {
-                    try taskOwnershipStore.remove(taskID: taskID)
-                    ownershipFinalized = true
+                    try taskOwnershipStore.removeFinalized(owner) {
+                        Self.dispatchCompletionHandler(finalizationCoordinator.complete(taskID))
+                    }
                 } catch {
-                    ownershipFinalized = false
+                    _ = try? taskOwnershipStore.records()
+                    return
                 }
+            } else {
+                Self.dispatchCompletionHandler(finalizationCoordinator.complete(taskID))
             }
-            guard ownershipFinalized else { return }
             self.flightChanged?()
             let accepted = finalizationOutcome == .retired
-            let systemCompletionHandler = finalizationCoordinator.complete(taskID)
-            Self.dispatchCompletionHandler(systemCompletionHandler)
             let retrySibling = finalizationOutcome == .retained && (error as? URLError)?.code != .cancelled
                 && ![401, 403].contains(statusCode ?? 0)
             if accepted || retrySibling {
@@ -1209,6 +1215,14 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
         do {
             let outbox = try FileOutbox(directory: outboxDirectory)
             let settingsStore = receiverSettingsStore
+            if outbox.terminalResetRequestIsActive, !completion.hadTransportError,
+               completion.statusCode == 409, completion.sleepMinimumResetEpoch != nil,
+               let scope = try settingsStore.directProcessingConnection(),
+               scope.generation == descriptor.receiverGeneration, scope.binding == descriptor.receiverBindingID {
+                // A proven rejection grants no progress. The confirmed reset
+                // replaces the Sleep state, so no FIFO recovery is necessary.
+                return .retained
+            }
             let receiverURL = settingsStore.receiverURLString
             let validate = { @MainActor in
                 try Task.checkCancellation()

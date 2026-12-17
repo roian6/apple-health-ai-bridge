@@ -449,6 +449,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     @Published var manualPairingCode = ""
     @Published var isPairing = false
     @Published private var publishedHasPendingPairing: Bool
+    private var pairingStoreUnreadable = false
     private(set) var hasPendingPairing: Bool {
         get { publishedHasPendingPairing }
         set {
@@ -763,6 +764,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             pendingPairingMayExist = try pairingStateStore.loadPending() != nil
         } catch {
             pendingPairingMayExist = true
+            pairingStoreUnreadable = true
         }
         self.receiverClient = receiverClient
         self.settingsStore = settingsStore
@@ -952,6 +954,8 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         } else if initialConnectionStateNeedsRecovery {
             self.statusIsError = true
             self.statusMessage = "A saved connection from an older or damaged app state must be reset and paired again before any upload."
+        } else if outbox?.requiresLegacyDirectDrain == true {
+            noteDirectHold(.legacyLedger)
         } else if !outboxIdentityMigrationSucceeded {
             self.statusIsError = true
             self.statusMessage = "Queued-upload privacy migration failed. Automatic and manual uploads remain unavailable until the local outbox is cleared or migration succeeds."
@@ -1047,11 +1051,14 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
 
     func directProcessingSnapshot() -> (work: DirectProcessingWork, generation: String?) {
         guard terminalPayloadActionAdmissionIsOpen, automaticSyncLaunchPreparationIsAllowed,
-              backgroundSyncRequestedEnabled, !hasPendingPairing,
+              backgroundSyncRequestedEnabled,
               outbox?.destructiveRecoveryIsRequested != true else { return (.empty, nil) }
         var generation: String?
         do {
-            guard let scope = try settingsStore.directProcessingConnection() else { return (.empty, nil) }
+            // A cold protected-store failure closes admission like a pending
+            // pairing, but still needs a wake to revalidate both stores.
+            if pairingStoreUnreadable { try readPendingPairingState() }
+            guard !hasPendingPairing, let scope = try settingsStore.directProcessingConnection() else { return (.empty, nil) }
             generation = scope.generation
             if outbox?.requiresLegacyDirectDrain == true { return (.held(.legacyLedger), generation) }
             guard outboxIdentityMigrationReady, privateStorageAdmissionReady, let outbox else {
@@ -1080,14 +1087,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     func noteDirectHold(_ reason: FileOutbox.DirectHold) {
         guard terminalPayloadActionAdmissionIsOpen else { return }
         statusIsError = true
-        switch reason {
-        case .credentials:
-            statusMessage = "Receiver authorization failed. Check the connection, then tap Sync Now."
-        case .rejected:
-            statusMessage = "The receiver rejected queued uploads. Correct the receiver issue, then tap Sync Now."
-        case .legacyLedger:
-            statusMessage = FileOutboxCompatibilityError.unverifiedDirectLedger.localizedDescription
-        }
+        statusMessage = reason.correctiveAction
         backgroundSyncStatus = statusMessage
     }
 
@@ -2400,6 +2400,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
               !taskUIPublicationIsSuppressed else { return }
         if let preparationFailure {
             refreshPendingOutboxCount()
+            if outbox?.requiresLegacyDirectDrain == true { noteDirectHold(.legacyLedger); return }
             statusIsError = true
             statusMessage = "Private upload storage needs recovery before sync can start: \(preparationFailure)"
             return
@@ -2736,10 +2737,19 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     }
 
     private func refreshPendingPairingState() {
+        try? readPendingPairingState()
+    }
+
+    private func readPendingPairingState() throws {
         do {
             hasPendingPairing = try pairingCoordinator.hasPendingPairing()
+            pairingStoreUnreadable = false
         } catch {
+            pairingStoreUnreadable = true
             hasPendingPairing = true
+            privateStorageAdmissionReady = false
+            automaticSyncRuntime?.suspendUploadAdmission()
+            throw error
         }
     }
 
@@ -4503,6 +4513,8 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         // dependency but must never refill the speculative budget.
         let candidates = continuation.filter { type in
             guard let reentry = automaticDirectReentryTypes else { return true }
+            if type == "steps", let acknowledged = automaticDirectRawStepsGeneration,
+               pending[type] != acknowledged { return false }
             return reentry.contains(type) && (priorities[type] != .probe || selectedProbes?.contains(type) == true)
         }
         let highWater = try directHighWater()
@@ -5250,14 +5262,25 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                     guard terminalPayloadActionAdmissionIsOpen, backgroundSyncEnabled else {
                         throw CancellationError()
                     }
-                    if (trustedPendingOutboxCount() ?? 0) > 0 {
+                    guard let queued = trustedPendingOutboxCount() else { throw CompanionPrivateStorageError.outboxUnavailable }
+                    if queued > 0 {
                         let flushed = try await flushAutomaticPendingOutbox(reschedulePendingUploads: false)
                         try Task.checkCancellation()
                         try requireCurrentConnectionGeneration(expectedGeneration)
-                        guard flushed, !statusIsError, trustedPendingOutboxCount() == 0 else { break }
+                        guard flushed, let remaining = trustedPendingOutboxCount() else { break }
+                        if remaining > 0 || statusIsError {
+                            // An unrelated hold cannot consume the reserved daily
+                            // turn. Reenter only for a proven raw generation.
+                            guard let raw = collection.rawStepsGeneration,
+                                  collection.deferredTypes.contains("steps"),
+                                  let binding = settingsStore.receiverBindingID,
+                                  try outbox?.hasRawStepsTurn(binding: binding, connection: expectedGeneration,
+                                                              generation: raw) == true else { break }
+                            reentryTypes = ["steps"]
+                        }
                         acknowledgedRawStepsGeneration = collection.rawStepsGeneration
                     }
-                    if collection.deferredTypes.isEmpty || trustedPendingOutboxCount() != 0 { break }
+                    if collection.deferredTypes.isEmpty { break }
                 }
                 finishedDirectCollection = true
             } else {
@@ -5294,9 +5317,15 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             diagnostic.noteFailure(.classified(stage: .store, isCancellation: false))
         }
         let pendingTypeCodes = remaining.keys.sorted()
-        if !usesMailboxTransport, !Task.isCancelled, case .held(let reason) = directProcessingWork {
-            noteDirectHold(reason)
-            diagnostic.noteTransportFailure()
+        if finishedDirectCollection, !Task.isCancelled {
+            switch directProcessingWork {
+            case .held(let reason):
+                noteDirectHold(reason)
+                diagnostic.noteTransportFailure()
+            case .unavailable:
+                diagnostic.noteFailure(.classified(stage: .store, isCancellation: false))
+            case .pending, .empty: break
+            }
         }
         diagnostic.preserveOperationalFailure()
         let failed = statusIsError || diagnostic.record.failure != nil

@@ -65,6 +65,35 @@ final class NutritionOrderingTests: XCTestCase {
     }
 
     @MainActor
+    func testHoldMatchesLogicalSplitOrderAfterReopen() async throws {
+        for rejectChild in [true, false] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let queue = try FileOutbox(directory: root)
+            _ = try queue.enqueue(makeBatch(energy: 10, includesNutrition: true), receiverIdentity: "synthetic")
+            let newer = try queue.enqueue(makeBatch(energy: 20, includesNutrition: false), receiverIdentity: "synthetic")
+            try await queue.prepareNutritionCompatibility()
+            let child = try XCTUnwrap(queue.nutritionCompatibleItems(for: "synthetic", support: .unsupported).first)
+            if !rejectChild { try queue.markUploaded(child) }
+            try queue.recordDirectFailure(itemID: rejectChild ? child.id : newer.id, generation: "g1", status: 422)
+            let reopened = try FileOutbox(directory: root)
+            XCTAssertEqual(try reopened.directHold(reopened.pendingItems(), generation: "g1"), rejectChild ? .rejected : nil)
+            try await reopened.prepareNutritionCompatibility()
+            for support in [NutritionSupport.unsupported, .supported] {
+                let logical = try reopened.nutritionCompatibleItems(for: "synthetic", support: support)
+                let window = try reopened.directUploadWindow(logical, generation: "g1", owned: [], limit: 1)
+                let blocked = rejectChild || support == .unsupported
+                XCTAssertEqual(window.isEmpty, blocked)
+                XCTAssertEqual(try reopened.directHold(reopened.pendingItems(), generation: "g1"), blocked ? .rejected : nil)
+                if let first = window.first {
+                    XCTAssertNotEqual(first.id, newer.id)
+                    XCTAssertNotEqual(first.id, child.id)
+                }
+            }
+        }
+    }
+
+    @MainActor
     func testCapabilityUpgradeDoesNotReplayAcknowledgedOlderWorkout() async throws {
         // Given acknowledged supported records followed by a newer acknowledged update.
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -256,6 +285,17 @@ final class NutritionOrderingTests: XCTestCase {
         let supported = try XCTUnwrap(outbox.nutritionCompatibleItems(for: "synthetic", support: .unknown).first)
         XCTAssertThrowsError(try FileOutbox.assertReadableByLegacyV3Reader(directory: root))
 
+        let manifest = root.appendingPathComponent(".fifo-sequence")
+        let original = try Data(contentsOf: manifest)
+        var edited = try XCTUnwrap(JSONSerialization.jsonObject(with: original) as? [String: Any])
+        var entries = try XCTUnwrap(edited["entries"] as? [[String: Any]])
+        entries[0]["directPayloadSHA256"] = String(repeating: "a", count: 64)
+        edited["entries"] = entries
+        try JSONSerialization.data(withJSONObject: edited).write(to: manifest, options: .atomic)
+        XCTAssertThrowsError(try FileOutbox(directory: root)) {
+            guard case FileOutboxNutritionError.invalidSplit = $0 else { return XCTFail("Unexpected error: \($0)") }
+        }
+        try original.write(to: manifest, options: .atomic)
         try makeBatch(energy: 99, includesNutrition: false).write(to: supported.fileURL, options: .atomic)
 
         XCTAssertThrowsError(try FileOutbox(directory: root)) {
@@ -266,6 +306,11 @@ final class NutritionOrderingTests: XCTestCase {
     }
 
     private func makeBatch(energy: Double, includesNutrition: Bool) throws -> Data {
+        try Self.workoutBatch(energy: energy, includesNutrition: includesNutrition,
+                              source: HealthBridgeSource(sourceKey: "synthetic.phone", name: "Synthetic Phone", kind: .phone))
+    }
+
+    static func workoutBatch(energy: Double, includesNutrition: Bool, source: HealthBridgeSource) throws -> Data {
         let window = HealthBridgeTimeWindow(
             startTime: "2026-10-01T00:00:00Z", endTime: "2026-10-02T00:00:00Z"
         )
@@ -279,14 +324,14 @@ final class NutritionOrderingTests: XCTestCase {
         )
         let batch = HealthBridgeBatchV1(
             generatedAt: window.endTime, exportWindow: window,
-            sources: [HealthBridgeSource(sourceKey: "synthetic.phone", name: "Synthetic Phone", kind: .phone)],
+            sources: [source],
             healthTypes: includesNutrition ? [workout, nutrition] : [workout],
             samples: includesNutrition ? [HealthBridgeSample(
-                clientRecordID: "synthetic-protein", sourceKey: "synthetic.phone", typeCode: "dietary_protein",
+                clientRecordID: "synthetic-protein", sourceKey: source.sourceKey, typeCode: "dietary_protein",
                 startTime: window.startTime, endTime: window.endTime, value: 12, unit: "g"
             )] : [],
             workouts: [HealthBridgeWorkout(
-                clientRecordID: "synthetic-workout", sourceKey: "synthetic.phone", workoutType: "running",
+                clientRecordID: "synthetic-workout", sourceKey: source.sourceKey, workoutType: "running",
                 startTime: window.startTime, endTime: window.endTime,
                 durationSeconds: 60, energyKcal: energy
             )],

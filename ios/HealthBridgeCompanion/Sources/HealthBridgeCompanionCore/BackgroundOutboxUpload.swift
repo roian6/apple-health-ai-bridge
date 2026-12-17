@@ -469,7 +469,13 @@ public final class FileBackgroundUploadTaskOwnershipStore: @unchecked Sendable {
     private let lock = NSLock()
     private var callbacks: [Int: BackgroundUploadTaskCompletion] = [:]
     var completionWriteProbe: ((Bool) throws -> Void)?
+    private struct PendingRemoval {
+        let owner: BackgroundUploadTaskOwnership
+        let confirmed: @Sendable () -> Void
+    }
+    private var pendingRemovals: [Int: PendingRemoval] = [:]
     private var needsMetadataRepair = false
+    var beforeRemovalVerification: (() throws -> Void)?
 
     public init(fileURL: URL, fileManager: FileManager = .default) throws {
         self.fileURL = fileURL
@@ -491,11 +497,42 @@ public final class FileBackgroundUploadTaskOwnershipStore: @unchecked Sendable {
     }
 
     public func records() throws -> [BackgroundUploadTaskOwnership] {
+        try reconcileRemovals()
+    }
+
+    // Keep event ownership even if both hardening and its verification read
+    // fail. The next locked read can confirm the rename or retry the exact owner.
+    func removeFinalized(_ owner: BackgroundUploadTaskOwnership, confirmed: @escaping @Sendable () -> Void) throws {
+        guard owner.completion != nil else { throw BackgroundUploadTaskOwnershipStoreError.invalidManifest }
+        _ = try reconcileRemovals(adding: PendingRemoval(owner: owner, confirmed: confirmed))
+    }
+
+    private func reconcileRemovals(adding request: PendingRemoval? = nil) throws -> [BackgroundUploadTaskOwnership] {
+        var confirmed: [PendingRemoval] = []
         lock.lock()
-        defer { lock.unlock() }
-        let manifest = try loadManifest()
-        if needsMetadataRepair, !manifest.records.isEmpty {
-            try? hardenManifest()
+        defer {
+            lock.unlock()
+            confirmed.forEach { $0.confirmed() }
+        }
+        if let request {
+            let id = request.owner.taskID
+            if let pending = pendingRemovals[id], pending.owner != request.owner {
+                throw BackgroundUploadTaskOwnershipStoreError.duplicateTaskID
+            }
+            pendingRemovals[id] = request
+        }
+        var manifest = try loadManifest()
+        if needsMetadataRepair, !manifest.records.isEmpty { try? hardenManifest() }
+        for (id, pending) in pendingRemovals {
+            if let index = manifest.records.firstIndex(where: { $0.taskID == id }) {
+                guard manifest.records[index] == pending.owner else {
+                    throw BackgroundUploadTaskOwnershipStoreError.invalidManifest
+                }
+                manifest.records.remove(at: index)
+                try persistRemoval(manifest)
+            }
+            pendingRemovals[id] = nil
+            confirmed.append(pending)
         }
         return manifest.records.sorted { $0.taskID < $1.taskID }
     }
@@ -506,7 +543,8 @@ public final class FileBackgroundUploadTaskOwnershipStore: @unchecked Sendable {
 
     public func begin(_ record: BackgroundUploadTaskOwnership) throws {
         try mutate { manifest in
-            guard !manifest.records.contains(where: { $0.taskID == record.taskID }) else {
+            guard pendingRemovals[record.taskID] == nil,
+                  !manifest.records.contains(where: { $0.taskID == record.taskID }) else {
                 throw BackgroundUploadTaskOwnershipStoreError.duplicateTaskID
             }
             manifest.records.append(record)
@@ -569,8 +607,9 @@ public final class FileBackgroundUploadTaskOwnershipStore: @unchecked Sendable {
         } catch {
             // A post-rename protection error must not strand the completed
             // event. Verify the entire surviving owner set under the lock.
-            guard try loadManifest().records == manifest.records else { throw error }
             needsMetadataRepair = !manifest.records.isEmpty
+            try beforeRemovalVerification?()
+            guard try loadManifest().records == manifest.records else { throw error }
         }
     }
 
