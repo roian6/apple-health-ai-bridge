@@ -116,11 +116,38 @@ native_required() {
   while IFS= read -r -d '' path; do
     seen=1
     case "$path" in
-      # Ubuntu skips the Darwin importer and database alias tests in ios.yml.
+      # Darwin pytest in ios.yml and Swift replay in run-checks.sh use these inputs.
       src/health_bridge/storage/_database_lock_files.py|src/health_bridge/storage/_database_locks.py|\
       src/health_bridge/storage/_database_descriptors.py|tests/storage/test_sqlite_schema.py|\
-      tests/mailbox/test_importer_darwin.py|tests/mailbox/importer_support.py)
+      tests/mailbox/test_importer_darwin.py|tests/mailbox/importer_support.py|\
+      tests/receiver/delivery_acceptance_support.py|tests/receiver/test_receiver_source_binding.py|\
+      tests/__init__.py|tests/conftest.py|tests/mailbox/__init__.py|tests/mailbox/conftest.py|\
+      tests/receiver/__init__.py|tests/receiver/conftest.py|tests/storage/__init__.py|tests/storage/conftest.py)
         return 0 ;;
+      # These source inspections run in Linux pytest. Keep unreviewed iOS tests native.
+      tests/guardrails/test_ios_app_privacy.py|\
+      tests/guardrails/test_ios_background_sync_diagnostics.py|\
+      tests/guardrails/test_ios_causal_diagnostics.py|\
+      tests/guardrails/test_ios_connection_terminal_barrier.py|\
+      tests/guardrails/test_ios_mailbox_ack_diagnostics.py|\
+      tests/guardrails/test_ios_mailbox_ack_scanner.py|\
+      tests/guardrails/test_ios_mailbox_diagnostic_visibility.py|\
+      tests/guardrails/test_ios_mailbox_layout.py|\
+      tests/guardrails/test_ios_mailbox_manual_completion.py|\
+      tests/guardrails/test_ios_mailbox_public_documents_qa.py|\
+      tests/guardrails/test_ios_mailbox_publication_effects.py|\
+      tests/guardrails/test_ios_mailbox_publication_interpolation.py|\
+      tests/guardrails/test_ios_mailbox_publication_order.py|\
+      tests/guardrails/test_ios_mailbox_qa_isolation.py|\
+      tests/guardrails/test_ios_mailbox_qa_pairing.py|\
+      tests/guardrails/test_ios_mailbox_qa_publication.py|\
+      tests/guardrails/test_ios_outbox_coordination.py|\
+      tests/guardrails/test_ios_outbox_delivery_coordinator.py|\
+      tests/guardrails/test_ios_receiver_catalog_parity.py|\
+      tests/guardrails/test_ios_sleep_durability.py|\
+      tests/guardrails/test_ios_transport_selection.py|\
+      tests/guardrails/test_ios_unified_sync_coverage.py)
+        continue ;;
       *.swift|*.xcodeproj/*|*.xcworkspace/*|ios/*|macos/*|\
       docs/reference/batch*|docs/reference/delivery*|docs/receiver-capabilities.md|\
       src/health_bridge/contract/*|src/health_bridge/mcp/types.py|\

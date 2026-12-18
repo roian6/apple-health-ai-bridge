@@ -81,6 +81,31 @@ def test_cli_reference_covers_registered_public_commands_and_options() -> None:
             )
 
 
+def _run_cli_examples(commands: list[str], db: Path) -> list[str]:
+    runner = CliRunner()
+    outputs: list[str] = []
+    for block in commands:
+        for line in block.splitlines():
+            arguments = shlex.split(line)
+            assert arguments[:3] == ["uv", "run", "health-bridge"], line
+            args = [str(db) if arg == "$QA_DB" else arg for arg in arguments[3:]]
+            if not outputs:
+                completed = run(
+                    ["health-bridge", *args],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+                assert completed.returncode == 0, completed.stderr
+                outputs.append(completed.stdout)
+            else:
+                result = runner.invoke(app, args)
+                assert result.exit_code == 0, (line, result.stderr, result.exception)
+                outputs.append(result.stdout)
+    return outputs
+
+
 def test_reference_examples_run_through_cli_and_all_mcp_tools(tmp_path: Path) -> None:
     # Given
     tmp_path.chmod(0o700)
@@ -98,17 +123,7 @@ def test_reference_examples_run_through_cli_and_all_mcp_tools(tmp_path: Path) ->
     assert commands
     assert len(requests) == len(MCP_TOOL_DEFINITIONS)
     # When
-    outputs: list[str] = []
-    for block in commands:
-        for line in block.splitlines():
-            arguments = [
-                str(db) if arg == "$QA_DB" else arg for arg in shlex.split(line)
-            ]
-            completed = run(
-                arguments, capture_output=True, text=True, timeout=30, check=False
-            )
-            assert completed.returncode == 0, completed.stderr
-            outputs.append(completed.stdout)
+    outputs = _run_cli_examples(commands, db)
     completed = run(
         ["uv", "run", "health-bridge", "mcp", "start", "--db", str(db)],
         input="\n".join(request.model_dump_json() for request in requests) + "\n",

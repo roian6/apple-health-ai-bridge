@@ -642,7 +642,9 @@ def test_mailbox_worker_failure_makes_server_health_non_ok(
         tmp_path / "receiver.sqlite",
         mailbox_worker=worker,
     )
-    server_thread = Thread(target=server.serve_forever, daemon=True)
+    server_thread = Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+    )
     worker.start()
     server_thread.start()
     try:

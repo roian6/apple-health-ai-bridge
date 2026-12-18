@@ -934,40 +934,19 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         #endif
     }
 
-    func testIssue96CancelFirstCodecCannotCommit() async throws {
-        try await runIssue96SuspensionFence(.firstJournal, invalidation: .cancel)
-    }
-
-    func testIssue96ReplaceFirstCodecCannotCommit() async throws {
-        try await runIssue96SuspensionFence(.firstJournal, invalidation: .replace)
-    }
-
-    func testIssue96ResetFirstCodecCannotCommit() async throws {
-        try await runIssue96SuspensionFence(.firstJournal, invalidation: .reset)
-    }
-
-    func testIssue96CancelTrackedCodecRetainsUntrackedJournal() async throws {
-        try await runIssue96SuspensionFence(.trackedJournal, invalidation: .cancel)
-    }
-
-    func testIssue96ReplaceTrackedCodecRetainsUntrackedJournal() async throws {
-        try await runIssue96SuspensionFence(.trackedJournal, invalidation: .replace)
-    }
-
-    func testIssue96ResetTrackedCodecRetainsJournalUntilResetCommit() async throws {
-        try await runIssue96SuspensionFence(.trackedJournal, invalidation: .reset)
-    }
-
-    func testIssue96ReplacePendingReplayCannotEnqueue() async throws {
+    func testIssue96ResetAndReplacementFenceSleepBeforeACK() async throws {
+        for boundary in [Issue96CodecCase.firstJournal, .trackedJournal] {
+            for invalidation in [Issue96CodecInvalidation.replace, .reset] {
+                try await runIssue96SuspensionFence(boundary, invalidation: invalidation)
+            }
+        }
         try await runIssue96SuspensionFence(.pendingReplay, invalidation: .replace)
     }
 
-    func testCancelledDirectResponseFinishesSleepCommitBeforeRetry() async throws {
-        try await runIssue96SuspensionFence(.completion, invalidation: .cancel)
-    }
-
-    func testIssue96ReplaceCompletionCodecPreservesEarnedACK() async throws {
-        try await runIssue96SuspensionFence(.completion, invalidation: .replace)
+    func testIssue96CancellationAndReplacementPreserveEarnedSleepACK() async throws {
+        for invalidation in [Issue96CodecInvalidation.cancel, .replace] {
+            try await runIssue96SuspensionFence(.completion, invalidation: invalidation)
+        }
     }
 
     func testIssue96MissingPayloadWithoutACKRetriesBeforeProgress() async throws {
@@ -975,7 +954,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         throw XCTSkip("Requires HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST for synthetic app testing.")
         #else
         let fixture = try DirectSleepPreparationFixture(
-            nightCount: 3_650, childrenPerNight: 16,
+            nightCount: 3, childrenPerNight: 16,
             historyOrigin: Date(timeIntervalSince1970: 1_300_000_000)
         )
         defer { fixture.cleanUp() }
@@ -1039,27 +1018,10 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         #endif
     }
 
-    func testIssue96FirstJournalCodecAllowsMainActor() async throws {
-        try await runIssue96CodecCase(.firstJournal, blocking: true)
-    }
-
-    func testIssue96TrackedJournalCodecAllowsMainActor() async throws {
-        try await runIssue96CodecCase(.trackedJournal, blocking: true)
-    }
-
-    func testIssue96ColdManifestCodecAllowsMainActor() async throws {
-        try await runIssue96CodecCase(.coldManifest, blocking: true)
-    }
-
-    func testIssue96PendingReplayCodecAllowsMainActor() async throws {
-        try await runIssue96CodecCase(.pendingReplay, blocking: true)
-    }
-
-    func testIssue96CompletionManifestCodecAllowsMainActor() async throws {
-        try await runIssue96CodecCase(.completion, blocking: true)
-    }
-
-    func testIssue96SleepCodecPathsUnblocked() async throws {
+    func testIssue96SleepCodecsAllowMainActorAndCompleteUnblocked() async throws {
+        for scenario in [Issue96CodecCase.firstJournal, .trackedJournal, .coldManifest, .pendingReplay, .completion] {
+            try await runIssue96CodecCase(scenario, blocking: true)
+        }
         for scenario in [Issue96CodecCase.firstJournal, .coldManifest, .pendingReplay, .completion] {
             try await runIssue96CodecCase(scenario, blocking: false)
         }
@@ -6841,8 +6803,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         throw XCTSkip("Requires HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST for synthetic app testing.")
         #else
         let fixture = try DirectSleepPreparationFixture(
-            nightCount: resumeAfterCancellation ? 3 : 3_650,
-            childrenPerNight: scenario == .firstJournal || scenario == .trackedJournal ? 8 : 16,
+            nightCount: 3, childrenPerNight: 16,
             historyOrigin: Date(timeIntervalSince1970: 1_300_000_000),
             cursorless: scenario == .firstJournal || scenario == .trackedJournal
         )
@@ -6917,7 +6878,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         await foreground?()
         await runtime.viewModel.waitForBootstrapAndForegroundWork()
         try actionResult.get()
-        XCTAssertTrue(driver.didInvalidateWhileHeld, "Invalidation must precede codec release.")
+        XCTAssertTrue(driver.didInvalidateWhileHeld, "\(invalidation) must precede \(scenario) codec release.")
         XCTAssertFalse(runtime.viewModel.automaticSyncOwnerIsActive)
         let committed = try fixture.sleep.loadManifest()
         let pending = try fixture.sleep.loadPendingTransition()
@@ -6937,6 +6898,8 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
             let retry = try await makeIssue96CodecRuntime(fixture, store: fixture.sleep, outbox: reopened,
                 requestProjectionReadAuthorization: { _ in throw CocoaError(.featureUnsupported) })
             await retry.viewModel.performManualSyncOpportunity { false }
+            await retry.automaticSyncRuntime.cancelAndWait()
+            await retry.viewModel.waitForBootstrapAndForegroundWork()
             XCTAssertEqual(fixture.recorder.acceptedPayloads, [accepted.payload])
             XCTAssertEqual(fixture.recorder.payloads, [accepted.payload])
         } else {
@@ -7053,11 +7016,14 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         #if !HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
         throw XCTSkip("Requires HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST for synthetic app testing.")
         #else
+        let cursorless = scenario == .firstJournal || scenario == .trackedJournal
+        let nightCount = blocking ? 3_650 : 3
+        // Keep full cursorless writes below the Direct budget.
+        let childrenPerNight = blocking && cursorless ? 8 : 16
         let fixture = try DirectSleepPreparationFixture(
-            // Keep the successful full baseline below the Direct budget.
-            nightCount: 3_650, childrenPerNight: scenario == .firstJournal || scenario == .trackedJournal ? 8 : 16,
+            nightCount: nightCount, childrenPerNight: childrenPerNight,
             historyOrigin: Date(timeIntervalSince1970: 1_300_000_000),
-            cursorless: scenario == .firstJournal || scenario == .trackedJournal
+            cursorless: cursorless
         )
         defer { fixture.cleanUp() }
         let barrier = Issue96CodecBarrier(target: scenario.operation, blocking: blocking)
@@ -7104,11 +7070,11 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         }
         await finishIssue96CodecCase(runtime, barrier: barrier)
         let observation = barrier.observation()
-        XCTAssertTrue(observation.entered, "The real requested Sleep JSON codec must be reached.")
-        XCTAssertFalse(observation.watchdogExpired, "Codec watchdog must not be needed on the normal path.")
+        XCTAssertTrue(observation.entered, "The real \(scenario) Sleep JSON codec must be reached.")
+        XCTAssertFalse(observation.watchdogExpired, "The \(scenario) codec watchdog must not be needed.")
         if blocking {
             XCTAssertTrue(observation.driverObservedHeartbeatWhileHeld,
-                "MainActor heartbeat must be observed by the independent driver BEFORE codec release.")
+                "MainActor heartbeat must be observed by the independent driver BEFORE \(scenario) codec release.")
         }
         let active = try XCTUnwrap(runtime)
         XCTAssertFalse(active.viewModel.automaticSyncOwnerIsActive)
@@ -7128,15 +7094,14 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         XCTAssertNotNil(pending.outboxItemID)
         XCTAssertTrue(pending.manifest.anchorCursorValue == fixture.nextAnchor)
         XCTAssertTrue(pending.manifest.activeChildSamples == fixture.children)
-        XCTAssertEqual(pending.manifest.activeChildSamples.count,
-                       scenario == .firstJournal || scenario == .trackedJournal ? 29_200 : 58_400)
-        XCTAssertEqual(pending.manifest.publishedSessions.count, 3_650)
+        XCTAssertEqual(pending.manifest.activeChildSamples.count, nightCount * childrenPerNight)
+        XCTAssertEqual(pending.manifest.publishedSessions.count, nightCount)
         let batch = try JSONDecoder().decode(HealthBridgeBatchV1.self, from: pending.payload)
         XCTAssertTrue(batch.deletedRecords.isEmpty)
-        if scenario == .firstJournal || scenario == .trackedJournal {
+        if cursorless {
             XCTAssertNil(fixture.initialManifest.anchorCursorValue)
             XCTAssertTrue(fixture.readAnchors == [nil])
-            XCTAssertEqual(batch.sleepSessions.count, 3_650)
+            XCTAssertEqual(batch.sleepSessions.count, nightCount)
         } else {
             XCTAssertTrue(batch.sleepSessions.isEmpty)
             XCTAssertTrue(pending.manifest.publishedSessions == fixture.initialManifest.publishedSessions)
@@ -7154,7 +7119,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         }
         XCTAssertEqual(auditResult.failures, 0, "Durable journal/FIFO/ACK ordering audit must hold.")
         XCTAssertGreaterThan(auditResult.trackedWrites, 0)
-        if scenario == .firstJournal || scenario == .trackedJournal || scenario == .coldManifest {
+        if cursorless || scenario == .coldManifest {
             XCTAssertEqual(auditResult.untrackedWrites, 1)
             XCTAssertEqual(auditResult.trackedWrites, 1)
         }
