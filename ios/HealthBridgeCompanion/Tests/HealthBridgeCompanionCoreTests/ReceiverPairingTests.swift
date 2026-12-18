@@ -72,56 +72,30 @@ final class ReceiverPairingTests: XCTestCase {
         XCTAssertNil(invitation.mailboxProtocolVersion)
     }
 
-    func testExplicitMailboxInvitationRequiresMailboxProtocolV1() throws {
-        let invitation = try ReceiverPairingInvitation(
-            jsonData: Data(mailboxInvitationJSON.utf8)
-        )
-
-        XCTAssertEqual(invitation.transport, .mailbox)
-        XCTAssertEqual(invitation.mailboxProtocolVersion, 1)
-    }
-
-    func testMailboxCapabilityWithoutExplicitTransportIsRejected() {
-        let capabilityOnly = legacyDirectInvitationJSON.replacingOccurrences(
-            of: "\n}",
-            with: ",\n  \"mailbox_protocol_version\": 1\n}"
-        )
-
-        XCTAssertThrowsError(
-            try ReceiverPairingInvitation(jsonData: Data(capabilityOnly.utf8))
-        ) { error in
-            XCTAssertEqual(error as? ReceiverPairingBundleError, .unsupportedTransport)
-        }
-    }
-
-    func testAmbiguousDirectMailboxCapabilityIsRejected() {
-        let ambiguous = validInvitationJSON.replacingOccurrences(
-            of: "\n}",
-            with: ",\n  \"mailbox_protocol_version\": 1\n}"
-        )
-
-        XCTAssertThrowsError(
-            try ReceiverPairingInvitation(jsonData: Data(ambiguous.utf8))
-        ) { error in
-            XCTAssertEqual(error as? ReceiverPairingBundleError, .unsupportedTransport)
-        }
-    }
-
-    func testMailboxTransportRejectsMissingOrUnsupportedCapability() {
-        let missingCapability = mailboxInvitationJSON.replacingOccurrences(
-            of: ",\n  \"mailbox_protocol_version\": 1",
-            with: ""
-        )
-        let unsupportedCapability = mailboxInvitationJSON.replacingOccurrences(
-            of: "\"mailbox_protocol_version\": 1",
-            with: "\"mailbox_protocol_version\": 2"
-        )
-
-        for json in [missingCapability, unsupportedCapability] {
-            XCTAssertThrowsError(
-                try ReceiverPairingInvitation(jsonData: Data(json.utf8))
-            ) { error in
-                XCTAssertEqual(error as? ReceiverPairingBundleError, .unsupportedTransport)
+    func testMailboxTransportRequiresExplicitTransportAndVersionOne() {
+        let capability = ",\n  \"mailbox_protocol_version\": 1"
+        let rows = [
+            ("explicit mailbox v1", mailboxInvitationJSON, true),
+            ("capability without transport", legacyDirectInvitationJSON.replacingOccurrences(
+                of: "\n}", with: capability + "\n}"
+            ), false),
+            ("direct with capability", validInvitationJSON.replacingOccurrences(
+                of: "\n}", with: capability + "\n}"
+            ), false),
+            ("missing version", mailboxInvitationJSON.replacingOccurrences(of: capability, with: ""), false),
+            ("unsupported version", mailboxInvitationJSON.replacingOccurrences(
+                of: capability, with: ",\n  \"mailbox_protocol_version\": 2"
+            ), false),
+        ]
+        for (label, json, accepted) in rows {
+            do {
+                let invitation = try ReceiverPairingInvitation(jsonData: Data(json.utf8))
+                XCTAssertTrue(accepted, label)
+                XCTAssertEqual(invitation.transport, .mailbox, label)
+                XCTAssertEqual(invitation.mailboxProtocolVersion, 1, label)
+            } catch {
+                XCTAssertFalse(accepted, label)
+                XCTAssertEqual(error as? ReceiverPairingBundleError, .unsupportedTransport, label)
             }
         }
     }
@@ -160,87 +134,46 @@ final class ReceiverPairingTests: XCTestCase {
         }
     }
 
-    func testManualPairingNormalizesCodeAndDerivesReceiverEndpoints() throws {
-        let manual = try ReceiverManualPairing(
-            serverURLString: "https://health-bridge.example.test",
-            invitationCode: " abcde fghjk mnpqr "
-        )
-
-        XCTAssertEqual(manual.invitationCode, "ABCDE-FGHJK-MNPQR")
-        XCTAssertEqual(manual.receiverURL.absoluteString, "https://health-bridge.example.test/v1/batches")
-        XCTAssertEqual(manual.redeemURL.absoluteString, "https://health-bridge.example.test/v1/pairing/redeem")
-    }
-
-    func testManualPairingKeepsPathPrefixBeforeBatchEndpoint() throws {
-        let encoded = "https://health-bridge.example.test:8443/a%2Fb/c%20d"
+    func testManualPairingNormalizesCodeAndDerivesReceiverEndpoints() {
+        let root = "https://health-bridge.example.test"
+        let encoded = root + ":8443/a%2Fb/c%20d"
         let original = encoded + "/v1/batches?keep=1#fragment"
-        let pairing = try ReceiverManualPairing(serverURLString: original, invitationCode: "abcde-fghjk-mnpqr")
-        XCTAssertEqual(pairing.receiverURL.absoluteString, original)
-        XCTAssertEqual(pairing.redeemURL.absoluteString, encoded + "/v1/pairing/redeem")
-
-        let manual = try ReceiverManualPairing(
-            serverURLString: " https://health-bridge.example.test:8443/api/health-bridge/v1/batches ",
-            invitationCode: "abcde-fghjk-mnpqr"
-        )
-
-        XCTAssertEqual(
-            manual.receiverURL.absoluteString,
-            "https://health-bridge.example.test:8443/api/health-bridge/v1/batches"
-        )
-        XCTAssertEqual(
-            manual.redeemURL.absoluteString,
-            "https://health-bridge.example.test:8443/api/health-bridge/v1/pairing/redeem"
-        )
-    }
-
-    func testManualPairingRedeemsAtOriginRootWhenServerPathIsNotTheBatchEndpoint() throws {
-        for serverURLString in [
-            "https://health-bridge.example.test/v1/batches",
-            "https://health-bridge.example.test/custom/upload",
-            "https://health-bridge.example.test/api/health-bridge",
-        ] {
-            let manual = try ReceiverManualPairing(
-                serverURLString: serverURLString,
-                invitationCode: "abcde-fghjk-mnpqr"
-            )
-
-            XCTAssertEqual(manual.receiverURL.absoluteString, serverURLString)
-            XCTAssertEqual(
-                manual.redeemURL.absoluteString,
-                "https://health-bridge.example.test/v1/pairing/redeem",
-                serverURLString
-            )
+        let prefix = root + ":8443/api/health-bridge"
+        let batches = "/v1/batches"
+        let redeem = "/v1/pairing/redeem"
+        let code = "abcde-fghjk-mnpqr"
+        let rows = [
+            ("root", root, " abcde fghjk mnpqr ", root + batches, root + redeem),
+            ("escaped prefix", original, code, original, encoded + redeem),
+            ("trimmed prefix", " \(prefix)\(batches) ", code, prefix + batches, prefix + redeem),
+            ("batch endpoint", root + batches, code, root + batches, root + redeem),
+            ("custom upload", root + "/custom/upload", code, root + "/custom/upload", root + redeem),
+            ("non-batch path", root + "/api/health-bridge", code, root + "/api/health-bridge", root + redeem),
+        ]
+        for (label, server, input, receiverURL, redeemURL) in rows {
+            do {
+                let manual = try ReceiverManualPairing(serverURLString: server, invitationCode: input)
+                XCTAssertEqual(manual.invitationCode, "ABCDE-FGHJK-MNPQR", label)
+                XCTAssertEqual(manual.receiverURL.absoluteString, receiverURL, label)
+                XCTAssertEqual(manual.redeemURL.absoluteString, redeemURL, label)
+            } catch {
+                XCTFail("\(label) threw \(error)")
+            }
         }
     }
 
-    func testIncomingPairingPolicyImportsWhenNothingIsPending() {
-        XCTAssertEqual(
-            ReceiverIncomingPairingPolicy.decision(
-                hasPendingPairing: false,
-                matchesPendingInvitation: false
-            ),
-            .importIncoming
-        )
-    }
-
-    func testIncomingPairingPolicyResumesOnlyTheMatchingPendingInvitation() {
-        XCTAssertEqual(
-            ReceiverIncomingPairingPolicy.decision(
-                hasPendingPairing: true,
-                matchesPendingInvitation: true
-            ),
-            .resumeMatchingPending
-        )
-    }
-
-    func testIncomingPairingPolicyRejectsDifferentInvitationWithoutRetryingPending() {
-        XCTAssertEqual(
-            ReceiverIncomingPairingPolicy.decision(
-                hasPendingPairing: true,
-                matchesPendingInvitation: false
-            ),
-            .rejectDifferentPending
-        )
+    func testIncomingPairingPolicy() {
+        let rows: [(String, Bool, Bool, ReceiverIncomingPairingDecision)] = [
+            ("nothing pending", false, false, .importIncoming),
+            ("matching invitation", true, true, .resumeMatchingPending),
+            ("different invitation", true, false, .rejectDifferentPending),
+        ]
+        for (label, pending, matches, expected) in rows {
+            let decision = ReceiverIncomingPairingPolicy.decision(
+                hasPendingPairing: pending, matchesPendingInvitation: matches
+            )
+            XCTAssertEqual(decision, expected, label)
+        }
     }
 }
 

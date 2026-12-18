@@ -2,110 +2,92 @@ import XCTest
 @testable import HealthBridgeCompanionCore
 
 final class CompanionSyncPresentationTests: XCTestCase {
-    func testFreshUnpairedStateIsNeutral() {
-        let presentation = makePresentation(connected: false)
-
-        XCTAssertEqual(presentation.phase, .unpaired)
-        XCTAssertEqual(presentation.tone, .neutral)
+    private struct Row {
+        let label: String
+        let presentation: CompanionSyncPresentation
+        let phase: CompanionSyncPresentation.Phase
+        let tone: CompanionSyncPresentation.Tone
+        var detail: String?
     }
 
-    func testRecoveryOutranksPairingActivityErrorsAndQueuedWork() {
-        let presentation = makePresentation(
-            syncing: true, error: true, pending: 2,
-            pairing: true, pendingPairing: true, recovery: true
-        )
-
-        XCTAssertEqual(presentation.phase, .recoveryRequired)
-        XCTAssertEqual(presentation.tone, .error)
-    }
-
-    func testPairingActivityOutranksPendingPairingAndStaleError() {
-        let presentation = makePresentation(
-            connected: false, error: true, pending: 2,
-            pairing: true, pendingPairing: true
-        )
-
-        XCTAssertEqual(presentation.phase, .pairing)
-        XCTAssertEqual(presentation.tone, .active)
-    }
-
-    func testPendingPairingOutranksDisconnectedQueueAndError() {
-        let presentation = makePresentation(
-            connected: false, error: true, pending: 2, pendingPairing: true
-        )
-
-        XCTAssertEqual(presentation.phase, .pendingPairing)
-        XCTAssertEqual(presentation.tone, .attention)
-    }
-
-    func testDisconnectedQueuedWorkIsActionableRatherThanUnpairedOrActive() {
-        for mailbox in [false, true] {
-            let presentation = makePresentation(
-                connected: false, syncing: true, error: true, pending: 2,
-                mailbox: mailbox
-            )
-
-            XCTAssertEqual(presentation.phase, .connectionRequired)
-            XCTAssertEqual(presentation.tone, .attention)
+    private func check(_ rows: [Row]) {
+        for row in rows {
+            XCTAssertEqual(row.presentation.phase, row.phase, row.label)
+            XCTAssertEqual(row.presentation.tone, row.tone, row.label)
+            if let detail = row.detail {
+                XCTAssertTrue(row.presentation.detail.contains(detail), "\(row.label) expected \(detail)")
+            }
         }
     }
 
-    func testBlockedSavedConnectionDoesNotAppearReadyOrActive() {
-        let presentation = makePresentation(syncing: true, canSend: false)
-
-        XCTAssertEqual(presentation.phase, .connectionRequired)
-        XCTAssertEqual(presentation.tone, .attention)
+    func testSyncPhasePrecedence() {
+        check([
+            Row(label: "recovery outranks pairing, sync, error and queue", presentation: makePresentation(
+                syncing: true, error: true, pending: 2, pairing: true, pendingPairing: true, recovery: true
+            ), phase: .recoveryRequired, tone: .error),
+            Row(label: "pairing outranks pending and stale error", presentation: makePresentation(
+                connected: false, error: true, pending: 2, pairing: true, pendingPairing: true
+            ), phase: .pairing, tone: .active),
+            Row(label: "pending pairing outranks disconnected queue and error", presentation: makePresentation(
+                connected: false, error: true, pending: 2, pendingPairing: true
+            ), phase: .pendingPairing, tone: .attention),
+            Row(label: "blocked saved connection", presentation: makePresentation(syncing: true, canSend: false),
+                phase: .connectionRequired, tone: .attention),
+            Row(label: "sync outranks error, queue and permissions", presentation: makePresentation(
+                permissionsRequested: false, syncing: true, error: true, pending: 2
+            ), phase: .syncing, tone: .active),
+            Row(label: "error outranks neutral setup", presentation: makePresentation(
+                connected: false, permissionsRequested: false, error: true
+            ), phase: .needsAttention, tone: .error),
+            Row(label: "error outranks queue and permissions", presentation: makePresentation(
+                permissionsRequested: false, error: true, pending: 2
+            ), phase: .needsAttention, tone: .error),
+        ])
     }
 
-    func testDirectSyncingStaysStableAcrossFileBoundariesWhileMailboxShowsCounts() {
+    func testQueueAndRoutePresentation() {
+        for mailbox in [false, true] {
+            let route = mailbox ? "mailbox" : "direct"
+            check([
+                Row(label: "disconnected \(route) queue", presentation: makePresentation(
+                    connected: false, syncing: true, error: true, pending: 2, mailbox: mailbox
+                ), phase: .connectionRequired, tone: .attention),
+                Row(label: "\(route) queue outranks permissions", presentation: makePresentation(
+                    permissionsRequested: false, pending: 2, mailbox: mailbox
+                ), phase: mailbox ? .mailboxQueued : .directQueued, tone: .attention),
+            ])
+        }
+        check([
+            Row(label: "published mailbox queue", presentation: makePresentation(
+                permissionsRequested: false, pending: 2, mailbox: true, published: true
+            ), phase: .mailboxConfirmationWaiting, tone: .attention),
+            Row(label: "empty mailbox sync", presentation: makePresentation(syncing: true, mailbox: true),
+                phase: .syncing, tone: .active, detail: "0 queued on this iPhone, 0 in flight"),
+        ])
+        assertDirectSyncingStaysStableAcrossFileBoundariesWhileMailboxShowsCounts()
+        assertDirectQueueDuringRefillAndRetry()
+    }
+
+    private func assertDirectSyncingStaysStableAcrossFileBoundariesWhileMailboxShowsCounts() {
         let syncing = makePresentation(syncing: true)
+        XCTAssertEqual(syncing.phase, .syncing)
+        XCTAssertEqual(syncing.tone, .active)
         XCTAssertEqual(syncing.title, "Syncing")
         XCTAssertEqual(syncing.detail, "Checking for changes and syncing available data.")
         for (pending, active) in [(0, 0), (5, 0), (5, 1), (1, 1), (0, 0)] {
-            XCTAssertEqual(makePresentation(syncing: true, pending: pending, inFlight: active), syncing)
+            XCTAssertEqual(
+                makePresentation(syncing: true, pending: pending, inFlight: active),
+                syncing,
+                "Direct sync with \(pending) pending and \(active) in flight"
+            )
         }
         let mailbox = makePresentation(syncing: true, pending: 5, inFlight: 1, mailbox: true)
+        XCTAssertEqual(mailbox.phase, .syncing)
+        XCTAssertEqual(mailbox.tone, .active)
         XCTAssertEqual(mailbox.detail, "4 queued on this iPhone, 1 in flight.")
     }
 
-    func testActiveSyncOutranksErrorQueueAndPermissionRequest() {
-        let presentation = makePresentation(
-            permissionsRequested: false, syncing: true, error: true, pending: 2
-        )
-
-        XCTAssertEqual(presentation.phase, .syncing)
-        XCTAssertEqual(presentation.tone, .active)
-    }
-
-    func testErrorOutranksQueuePermissionRequestAndNeutralSetup() {
-        for connected in [false, true] {
-            let presentation = makePresentation(
-                connected: connected, permissionsRequested: false, error: true,
-                pending: connected ? 2 : 0
-            )
-
-            XCTAssertEqual(presentation.phase, .needsAttention)
-            XCTAssertEqual(presentation.tone, .error)
-        }
-    }
-
-    func testQueuedRouteOutranksPermissionRequestAndNeverReportsReady() {
-        let cases: [(Bool, Bool, CompanionSyncPresentation.Phase)] = [
-            (false, false, .directQueued),
-            (true, false, .mailboxQueued),
-            (true, true, .mailboxConfirmationWaiting),
-        ]
-        for (mailbox, published, expected) in cases {
-            let presentation = makePresentation(
-                permissionsRequested: false, pending: 2, mailbox: mailbox, published: published
-            )
-
-            XCTAssertEqual(presentation.phase, expected)
-            XCTAssertEqual(presentation.tone, .attention)
-        }
-    }
-
-    func testAutomaticDirectQueueDescribesBestEffortRetry() {
+    private func assertDirectQueueDuringRefillAndRetry() {
         let sending = makePresentation(pending: 5, inFlight: 3, settling: true)
         XCTAssertEqual(sending.title, "Sending queued uploads")
         XCTAssertEqual(sending.detail, "2 queued on this iPhone, 3 in flight.")
@@ -118,28 +100,27 @@ final class CompanionSyncPresentationTests: XCTestCase {
         XCTAssertEqual(makePresentation(pending: 1, settling: true, mailbox: true).phase, .mailboxQueued)
         XCTAssertEqual(makePresentation(settling: true).phase, .ready)
 
-        let presentation = makePresentation(pending: 1, automatic: true)
-
-        XCTAssertEqual(presentation.phase, .directQueued)
-        XCTAssertEqual(presentation.title, "Waiting to send")
-        XCTAssertTrue(presentation.detail.contains("Automatic Sync can retry"))
+        let retry = makePresentation(pending: 1, automatic: true)
+        XCTAssertEqual(retry.title, "Waiting to send")
+        check([
+            Row(label: "automatic retry", presentation: retry, phase: .directQueued,
+                tone: .attention, detail: "Automatic Sync can retry"),
+        ])
     }
 
-    func testPermissionRequestNeededForBothSavedRoutes() {
+    func testPermissionRequestAndNeutralReadiness() {
+        check([
+            Row(label: "fresh", presentation: makePresentation(connected: false), phase: .unpaired, tone: .neutral),
+        ])
         for mailbox in [false, true] {
-            let presentation = makePresentation(permissionsRequested: false, mailbox: mailbox)
-
-            XCTAssertEqual(presentation.phase, .permissionRequestNeeded)
-            XCTAssertEqual(presentation.tone, .attention)
-        }
-    }
-
-    func testRequestedPermissionsAndEmptyQueueMeanOnlyNeutralReadiness() {
-        for mailbox in [false, true] {
-            let presentation = makePresentation(mailbox: mailbox)
-
-            XCTAssertEqual(presentation.phase, .ready)
-            XCTAssertEqual(presentation.tone, .neutral)
+            let route = mailbox ? "mailbox" : "direct"
+            check([
+                Row(label: "\(route) needs permission request", presentation: makePresentation(
+                    permissionsRequested: false, mailbox: mailbox
+                ), phase: .permissionRequestNeeded, tone: .attention),
+                Row(label: "\(route) empty queue", presentation: makePresentation(mailbox: mailbox),
+                    phase: .ready, tone: .neutral),
+            ])
         }
     }
 
