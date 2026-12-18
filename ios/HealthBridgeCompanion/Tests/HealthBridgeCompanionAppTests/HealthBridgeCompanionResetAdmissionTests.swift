@@ -339,7 +339,8 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
             await fulfillment(of: [reply.held], timeout: 5)
             let remaining = replies.count - index
             XCTAssertEqual(model.pendingOutboxCount, remaining)
-            XCTAssertEqual(model.syncPresentation.detail, "\(remaining - 1) queued on this iPhone, 1 in flight.")
+            XCTAssertEqual(model.syncPresentation.phase, .syncing)
+            XCTAssertEqual(model.syncPresentation.detail, "Checking for changes and syncing available data.")
             XCTAssertTrue(reply.release())
         }
         _ = await drain.value
@@ -2214,6 +2215,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
 
     func testThreeIndependentUploadsReportFailureBeforeCollectionRelease() async throws {
         try await exerciseThreeLeases(finishWake: false)
+        try await checkBackgroundSettlement(.journalFailure)
     }
 
     func testFinishedWakeIgnoresTwoLiveLeasesAndStaleEnumeration() async throws {
@@ -2224,6 +2226,108 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         for finishFirst in [false, true] {
             try await exerciseThreeLeases(finishWake: finishFirst, refill: true)
         }
+        try await checkBackgroundSettlement(.refill)
+        try await checkBackgroundSettlement(.deferredRefill)
+        try await checkBackgroundSettlement(.cancelDeferredRefill)
+    }
+
+    private enum BackgroundSettlement { case refill, deferredRefill, cancelDeferredRefill, journalFailure }
+
+    private func checkBackgroundSettlement(_ scenario: BackgroundSettlement) async throws {
+        #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+        let fixture = try AutomaticStepsFaultFixture()
+        defer { fixture.cleanUp() }
+        let runtime = try await makeStepsFaultRuntime(fixture, platformBackgroundPayloadDrain: { true })
+        let model = runtime.viewModel
+        let settings = fixture.makeSettingsStore(defaults: try XCTUnwrap(UserDefaults(suiteName: fixture.suiteName)))
+        let generation = settings.receiverSettingsGenerationToken
+        let binding = try XCTUnwrap(settings.receiverBindingID)
+        let queue = try FileOutbox(directory: fixture.root.appendingPathComponent("outbox"))
+        let owners = try FileBackgroundUploadTaskOwnershipStore(fileURL: fixture.root.appendingPathComponent("tasks"))
+        if scenario == .journalFailure { owners.completionWriteProbe = { _ in throw CocoaError(.fileWriteUnknown) } }
+        let uploader = BackgroundURLSessionOutboxUploader(receiverSettingsStore: settings, taskOwnershipStore: owners)
+        uploader.testConfiguration = .ephemeral
+        uploader.testConfiguration?.protocolClasses = [PayloadFenceURLProtocol.self]
+        uploader.setAutomaticContinuationAdmissionOpen(true)
+        model.observeBackgroundUploads(uploader)
+        let barrier = BackgroundURLSessionOutboxUploader.CollectionBarrier()
+        defer { barrier.release() }
+        let now = Date()
+        // Two uploads in the same lane force a zero-flight gap before refill.
+        for _ in 0..<2 {
+            let batch = try XCTUnwrap(GenericQuantitySyncBatchFactory.makeAnchoredQuantityBatches(
+                changes: .init(typeCode: "steps", samples: [.init(uuid: UUID(), typeCode: "steps", start: now, end: now, value: 1)],
+                               deletedSamples: [], anchorCursorValue: UUID().uuidString, windowStart: now, windowEnd: now)
+            ).first)
+            let ledger = try DirectUploadLedger(batches: [batch], generation: generation, generations: [:], checkpoints: [])
+            _ = try queue.enqueueSequence([HealthBridgeBatchEncoder().encode(batch)], receiverIdentity: binding, direct: ledger)
+        }
+        let responses = ResponseBarrier()
+        defer { responses.release() }
+        let started = expectation(description: "First upload started")
+        fixture.recorder.setHeldResponseHandler { resume in
+            guard responses.hold(resume) else { return false }
+            started.fulfill()
+            return true
+        }
+        let scheduled = try await uploader.schedulePendingUploads(
+            outbox: queue, receiverURL: XCTUnwrap(URL(string: settings.receiverURLString)),
+            bearerToken: settings.loadBearerToken(), receiverGeneration: generation, receiverBindingID: binding,
+            collectionBarrier: barrier
+        )
+        XCTAssertEqual(scheduled, 1)
+        await fulfillment(of: [started], timeout: 10)
+        XCTAssertEqual(model.syncPresentation.title, "Sending queued uploads")
+        let refresh = uploader.flightChanged
+        var titles: [String] = []
+        uploader.flightChanged = {
+            refresh?()
+            titles.append(model.syncPresentation.title)
+        }
+        defer { uploader.flightChanged = nil }
+        func waitForActivity(_ condition: @escaping @MainActor @Sendable () -> Bool) async {
+            let changed = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                MainActor.assumeIsolated { condition() }
+            }, object: nil)
+            await fulfillment(of: [changed], timeout: 10)
+        }
+
+        fixture.recorder.setHeldResponseHandler { responses.hold($0) }
+        responses.resumeOne()
+        await waitForActivity { model.backgroundInFlightCount == 0 }
+        XCTAssertEqual(model.syncPresentation.title, "Updating upload queue")
+        XCTAssertFalse(titles.contains("Waiting to send"))
+        XCTAssertFalse(model.syncPresentationIsActive)
+        XCTAssertFalse(uploader.uploadActivity(binding: binding, generation: "other").settling)
+        let waitForEvents = scenario == .deferredRefill || scenario == .cancelDeferredRefill
+        if waitForEvents {
+            uploader.setBackgroundCompletionHandler(forSessionIdentifier: BackgroundURLSessionOutboxUploader.sessionIdentifier) {}
+        }
+        barrier.release()
+        if waitForEvents {
+            await waitForActivity { uploader.refillAfterEvents }
+            XCTAssertEqual(model.syncPresentation.title, "Updating upload queue")
+            if scenario == .cancelDeferredRefill { uploader.setAutomaticContinuationAdmissionOpen(false) }
+            uploader.urlSessionDidFinishEvents(forBackgroundURLSession: URLSession.shared)
+        }
+        if scenario == .refill || scenario == .deferredRefill {
+            await waitForActivity { model.backgroundInFlightCount == 1 }
+            XCTAssertEqual(model.syncPresentation.title, "Sending queued uploads")
+            responses.release()
+        }
+        await waitForActivity {
+            model.backgroundInFlightCount == 0 && !uploader.uploadActivity(binding: binding, generation: generation).settling
+        }
+        if scenario == .journalFailure || scenario == .cancelDeferredRefill {
+            XCTAssertEqual(try owners.records().count, scenario == .journalFailure ? 1 : 0)
+            XCTAssertEqual(model.pendingOutboxCount, scenario == .journalFailure ? 2 : 1)
+            XCTAssertEqual(model.syncPresentation.title, "Waiting to send")
+        } else {
+            XCTAssertFalse(titles.contains("Waiting to send"), "\(titles)")
+            XCTAssertEqual(model.syncPresentation.phase, .ready)
+            XCTAssertTrue(try queue.pendingItems().isEmpty)
+        }
+        #endif
     }
 
     private func exerciseThreeLeases(finishWake: Bool, refill: Bool = false) async throws {
@@ -2360,6 +2464,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
             }, object: nil)
             await fulfillment(of: [completed], timeout: 30)
             XCTAssertEqual(runtime.viewModel.backgroundInFlightCount, 0)
+            XCTAssertEqual(runtime.viewModel.syncPresentation.title, "Updating upload queue")
             XCTAssertEqual(try ownership.records().count, 3)
             barrier.release()
         }
@@ -2370,6 +2475,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         if refill {
             XCTAssertTrue(try queue.pendingItems().isEmpty)
         } else {
+            XCTAssertEqual(runtime.viewModel.syncPresentation.title, "Waiting to send")
             XCTAssertEqual(try queue.pendingItems(), items)
             XCTAssertEqual(try queue.directUploadWindow(items, generation: generation, owned: [], limit: 3, now: beforeFailure), [items[4]])
         }

@@ -83,11 +83,13 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
         XCTAssertTrue(fixture.receiver.batches.isEmpty)
         XCTAssertEqual(viewModel.syncPresentation.phase, .directQueued)
         XCTAssertTrue(viewModel.syncPresentation.detail.contains("Sync Now"), viewModel.syncPresentation.detail)
+        let waiting = viewModel.syncPresentation
+        XCTAssertEqual(waiting.title, "Waiting to send")
         viewModel.setAutomaticSyncOwnerActive(true)
         XCTAssertEqual(viewModel.syncPresentation.phase, .syncing)
-        XCTAssertTrue(viewModel.activityStatusDetail.contains("1 queued"))
-        XCTAssertTrue(viewModel.activityStatusDetail.contains("0 in flight"))
+        XCTAssertEqual(viewModel.activityStatusDetail, "Checking for changes and syncing available data.")
         viewModel.setAutomaticSyncOwnerActive(false)
+        XCTAssertEqual(viewModel.syncPresentation, waiting)
 
         await runtime.viewModel.performPrimaryAction()
 
