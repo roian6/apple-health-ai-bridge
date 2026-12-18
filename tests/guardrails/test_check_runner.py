@@ -18,7 +18,7 @@ APP_CASES: Final = {
     "CompanionConnectionPresentationAppTests": 11,
     "CompanionPairingInputAppTests": 25,
     "CompanionSyncPresentationAppTests": 66,
-    "HealthBridgeCompanionResetAdmissionTests": 158,
+    "HealthBridgeCompanionResetAdmissionTests": 146,
     "MailboxForegroundLaunchCatchUpTests": 49,
     "MailboxReceiverCapabilitiesTests": 9,
     "NutritionCompatibilityAppTests": 27,
@@ -63,8 +63,20 @@ if [[ "$program" == swift && "$1" == test && "$FAIL_ON" != swift-missing ]]; the
   echo 'Executed 3 tests, with 0 failures'
 fi
 if [[ "$program" == xcodebuild && " $* " == *" -showdestinations "* ]]; then
-  if [[ "$FAIL_ON" == cold-destination && ! -e "$CHECK_CALLS.cold" ]]; then
+  if [[ "$FAIL_ON" == discovery-error ]]; then
+    echo "Scheme unavailable" >&2
+    exit 65
+  fi
+  if [[ "$FAIL_ON" == hung-discovery ||
+        ( "$FAIL_ON" == cold-timeout && ! -e "$CHECK_CALLS.cold" ) ||
+        ( "$FAIL_ON" == timeout-then-ineligible && ! -e "$CHECK_CALLS.cold" ) ]]; then
     touch "$CHECK_CALLS.cold"
+    echo "Waiting for CoreSimulator"
+    exec sleep 30
+  fi
+  if [[ ( "$FAIL_ON" == cold-destination || "$FAIL_ON" == timeout-then-ineligible ) &&
+        ! -e "$CHECK_CALLS.ineligible" ]]; then
+    touch "$CHECK_CALLS.ineligible"
     echo "Ineligible destinations for the scheme: { platform:iOS Simulator, id:$PHONE }"
     exit 0
   fi
@@ -321,7 +333,7 @@ def test_hosted_shards_cover_every_suite_once_on_disposable_devices(
 ) -> None:
     environment, calls = tools
     covered: set[str] = set()
-    for shard, count in ((1, 250), (2, 142)):
+    for shard, count in ((1, 238), (2, 142)):
         _ = subprocess.run(
             ["/bin/bash", str(RUNNER), "native-builds", "full", f"shard-{shard}"],
             env=environment,
@@ -378,6 +390,69 @@ def test_cold_destination_retries_until_the_booted_device_is_eligible(
     assert first[-1] == "-showdestinations"
     assert app[-1] == "test"
     assert delete[2:] == ["simctl", "delete", PHONE]
+
+
+@pytest.mark.parametrize(
+    ("failure", "attempts", "diagnostic"),
+    [
+        ("cold-timeout", 2, "Timed out listing scheme destinations (attempt 1)"),
+        (
+            "timeout-then-ineligible",
+            3,
+            "Timed out listing scheme destinations (attempt 1)",
+        ),
+        ("hung-discovery", 2, "xcodebuild -showdestinations timed out twice"),
+        ("discovery-error", 1, "xcodebuild -showdestinations failed (exit 65)"),
+    ],
+)
+def test_shard_discovery_retries_only_transient_timeouts(
+    tools: tuple[Mapping[str, str], Path],
+    tmp_path: Path,
+    failure: str,
+    attempts: int,
+    diagnostic: str,
+) -> None:
+    environment, calls = tools
+    # Exercise real subprocess timeout and cleanup with a shorter clock in the child.
+    _ = (tmp_path / "sitecustomize.py").write_text(
+        """import subprocess
+run = subprocess.run
+def short_run(command, **kwargs):
+    if "-showdestinations" in command:
+        assert 90 <= kwargs["timeout"] <= 120
+        kwargs["timeout"] = 0.5
+    return run(command, **kwargs)
+subprocess.run = short_run
+"""
+    )
+    result = subprocess.run(
+        ["/bin/bash", str(RUNNER), "native-builds", "native", "shard-2"],
+        env={**environment, "FAIL_ON": failure, "PYTHONPATH": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+    assert diagnostic in result.stderr
+    recorded = _calls(calls)
+    discoveries = [call for call in recorded if "-showdestinations" in call]
+    assert len(discoveries) == attempts
+    assert all(call == discoveries[0] for call in discoveries)
+    assert recorded[-1][2:] == ["simctl", "delete", PHONE]
+    tests = [call for call in recorded if "test" in call]
+    if failure in {"cold-timeout", "timeout-then-ineligible"}:
+        assert result.returncode == 0
+        assert len(tests) == 1
+        assert f"platform=iOS Simulator,id={PHONE}" in tests[0]
+    else:
+        assert result.returncode == 1
+        assert not tests
+        assert recorded[-3][2:] == ["simctl", "list", "runtimes"]
+        assert (
+            "Scheme unavailable"
+            if failure == "discovery-error"
+            else "Waiting for CoreSimulator"
+        ) in result.stderr
 
 
 @pytest.mark.parametrize("lane", ["shard-1", "shard-2"])
