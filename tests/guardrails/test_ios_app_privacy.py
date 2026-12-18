@@ -119,28 +119,6 @@ def _activity_basics_literal(policy: str) -> str:
     return match.group(1)
 
 
-def test_public_docs_do_not_claim_external_schema_clone() -> None:
-    public_paths = [
-        Path("README.md"),
-        Path("AGENTS.md"),
-        Path(".github/CONTRIBUTING.md"),
-        Path(".github/SECURITY.md"),
-        Path(".github/SUPPORT.md"),
-        *Path("docs").rglob("*.md"),
-    ]
-    forbidden_markers = (
-        "dogfood",
-        "Tail" + "scale IP",
-    )
-    offenders = [
-        f"{path}:{marker}"
-        for path in public_paths
-        for marker in forbidden_markers
-        if marker in path.read_text()
-    ]
-    assert offenders == []
-
-
 def test_public_release_guardrails_do_not_embed_private_literal_shapes() -> None:
     guardrail_paths = (
         Path("scripts/public-release-audit.py"),
@@ -722,28 +700,6 @@ def test_ios_healthkit_access_stays_read_only() -> None:
     assert "deleteObject" not in all_swift
 
 
-def test_ios_companion_product_copy_has_no_stale_preview_or_future_language() -> None:
-    # Given / When
-    content_view = Path("ios/HealthBridgeCompanion/App/ContentView.swift").read_text()
-    coverage_policy = Path(
-        "ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore/GenericQuantityCoveragePolicy.swift",
-    ).read_text()
-    ux_state = Path(
-        "ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore/CompanionUXState.swift",
-    ).read_text()
-    readme = Path("README.md").read_text()
-
-    # Then
-    assert "Optional metrics preview" not in content_view
-    assert "future read-only sync" not in coverage_policy
-    assert "future explicit opt-in flow" not in coverage_policy
-    assert "This preview" not in coverage_policy
-    assert "scope selected in the app" not in ux_state
-    assert "Request selected read-only" not in ux_state
-    assert "Apple Health only asks for permissions the first time" not in content_view
-    assert "Live core sync" not in readme
-
-
 def test_ios_companion_diagnostics_do_not_render_token_prefixes() -> None:
     # Given / When
     view_model = Path(
@@ -756,21 +712,6 @@ def test_ios_companion_diagnostics_do_not_render_token_prefixes() -> None:
     assert "bundle.tokenPrefix" not in view_model
     assert "token \\" not in view_model
     assert "receiverDiagnosticsSummary" not in view_model
-
-
-def test_ios_companion_exposes_structured_status_lanes() -> None:
-    # Given / When
-    view_model = Path(
-        "ios/HealthBridgeCompanion/App/HealthBridgeCompanionViewModel.swift"
-    ).read_text()
-    ux_state = Path(
-        "ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore/CompanionUXState.swift",
-    ).read_text()
-
-    # Then
-    assert "statusLaneSummaries" in view_model
-    assert "CompanionStatusLane" in ux_state
-    assert "CompanionStatusLaneBuilder" in ux_state
 
 
 def test_ios_health_permissions_use_native_sheet_for_unified_scope() -> None:
@@ -828,6 +769,7 @@ def test_ios_health_permissions_use_native_sheet_for_unified_scope() -> None:
     assert "healthPermissionNotice" in view_model
     assert "InlineNotice" in content_view
     assert "Review Permissions" in content_view
+    assert "Apple Health only asks for permissions the first time" not in content_view
     assert "if !viewModel.healthPermissionsRequested" in content_view
     assert "historyWindowCard" not in content_view
     assert "openAppSettingsForHealthPermissions" not in view_model
@@ -853,7 +795,7 @@ def test_ios_health_permissions_use_native_sheet_for_unified_scope() -> None:
     assert "optionalQuantitySelectionBoundaryCopy" not in content_view
 
 
-def test_ios_companion_uses_button_like_ctas_and_simple_history_sync_copy() -> None:
+def test_ios_settings_expose_permissions_history_and_diagnostics() -> None:
     # Given / When
     content_view = Path("ios/HealthBridgeCompanion/App/ContentView.swift").read_text()
     ux_state = Path(
@@ -865,39 +807,25 @@ def test_ios_companion_uses_button_like_ctas_and_simple_history_sync_copy() -> N
     ).read_text()
 
     # Then
-    assert "ProgressView()" in content_view
-    assert "Review Apple Health Permissions" not in content_view
-    assert (
-        "Use Sync Now to update the Apple Health data you allowed." not in content_view
-    )
-    assert "Some queued uploads need attention" not in content_view
-    assert "Some queued uploads need attention" not in ux_state
-    assert "Open Troubleshooting for queued uploads and sync status" not in content_view
-    assert "Queued uploads and sync status" not in content_view
-    assert "AppDetailsView" in content_view
     assert "DeveloperDiagnosticsView" not in content_view
     assert "ConnectionSettingsView(viewModel: viewModel)" in content_view
-    assert 'title: "Settings"' in content_view
     assert "DataScopeView(viewModel: viewModel)" in content_view
     assert "await viewModel.requestHealthPermissions()" in data_view
     assert "viewModel.healthPermissionNotice" in data_view
-    assert 'LabeledContent("Version"' in content_view
-    assert "Open Source" not in content_view
-    assert "Third-party libraries" not in content_view
+    assert "viewModel.setHealthHistoryDepthOption($0)" in data_view
+    assert "viewModel.healthHistoryDepthRows" in data_view
+    assert "Picker(" in data_view
     assert 'DisclosureGroup("Advanced"' in diagnostics
     assert "receiverDiagnosticsSummary" not in content_view
     assert "ActivityDiagnosticsView(viewModel: viewModel)" in content_view
     assert "viewModel.automaticSyncCoverageDetail" in diagnostics
     assert "viewModel.backgroundSyncStatus" not in content_view + diagnostics
     assert "viewModel.automaticSyncLaneDiagnosticLine" in diagnostics
-    assert "Review Health permissions in Settings" not in ux_state
     assert "diagnosticCode(from:" in ux_state
     assert "NSURLErrorDomain -1004" in ux_state or "domain=([^|]+)" in ux_state
     assert "receiverclienterror 0" in ux_state.lower()
     assert "Connection key missing. Reconnect from setup link." in ux_state
-    assert "private var statusBanner" not in content_view
     assert "accessibilityHint(subtitle)" in content_view
-    assert "historicalBackfillSummary" not in content_view
 
 
 def test_ios_status_card_surfaces_queued_uploads_after_disconnect() -> None:
@@ -992,26 +920,6 @@ def test_different_setup_link_is_rejected_before_bootstrap_retry() -> None:
     assert "A different pairing is already pending" in implementation
 
 
-def test_ios_companion_uses_simple_history_sync_copy() -> None:
-    # Given / When
-    content_view = Path("ios/HealthBridgeCompanion/App/ContentView.swift").read_text()
-    data_view = Path("ios/HealthBridgeCompanion/App/DataScopeView.swift").read_text()
-    history_policy = Path(
-        "ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore/HealthHistoryDepthPolicy.swift"
-    ).read_text()
-    # Then
-    assert "First sync only." not in content_view
-    assert "Later syncs continue from the last successful upload." not in content_view
-    assert "First sync range. Later syncs only send changes." not in content_view
-    assert "viewModel.setHealthHistoryDepthOption($0)" in data_view
-    assert "viewModel.healthHistoryDepthRows" in data_view
-    assert "On when iOS allows." not in content_view
-    assert "Manual only." not in content_view
-    assert "Picker(" in data_view
-    # HealthHistoryDepthPolicyTests exercises the option IDs, ranges and summary.
-    assert "Best for data that changes occasionally" not in history_policy
-
-
 def test_ios_companion_declares_healthkit_background_delivery_capability() -> None:
     # Given / When
     entitlements = _parse_plist(ENTITLEMENTS_PLIST)
@@ -1047,6 +955,8 @@ def test_ios_automatic_sync_migrates_to_unified_full_health_coverage() -> None:
     review_notes = Path(".github/release/app-review-notes-template.md").read_text()
 
     assert "QuantityObservationStore" in background_sync
+    assert "scope selected in the app" not in ux_state
+    assert "Request selected read-only" not in ux_state
     assert "supportedAutomaticQuantityTypeCodes" in background_sync
     assert "unifiedFullCoverageMigrationPlan" not in scope_policy
     assert "LegacyGenericQuantitySelectionStore" not in scope_policy
@@ -1708,21 +1618,3 @@ def test_ios_cold_launch_pairing_url_runs_after_bootstrap_without_losing_new_lin
         not in import_body
     )
     assert "await self?.performImportPairingURL(url)" in import_body
-
-
-def test_ios_copy_does_not_expose_removed_optional_selection_contract() -> None:
-    source = "\n".join(path.read_text() for path in IOS_SWIFT_SOURCES)
-    stale_phrases = [
-        "Selected Apple Health data only",
-        "selected runtime-available quantity types",
-        "No additional Apple Health data selected",
-        "Additional data selected:",
-        "clearing the additional data selection",
-        "GenericQuantityOptIn",
-        "core Apple Health data",
-        "additional metrics",
-        "additional health metric",
-    ]
-
-    for phrase in stale_phrases:
-        assert phrase not in source

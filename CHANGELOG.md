@@ -4,6 +4,26 @@
 
 Changes on `main` may be ahead of the published versions listed below.
 
+### iOS Companion 1.2.4 (59)
+
+- Automatic Direct sync groups changes into fewer uploads and can continue
+  with independent uploads while another waits. When a HealthKit read is
+  inconclusive, the app waits before retrying. Local diagnostics show sync
+  timing ([#244](https://github.com/roian6/apple-health-ai-bridge/pull/244),
+  [#245](https://github.com/roian6/apple-health-ai-bridge/pull/245)).
+- Direct keeps each queued batch until it verifies the Receiver’s receipt.
+  The app also limits the size of Steps and Sleep batches before queuing them
+  ([#247](https://github.com/roian6/apple-health-ai-bridge/pull/247),
+  [#248](https://github.com/roian6/apple-health-ai-bridge/pull/248)).
+- When Apple Health reports an addition and deletion for the same record
+  together, the deletion takes precedence. Resetting private sync data
+  preserves the order of changes
+  ([#246](https://github.com/roian6/apple-health-ai-bridge/pull/246),
+  [#249](https://github.com/roian6/apple-health-ai-bridge/pull/249)).
+
+Keep your existing Receiver/CLI `1.3.0` installation and pairing. Batch
+Protocol remains `health_bridge.batch.v1` (`1.0.0`).
+
 ### iOS Companion 1.2.3 (58)
 
 - With Encrypted iCloud Mailbox, tap **Sync Now** again after the Receiver

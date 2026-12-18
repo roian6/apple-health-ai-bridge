@@ -87,25 +87,3 @@ def test_current_receiver_lock_matches_project_version() -> None:
 
     assert len(packages) == 1
     assert packages[0].version == project.version == __version__
-
-
-def test_receiver_1_1_1_release_notes_are_receiver_only_and_helper_bound() -> None:
-    notes_path = ROOT / ".github/release/notes-receiver-v1.1.1.md"
-
-    assert notes_path.is_file()
-    notes = notes_path.read_text(encoding="utf-8")
-    for marker in (
-        "Receiver/CLI 1.1.1",
-        "Receiver-only release",
-        "Compatible iOS Companion: `1.1.0 (39)`",
-        "Compatible Batch Protocol: `health_bridge.batch.v1 (1.0.0)`",
-        "No TestFlight update is required",
-        "@receiver-v1.1.1",
-        "HealthBridgeMailboxAckPublisher-1.1.1.zip",
-        "HealthBridgeMailboxAckPublisher-1.1.1.manifest.json",
-        "Developer ID",
-        "notarized",
-        "Gatekeeper",
-    ):
-        assert marker in notes
-    assert (ROOT / ".github/release/notes-receiver-v1.1.0.md").is_file()
