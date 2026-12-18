@@ -18,34 +18,42 @@ METADATA: Final = (
     ".github/ISSUE_TEMPLATE/config.yml",
     ".github/pull_request_template.md",
 )
-SCOPED: Final = (
-    ("README.md", "maintenance"),
-    (".github/SUPPORT.md", "maintenance"),
-    (".coderabbit.yaml", "maintenance"),
-    (".github/labeler.yml", "full"),
-    (".github/workflows/labels.yml", "full"),
-    ("assets/brand/health-bridge-lockup.svg", "maintenance"),
-    ("assets/brand/build.py", "full"),
-    ("docs/examples/demo.py", "full"),
-    ("docs/reference/cli.md", "maintenance"),
-    ("src/health_bridge/queries/daily.py", "python"),
-    ("src/health_bridge/mcp/server.py", "python"),
-    ("tests/queries/test_date_boundaries.py", "python"),
-    ("ios/HealthBridgeCompanion/App/ContentView.swift", "native"),
-    ("scripts/generate_brand_assets.py", "native"),
-    ("tests/guardrails/test_ios_app_privacy.py", "native"),
-    ("tests/guardrails/test_ios_sleep_durability.py", "native"),
-    (".github/linters/swiftlint.yml", "full"),
-    ("scripts/public-release-audit.py", "catalog"),
-    ("tests/guardrails/test_client_catalog.py", "catalog"),
-    ("assets/clients/provenance.json", "catalog"),
-    ("macos/HealthBridgeMailboxAckPublisher/main.swift", "helper"),
-    ("ios/HealthBridgeCompanion/MailboxQA/MailboxQAApp.swift", "qa"),
-    ("src/health_bridge/mcp/types.py", "full"),
-    ("ios/HealthBridgeCompanion/Sources/DeliveryProtocolV1.swift", "full"),
-    ("ios/HealthBridgeCompanion/Package.swift", "full"),
-    ("macos/HealthBridgeMailboxAckPublisher/Sources/main.swift", "full"),
-)
+SCOPED: Final = {
+    "documentation": (
+        ("README.md", "maintenance"),
+        (".github/SUPPORT.md", "maintenance"),
+        (".coderabbit.yaml", "maintenance"),
+        ("assets/brand/health-bridge-lockup.svg", "maintenance"),
+        ("docs/reference/cli.md", "maintenance"),
+        ("scripts/public-release-audit.py", "catalog"),
+        ("tests/guardrails/test_client_catalog.py", "catalog"),
+        ("assets/clients/provenance.json", "catalog"),
+    ),
+    "runtime": (
+        ("src/health_bridge/queries/daily.py", "python"),
+        ("src/health_bridge/mcp/server.py", "python"),
+        ("tests/queries/test_date_boundaries.py", "python"),
+    ),
+    "native-helper": (
+        ("ios/HealthBridgeCompanion/App/ContentView.swift", "native"),
+        ("scripts/generate_brand_assets.py", "native"),
+        ("tests/guardrails/test_ios_app_privacy.py", "native"),
+        ("tests/guardrails/test_ios_sleep_durability.py", "native"),
+        ("macos/HealthBridgeMailboxAckPublisher/main.swift", "helper"),
+        ("ios/HealthBridgeCompanion/MailboxQA/MailboxQAApp.swift", "qa"),
+    ),
+    "shared-fallback": (
+        (".github/labeler.yml", "full"),
+        (".github/workflows/labels.yml", "full"),
+        ("assets/brand/build.py", "full"),
+        ("docs/examples/demo.py", "full"),
+        (".github/linters/swiftlint.yml", "full"),
+        ("src/health_bridge/mcp/types.py", "full"),
+        ("ios/HealthBridgeCompanion/Sources/DeliveryProtocolV1.swift", "full"),
+        ("ios/HealthBridgeCompanion/Package.swift", "full"),
+        ("macos/HealthBridgeMailboxAckPublisher/Sources/main.swift", "full"),
+    ),
+}
 UNCLASSIFIED: Final = (
     "src/health_bridge/__init__.py",
     "pyproject.toml",
@@ -93,17 +101,29 @@ def _scope(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-@pytest.fixture
-def history(tmp_path: Path) -> tuple[Path, str]:
-    repo = tmp_path / "repo"
-    repo.mkdir()
+@pytest.fixture(scope="session")
+def history_template(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, str]:
+    repo = tmp_path_factory.mktemp("scope-base")
     _ = _git(repo, "init", "--template=", "-b", "main")
     _ = _git(repo, "config", "core.filemode", "true")
-    for name in (*METADATA, *UNCLASSIFIED, *(name for name, _ in SCOPED)):
+    reviewed = (name for group in SCOPED.values() for name, _ in group)
+    for name in (*METADATA, *UNCLASSIFIED, *reviewed):
         path = repo / name
         path.parent.mkdir(parents=True, exist_ok=True)
         _ = path.write_text("synthetic original\n")
     return repo, _commit(repo)
+
+
+def _clone_history(template: tuple[Path, str], destination: Path) -> tuple[Path, str]:
+    source, base = template
+    _ = _git(destination.parent, "clone", "--template=", str(source), destination.name)
+    _ = _git(destination, "config", "core.filemode", "true")
+    return destination, base
+
+
+@pytest.fixture
+def history(history_template: tuple[Path, str], tmp_path: Path) -> tuple[Path, str]:
+    return _clone_history(history_template, tmp_path / "repo")
 
 
 @pytest.mark.parametrize("name", METADATA)
@@ -211,18 +231,19 @@ def test_invalid_pr_ref_fails_closed(history: tuple[Path, str], head: str) -> No
     assert result.stdout not in {"maintenance\n", "python\n", "native\n"}
 
 
-@pytest.mark.parametrize(("name", "expected"), SCOPED)
+@pytest.mark.parametrize("consumer", SCOPED)
 def test_component_profiles_follow_reviewed_consumers(
-    history: tuple[Path, str], name: str, expected: str
+    history_template: tuple[Path, str], tmp_path: Path, consumer: str
 ) -> None:
-    # Given: an existing reviewed component path and ordinary content modification.
-    repo, base = history
-    _ = (repo / name).write_text("synthetic updated\n")
-    head = _commit(repo)
-    # When: the same classifier used in CI processes its committed diff.
-    result = _scope(repo, "classify", "pull_request", base, head)
-    # Then: shared/native-generator inputs are not mistaken for passive docs.
-    assert (result.returncode, result.stdout) == (0, f"{expected}\n"), result.stderr
+    failures: list[str] = []
+    for index, (name, expected) in enumerate(SCOPED[consumer]):
+        # Give every path its own committed diff against the same base.
+        repo, base = _clone_history(history_template, tmp_path / str(index))
+        _ = (repo / name).write_text("synthetic updated\n")
+        result = _scope(repo, "classify", "pull_request", base, _commit(repo))
+        if (result.returncode, result.stdout) != (0, f"{expected}\n"):
+            failures.append(f"{name} expected {expected}, got {result}")
+    assert not failures, "\n".join(failures)
 
 
 @pytest.mark.parametrize(

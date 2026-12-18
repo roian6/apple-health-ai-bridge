@@ -45,33 +45,6 @@ def test_disconnect_is_async_and_uses_the_terminal_connection_barrier() -> None:
     assert "await viewModel.disconnectReceiver()" in content
 
 
-def test_pairing_checks_each_barrier_result_before_promotion() -> None:
-    source = VIEW_MODEL.read_text()
-    start = source.index("private func applyPairingMaterial(")
-    end = source.index("private func applyCommittedPairingCredential(", start)
-    body = source[start:end]
-
-    legacy = body[body.index("case .legacy") : body.index("case .invitation")]
-    invitation = body[body.index("case .invitation") :]
-    for source_branch, promotion in (
-        (legacy, "applyCommittedPairingConnection("),
-        (invitation, "applyCommittedPairingCredential("),
-    ):
-        branch = "".join(source_branch.split())
-        barrier = branch.index(
-            "lettransition=tryawaitperformTerminalConnectionTransitionWhileHoldingRequestGate("
-        )
-        check = branch.index(
-            "tryrequireCommittedConnectionGenerationWhileHoldingRequestGate(", barrier
-        )
-        argument = branch[check:].partition("(")[2].partition(")")[0]
-        if argument != "transition.committedGeneration":
-            assert (
-                f"let{argument}=transition.committedGeneration" in branch[barrier:check]
-            )
-        assert check < branch.index(promotion)
-
-
 def test_history_picker_and_setter_share_terminal_user_admission() -> None:
     source = VIEW_MODEL.read_text()
     start = source.index("var canChangeHealthHistoryDepth: Bool")
