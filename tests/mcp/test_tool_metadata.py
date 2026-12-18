@@ -4,6 +4,7 @@ from typing import Final
 import pytest
 
 from health_bridge.mcp.server import dispatch_request
+from health_bridge.mcp.tools import TOOL_CALLERS
 from health_bridge.mcp.types import (
     JsonObject,
     required_list,
@@ -38,10 +39,13 @@ def listed_tools(tmp_path: Path) -> dict[str, JsonObject]:
         {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
     )
     tools = required_list(required_object(response["result"])["tools"])
-    return {
+    listed = {
         required_string(required_object(tool)["name"]): required_object(tool)
         for tool in tools
     }
+    assert len(listed) == len(tools)
+    assert listed.keys() == TOOL_CALLERS.keys() == TOOL_PARAMETERS.keys()
+    return listed
 
 
 def test_list_preserves_tool_and_parameter_contracts(
@@ -65,29 +69,28 @@ def test_list_preserves_tool_and_parameter_contracts(
         assert schema.get("required", []) == required
 
 
-@pytest.mark.parametrize("name", TOOL_PARAMETERS)
 def test_each_emitted_tool_has_closed_read_only_hints(
-    listed_tools: dict[str, JsonObject], name: str
+    listed_tools: dict[str, JsonObject],
 ) -> None:
-    # Given / When: each actual advertised tool.
-    tool = listed_tools[name]
-    # Then: hints describe side effects, not authorization or immutable results.
-    assert tool.get("annotations") == {
-        "readOnlyHint": True,
-        "destructiveHint": False,
-        "idempotentHint": True,
-        "openWorldHint": False,
-    }
+    # Hints describe side effects, not authorization or immutable results.
+    for name, tool in listed_tools.items():
+        assert tool.get("annotations") == {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        }, name
 
 
-@pytest.mark.parametrize("name", TOOL_PARAMETERS)
 def test_emitted_parameters_are_documented(
-    listed_tools: dict[str, JsonObject], name: str
+    listed_tools: dict[str, JsonObject],
 ) -> None:
-    # Given / When: descriptions consumed by the assistant through tools/list.
-    tool = listed_tools[name]
-    properties = required_object(required_object(tool["inputSchema"])["properties"])
-    # Then: tool and all accepted parameters carry usable documentation.
-    assert required_string(tool["description"]).strip()
-    for parameter in properties.values():
-        assert required_string(required_object(parameter).get("description")).strip()
+    for name, tool in listed_tools.items():
+        description = tool.get("description")
+        assert isinstance(description, str), name
+        assert description.strip(), name
+        properties = required_object(required_object(tool["inputSchema"])["properties"])
+        for key, parameter in properties.items():
+            description = required_object(parameter).get("description")
+            assert isinstance(description, str), f"{name}.{key}"
+            assert description.strip(), f"{name}.{key}"

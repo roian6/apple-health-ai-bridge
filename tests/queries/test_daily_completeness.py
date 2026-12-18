@@ -259,9 +259,13 @@ def test_fixed_twenty_four_hours_is_not_a_dst_day(
     assert observation.daily_activity_totals == {}
 
 
-@pytest.mark.parametrize(
-    "calendar_metadata",
-    [
+@pytest.mark.parametrize("marker", [None, "complete"])
+def test_invalid_calendar_metadata_cannot_certify_a_total(
+    tmp_path: Path,
+    marker: str | None,
+) -> None:
+    db_path = _ingest_samples(tmp_path, [(START, END, 6.0, DAILY)])
+    calendars: tuple[dict[str, object], ...] = (
         {"calendar_day": DAY},
         {"time_zone_identifier": "UTC"},
         {"calendar_day": DAY, "time_zone_identifier": "Not/AZone"},
@@ -275,27 +279,23 @@ def test_fixed_twenty_four_hours_is_not_a_dst_day(
         {"calendar_day": DAY, "time_zone_identifier": None},
         {"calendar_day": DAY, "time_zone_identifier": 9},
         {"calendar_day": 20260609, "time_zone_identifier": "UTC"},
-    ],
-)
-@pytest.mark.parametrize("marker", [None, "complete"])
-def test_invalid_calendar_metadata_cannot_certify_a_total(
-    tmp_path: Path,
-    calendar_metadata: dict[str, object],
-    marker: str | None,
-) -> None:
-    db_path = _ingest_samples(tmp_path, [(START, END, 6.0, DAILY)])
-    metadata = {**DAILY, **calendar_metadata}
-    if marker is not None:
-        metadata["aggregation_completeness"] = marker
-    with closing(sqlite3.connect(db_path)) as connection, connection:
-        _ = connection.execute(
-            "update samples set metadata_json = ?",
-            (json.dumps(metadata),),
+    )
+    for calendar_metadata in calendars:
+        metadata = {**DAILY, **calendar_metadata}
+        if marker is not None:
+            metadata["aggregation_completeness"] = marker
+        with closing(sqlite3.connect(db_path)) as connection, connection:
+            _ = connection.execute(
+                "update samples set metadata_json = ?",
+                (json.dumps(metadata),),
+            )
+        result = get_daily_summary(
+            db_path, start_date="2026-06-09", end_date="2026-06-11"
         )
-    result = get_daily_summary(db_path, start_date="2026-06-09", end_date="2026-06-11")
-    assert all(day.daily_activity_totals == {} for day in result.days)
-    with closing(sqlite3.connect(db_path)) as connection, connection:
-        assert connection.execute("select count(*) from samples").fetchone() == (1,)
+        assert all(day.daily_activity_totals == {} for day in result.days), metadata
+        with closing(sqlite3.connect(db_path)) as connection, connection:
+            cursor = connection.execute("select count(*) from samples")
+            assert cursor.fetchone() == (1,), metadata
 
 
 @pytest.mark.parametrize(

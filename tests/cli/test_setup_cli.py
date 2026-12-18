@@ -12,8 +12,10 @@ from typing import ClassVar, Literal, cast
 
 import pytest
 from pydantic import BaseModel, ConfigDict
+from typer.testing import CliRunner
 
 import health_bridge.cli_setup as cli_setup_module
+from health_bridge.cli import app
 
 TEST_PRIVATE_BIND_HOST = ".".join(("192", "168", "50", "9"))  # noqa: FLY002
 
@@ -496,6 +498,16 @@ def test_setup_rejects_phone_loopback_url_before_private_side_effects(
     assert not setup_page.exists()
 
 
+def _setup_failure_stderr(args: list[str], *, installed: bool) -> str:
+    if installed:
+        completed = _run_cli(*args)
+        assert completed.returncode == 1
+        return completed.stderr
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 1, result.exception
+    return result.stderr
+
+
 @pytest.mark.parametrize(
     "receiver_url",
     [
@@ -515,11 +527,12 @@ def test_setup_rejects_documentation_hosts_before_private_side_effects(
     db_path, setup_page, args = _setup_args(tmp_path)
     args[args.index("--receiver-url") + 1] = receiver_url
 
-    completed = _run_cli(*args)
+    stderr = _setup_failure_stderr(
+        args, installed=receiver_url == "https://your-private-host.example/v1/batches"
+    )
 
-    assert completed.returncode == 1
-    assert "documentation or testing hostname" in completed.stderr
-    assert "docs/setup.md" in completed.stderr
+    assert "documentation or testing hostname" in stderr
+    assert "docs/setup.md" in stderr
     assert not db_path.parent.exists()
     assert not db_path.exists()
     assert not setup_page.exists()
@@ -560,10 +573,10 @@ def test_setup_rejects_unusable_numeric_destinations_before_side_effects(
         db_path, setup_page, args = _setup_args(case_path)
         args[args.index("--receiver-url") + 1] = receiver_url
 
-        completed = _run_cli(*args)
+        stderr = _setup_failure_stderr(args, installed=index == 0)
 
-        assert completed.returncode == 1
-        assert "reachable unicast" in completed.stderr
+        assert "reachable unicast" in stderr
+        assert not db_path.parent.exists()
         assert not db_path.exists()
         assert not setup_page.exists()
 
