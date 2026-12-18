@@ -1,5 +1,6 @@
 import Foundation
 import HealthKit
+import os
 import XCTest
 @testable import HealthBridgeCompanion
 
@@ -108,12 +109,25 @@ final class NutritionReceiver: @unchecked Sendable {
 }
 
 final class NutritionURLProtocol: URLProtocol, @unchecked Sendable {
-    nonisolated(unsafe) static var receiver: NutritionReceiver?
+    // Route each synthetic session to its own receiver, including late callbacks.
+    private static let receivers = OSAllocatedUnfairLock(initialState: [String: NutritionReceiver]())
+    private static let header = "X-Synthetic-Session"
+
+    static func register(_ receiver: NutritionReceiver, id: String, configuration: URLSessionConfiguration) {
+        configuration.httpAdditionalHeaders = [header: id]
+        receivers.withLock { $0[id] = receiver }
+    }
+
+    static func remove(id: String) {
+        receivers.withLock { $0[id] = nil }
+    }
+
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         do {
-            let receiver = try XCTUnwrap(Self.receiver)
+            let id = try XCTUnwrap(request.value(forHTTPHeaderField: Self.header))
+            let receiver = try XCTUnwrap(Self.receivers.withLock { $0[id] })
             var body = request.httpBody
             if let stream = request.httpBodyStream {
                 stream.open()
@@ -187,9 +201,9 @@ final class NutritionFixture {
         anchor = try HealthKitAnchorCursorCodec.encode(HKQueryAnchor(fromValue: 42))
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [NutritionURLProtocol.self]
+        NutritionURLProtocol.register(receiver, id: suite, configuration: configuration)
         session = URLSession(configuration: configuration)
         client = ReceiverClient(session: session)
-        NutritionURLProtocol.receiver = receiver
     }
 
     func makeViewModel(
@@ -338,7 +352,7 @@ final class NutritionFixture {
 
     func cleanup() {
         session.invalidateAndCancel()
-        NutritionURLProtocol.receiver = nil
+        NutritionURLProtocol.remove(id: suite)
         defaults.removePersistentDomain(forName: suite)
         try? FileManager.default.removeItem(at: root)
     }

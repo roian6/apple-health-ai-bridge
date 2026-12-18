@@ -63,45 +63,23 @@ final class CompanionPairingInputAppTests: XCTestCase {
         XCTAssertEqual(fixture.receiver.httpRequests, 0)
     }
 
-    func testMalformedPasteExposesTypedErrorWithoutCommittingConnection() async throws {
-        let fixture = try NutritionFixture(directPairing: false)
-        defer { fixture.cleanup() }
-        let viewModel = try await fixture.makeViewModel()
-        viewModel.pairingImportText = "not-a-link"
-
-        await viewModel.importPairingText()
-
-        XCTAssertEqual(viewModel.pairingInputError, .invalidJSON)
-        XCTAssertNil(fixture.settings.receiverBindingID)
-        XCTAssertFalse(viewModel.hasPendingPairing)
-        XCTAssertEqual(viewModel.pairingImportText, "not-a-link")
-    }
-
-    func testIncomingLinkWithoutPayloadExposesTypedError() async throws {
-        let fixture = try NutritionFixture(directPairing: false)
-        defer { fixture.cleanup() }
-        let viewModel = try await fixture.makeViewModel()
-        let link = try XCTUnwrap(URL(string: "healthbridge://pair"))
-
-        await viewModel.importPairingURL(link)
-
-        XCTAssertEqual(viewModel.pairingInputError, .missingPayload)
-        XCTAssertNil(fixture.settings.receiverBindingID)
-    }
-
-    func testManualCodeErrorReplacesPreviousInputError() async throws {
-        let fixture = try NutritionFixture(directPairing: false)
-        defer { fixture.cleanup() }
-        let viewModel = try await fixture.makeViewModel()
-        viewModel.pairingImportText = "not-a-link"
-        await viewModel.importPairingText()
-        viewModel.manualPairingServer = "http://127.0.0.1:8765"
-        viewModel.manualPairingCode = "bad"
-
-        await viewModel.redeemManualPairing()
-
-        XCTAssertEqual(viewModel.pairingInputError, .invalidInvitationCode)
-        XCTAssertNil(fixture.settings.receiverBindingID)
+    func testMalformedPasteAndMissingLinkExposeTypedErrorsWithoutPairing() async throws {
+        for paste in [false, true].shuffled() {
+            let fixture = try NutritionFixture(directPairing: false)
+            defer { fixture.cleanup() }
+            let viewModel = try await fixture.makeViewModel()
+            if paste {
+                viewModel.pairingImportText = "not-a-link"
+                await viewModel.importPairingText()
+                XCTAssertEqual(viewModel.pairingInputError, .invalidJSON)
+                XCTAssertEqual(viewModel.pairingImportText, "not-a-link")
+            } else {
+                await viewModel.importPairingURL(try XCTUnwrap(URL(string: "healthbridge://pair")))
+                XCTAssertEqual(viewModel.pairingInputError, .missingPayload)
+            }
+            XCTAssertNil(fixture.settings.receiverBindingID)
+            XCTAssertFalse(viewModel.hasPendingPairing)
+        }
     }
 
     func testPairedLegacyUpgradeWithoutOrderCanDisconnectAndEnrollAgain() async throws {
@@ -520,13 +498,19 @@ final class CompanionPairingInputAppTests: XCTestCase {
         XCTAssertTrue(batch.sleepSessions.allSatisfy { $0.sourceKey == expected })
     }
 
-    func testSuccessfulRetryClearsInputError() async throws {
+    func testManualCodeErrorReplacesPasteErrorAndSuccessfulRetryClearsIt() async throws {
         let fixture = try NutritionFixture(directPairing: false)
         defer { fixture.cleanup() }
         let viewModel = try await fixture.makeViewModel()
         viewModel.pairingImportText = "not-a-link"
         await viewModel.importPairingText()
         XCTAssertEqual(viewModel.pairingInputError, .invalidJSON)
+        viewModel.manualPairingServer = "http://127.0.0.1:8765"
+        viewModel.manualPairingCode = "bad"
+        await viewModel.redeemManualPairing()
+        XCTAssertEqual(viewModel.pairingInputError, .invalidInvitationCode)
+        XCTAssertNil(fixture.settings.receiverBindingID)
+
         viewModel.pairingImportText = invitationSetupMaterial
 
         await viewModel.importPairingText()
@@ -580,8 +564,10 @@ final class CompanionPairingInputAppTests: XCTestCase {
         }
     }
 
-    func testLegacyReplacementDoesNotPromoteSupersededCommit() async throws {
-        try await assertReplacementDoesNotPromoteSupersededCommit(legacySetupMaterial)
+    func testReplacementDoesNotPromoteSupersededCommit() async throws {
+        for material in [legacySetupMaterial, invitationSetupMaterial].shuffled() {
+            try await assertReplacementDoesNotPromoteSupersededCommit(material)
+        }
     }
 
     func testManualSaveClearsReplacementWarningOnlyAfterVerifiedBindingChange() async throws {
@@ -652,46 +638,42 @@ final class CompanionPairingInputAppTests: XCTestCase {
         XCTAssertNil(viewModel.setupLinkReplacementFailure)
     }
 
-    func testFailedPrivateResetKeepsReplacementWarning() async throws {
-        let fixture = try NutritionFixture()
-        defer { fixture.cleanup() }
-        var drainCanFinish = false
-        let (viewModel, warning) = try await makeReplacementWarning(fixture) { drainCanFinish }
-        let binding = try XCTUnwrap(fixture.settings.receiverBindingID)
-        let payload = try fixture.enqueueMixed()
-        let bytes = try Data(contentsOf: payload.fileURL)
-        // A file occupying the reset-epoch directory prevents durable transfer-evidence invalidation.
-        try Data().write(to: fixture.acceptedTransferResetEpochURL.deletingLastPathComponent())
-
-        drainCanFinish = true
-        await viewModel.clearPendingOutbox()
-
-        XCTAssertTrue(viewModel.statusIsError)
-        XCTAssertTrue(viewModel.statusMessage.contains("Clearing queued uploads failed"))
-        XCTAssertTrue(FileOutbox.destructiveRecoveryIsRequested(directory: fixture.outbox.directoryURL))
-        XCTAssertEqual(try Data(contentsOf: payload.fileURL), bytes)
-        XCTAssertTrue(viewModel.receiverSettingsSaved)
-        XCTAssertEqual(fixture.settings.receiverBindingID, binding)
-        XCTAssertEqual(viewModel.setupLinkReplacementFailure, warning)
-    }
-
-    func testDeferredPrivateResetKeepsReplacementWarning() async throws {
-        let fixture = try NutritionFixture()
-        defer { fixture.cleanup() }
-        let (viewModel, warning) = try await makeReplacementWarning(fixture) { false }
-        let binding = try XCTUnwrap(fixture.settings.receiverBindingID)
-        let payload = try fixture.enqueueMixed()
-        let bytes = try Data(contentsOf: payload.fileURL)
-
-        await viewModel.clearPendingOutbox()
-
-        XCTAssertTrue(viewModel.statusIsError)
-        XCTAssertTrue(viewModel.statusMessage.contains("iOS is still finalizing a background transfer"))
-        XCTAssertTrue(FileOutbox.destructiveRecoveryIsRequested(directory: fixture.outbox.directoryURL))
-        XCTAssertEqual(try Data(contentsOf: payload.fileURL), bytes)
-        XCTAssertTrue(viewModel.receiverSettingsSaved)
-        XCTAssertEqual(fixture.settings.receiverBindingID, binding)
-        XCTAssertEqual(viewModel.setupLinkReplacementFailure, warning)
+    func testIncompletePrivateResetKeepsReplacementWarningAndQueue() async throws {
+        enum Outcome: CaseIterable { case failed, deferred, unconfirmed }
+        for outcome in Outcome.allCases.shuffled() {
+            let fixture = try NutritionFixture()
+            defer { fixture.cleanup() }
+            var drains = 0
+            let (viewModel, warning) = try await makeReplacementWarning(fixture) {
+                drains += 1
+                // Only the confirmed failure reaches storage after the first (replacement) drain.
+                return outcome == .failed && drains > 1
+            }
+            let binding = try XCTUnwrap(fixture.settings.receiverBindingID)
+            let payload = try fixture.enqueueMixed()
+            let bytes = try Data(contentsOf: payload.fileURL)
+            if outcome == .unconfirmed {
+                await viewModel.retryPrivateStorage()
+                await viewModel.checkConnection()
+                XCTAssertEqual(drains, 1, "Only the attempted replacement may drain")
+                XCTAssertNotNil(try fixture.outbox.pendingItem(id: payload.id))
+            } else {
+                if outcome == .failed {
+                    // Block durable invalidation of the transfer evidence.
+                    try Data().write(to: fixture.acceptedTransferResetEpochURL.deletingLastPathComponent())
+                }
+                await viewModel.clearPendingOutbox()
+                XCTAssertTrue(viewModel.statusIsError)
+                XCTAssertTrue(viewModel.statusMessage.contains(outcome == .failed
+                    ? "Clearing queued uploads failed" : "iOS is still finalizing a background transfer"))
+            }
+            XCTAssertEqual(FileOutbox.destructiveRecoveryIsRequested(directory: fixture.outbox.directoryURL),
+                           outcome != .unconfirmed)
+            XCTAssertEqual(try Data(contentsOf: payload.fileURL), bytes)
+            XCTAssertTrue(viewModel.receiverSettingsSaved)
+            XCTAssertEqual(fixture.settings.receiverBindingID, binding)
+            XCTAssertEqual(viewModel.setupLinkReplacementFailure, warning)
+        }
     }
 
     func testBootstrapFinishesDeferredResetAndClearsReplacementWarning() async throws {
@@ -722,30 +704,6 @@ final class CompanionPairingInputAppTests: XCTestCase {
         XCTAssertNil(viewModel.setupLinkReplacementFailure)
     }
 
-    func testUnconfirmedPrivateResetLeavesReplacementWarningAndQueueIntact() async throws {
-        let fixture = try NutritionFixture()
-        defer { fixture.cleanup() }
-        var drains = 0
-        let (viewModel, warning) = try await makeReplacementWarning(fixture) {
-            drains += 1
-            return false
-        }
-        let binding = try XCTUnwrap(fixture.settings.receiverBindingID)
-        let payload = try fixture.enqueueMixed()
-
-        // Dismissing the Settings dialog never calls clearPendingOutbox().
-        // Ordinary recovery and connection actions must not infer confirmation.
-        await viewModel.retryPrivateStorage()
-        await viewModel.checkConnection()
-
-        XCTAssertEqual(drains, 1, "Only the attempted replacement may drain")
-        XCTAssertFalse(FileOutbox.destructiveRecoveryIsRequested(directory: fixture.outbox.directoryURL))
-        XCTAssertNotNil(try fixture.outbox.pendingItem(id: payload.id))
-        XCTAssertTrue(viewModel.receiverSettingsSaved)
-        XCTAssertEqual(fixture.settings.receiverBindingID, binding)
-        XCTAssertEqual(viewModel.setupLinkReplacementFailure, warning)
-    }
-
     private func makeReplacementWarning(
         _ fixture: NutritionFixture,
         drain: @escaping @MainActor () async -> Bool
@@ -758,10 +716,6 @@ final class CompanionPairingInputAppTests: XCTestCase {
         XCTAssertTrue(viewModel.receiverSettingsSaved)
         XCTAssertNil(viewModel.pairingInputCorrection)
         return (viewModel, warning)
-    }
-
-    func testInvitationReplacementDoesNotPromoteSupersededCommit() async throws {
-        try await assertReplacementDoesNotPromoteSupersededCommit(invitationSetupMaterial)
     }
 
     private let invitationSetupMaterial = """

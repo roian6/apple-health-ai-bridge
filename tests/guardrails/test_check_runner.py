@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
@@ -14,14 +15,14 @@ if TYPE_CHECKING:
 ROOT: Final = Path(__file__).resolve().parents[2]
 RUNNER: Final = ROOT / "scripts/run-checks.sh"
 APP_CASES: Final = {
-    "BackgroundAcceptedTransferObservationAppTests": 16,
+    "BackgroundAcceptedTransferObservationAppTests": 15,
     "CompanionConnectionPresentationAppTests": 11,
-    "CompanionPairingInputAppTests": 25,
-    "CompanionSyncPresentationAppTests": 66,
-    "HealthBridgeCompanionResetAdmissionTests": 146,
-    "MailboxForegroundLaunchCatchUpTests": 49,
+    "CompanionPairingInputAppTests": 20,
+    "CompanionSyncPresentationAppTests": 48,
+    "HealthBridgeCompanionResetAdmissionTests": 117,
+    "MailboxForegroundLaunchCatchUpTests": 37,
     "MailboxReceiverCapabilitiesTests": 9,
-    "NutritionCompatibilityAppTests": 27,
+    "NutritionCompatibilityAppTests": 24,
     "NutritionCompatibilityTests": 15,
     "NutritionMailboxBackgroundStoreAppTests": 1,
     "NutritionOrderingTests": 10,
@@ -61,6 +62,10 @@ if [[ "$program" == swift && "$1" == test && "$FAIL_ON" != swift-missing ]]; the
   fi
   echo "Test Suite 'ReceiverCapabilitiesTests' passed at 2026-01-01"
   echo 'Executed 3 tests, with 0 failures'
+  for method in $CORE_CASES; do
+    if [[ "$FAIL_ON" == missing-core-case ]]; then break; fi
+    echo "Test Case '-[HealthBridgeCompanionCoreTests.${method/\\// }]' passed"
+  done
 fi
 if [[ "$program" == xcodebuild && " $* " == *" -showdestinations "* ]]; then
   if [[ "$FAIL_ON" == discovery-error ]]; then
@@ -95,6 +100,9 @@ if [[ "$program" == xcodebuild && " $* " == *" test "* ]]; then
     if [[ " $* " == *" -only-testing:HealthBridgeCompanionAppTests/"* &&
           " $* " != *" -only-testing:$id "* ]]; then continue; fi
     if [[ " $* " == *" -skip-testing:$id "* ]]; then continue; fi
+    for filter in "$@"; do
+      if [[ "$filter" == "-skip-testing:$id/"* ]]; then count=$((count - 1)); fi
+    done
     printf "Test Suite '%s' passed at 2026-01-01\\n" "$suite"
     if [[ "$FAIL_ON" == app-missing-count &&
           "$suite" == CompanionConnectionPresentationAppTests ]]; then
@@ -169,6 +177,14 @@ def tools(tmp_path: Path) -> tuple[Mapping[str, str], Path]:
         "PATH": f"{directory}{os.pathsep}{os.environ['PATH']}",
         "CHECK_CALLS": str(calls),
         "PHONE": PHONE,
+        "CORE_CASES": " ".join(
+            f"{file.stem}/{match.group(1)}"
+            for file in (
+                ROOT / "ios/HealthBridgeCompanion/Tests/HealthBridgeCompanionCoreTests"
+            ).glob("*.swift")
+            if file.stem in APP_CASES
+            for match in re.finditer(r"func (test\w+)\(", file.read_text())
+        ),
         "APP_CASES": " ".join(f"{name}:{count}" for name, count in APP_CASES.items()),
         "FAIL_ON": "",
         "CHECK_ENVS": str(tmp_path / "environments"),
@@ -333,7 +349,7 @@ def test_hosted_shards_cover_every_suite_once_on_disposable_devices(
 ) -> None:
     environment, calls = tools
     covered: set[str] = set()
-    for shard, count in ((1, 238), (2, 142)):
+    for shard, count in ((1, 178), (2, 109)):
         _ = subprocess.run(
             ["/bin/bash", str(RUNNER), "native-builds", "full", f"shard-{shard}"],
             env=environment,
@@ -365,13 +381,24 @@ def test_hosted_shards_cover_every_suite_once_on_disposable_devices(
             arg.split("/")[-1] for arg in app if arg.startswith("-only-testing:")
         }
         excluded = {
-            arg.split("/")[-1] for arg in app if arg.startswith("-skip-testing:")
+            arg.split("/")[-1]
+            for arg in app
+            if arg.startswith("-skip-testing:") and arg.count("/") == 1
         }
         suites = (selected or set(APP_CASES)) - excluded
-        assert sum(APP_CASES[name] for name in suites) == count
+        methods = {
+            arg
+            for arg in app
+            if arg.startswith("-skip-testing:") and arg.count("/") == 2
+        }
+        assert len(methods) == (20 if shard == 1 else 0)
+        assert sum(APP_CASES[name] for name in suites) - len(methods) == count
         assert suites.isdisjoint(covered)
         covered.update(suites)
-    assert covered == set(APP_CASES) - {"ReceiverCapabilitiesTests"}
+    assert covered == set(APP_CASES) - {
+        "ReceiverCapabilitiesTests",
+        "ReceiverCapabilityResolverTests",
+    }
 
 
 def test_cold_destination_retries_until_the_booted_device_is_eligible(
@@ -491,7 +518,12 @@ def test_shard_failure_is_fatal_and_only_deletes_its_own_device(
 
 @pytest.mark.parametrize(
     ("lane", "failure"),
-    [("shard-3", ""), ("swift", "swift-missing"), ("swift", "swift-no-export")],
+    [
+        ("shard-3", ""),
+        ("swift", "swift-missing"),
+        ("swift", "missing-core-case"),
+        ("swift", "swift-no-export"),
+    ],
 )
 def test_unknown_shard_or_missing_swiftpm_output_fails(
     tools: tuple[Mapping[str, str], Path],

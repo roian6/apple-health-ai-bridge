@@ -472,12 +472,10 @@ final class BackgroundAcceptedTransferObservationAppTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: item.fileURL), bytes)
     }
 
-    func testPayloadlessSleepACKOwnsObserverDebtAfterBackgroundReplay() async throws {
-        try await checkBackgroundSleepReplay(outboxHasReceipt: true)
-    }
-
-    func testPayloadlessSleepTaskCompletionAloneDoesNotBlockSteps() async throws {
-        try await checkBackgroundSleepReplay(outboxHasReceipt: false)
+    func testPayloadlessSleepReplayRequiresReceiptToRetireObserverDebt() async throws {
+        for outboxHasReceipt in [false, true].shuffled() {
+            try await checkBackgroundSleepReplay(outboxHasReceipt: outboxHasReceipt)
+        }
     }
 
     private func checkBackgroundSleepReplay(outboxHasReceipt: Bool) async throws {

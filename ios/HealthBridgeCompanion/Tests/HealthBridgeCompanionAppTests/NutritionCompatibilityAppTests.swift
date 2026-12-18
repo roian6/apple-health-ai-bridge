@@ -203,12 +203,10 @@ final class NutritionCompatibilityAppTests: XCTestCase {
         }
     }
 
-    func testNutritionRefreshDefersNewTailAfterAcceptedUpload() async throws {
-        try await checkNutritionRefresh(invalidateAdmittedItem: false)
-    }
-
-    func testNutritionRefreshCancellationDoesNotReclassifyAcceptedUpload() async throws {
-        try await checkNutritionRefresh(invalidateAdmittedItem: true)
+    func testNutritionRefreshKeepsAcceptedUploadAcrossTailAndCancellation() async throws {
+        for invalidateAdmittedItem in [false, true].shuffled() {
+            try await checkNutritionRefresh(invalidateAdmittedItem: invalidateAdmittedItem)
+        }
     }
 
     private func checkNutritionRefresh(invalidateAdmittedItem: Bool) async throws {
@@ -632,23 +630,6 @@ final class NutritionCompatibilityAppTests: XCTestCase {
         XCTAssertNotNil(try fixture.outbox.pendingItem(id: original.id))
     }
 
-    func testLegacyReceiverWithholdsNutritionWhileWeightSyncs() async throws {
-        // Given a legacy Receiver, not a version-string guess.
-        let fixture = try NutritionFixture()
-        defer { fixture.cleanup() }
-        fixture.receiver.capability = .legacy
-        let vm = try await fixture.makeViewModel()
-        // When the real App quantity lane runs.
-        await vm.syncSupportedQuantityMetrics()
-        // Then supported records arrive without dietary catalogs, reads, or anchors.
-        XCTAssertEqual(fixture.receiver.records.map(\.typeCode), ["weight"])
-        XCTAssertFalse(fixture.reads.contains("dietary_protein"))
-        XCTAssertNil(try fixture.cursor("dietary_protein"))
-        XCTAssertEqual(try fixture.cursor("weight"), fixture.anchor)
-        XCTAssertTrue(fixture.receiver.batches.allSatisfy { !NutritionCompatibility.containsNutrition($0) })
-        XCTAssertFalse(vm.nutritionNotice.isEmpty)
-    }
-
     func testUnknownOfflineRetainsDurableWorkWithoutClaimingDelivery() async throws {
         let fixture = try NutritionFixture()
         defer { fixture.cleanup() }
@@ -741,32 +722,26 @@ final class NutritionCompatibilityAppTests: XCTestCase {
         XCTAssertEqual(fixture.receiver.credentials.last, "Bearer synthetic-replacement")
     }
 
-    func testNoObservedNutritionIsNotZeroWhileSupportedSyncContinues() async throws {
-        let fixture = try NutritionFixture()
-        defer { fixture.cleanup() }
-        fixture.values = ["weight": 70]
-        let vm = try await fixture.makeViewModel()
+    func testAbsentAndObservedZeroNutritionKeepDistinctRecordsAndCursors() async throws {
+        for observed in [false, true].shuffled() {
+            let fixture = try NutritionFixture()
+            defer { fixture.cleanup() }
+            fixture.values = ["weight": 70]
+            if observed { fixture.values["dietary_protein"] = 0 }
+            let vm = try await fixture.makeViewModel()
+            await vm.syncSupportedQuantityMetrics()
 
-        await vm.syncSupportedQuantityMetrics()
-
-        XCTAssertTrue(fixture.reads.contains("dietary_protein"))
-        XCTAssertNil(try fixture.cursor("dietary_protein"))
-        XCTAssertEqual(fixture.receiver.records.map(\.typeCode), ["weight"])
-        XCTAssertFalse(vm.nutritionNotice.isEmpty)
-    }
-
-    func testRealZeroNutritionRemainsAnObservedRecord() async throws {
-        let fixture = try NutritionFixture()
-        defer { fixture.cleanup() }
-        fixture.values = ["weight": 70, "dietary_protein": 0]
-        let vm = try await fixture.makeViewModel()
-
-        await vm.syncSupportedQuantityMetrics()
-
-        XCTAssertEqual(fixture.receiver.records.filter { $0.typeCode == "dietary_protein" }.map(\.value), [0])
-        XCTAssertEqual(try fixture.cursor("dietary_protein"), fixture.anchor)
-        XCTAssertNil(try fixture.cursor("dietary_fiber"))
-        XCTAssertEqual(fixture.receiver.records.filter { $0.typeCode == "weight" }.map(\.value), [70])
+            let records = fixture.receiver.records
+            XCTAssertTrue(fixture.reads.contains("dietary_protein"))
+            XCTAssertEqual(records.filter { $0.typeCode == "weight" }.map(\.value), [70])
+            XCTAssertEqual(records.filter { $0.typeCode == "dietary_protein" }.map(\.value), observed ? [0] : [])
+            XCTAssertEqual(try fixture.cursor("dietary_protein"), observed ? fixture.anchor : nil)
+            XCTAssertNil(try fixture.cursor("dietary_fiber"))
+            if !observed {
+                XCTAssertEqual(records.map(\.typeCode), ["weight"])
+                XCTAssertFalse(vm.nutritionNotice.isEmpty)
+            }
+        }
     }
 
     func testMailboxLegacyMixedUpgradeAuthenticatedACKAndDeduplication() async throws {
