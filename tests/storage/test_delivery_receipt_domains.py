@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Callable
-from contextlib import closing
+from collections.abc import Callable, Generator
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from typing import TYPE_CHECKING, Final, cast
 
@@ -15,7 +15,6 @@ from health_bridge.storage.delivery_receipts import (
 )
 from tests.storage.delivery_receipt_reopened_support import (
     RAW_RECEIPT_INSERT_SQL,
-    SqliteValue,
     committed_receipt,
     raw_receipt_values,
 )
@@ -116,25 +115,30 @@ BLOB_MUTATIONS: Final[tuple[tuple[str, int, ReceiptMutation], ...]] = (
 )
 
 
+@contextmanager
+def _case(field: str, label: str) -> Generator[None, None, None]:
+    try:
+        yield
+    except (Exception, pytest.fail.Exception) as error:
+        error.add_note(f"{field}: {label}")
+        raise
+
+
 @pytest.mark.parametrize(("field", "mutation"), INTEGER_MUTATIONS)
-@pytest.mark.parametrize("invalid", [True, 1.5, "1", -1, 2**63])
 def test_runtime_api_rejects_non_i64_integer_metadata(
     field: str,
     mutation: ReceiptMutation,
-    invalid: InvalidRuntimeValue,
 ) -> None:
-    del field
-    with pytest.raises(DeliveryReceiptValueError):
-        _ = mutation(committed_receipt(), invalid)
+    for invalid in (True, 1.5, "1", -1, 2**63):
+        with _case(field, repr(invalid)), pytest.raises(DeliveryReceiptValueError):
+            _ = mutation(committed_receipt(), invalid)
 
 
 @pytest.mark.parametrize(("field", "length", "mutation"), BLOB_MUTATIONS)
-@pytest.mark.parametrize("kind", ["str", "bytearray", "memoryview", "short"])
 def test_runtime_api_rejects_non_bytes_and_wrong_blob_lengths(
     field: str,
     length: int,
     mutation: ReceiptMutation,
-    kind: str,
 ) -> None:
     values: dict[str, InvalidRuntimeValue] = {
         "str": "x" * length,
@@ -142,28 +146,31 @@ def test_runtime_api_rejects_non_bytes_and_wrong_blob_lengths(
         "memoryview": memoryview(bytes(length)),
         "short": bytes(length - 1),
     }
-    with pytest.raises(DeliveryReceiptValueError, match=field):
-        _ = mutation(committed_receipt(), values[kind])
+    for kind, invalid in values.items():
+        with _case(field, kind), pytest.raises(DeliveryReceiptValueError, match=field):
+            _ = mutation(committed_receipt(), invalid)
 
 
 @pytest.mark.parametrize("field", [value[0] for value in INTEGER_MUTATIONS])
-@pytest.mark.parametrize("invalid", [1.5, "1", "9223372036854775808", b"1"])
 def test_sql_rejects_noninteger_storage_classes_and_coercible_text(
     tmp_path: Path,
     field: str,
-    invalid: SqliteValue,
 ) -> None:
     db_path = tmp_path / "integer-domain.sqlite"
     initialize_database(db_path)
-    values = raw_receipt_values()
-    values[field] = invalid
-
-    with (
-        closing(sqlite3.connect(db_path)) as connection,
-        connection,
-        pytest.raises(sqlite3.IntegrityError),
-    ):
-        _ = connection.execute(RAW_RECEIPT_INSERT_SQL, values)
+    for invalid in (1.5, "1", "9223372036854775808", b"1"):
+        values = raw_receipt_values()
+        values[field] = invalid
+        with (
+            _case(field, repr(invalid)),
+            closing(sqlite3.connect(db_path)) as connection,
+        ):
+            with pytest.raises(sqlite3.IntegrityError), connection:
+                _ = connection.execute(RAW_RECEIPT_INSERT_SQL, values)
+            assert not connection.in_transaction
+            assert connection.execute(
+                "select count(*) from delivery_receipts"
+            ).fetchone() == (0,)
 
 
 @pytest.mark.parametrize(("field", "length", "mutation"), BLOB_MUTATIONS)
