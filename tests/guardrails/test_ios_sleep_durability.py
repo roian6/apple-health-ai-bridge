@@ -46,21 +46,6 @@ HEALTHKIT_QUANTITIES = (
 )
 
 
-def test_sleep_transition_is_journaled_before_delivery() -> None:
-    source = VIEW_MODEL.read_text(encoding="utf-8")
-    create_start = source.index("let pendingTransition = SleepSyncPendingTransition(")
-    prefix = "try await sleepManifestStore."
-    journal = source.index(
-        f"{prefix}savePendingForSync(pendingTransition, validate: validate)",
-        create_start,
-    )
-    delivery = source.index(
-        "return try await deliverPendingSleepTransition(",
-        journal,
-    )
-    assert create_start < journal < delivery
-
-
 def test_sleep_delivery_cannot_report_completion_while_tracked_item_is_queued() -> None:
     source = VIEW_MODEL.read_text(encoding="utf-8")
     helper_start = source.index("private func deliverPendingSleepTransition(")

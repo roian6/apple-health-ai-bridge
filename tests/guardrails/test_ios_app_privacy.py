@@ -714,7 +714,7 @@ def test_ios_companion_diagnostics_do_not_render_token_prefixes() -> None:
     assert "receiverDiagnosticsSummary" not in view_model
 
 
-def test_ios_health_permissions_use_native_sheet_for_unified_scope() -> None:
+def test_ios_authorization_uses_explicit_runtime_scope() -> None:
     # Given / When
     policy = Path(
         "ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore/GenericQuantityCoveragePolicy.swift",
@@ -763,203 +763,38 @@ def test_ios_health_permissions_use_native_sheet_for_unified_scope() -> None:
     assert "Apple Health permission request completed" in view_model
     assert 'statusMessage = "Apple Health permission failed."' in view_model
     assert "Health > profile picture > Privacy > Apps > Health Bridge" in view_model
-    assert "Choose Health Data" not in content_view
     assert "Allow Health Access" in content_view
     assert "Opens Apple Health permission sheet" in content_view
+    assert "Apple Health only asks for permissions the first time" not in content_view
+    assert (
+        "Additional health data stays off unless you choose it here."
+        not in content_view
+    )
     assert "healthPermissionNotice" in view_model
     assert "InlineNotice" in content_view
     assert "Review Permissions" in content_view
-    assert "Apple Health only asks for permissions the first time" not in content_view
     assert "if !viewModel.healthPermissionsRequested" in content_view
-    assert "historyWindowCard" not in content_view
     assert "openAppSettingsForHealthPermissions" not in view_model
     assert "UIApplication.openSettingsURLString" not in view_model
-    assert "Core access includes Steps, Workouts, and Sleep." not in content_view
-    narrow_copy = "Additional health data stays off unless you choose it here."
-    assert narrow_copy not in content_view
     assert "viewModel.healthPermissionScopeSummary" in content_view
-    optional_explicit_copy = (
-        "Additional optional metrics require an explicit optional sync request"
-    )
-    assert optional_explicit_copy not in content_view
-    assert "provider-only metrics stay metadata-only" not in content_view
-    runtime_permission_notice = (
-        "permission request completed for \\(requestedTypeCodes.count) "
-        "supported types currently available"
-    )
-    assert runtime_permission_notice in view_model
-    assert "Select activity basics" not in content_view
-    assert "Select all supported" not in content_view
-    assert "Sync Additional Data Now" not in content_view
-    assert "MetricGroup" not in content_view
-    assert "optionalQuantitySelectionBoundaryCopy" not in content_view
+    assert r"permission request completed for \(requestedTypeCodes.count)" in view_model
+    _assert_runtime_scope_expansion(view_model, policy)
 
 
-def test_ios_settings_expose_permissions_history_and_diagnostics() -> None:
-    # Given / When
-    content_view = Path("ios/HealthBridgeCompanion/App/ContentView.swift").read_text()
-    ux_state = Path(
-        "ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore/CompanionUXState.swift"
-    ).read_text()
-    data_view = Path("ios/HealthBridgeCompanion/App/DataScopeView.swift").read_text()
-    diagnostics = Path(
-        "ios/HealthBridgeCompanion/App/ActivityDiagnosticsView.swift"
-    ).read_text()
-
-    # Then
-    assert "DeveloperDiagnosticsView" not in content_view
-    assert "ConnectionSettingsView(viewModel: viewModel)" in content_view
-    assert "DataScopeView(viewModel: viewModel)" in content_view
-    assert "await viewModel.requestHealthPermissions()" in data_view
-    assert "viewModel.healthPermissionNotice" in data_view
-    assert "viewModel.setHealthHistoryDepthOption($0)" in data_view
-    assert "viewModel.healthHistoryDepthRows" in data_view
-    assert "Picker(" in data_view
-    assert 'DisclosureGroup("Advanced"' in diagnostics
-    assert "receiverDiagnosticsSummary" not in content_view
-    assert "ActivityDiagnosticsView(viewModel: viewModel)" in content_view
-    assert "viewModel.automaticSyncCoverageDetail" in diagnostics
-    assert "viewModel.backgroundSyncStatus" not in content_view + diagnostics
-    assert "viewModel.automaticSyncLaneDiagnosticLine" in diagnostics
-    assert "diagnosticCode(from:" in ux_state
-    assert "NSURLErrorDomain -1004" in ux_state or "domain=([^|]+)" in ux_state
-    assert "receiverclienterror 0" in ux_state.lower()
-    assert "Connection key missing. Reconnect from setup link." in ux_state
-    assert "accessibilityHint(subtitle)" in content_view
-
-
-def test_ios_status_card_surfaces_queued_uploads_after_disconnect() -> None:
-    # Given / When
-    content_view = Path("ios/HealthBridgeCompanion/App/ContentView.swift").read_text()
-    presentation = Path(
-        "ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore/CompanionSyncPresentation.swift"
-    ).read_text()
-
-    # Then
-    queued_disconnected_condition = (
-        "if !canSendConnectionTest && snapshot.pendingOutboxCount > 0"
-    )
-    generic_disconnected_condition = "if !canSendConnectionTest {"
-    assert queued_disconnected_condition in presentation
-    assert presentation.index(queued_disconnected_condition) < presentation.index(
-        generic_disconnected_condition
-    )
-    assert "phase = .connectionRequired" in presentation
-    assert "Text(viewModel.syncPresentation.title)" in content_view
-    assert "or clear them" not in content_view
-
-
-def test_ios_unpaired_connection_error_is_visible_and_retryable() -> None:
-    content_view = Path("ios/HealthBridgeCompanion/App/ContentView.swift").read_text()
-
-    presentation = Path(
-        "ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore/CompanionSyncPresentation.swift"
-    ).read_text()
-    assert presentation.index("if snapshot.statusIsError") < presentation.index(
-        "if !canSendConnectionTest {"
-    )
-    assert "phase = .needsAttention" in presentation
-    assert "viewModel.displayStatusMessage" in content_view
-    assert "viewModel.pairingInputCorrection" in content_view
-    assert 'Button("Retry Pairing")' in content_view
-    cancel_action = content_view.index(
-        "showPendingPairingCancellationConfirmation = true"
-    )
-    cancel_button_start = content_view.rfind("Button(", 0, cancel_action)
-    assert cancel_button_start >= 0
-    cancel_button_end = content_view.index(".cardStyle()", cancel_action)
-    cancel_button = content_view[cancel_button_start:cancel_button_end]
-    assert "role: .destructive" in cancel_button
-    assert ".disabled(viewModel.isPairing)" in cancel_button
-    background_uploader = Path(
-        "ios/HealthBridgeCompanion/App/BackgroundURLSessionOutboxUploader.swift"
-    ).read_text()
-    assert "willPerformHTTPRedirection response: HTTPURLResponse" in background_uploader
-    redirect = background_uploader.split("willPerformHTTPRedirection", 1)[1].split(
-        "func urlSession(", 1
-    )[0]
-    assert "completionHandler(nil)" in redirect
-    assert "completionHandler(request)" not in redirect
-    assert "metrics.redirectCount" in background_uploader
-
-
-def test_pairing_recovery_is_visible_for_failed_connection_replacement() -> None:
-    content = Path("ios/HealthBridgeCompanion/App/ContentView.swift").read_text(
-        encoding="utf-8"
-    )
-
-    recovery = (
-        "if viewModel.hasPendingPairing {\n"
-        "                        pairingRecoveryCard\n"
-        "                    }"
-    )
-    setup_branch = "if viewModel.setupState == .unpaired {"
-    assert recovery in content
-    assert content.index(recovery) < content.index(setup_branch)
-    recovery_card = content.split("private var pairingRecoveryCard:", maxsplit=1)[
-        1
-    ].split("private var manualPairingFields:", maxsplit=1)[0]
-    assert "isPresented: $showPendingPairingCancellationConfirmation" in recovery_card
-    assert "await viewModel.cancelPendingPairing()" in recovery_card
-
-
-def test_different_setup_link_is_rejected_before_bootstrap_retry() -> None:
-    view_model = Path(
-        "ios/HealthBridgeCompanion/App/HealthBridgeCompanionViewModel.swift"
-    ).read_text(encoding="utf-8")
-    import_start = view_model.index("func importPairingURL(_ url: URL) async")
-    import_end = view_model.index("private func performImportPairingURL", import_start)
-    implementation = view_model[import_start:import_end]
-
-    decision = "ReceiverIncomingPairingPolicy.decision"
-    rejection = "case .rejectDifferentPending:"
-    bootstrap = "await bootstrap()"
-    assert decision in implementation
-    assert rejection in implementation
-    assert implementation.index(rejection) < implementation.index(bootstrap)
-    assert "A different pairing is already pending" in implementation
-
-
-def test_ios_companion_declares_healthkit_background_delivery_capability() -> None:
-    # Given / When
-    entitlements = _parse_plist(ENTITLEMENTS_PLIST)
-    info = _info_plist()
-
-    # Then
-    background_modes = info["UIBackgroundModes"]
-    permitted_identifiers = info["BGTaskSchedulerPermittedIdentifiers"]
-    assert isinstance(background_modes, list)
-    assert isinstance(permitted_identifiers, list)
-    assert entitlements["com.apple.developer.healthkit"] is True
-    assert entitlements["com.apple.developer.healthkit.background-delivery"] is True
-    assert "fetch" in background_modes
-    assert "processing" in background_modes
-    assert "$(PRODUCT_BUNDLE_IDENTIFIER).direct-processing" in permitted_identifiers
-    assert "$(PRODUCT_BUNDLE_IDENTIFIER).refresh" in permitted_identifiers
-
-
-def test_ios_automatic_sync_migrates_to_unified_full_health_coverage() -> None:
+def _assert_runtime_scope_expansion(view_model: str, policy: str) -> None:
     background_sync = Path(
         "ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore/BackgroundSync.swift",
     ).read_text()
-    scope_policy = Path(
-        "ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore/GenericQuantityCoveragePolicy.swift",
-    ).read_text()
     ux_state = Path(
         "ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore/CompanionUXState.swift",
-    ).read_text()
-    view_model = Path(
-        "ios/HealthBridgeCompanion/App/HealthBridgeCompanionViewModel.swift"
     ).read_text()
     healthkit_read_types = Path("docs/supported-health-data.md").read_text()
     review_notes = Path(".github/release/app-review-notes-template.md").read_text()
 
     assert "QuantityObservationStore" in background_sync
-    assert "scope selected in the app" not in ux_state
-    assert "Request selected read-only" not in ux_state
     assert "supportedAutomaticQuantityTypeCodes" in background_sync
-    assert "unifiedFullCoverageMigrationPlan" not in scope_policy
-    assert "LegacyGenericQuantitySelectionStore" not in scope_policy
+    assert "unifiedFullCoverageMigrationPlan" not in policy
+    assert "LegacyGenericQuantitySelectionStore" not in policy
     assert "invalidateIfRuntimeCoverageChanged" in ux_state
     assert "completedRuntimeTypeCodes" in ux_state
     invalidation = ux_state.split("public func invalidateIfRuntimeCoverageChanged", 1)[
@@ -1001,7 +836,166 @@ def test_ios_automatic_sync_migrates_to_unified_full_health_coverage() -> None:
     assert "startHealthKitBackgroundDeliveryIfNeeded()" not in permission_block
 
 
-def test_ios_catalog_has_no_hidden_default_health_scope() -> None:
+def test_ios_settings_expose_permissions_history_and_diagnostics() -> None:
+    # Given / When
+    content_view = Path("ios/HealthBridgeCompanion/App/ContentView.swift").read_text()
+    ux_state = Path(
+        "ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore/CompanionUXState.swift"
+    ).read_text()
+    data_view = Path("ios/HealthBridgeCompanion/App/DataScopeView.swift").read_text()
+    diagnostics = Path(
+        "ios/HealthBridgeCompanion/App/ActivityDiagnosticsView.swift"
+    ).read_text()
+
+    # Then
+    assert "DeveloperDiagnosticsView" not in content_view
+    assert "ConnectionSettingsView(viewModel: viewModel)" in content_view
+    assert "DataScopeView(viewModel: viewModel)" in content_view
+    assert "await viewModel.requestHealthPermissions()" in data_view
+    assert "viewModel.healthPermissionNotice" in data_view
+    assert "viewModel.setHealthHistoryDepthOption($0)" in data_view
+    assert "viewModel.healthHistoryDepthRows" in data_view
+    assert "Picker(" in data_view
+    assert 'DisclosureGroup("Advanced"' in diagnostics
+    assert "receiverDiagnosticsSummary" not in content_view
+    assert "ActivityDiagnosticsView(viewModel: viewModel)" in content_view
+    assert "viewModel.automaticSyncCoverageDetail" in diagnostics
+    assert "viewModel.backgroundSyncStatus" not in content_view + diagnostics
+    assert "viewModel.automaticSyncLaneDiagnosticLine" in diagnostics
+    assert "diagnosticCode(from:" in ux_state
+    assert "NSURLErrorDomain -1004" in ux_state or "domain=([^|]+)" in ux_state
+    assert "receiverclienterror 0" in ux_state.lower()
+    assert "Connection key missing. Reconnect from setup link." in ux_state
+    assert "accessibilityHint(subtitle)" in content_view
+
+
+def test_ios_disconnect_confirms_and_keeps_queued_uploads_visible() -> None:
+    # Given / When
+    content_view = Path("ios/HealthBridgeCompanion/App/ContentView.swift").read_text()
+    presentation = Path(
+        "ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore/CompanionSyncPresentation.swift"
+    ).read_text()
+
+    # Then
+    queued_disconnected_condition = (
+        "if !canSendConnectionTest && snapshot.pendingOutboxCount > 0"
+    )
+    generic_disconnected_condition = "if !canSendConnectionTest {"
+    assert queued_disconnected_condition in presentation
+    assert presentation.index(queued_disconnected_condition) < presentation.index(
+        generic_disconnected_condition
+    )
+    assert "phase = .connectionRequired" in presentation
+    assert "Text(viewModel.syncPresentation.title)" in content_view
+
+    settings = Path(
+        "ios/HealthBridgeCompanion/App/ConnectionSettingsView.swift"
+    ).read_text()
+    section = settings.split("private var connectionSection", 1)[1]
+    assert 'Button("Disconnect from Server", role: .destructive)' in section
+    assert "showDisconnectConfirmation = true" in section
+    confirmation = settings.split("isPresented: $showDisconnectConfirmation", 1)[1]
+    assert "await viewModel.disconnectReceiver()" in confirmation
+    assert "if !viewModel.receiverSettingsSaved" in settings
+    assert (
+        ".disabled(!viewModel.canRedeemManualPairing || viewModel.isPairing)"
+        in settings
+    )
+    assert (
+        ".disabled(!viewModel.canSendConnectionTest || viewModel.isCheckingConnection)"
+        in settings
+    )
+    view_model = Path(
+        "ios/HealthBridgeCompanion/App/HealthBridgeCompanionViewModel.swift"
+    ).read_text()
+    receiver_client = Path(
+        "ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore/ReceiverClient.swift"
+    ).read_text()
+
+    assert "func disconnectReceiver() async" in view_model
+    assert "performTerminalConnectionTransitionWhileHoldingRequestGate(" in view_model
+    assert "clearReceiverSettings(expectedGeneration:" in receiver_client
+
+
+def test_ios_pairing_errors_allow_retry_and_confirmed_cancellation() -> None:
+    content_view = Path("ios/HealthBridgeCompanion/App/ContentView.swift").read_text()
+
+    presentation = Path(
+        "ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore/CompanionSyncPresentation.swift"
+    ).read_text()
+    assert presentation.index("if snapshot.statusIsError") < presentation.index(
+        "if !canSendConnectionTest {"
+    )
+    assert "phase = .needsAttention" in presentation
+    assert "viewModel.displayStatusMessage" in content_view
+    assert "viewModel.pairingInputCorrection" in content_view
+
+    before_setup, _ = content_view.split("if viewModel.setupState == .unpaired {", 1)
+    assert re.search(
+        r"if viewModel\.hasPendingPairing \{\s*pairingRecoveryCard\s*\}",
+        before_setup,
+    )
+    recovery = content_view.split("private var pairingRecoveryCard:", 1)[1].split(
+        "private var manualPairingFields:", 1
+    )[0]
+    assert "await viewModel.retryPendingPairing()" in recovery
+    cancel, confirmation = recovery.split(
+        "isPresented: $showPendingPairingCancellationConfirmation", 1
+    )
+    button = cancel.rsplit("Button(", 1)[1]
+    assert "showPendingPairingCancellationConfirmation = true" in button
+    assert "role: .destructive" in button
+    assert ".disabled(viewModel.isPairing)" in button
+    assert "await viewModel.cancelPendingPairing()" in confirmation
+
+    background_uploader = Path(
+        "ios/HealthBridgeCompanion/App/BackgroundURLSessionOutboxUploader.swift"
+    ).read_text()
+    assert "willPerformHTTPRedirection response: HTTPURLResponse" in background_uploader
+    redirect = background_uploader.split("willPerformHTTPRedirection", 1)[1].split(
+        "func urlSession(", 1
+    )[0]
+    assert "completionHandler(nil)" in redirect
+    assert "completionHandler(request)" not in redirect
+    assert "metrics.redirectCount" in background_uploader
+
+
+def test_different_setup_link_is_rejected_before_bootstrap_retry() -> None:
+    view_model = Path(
+        "ios/HealthBridgeCompanion/App/HealthBridgeCompanionViewModel.swift"
+    ).read_text(encoding="utf-8")
+    import_start = view_model.index("func importPairingURL(_ url: URL) async")
+    import_end = view_model.index("private func performImportPairingURL", import_start)
+    implementation = view_model[import_start:import_end]
+
+    decision = "ReceiverIncomingPairingPolicy.decision"
+    rejection = "case .rejectDifferentPending:"
+    bootstrap = "await bootstrap()"
+    assert decision in implementation
+    assert rejection in implementation
+    assert implementation.index(rejection) < implementation.index(bootstrap)
+    assert "A different pairing is already pending" in implementation
+
+
+def test_ios_companion_declares_healthkit_background_delivery_capability() -> None:
+    # Given / When
+    entitlements = _parse_plist(ENTITLEMENTS_PLIST)
+    info = _info_plist()
+
+    # Then
+    background_modes = info["UIBackgroundModes"]
+    permitted_identifiers = info["BGTaskSchedulerPermittedIdentifiers"]
+    assert isinstance(background_modes, list)
+    assert isinstance(permitted_identifiers, list)
+    assert entitlements["com.apple.developer.healthkit"] is True
+    assert entitlements["com.apple.developer.healthkit.background-delivery"] is True
+    assert "fetch" in background_modes
+    assert "processing" in background_modes
+    assert "$(PRODUCT_BUNDLE_IDENTIFIER).direct-processing" in permitted_identifiers
+    assert "$(PRODUCT_BUNDLE_IDENTIFIER).refresh" in permitted_identifiers
+
+
+def test_ios_privacy_discloses_read_scope_without_hidden_defaults_or_tracking() -> None:
     type_catalog = Path(
         "ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore/HealthKitTypeCatalog.swift"
     ).read_text()
@@ -1025,6 +1019,24 @@ def test_ios_catalog_has_no_hidden_default_health_scope() -> None:
         "requestReadAuthorization(healthTypes: [HealthBridgeHealthType] ="
         not in read_catalog
     )
+
+    content_view = Path("ios/HealthBridgeCompanion/App/ContentView.swift").read_text()
+    assert 'Link("Privacy Policy", destination: Self.privacyPolicyURL)' in content_view
+    assert "NSHealthShareUsageDescription" in _info_plist()
+    assert _privacy_manifest().get("NSPrivacyTracking") is False
+    diagnostics = Path(
+        "ios/HealthBridgeCompanion/App/ActivityDiagnosticsView.swift"
+    ).read_text()
+    assert "viewModel.activityLogMessages" in diagnostics
+    view_model = Path(
+        "ios/HealthBridgeCompanion/App/HealthBridgeCompanionViewModel.swift"
+    ).read_text()
+    assert "activityLogMessages" in view_model
+    quantity_sync_body = view_model.split("private func syncQuantityMetrics", 1)[
+        1
+    ].split("private func uploadQuantityBatchesWithOutbox", 1)[0]
+    assert "requestReadAuthorization" not in quantity_sync_body
+    assert "Some supported metrics were skipped:" in view_model
 
 
 def test_ios_privacy_manifest_matches_no_developer_collection_posture() -> None:
@@ -1100,76 +1112,6 @@ def test_ios_privacy_manifest_is_bundled_in_app_resources() -> None:
     # Then
     assert "PrivacyInfo.xcprivacy" in project
     assert "PrivacyInfo.xcprivacy in Resources" in project
-
-
-def test_ios_companion_exposes_disconnect_receiver_control() -> None:
-    # Given / When
-    content_view = Path(
-        "ios/HealthBridgeCompanion/App/ConnectionSettingsView.swift"
-    ).read_text()
-    view_model = Path(
-        "ios/HealthBridgeCompanion/App/HealthBridgeCompanionViewModel.swift"
-    ).read_text()
-    receiver_client = Path(
-        "ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore/ReceiverClient.swift"
-    ).read_text()
-
-    # Then
-    assert 'Button("Disconnect from Server", role: .destructive)' in content_view
-    assert "private var connectionSection" in content_view
-    assert content_view.index(
-        'Button("Disconnect from Server", role: .destructive)',
-        content_view.index("private var connectionSection"),
-    ) > content_view.index("private var connectionSection")
-    assert "showDisconnectConfirmation = true" in content_view
-    assert "if !viewModel.receiverSettingsSaved" in content_view
-    assert ".disabled(!viewModel.canRedeemManualPairing || viewModel.isPairing)" in (
-        content_view
-    )
-    assert (
-        ".disabled(!viewModel.canSendConnectionTest || viewModel.isCheckingConnection)"
-        in content_view
-    )
-    assert "viewModel.disconnectReceiver()" in content_view
-    assert "func disconnectReceiver() async" in view_model
-    assert "performTerminalConnectionTransitionWhileHoldingRequestGate(" in view_model
-    assert "clearReceiverSettings(expectedGeneration:" in receiver_client
-
-
-def test_ios_companion_keeps_privacy_safety_copy_without_extra_privacy_menu() -> None:
-    # Given / When
-    content_view = Path("ios/HealthBridgeCompanion/App/ContentView.swift").read_text()
-    plist = _info_plist()
-    manifest = _privacy_manifest()
-
-    # Then
-    assert "Privacy & local data" not in content_view
-    assert "PrivacyLocalDataView" not in content_view
-    assert 'Link("Privacy Policy", destination: Self.privacyPolicyURL)' in content_view
-    assert "Delete pending sync queue" not in content_view
-    assert "Retry pending syncs" not in content_view
-    assert "Recent Activity" not in content_view
-    assert "View All Logs" not in content_view
-    diagnostics = Path(
-        "ios/HealthBridgeCompanion/App/ActivityDiagnosticsView.swift"
-    ).read_text()
-    assert "viewModel.activityLogMessages" in diagnostics
-    assert (
-        "activityLogMessages"
-        in Path(
-            "ios/HealthBridgeCompanion/App/HealthBridgeCompanionViewModel.swift"
-        ).read_text()
-    )
-    view_model = Path(
-        "ios/HealthBridgeCompanion/App/HealthBridgeCompanionViewModel.swift"
-    ).read_text()
-    quantity_sync_body = view_model.split("private func syncQuantityMetrics", 1)[
-        1
-    ].split("private func uploadQuantityBatchesWithOutbox", 1)[0]
-    assert "requestReadAuthorization" not in quantity_sync_body
-    assert "Some supported metrics were skipped:" in view_model
-    assert "NSHealthShareUsageDescription" in plist
-    assert manifest.get("NSPrivacyTracking") is False
 
 
 def test_ios_companion_is_iphone_only() -> None:

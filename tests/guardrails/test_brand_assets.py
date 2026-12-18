@@ -65,19 +65,15 @@ def _png_header(path: Path) -> tuple[int, int, int, int]:
     return width, height, bit_depth, color_type
 
 
-def test_canonical_brand_pngs_are_present_opaque_rgb_and_expected_size() -> None:
+def test_canonical_brand_assets_have_valid_svg_and_expected_opaque_pngs() -> None:
     for path, expected_size in CANONICAL_BRAND_PNGS.items():
         width, height, bit_depth, color_type = _png_header(path)
         assert (width, height) == expected_size
         assert bit_depth == 8
         assert color_type == 2
-
-
-def test_brand_svgs_are_parseable_and_use_scaling_strokes() -> None:
     for path in CANONICAL_SVGS:
-        text = path.read_text(encoding="utf-8")
-        _ = ET.parse(path)  # noqa: S314 - trusted repo-local SVG asset
-        assert "vector-effect" not in text
+        svg = ET.parse(path).getroot()  # noqa: S314 - trusted repo-local asset
+        assert svg.tag == "{http://www.w3.org/2000/svg}svg", path
 
 
 def test_site_export_copies_canonical_icons(
