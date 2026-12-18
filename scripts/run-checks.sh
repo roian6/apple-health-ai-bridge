@@ -222,7 +222,7 @@ run_app_tests() (
   local lane="$1" suite simulator selection device runtime total=0
   # Balance by XCTest duration. Keep storage, actor and provider tests on iOS.
   local first=(
-    HealthBridgeCompanionResetAdmissionTests:158
+    HealthBridgeCompanionResetAdmissionTests:146
     BackgroundAcceptedTransferObservationAppTests:16
     CompanionConnectionPresentationAppTests:11 CompanionPairingInputAppTests:25
     NutritionMailboxBackgroundStoreAppTests:1 MailboxReceiverCapabilitiesTests:9
