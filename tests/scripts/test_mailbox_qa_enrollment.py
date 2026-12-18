@@ -133,7 +133,9 @@ def qa_peer(tmp_path: Path) -> Generator[QAPeer, None, None]:
         run_id="10" * 16,
         challenge=base64url(b"h" * 32),
     )
-    worker = Thread(target=server.serve_forever, daemon=True)
+    worker = Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+    )
     worker.start()
     try:
         yield QAPeer(server, request, signing)

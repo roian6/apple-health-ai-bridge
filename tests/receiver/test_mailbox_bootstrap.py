@@ -406,7 +406,9 @@ def _gated_worker_health(
     monkeypatch.setattr(worker, "_stop", stop)
     server = build_receiver_server(db_path, host="127.0.0.1", port=0)
     server.mailbox_worker = worker
-    thread = Thread(target=server.serve_forever, daemon=True)
+    thread = Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+    )
     thread.start()
 
     def health() -> tuple[int, str]:
