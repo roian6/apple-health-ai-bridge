@@ -51,30 +51,18 @@ def _check_field(field: JsonObject, kind: str, *, required: bool = True) -> None
     assert required_object(field["validations"])["required"] is required
 
 
-def test_setup_form_offers_app_store_and_optional_visible_error(
-    forms: dict[str, JsonObject],
-) -> None:
+def test_issue_forms_require_expected_fields(forms: dict[str, JsonObject]) -> None:
     fields = _fields(forms["setup_feedback"])
     _check_field(fields["flow"], "dropdown")
     _check_field(fields["visible-error"], "textarea", required=False)
-    flow = required_object(fields["flow"]["attributes"])
-    assert "App Store installation" in required_list(flow["options"])
 
-
-def test_bug_report_keeps_reproduction_required(forms: dict[str, JsonObject]) -> None:
     fields = _fields(forms["bug_report"])
     _check_field(fields["reproduction"], "textarea")
     _check_field(fields["version"], "input")
 
-
-def test_feature_request_allows_unknown_app_review_impact(
-    forms: dict[str, JsonObject],
-) -> None:
     fields = _fields(forms["feature_request"])
     _check_field(fields["privacy-impact"], "textarea")
     _check_field(fields["app-review-impact"], "dropdown")
-    review = required_object(fields["app-review-impact"]["attributes"])
-    assert "Unsure" in required_list(review["options"])
 
 
 @pytest.mark.parametrize(

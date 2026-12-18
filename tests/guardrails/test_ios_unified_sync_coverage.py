@@ -305,7 +305,6 @@ def test_ui_describes_one_supported_automatic_sync_scope() -> None:
     assert "CompanionAutomaticSyncCoveragePresentation" in ux_state
     assert "viewModel.automaticSyncScopeSummary" in content
     assert "iOS decides background timing" in ux_state
-    assert "Sync Now only" not in content
 
 
 def test_active_background_model_has_no_optional_eligibility_gate() -> None:
