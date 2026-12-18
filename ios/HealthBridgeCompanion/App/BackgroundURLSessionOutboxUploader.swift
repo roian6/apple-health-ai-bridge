@@ -27,14 +27,19 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
 
     private let receiverSettingsStore: ReceiverSettingsStore
     private let acceptedTransferStore: LastAcceptedTransferObservationStore
+    private let waitForRefillExpiry: @MainActor @Sendable (Duration) async throws -> Void
 
     init(
         receiverSettingsStore: ReceiverSettingsStore = ReceiverSettingsStore(),
         acceptedTransferStore: LastAcceptedTransferObservationStore = LastAcceptedTransferObservationStore(),
-        taskOwnershipStore: FileBackgroundUploadTaskOwnershipStore? = nil
+        taskOwnershipStore: FileBackgroundUploadTaskOwnershipStore? = nil,
+        waitForRefillExpiry: @escaping @MainActor @Sendable (Duration) async throws -> Void = {
+            try await Task.sleep(for: $0)
+        }
     ) {
         self.receiverSettingsStore = receiverSettingsStore
         self.acceptedTransferStore = acceptedTransferStore
+        self.waitForRefillExpiry = waitForRefillExpiry
         super.init()
         if let taskOwnershipStore {
             self.taskOwnershipStore = taskOwnershipStore
@@ -57,7 +62,9 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
     // nil while admission is closed or cancellation is draining. A callback
     // on the delegate queue cannot register progress across either boundary.
     private var pendingRefills: [UUID: (binding: String, generation: String)]?
-    @MainActor private var deferredRefill: UUID?
+    @MainActor private var deferredRefill: (id: UUID, arm: UUID, expiry: Task<Void, Never>)? {
+        didSet { oldValue?.expiry.cancel() }
+    }
 
     @MainActor
     func uploadActivity(binding: String?, generation: String) -> (inFlight: Int, settling: Bool) {
@@ -70,7 +77,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
             }.count
             let finalizing = current.contains { completingTaskIDs.contains($0.taskID) || reconciling.contains($0.taskID) }
             let refilling = pendingRefills?.contains { id, scope in
-                scope.binding == binding && scope.generation == generation && (id != deferredRefill || received.isEmpty)
+                scope.binding == binding && scope.generation == generation && (id != deferredRefill?.id || received.isEmpty)
             } == true
             return (active, cancellationFlight == nil && (finalizing || refilling))
         }
@@ -87,13 +94,16 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
         // Only extend a still-valid refill. iOS may never deliver the finish
         // notification. Expiry affects the card, never the pending wake.
         if refillAfterEvents, deferredRefill == nil, stateLock.withLock({ pendingRefills?[id] != nil }) {
-            deferredRefill = id
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .seconds(3))
-                guard let self, self.deferredRefill == id else { return }
+            // Successive wakes may defer the same refill ID. Each deadline
+            // owns only its own wait, even if cancellation races with expiry.
+            let arm = UUID()
+            let expiry = Task { @MainActor [weak self, waitForRefillExpiry] in
+                do { try await waitForRefillExpiry(.seconds(3)) } catch { return }
+                guard let self, self.deferredRefill?.arm == arm else { return }
                 self.deferredRefill = nil
                 self.removeRefillPresentation(id)
             }
+            deferredRefill = (id, arm, expiry)
         } else {
             removeRefillPresentation(id)
         }
@@ -240,6 +250,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
     #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
     var testConfiguration: URLSessionConfiguration?
     @MainActor var testCapabilitySession: URLSession?
+    @MainActor var refillExpiry: Task<Void, Never>? { deferredRefill?.expiry }
 
     @MainActor
     func retainUnfinishedCancellationForTesting(taskID: Int) {
@@ -884,7 +895,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
                 Task { @MainActor [weak self] in
                     guard let self, self.refillAfterEvents else { return }
                     self.refillAfterEvents = false
-                    let id = self.deferredRefill
+                    let id = self.deferredRefill?.id
                     self.deferredRefill = nil
                     defer { if let id { self.endRefillPresentation(id) } }
                     await self.scheduleNextDirectUploadIfPossible()

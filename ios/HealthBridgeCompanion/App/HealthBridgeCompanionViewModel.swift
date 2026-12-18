@@ -420,26 +420,34 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         return backgroundInFlightCount + (inlineUploadActive ? 1 : 0)
     }
 
-    private func refreshBackgroundActivity(pendingItems: [FileOutboxItem]? = nil) {
+    private func refreshBackgroundActivity(pendingItems: [FileOutboxItem]? = nil, reportHold: Bool = false) {
         #if os(iOS)
         let generation = settingsStore.receiverSettingsGenerationToken
         var activity = backgroundUploader.uploadActivity(
             binding: settingsStore.receiverBindingID, generation: generation
         )
-        if activity.settling, activity.inFlight == 0 {
+        if activity.inFlight == 0, activity.settling || (reportHold && pendingOutboxCount > 0) {
             // A callback can record a permanent rejection before attempting
             // sibling refill. Inspect this queue without consuming a probe.
-            activity.settling = canShowBackgroundSettlement(pendingItems, generation: generation)
+            if !checkBackgroundQueue(pendingItems, generation: generation, reportHold: reportHold) {
+                activity.settling = false
+            }
         }
         backgroundActivity = activity
         #endif
     }
 
-    private func canShowBackgroundSettlement(_ pendingItems: [FileOutboxItem]?, generation: String) -> Bool {
+    private func checkBackgroundQueue(_ pendingItems: [FileOutboxItem]?, generation: String, reportHold: Bool) -> Bool {
         guard let outbox, !usesMailboxTransport, !outbox.requiresLegacyDirectDrain else { return false }
         do {
             let items = try pendingItems ?? outbox.pendingItems()
-            return try outbox.acceptedFinalizationHold() == nil && outbox.directHold(items, generation: generation) == nil
+            guard try outbox.acceptedFinalizationHold() == nil else { return false }
+            guard let reason = try outbox.directHold(items, generation: generation) else { return true }
+            if reportHold, !inlineUploadActive, connectionIssue == nil, pairingInputError == nil,
+               syncPresentation.phase == .directQueued {
+                noteDirectHold(reason)
+            }
+            return false
         } catch {
             return false
         }
@@ -612,7 +620,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             guard let self else { return }
             let queue = try? self.outbox?.pendingQueueSnapshot()
             if let queue { self.pendingOutboxCount = queue.count }
-            self.refreshBackgroundActivity(pendingItems: queue?.items)
+            self.refreshBackgroundActivity(pendingItems: queue?.items, reportHold: true)
         }
         refreshBackgroundActivity()
     }
