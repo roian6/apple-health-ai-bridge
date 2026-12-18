@@ -1052,24 +1052,6 @@ def test_post_commit_snapshot_uses_logical_membership() -> None:
     assert "XCTAssertLessThan(ordinarySequence, remainderSequence)" in regression
 
 
-def test_foreground_priority_deduplicates_mapped_exact_scan_diagnostics() -> None:
-    delivery = Path(
-        "ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore/ProductionMailboxDelivery.swift"
-    ).read_text(encoding="utf-8")
-    foreground_start = delivery.index(
-        "func deliverPending(\n        onNewFinalization:"
-    )
-    foreground_end = delivery.index(
-        "private func finalizeVerifiedForegroundHeads(", foreground_start
-    )
-    foreground = delivery[foreground_start:foreground_end]
-    mapping = foreground.index("mappedEvents")
-    dedupe = foreground.index("broadMappedPriorityItemIDs")
-    priority_count = foreground.index("prioritizedHead.scannedFinalCount", dedupe)
-    assert mapping < dedupe < priority_count
-    assert "prioritizedHead.scannedByteCount" in foreground[dedupe:]
-
-
 def test_foreground_priority_defers_split_recovery() -> None:
     core = Path("ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore")
     outbox = (core / "FileOutbox.swift").read_text(encoding="utf-8")

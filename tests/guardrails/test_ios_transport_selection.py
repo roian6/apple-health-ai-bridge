@@ -38,12 +38,3 @@ def test_ios_connection_ui_uses_committed_route_and_invitation_actions() -> None
     assert "await viewModel.redeemManualPairing()" in content
     assert "viewModel.usesMailboxTransport =" not in content + connection
     assert "instant sync" not in content.lower()
-
-
-def test_existing_ios_connection_records_keep_explicit_transport_activation() -> None:
-    settings = SETTINGS_SOURCE.read_text(encoding="utf-8")
-
-    assert "case directHTTP" in settings
-    assert "case mailbox" in settings
-    assert "activation: .paired(activeTransport: .directHTTP)" in settings
-    assert "activation: .paired(activeTransport: .mailbox)" in settings

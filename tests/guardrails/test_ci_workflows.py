@@ -1,6 +1,7 @@
 import os
 import re
 import subprocess
+from functools import cache
 from pathlib import Path
 from typing import Protocol
 
@@ -23,7 +24,12 @@ class YamlLoader(Protocol):
     def load(self, stream: str) -> JsonValue: ...
 
 
-def _workflow(path: Path, loader: YamlLoader) -> JsonObject:
+@cache
+def _workflow(path: Path) -> JsonObject:
+    return _load_workflow(path, YAML(typ="safe"))
+
+
+def _load_workflow(path: Path, loader: YamlLoader) -> JsonObject:
     return TypeAdapter(dict[str, JsonValue]).validate_python(
         loader.load(path.read_text())
     )
@@ -93,7 +99,7 @@ NATIVE_RESULTS = {
 
 
 def test_ios_workers_are_independent_and_match_release_proof() -> None:
-    workflow = _workflow(IOS_WORKFLOW, YAML(typ="safe"))
+    workflow = _workflow(IOS_WORKFLOW)
     jobs = required_object(workflow["jobs"])
     assert set(jobs) == {"scope", "build-and-test", *NATIVE_RESULTS.values()}
     assert required_object(jobs["scope"])["name"] == "Select native checks"
@@ -168,6 +174,40 @@ def test_dependabot_keeps_security_updates_without_version_prs() -> None:
     assert "groups:" not in text
 
 
+GATE_RESULTS = {
+    "full": (
+        ("success", "full", "success"),
+        ("success", "full", "failure"),
+        ("success", "full", "cancelled"),
+        ("success", "full", "skipped"),
+    ),
+    "maintenance": (
+        ("success", "maintenance", "success"),
+        ("success", "maintenance", "failure"),
+        ("success", "maintenance", "cancelled"),
+        ("success", "maintenance", "skipped"),
+    ),
+    "component": (
+        ("success", "python", "success"),
+        ("success", "python", "skipped"),
+        ("success", "native", "success"),
+        ("success", "native", "skipped"),
+        ("success", "combined", "success"),
+        ("success", "helper", "success"),
+        ("success", "qa", "success"),
+    ),
+    "invalid": (
+        ("failure", "maintenance", "skipped"),
+        ("cancelled", "full", "success"),
+        ("skipped", "maintenance", "success"),
+        ("success", "", "success"),
+        ("success", "draft", "success"),
+        ("success", "draft", "skipped"),
+        ("success", "reused", "skipped"),
+    ),
+}
+
+
 @pytest.mark.parametrize(
     "gate_case",
     [
@@ -185,41 +225,14 @@ def test_dependabot_keeps_security_updates_without_version_prs() -> None:
         ),
     ],
 )
-@pytest.mark.parametrize(
-    "result_case",
-    [
-        ("success", "full", "success"),
-        ("success", "full", "failure"),
-        ("success", "full", "cancelled"),
-        ("success", "full", "skipped"),
-        ("success", "maintenance", "success"),
-        ("success", "maintenance", "failure"),
-        ("success", "maintenance", "cancelled"),
-        ("success", "maintenance", "skipped"),
-        ("failure", "maintenance", "skipped"),
-        ("cancelled", "full", "success"),
-        ("skipped", "maintenance", "success"),
-        ("success", "python", "success"),
-        ("success", "python", "skipped"),
-        ("success", "native", "success"),
-        ("success", "native", "skipped"),
-        ("success", "", "success"),
-        ("success", "draft", "success"),
-        ("success", "draft", "skipped"),
-        ("success", "reused", "skipped"),
-        ("success", "combined", "success"),
-        ("success", "helper", "success"),
-        ("success", "qa", "success"),
-    ],
-)
+@pytest.mark.parametrize("family", GATE_RESULTS)
 def test_required_gate_executes_actual_dependency_result_contract(
     gate_case: tuple[Path, str, str, str],
-    result_case: tuple[str, str, str],
+    family: str,
 ) -> None:
     # Given: the parsed required job and concrete scheduler dependency results.
     path, gate_id, worker_id, context = gate_case
-    scope_result, mode, worker_result = result_case
-    jobs = required_object(_workflow(path, YAML(typ="safe"))["jobs"])
+    jobs = required_object(_workflow(path)["jobs"])
     gate = required_object(jobs[gate_id])
     assert gate["name"] == context
     assert gate["if"] == "always()"
@@ -245,8 +258,20 @@ def test_required_gate_executes_actual_dependency_result_contract(
     assert step["env"] == expected_env
     command = step["run"]
     assert isinstance(command, str)
-    # When: the real workflow command consumes those results.
-    result = subprocess.run(
+    failures: list[str] = []
+    for case in GATE_RESULTS[family]:
+        result = _run_gate(command, workers, case)
+        expected = _gate_should_pass(path, case)
+        if (result.returncode == 0) != expected:
+            failures.append(f"{path} {case} expected pass={expected}, got {result}")
+    assert not failures, "\n".join(failures)
+
+
+def _run_gate(
+    command: str, workers: dict[str, str], case: tuple[str, str, str]
+) -> subprocess.CompletedProcess[str]:
+    scope_result, mode, worker_result = case
+    return subprocess.run(
         ["/bin/bash", "-euc", command],
         env={
             **os.environ,
@@ -263,13 +288,16 @@ def test_required_gate_executes_actual_dependency_result_contract(
         text=True,
         timeout=10,
     )
-    # Then: only the selected successful work, or justified native skip, passes.
+
+
+def _gate_should_pass(path: Path, case: tuple[str, str, str]) -> bool:
+    scope_result, mode, worker_result = case
     expected_worker = (
         "skipped"
         if path == IOS_WORKFLOW and mode in {"maintenance", "python"}
         else "success"
     )
-    expected = (
+    return (
         scope_result == "success"
         and mode
         in {
@@ -283,11 +311,10 @@ def test_required_gate_executes_actual_dependency_result_contract(
         }
         and worker_result == expected_worker
     )
-    assert (result.returncode == 0) is expected, result.stdout + result.stderr
 
 
 def test_native_push_gate_rejects_one_bad_worker_or_incomplete_attempt() -> None:
-    jobs = required_object(_workflow(IOS_WORKFLOW, YAML(typ="safe"))["jobs"])
+    jobs = required_object(_workflow(IOS_WORKFLOW)["jobs"])
     gate = required_object(jobs["build-and-test"])
     step = required_object(required_list(gate["steps"])[-1])
     assert step["name"] == "Verify required result"
@@ -324,8 +351,8 @@ def test_native_push_gate_rejects_one_bad_worker_or_incomplete_attempt() -> None
 
 def test_selection_keeps_full_events_and_uses_the_same_local_runner() -> None:
     # Given: both workflows still receive every PR and all original full events.
-    python = _workflow(PYTHON_WORKFLOW, YAML(typ="safe"))
-    native = _workflow(IOS_WORKFLOW, YAML(typ="safe"))
+    python = _workflow(PYTHON_WORKFLOW)
+    native = _workflow(IOS_WORKFLOW)
     for workflow in (python, native):
         events = required_object(workflow["on"])
         assert required_object(events["pull_request"])["types"] == [
@@ -383,7 +410,7 @@ def test_selection_keeps_full_events_and_uses_the_same_local_runner() -> None:
 def test_darwin_step_rejects_incomplete_pytest_success(
     tmp_path: Path, passed: int, skipped: int
 ) -> None:
-    jobs = required_object(_workflow(IOS_WORKFLOW, YAML(typ="safe"))["jobs"])
+    jobs = required_object(_workflow(IOS_WORKFLOW)["jobs"])
     steps = [
         required_object(step)
         for step in required_list(required_object(jobs["core"])["steps"])
@@ -427,7 +454,7 @@ def test_receiver_candidate_reuses_or_runs_native_at_pinned_checkout(
     tmp_path: Path,
     available: bool,
 ) -> None:
-    release = _workflow(Path(".github/workflows/release.yml"), YAML(typ="safe"))
+    release = _workflow(Path(".github/workflows/release.yml"))
     native = required_object(required_object(release["jobs"])["ios"])
     assert native["runs-on"] == "macos-26"
     steps = [required_object(step) for step in required_list(native["steps"])]

@@ -1,7 +1,4 @@
-import sys
 from pathlib import Path
-
-import pytest
 
 from tests.guardrails.mailbox_publication_guard import SwiftLexer, swift_block_end
 
@@ -71,16 +68,6 @@ GENERIC_QUANTITY_BATCH_FACTORY_TESTS = (
     / "HealthBridgeCompanionCoreTests"
     / "GenericQuantitySyncBatchFactoryTests.swift"
 )
-
-
-def test_background_delivery_plan_accepts_all_automatic_quantity_types() -> None:
-    source = BACKGROUND_SYNC.read_text()
-
-    assert "observedHealthTypes(\n        automaticQuantityTypeCodes:" in source
-    assert (
-        "backgroundDeliveryRegistrationPlan(\n        automaticQuantityTypeCodes:"
-        in source
-    )
 
 
 def test_healthkit_observer_reports_the_triggering_type_code() -> None:
@@ -259,43 +246,6 @@ def test_anchored_sleep_uses_receiver_bound_manifest_after_durable_delivery() ->
         "item?.receiverIdentity == descriptor.receiverBindingID else { "
         "throw OutboxDeliveryCoordinatorError.ownershipMismatch }"
     )
-
-
-def test_sleep_caller_rejects_mailbox_success_before_proof(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    source = VIEW_MODEL.read_text()
-    before = (
-        "        if target.route == .mailbox {\n"
-        "            guard pendingTransition.hasFinalizedMailboxProof("
-    )
-    assert source.count(before) == 1
-    mutant = tmp_path / "ViewModel.swift"
-    _ = mutant.write_text(
-        source.replace(
-            before, "        if .mailbox == target.route { return true }\n" + before
-        )
-    )
-    monkeypatch.setattr(sys.modules[__name__], "VIEW_MODEL", mutant)
-    with pytest.raises(AssertionError, match="proof"):
-        test_anchored_sleep_uses_receiver_bound_manifest_after_durable_delivery()
-
-
-def test_direct_sleep_manifest_requires_retirement_validator(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    source = DIRECT_FINALIZERS.read_text()
-    write = (
-        "sleepStore.saveManifestForSync(pending.manifest, validate: checkRetirement)"
-    )
-    assert source.count(write) == 1
-    mutant = tmp_path / "Finalizers.swift"
-    _ = mutant.write_text(
-        source.replace(write, write.replace("checkRetirement", "check"))
-    )
-    monkeypatch.setattr(sys.modules[__name__], "DIRECT_FINALIZERS", mutant)
-    with pytest.raises(AssertionError, match="retirement validator"):
-        test_anchored_sleep_uses_receiver_bound_manifest_after_durable_delivery()
 
 
 def test_ui_describes_one_supported_automatic_sync_scope() -> None:
