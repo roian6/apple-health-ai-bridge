@@ -280,13 +280,15 @@ print(*max(phones)[1:])
     if ! xcrun simctl boot "$simulator" || ! xcrun simctl bootstatus "$simulator" -b; then
       booted=no
     fi
-    # A cold Xcode launch can consume most of a short discovery timeout
-    # before it prints the command banner. Reuse the test scheme and settings.
+    # Give cold Xcode launches two full windows plus backoff. Keep polling
+    # successful listings separately while the new device becomes eligible.
     if ! python3 -c '
 import re, subprocess, sys, time
 device, booted, *args = sys.argv[1:]
 command = ["xcodebuild", *args, "-showdestinations"]
-deadline = time.monotonic() + 180
+launch_timeout = 120
+deadline = time.monotonic() + 2 * launch_timeout + 10
+timeouts = 0
 output = ""
 for attempt in range(12):
     if attempt:
@@ -296,13 +298,21 @@ for attempt in range(12):
         break
     try:
         listing = subprocess.run(command, text=True, stdout=subprocess.PIPE,
-                                 stderr=subprocess.STDOUT, timeout=min(60, remaining))
-    except subprocess.TimeoutExpired:
+                                 stderr=subprocess.STDOUT, timeout=min(launch_timeout, remaining))
+    except subprocess.TimeoutExpired as error:
+        timeouts += 1
+        output = (error.stdout or b"").decode(errors="replace")
         print(f"Timed out listing scheme destinations (attempt {attempt + 1})", file=sys.stderr)
+        if timeouts == 2:
+            print(output, file=sys.stderr)
+            sys.exit("xcodebuild -showdestinations timed out twice for " + device)
     else:
         output = listing.stdout
+        if listing.returncode and booted == "yes":
+            print(output, file=sys.stderr)
+            sys.exit(f"xcodebuild -showdestinations failed (exit {listing.returncode})")
         available = output.split("Ineligible destinations")[0]
-        if booted == "yes" and listing.returncode == 0 and re.search(r"\bid:\s*" + re.escape(device) + r"\b", available, re.I):
+        if booted == "yes" and re.search(r"\bid:\s*" + re.escape(device) + r"\b", available, re.I):
             sys.exit(0)
     if booted != "yes":
         break
