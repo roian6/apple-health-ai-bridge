@@ -33,6 +33,8 @@ SCOPED: Final = (
     ("tests/queries/test_date_boundaries.py", "python"),
     ("ios/HealthBridgeCompanion/App/ContentView.swift", "native"),
     ("scripts/generate_brand_assets.py", "native"),
+    ("tests/guardrails/test_ios_app_privacy.py", "native"),
+    ("tests/guardrails/test_ios_sleep_durability.py", "native"),
     (".github/linters/swiftlint.yml", "full"),
     ("scripts/public-release-audit.py", "catalog"),
     ("tests/guardrails/test_client_catalog.py", "catalog"),
@@ -506,6 +508,39 @@ def test_non_pr_events_always_run_full_checks(
         (["tests/storage/test_sqlite_schema.py"], True),
         (["tests/mailbox/test_importer_darwin.py"], True),
         (["tests/mailbox/importer_support.py"], True),
+        (["tests/receiver/delivery_acceptance_support.py"], True),
+        (["tests/receiver/test_receiver_source_binding.py"], True),
+        (["tests/guardrails/test_ios_app_privacy.py"], False),
+        (["tests/guardrails/test_ios_sleep_durability.py"], False),
+        (
+            [
+                "tests/guardrails/test_ios_app_privacy.py",
+                "tests/guardrails/test_ios_mailbox_ack_scanner.py",
+                "tests/guardrails/test_ios_outbox_delivery_coordinator.py",
+                "tests/guardrails/test_ios_unified_sync_coverage.py",
+            ],
+            False,
+        ),
+        (
+            [
+                "tests/guardrails/test_ios_app_privacy.py",
+                "tests/receiver/test_receiver_source_binding.py",
+            ],
+            True,
+        ),
+        (["tests/guardrails/test_ios_checkpoint_workflows.py"], True),
+        (["tests/guardrails/test_ios_release_scope_validation.py"], True),
+        (["tests/guardrails/test_ios_unknown.py"], True),
+        (["tests/guardrails/test_swift_analysis.py"], True),
+        (["tests/guardrails/test_ci_workflows.py"], True),
+        (["scripts/ci-scope.sh"], True),
+        (["component-versions.json"], True),
+        (
+            [
+                "macos/HealthBridgeMailboxAckPublisher/Tests/NativePairingLocalFakeTests.swift"
+            ],
+            True,
+        ),
         (["README.md", "tests/mailbox/test_importer_darwin.py"], True),
         (["docs/maintainer-guide.md", "scripts/run-checks.sh"], True),
         (["scripts/ci/jobs.py"], True),
@@ -565,6 +600,8 @@ def test_native_route_for_merge_candidate(
         check=True,
     )
     mode = output.read_text().splitlines()[0].removeprefix("mode=")
+    if not expect_mac:
+        assert mode == "maintenance"
     assert (mode in {"full", "native", "combined", "qa", "helper"}) is expect_mac
     assert (
         _scope(

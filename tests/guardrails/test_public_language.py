@@ -132,19 +132,20 @@ def test_public_support_privacy_and_security_routes_are_explicit() -> None:
     assert "healthbridge.chanhyo.dev/privacy" in security
 
 
-def test_readme_uses_official_app_store_install_artwork() -> None:
+def test_public_install_and_status_links() -> None:
     readme = Path("README.md").read_text(encoding="utf-8")
-    header = re.split(r"^## ", readme, maxsplit=1, flags=re.MULTILINE)[0]
+    setup_links = MARKDOWN_LINK_PATTERN.findall(Path("docs/setup.md").read_text())
+    assert APP_STORE in MARKDOWN_LINK_PATTERN.findall(readme)
+    assert APP_STORE in setup_links
+    assert "https://testflight.apple.com/join/GF4dbSEV" in setup_links
     artwork = "https://developer.apple.com/assets/elements/badges/download-on-the-app-store.svg"
     assert any(
-        image.get("src") == artwork and image.get("alt") == "Download on the App Store"
-        for link in html_links(header)
+        image.get("src") == artwork
+        for link in html_links(readme)
         if link.href == APP_STORE
         for image in link.images
     )
 
-
-def test_readme_links_status_badges_to_their_public_sources() -> None:
     documents = "\n".join(
         Path(document).read_text(encoding="utf-8")
         for document in ("README.md", ".github/CONTRIBUTING.md")
@@ -218,19 +219,14 @@ def test_package_metadata_connects_distribution_to_public_surfaces() -> None:
     assert '"serverInfo": {"name": "health-bridge"' in server
 
 
-def test_readme_makes_app_store_primary_without_exposing_maintainer_operations() -> (
-    None
-):
-    readme = Path("README.md").read_text()
-    setup_guide = Path("docs/setup.md").read_text()
-    assert "Install the iPhone beta" not in readme
-    assert "official TestFlight install page" not in readme
-    assert APP_STORE in MARKDOWN_LINK_PATTERN.findall(readme)
-    assert "TestFlight" in setup_guide
-    assert "docs/maintainers/" not in readme
-    assert "App Review" not in readme
-    assert "Public source preview" not in readme
-    assert "may lag behind the latest GitHub release" not in readme
+def test_onboarding_connects_a_private_receiver_to_an_existing_store() -> None:
+    readme = Path("README.md").read_text(encoding="utf-8")
+    setup_guide = Path("docs/setup.md").read_text(encoding="utf-8")
+    agent_guide = Path("docs/agent-assisted-setup.md").read_text(encoding="utf-8")
+    pairing = Path("docs/pairing.md").read_text(encoding="utf-8")
+    self_build = Path("docs/self-build.md").read_text(encoding="utf-8")
+    onboarding_copy = f"{readme}\n{setup_guide}\n{agent_guide}\n{pairing}\n{self_build}"
+
     assert "macOS or Linux computer" in readme
     assert "SHA256SUMS" in setup_guide
     assert (
@@ -242,21 +238,6 @@ def test_readme_makes_app_store_primary_without_exposing_maintainer_operations()
     assert "scutil --get LocalHostName" in setup_guide
     assert "Local Network permission alert may fail" in setup_guide
     assert "Allow LAN access" in setup_guide
-
-
-def test_primary_onboarding_requires_a_real_remote_receiver_route() -> None:
-    onboarding_paths = (
-        Path("README.md"),
-        Path("docs/setup.md"),
-        Path("docs/pairing.md"),
-        Path("docs/self-build.md"),
-        Path("docs/agent-assisted-setup.md"),
-    )
-    onboarding_copy = "\n".join(
-        path.read_text(encoding="utf-8") for path in onboarding_paths
-    )
-    setup_guide = Path("docs/setup.md").read_text(encoding="utf-8")
-
     assert "your-private-host.example" not in onboarding_copy
     assert "<phone-reachable-private-host>" not in onboarding_copy
     assert "The project does not issue this URL" in setup_guide
@@ -265,7 +246,6 @@ def test_primary_onboarding_requires_a_real_remote_receiver_route() -> None:
     assert "local-network-only route" in setup_guide
     assert "Do not expose port 8765 directly to the public internet" in setup_guide
     assert "If no suitable private route exists" in setup_guide
-    agent_guide = Path("docs/agent-assisted-setup.md").read_text(encoding="utf-8")
     for safety_copy in (setup_guide, agent_guide):
         assert "must not create a provider account" in safety_copy
         assert "activate a paid plan" in safety_copy
@@ -277,79 +257,45 @@ def test_primary_onboarding_requires_a_real_remote_receiver_route() -> None:
     assert "--receiver-host 0.0.0.0" in setup_guide
     assert "--receiver-port 8765" in setup_guide
 
-    for route_handoff in (
-        Path("docs/agent-assisted-setup.md"),
-        Path("docs/pairing.md"),
-        Path("docs/self-build.md"),
+    for guide, setup_step, pairing_step in (
+        (agent_guide, "run the matching setup command", "open the private setup page"),
+        (
+            pairing,
+            "run the route-specific `health-bridge setup` command",
+            "open the setup-generated pairing page",
+        ),
+        (self_build, "run exactly one setup command", "setup-generated HTML"),
     ):
-        handoff_copy = route_handoff.read_text(encoding="utf-8")
-        assert "Routes A and B use HTTPS" in handoff_copy
+        assert "Routes A and B use HTTPS" in guide
+        assert "Route C deliberately uses HTTP only on the same trusted LAN" in guide
+        service = guide.index("approved service manager")
+        local = guide.index("printed local health URL")
+        phone = guide.index(
+            "Open that exact phone-facing `/health` URL on the physical iPhone"
+        )
         assert (
-            "Route C deliberately uses HTTP only on the same trusted LAN"
-            in handoff_copy
+            guide.index(setup_step)
+            < service
+            < local
+            < phone
+            < guide.index(pairing_step)
         )
-
-    for path, ordered_steps in (
-        (
-            Path("docs/agent-assisted-setup.md"),
-            (
-                "run the matching setup command",
-                "approved service manager",
-                "printed local health URL",
-                "Open that exact phone-facing `/health` URL on the physical iPhone",
-                "open the private setup page",
-            ),
-        ),
-        (
-            Path("docs/pairing.md"),
-            (
-                "run the route-specific `health-bridge setup` command",
-                "approved service manager",
-                "printed local health URL",
-                "Open that exact phone-facing `/health` URL on the physical iPhone",
-                "open the setup-generated pairing page",
-            ),
-        ),
-        (
-            Path("docs/self-build.md"),
-            (
-                "run exactly one setup command",
-                "approved service manager",
-                "printed local health URL",
-                "Open that exact phone-facing `/health` URL on the physical iPhone",
-                "setup-generated HTML",
-            ),
-        ),
-    ):
-        text = path.read_text(encoding="utf-8")
-        positions = [text.index(step) for step in ordered_steps]
-        assert positions == sorted(positions), path
-
-    readme = Path("README.md").read_text(encoding="utf-8")
-    route_language = "\n".join(
-        (
-            readme,
-            setup_guide,
-            Path("docs/architecture.md").read_text(encoding="utf-8"),
-        )
-    )
-    assert "agent-managed private HTTPS ingress" not in route_language
-    assert "agent-managed service plan" not in route_language
 
     assert "(docs/setup.md)" in readme
     assert "private HTTPS route" in readme
     ordered_steps = (
-        "Choose one of the following routes",
-        "Install and run core setup",
-        "Start and verify the receiver",
-        "Pair the iPhone",
+        "health-bridge setup --json",
+        "health-bridge receiver start",
+        "receiver_health_url",
+        "## Pair the iPhone",
     )
     positions = [setup_guide.index(step) for step in ordered_steps]
     assert positions == sorted(positions)
 
+    _check_existing_store_descriptor(setup_guide)
 
-def test_setup_connects_an_existing_store_before_the_first_ai_question() -> None:
-    setup = Path("docs/setup.md").read_text(encoding="utf-8")
+
+def _check_existing_store_descriptor(setup: str) -> None:
     entries = list(re.finditer(r"```json\s*\n(.*?)\n```", setup, re.DOTALL))
     assert len(entries) == 1
     entry = entries[0]

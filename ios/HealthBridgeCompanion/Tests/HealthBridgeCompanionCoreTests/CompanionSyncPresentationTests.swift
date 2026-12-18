@@ -61,12 +61,50 @@ final class CompanionSyncPresentationTests: XCTestCase {
             Row(label: "published mailbox queue", presentation: makePresentation(
                 permissionsRequested: false, pending: 2, mailbox: true, published: true
             ), phase: .mailboxConfirmationWaiting, tone: .attention),
-            Row(label: "automatic retry", presentation: makePresentation(pending: 1, automatic: true),
-                phase: .directQueued, tone: .attention, detail: "Automatic Sync can retry"),
-            Row(label: "empty sync", presentation: makePresentation(syncing: true),
+            Row(label: "empty mailbox sync", presentation: makePresentation(syncing: true, mailbox: true),
                 phase: .syncing, tone: .active, detail: "0 queued on this iPhone, 0 in flight"),
-            Row(label: "sending", presentation: makePresentation(syncing: true, pending: 5, inFlight: 1),
-                phase: .syncing, tone: .active, detail: "4 queued on this iPhone, 1 in flight"),
+        ])
+        assertDirectSyncingStaysStableAcrossFileBoundariesWhileMailboxShowsCounts()
+        assertDirectQueueDuringRefillAndRetry()
+    }
+
+    private func assertDirectSyncingStaysStableAcrossFileBoundariesWhileMailboxShowsCounts() {
+        let syncing = makePresentation(syncing: true)
+        XCTAssertEqual(syncing.phase, .syncing)
+        XCTAssertEqual(syncing.tone, .active)
+        XCTAssertEqual(syncing.title, "Syncing")
+        XCTAssertEqual(syncing.detail, "Checking for changes and syncing available data.")
+        for (pending, active) in [(0, 0), (5, 0), (5, 1), (1, 1), (0, 0)] {
+            XCTAssertEqual(
+                makePresentation(syncing: true, pending: pending, inFlight: active),
+                syncing,
+                "Direct sync with \(pending) pending and \(active) in flight"
+            )
+        }
+        let mailbox = makePresentation(syncing: true, pending: 5, inFlight: 1, mailbox: true)
+        XCTAssertEqual(mailbox.phase, .syncing)
+        XCTAssertEqual(mailbox.tone, .active)
+        XCTAssertEqual(mailbox.detail, "4 queued on this iPhone, 1 in flight.")
+    }
+
+    private func assertDirectQueueDuringRefillAndRetry() {
+        let sending = makePresentation(pending: 5, inFlight: 3, settling: true)
+        XCTAssertEqual(sending.title, "Sending queued uploads")
+        XCTAssertEqual(sending.detail, "2 queued on this iPhone, 3 in flight.")
+        let settling = makePresentation(pending: 1, settling: true)
+        XCTAssertEqual(settling.phase, .directQueued)
+        XCTAssertEqual(settling.title, "Updating upload queue")
+        XCTAssertEqual(settling.tone, .active)
+        XCTAssertFalse(settling.detail.contains("in flight"))
+        XCTAssertEqual(makePresentation(error: true, pending: 1, settling: true).phase, .needsAttention)
+        XCTAssertEqual(makePresentation(pending: 1, settling: true, mailbox: true).phase, .mailboxQueued)
+        XCTAssertEqual(makePresentation(settling: true).phase, .ready)
+
+        let retry = makePresentation(pending: 1, automatic: true)
+        XCTAssertEqual(retry.title, "Waiting to send")
+        check([
+            Row(label: "automatic retry", presentation: retry, phase: .directQueued,
+                tone: .attention, detail: "Automatic Sync can retry"),
         ])
     }
 
@@ -93,6 +131,7 @@ final class CompanionSyncPresentationTests: XCTestCase {
         error: Bool = false,
         pending: Int = 0,
         inFlight: Int = 0,
+        settling: Bool = false,
         pairing: Bool = false,
         pendingPairing: Bool = false,
         recovery: Bool = false,
@@ -118,7 +157,8 @@ final class CompanionSyncPresentationTests: XCTestCase {
             usesMailboxTransport: mailbox,
             backgroundSyncEnabled: automatic,
             hasPublishedMailboxItem: published,
-            inFlightCount: inFlight
+            inFlightCount: inFlight,
+            isSettlingBackgroundUploads: settling
         )
     }
 }

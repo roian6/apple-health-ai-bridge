@@ -5,6 +5,8 @@ from typing import ClassVar, Literal
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 
+from health_bridge.cli import ingest_fixture
+
 
 class AnchoredStepValidationOutput(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid")
@@ -42,22 +44,7 @@ def test_dev_validate_anchored_steps_reports_receiver_side_raw_samples_and_tombs
     _ = anchored_path.write_text(json.dumps(anchored_fixture), encoding="utf-8")
 
     for fixture_path in (legacy_path, anchored_path):
-        ingest_result = run(
-            [
-                "uv",
-                "run",
-                "health-bridge",
-                "ingest-fixture",
-                "--db",
-                str(db_path),
-                "--input",
-                str(fixture_path),
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert ingest_result.returncode == 0, ingest_result.stderr
+        ingest_fixture(db_path, fixture_path)
 
     # When
     result = run(
@@ -110,22 +97,7 @@ def test_dev_validate_anchored_steps_reports_overlapping_legacy_daily_rows(
     )
 
     for fixture_path in (legacy_path, anchored_path):
-        ingest_result = run(
-            [
-                "uv",
-                "run",
-                "health-bridge",
-                "ingest-fixture",
-                "--db",
-                str(db_path),
-                "--input",
-                str(fixture_path),
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert ingest_result.returncode == 0, ingest_result.stderr
+        ingest_fixture(db_path, fixture_path)
 
     # When
     result = run(
@@ -170,22 +142,7 @@ def test_dev_validate_anchored_steps_allows_non_overlapping_legacy_daily_rows(
     _ = anchored_path.write_text(json.dumps(_anchored_steps_batch()), encoding="utf-8")
 
     for fixture_path in (legacy_path, anchored_path):
-        ingest_result = run(
-            [
-                "uv",
-                "run",
-                "health-bridge",
-                "ingest-fixture",
-                "--db",
-                str(db_path),
-                "--input",
-                str(fixture_path),
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert ingest_result.returncode == 0, ingest_result.stderr
+        ingest_fixture(db_path, fixture_path)
 
     # When
     result = run(

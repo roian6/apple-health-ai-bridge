@@ -97,7 +97,9 @@ def test_qa_receiver_health_endpoint_responds_without_mailbox_worker(
             namespace="qa-health",
         ),
     )
-    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+    )
     worker.start()
     connection = HTTPConnection("127.0.0.1", server.server_address[1], timeout=5)
     try:
@@ -170,7 +172,9 @@ def test_qa_http_pairing_redeems_one_secret_without_creating_mailbox(  # noqa: P
         "healthbridgeqa",
         "invoke",
     )
-    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+    )
     worker.start()
 
     # When: synthetic signing/agreement keys redeem only that secret.

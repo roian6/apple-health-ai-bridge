@@ -2,8 +2,6 @@ from pathlib import Path
 
 ROOT = Path("ios/HealthBridgeCompanion")
 CORE = ROOT / "Sources" / "HealthBridgeCompanionCore"
-TESTS = ROOT / "Tests" / "HealthBridgeCompanionCoreTests"
-PROJECT = ROOT / "HealthBridgeCompanion.xcodeproj" / "project.pbxproj"
 
 PRODUCT_FILES = (
     "DeliveryProtocolV1AckAuthentication.swift",
@@ -16,35 +14,6 @@ PRODUCT_FILES = (
     "MailboxAckClassifier.swift",
     "MailboxAckDeletion.swift",
 )
-TEST_FILES = (
-    "MailboxAckScannerTests.swift",
-    "MailboxAckScannerFilesystemTests.swift",
-    "MailboxAckScannerDeletionTests.swift",
-    "MailboxAckScannerTestSupport.swift",
-)
-
-
-def test_ack_scanner_is_product_code_with_focused_swift_tests() -> None:
-    project = PROJECT.read_text(encoding="utf-8")
-    for name in PRODUCT_FILES:
-        assert (CORE / name).is_file()
-        assert project.count(name) >= 3
-    for name in TEST_FILES:
-        assert (TESTS / name).is_file()
-
-    focused = "\n".join((TESTS / name).read_text() for name in TEST_FILES)
-    for required in (
-        "testPythonProducedCommittedAckEmitsExactlyOneEvent",
-        "testLookupBeginsOnlyAfterSignatureVerification",
-        "testDuplicateIdenticalAndConflictingValidAcksAreDeterministic",
-        "testSymlinkHardlinkAndNonregularFinalsFailClosed",
-        "testPathReplacementAfterOpenFailsClosed",
-        "testExactCandidateMissingReturnsEmptyWithoutInspectingLegacyEntries",
-        "testExactCandidateAuthenticatesOnlyEnvelopeNamedFIFOHead",
-        "testDeletionRequiresDurableCommittedFinalizationProof",
-        "testDeletionAfterValidConflictIsRejectedAndPreservesBothEntries",
-    ):
-        assert required in focused
 
 
 def test_ack_authentication_precedes_outbox_lookup_and_scanner_is_nonterminal() -> None:

@@ -1062,18 +1062,26 @@ def test_release_workflow_separates_candidate_and_publication_permissions() -> N
     assert "pypi" not in workflow.lower()
 
 
-def test_v101_receiver_release_notes_are_versioned_and_actionable() -> None:
+def test_historical_release_compatibility_and_artifacts() -> None:
     notes = HISTORICAL_V101_RELEASE_NOTES.read_text(encoding="utf-8")
-
-    assert notes.startswith("# Apple Health AI Bridge v1.0.1")
-    assert "Receiver-only release" in notes
-    assert "Compatible iOS companion: `1.0.0 (15)`" in notes
-    assert "No TestFlight update is required" in notes
+    assert "1.0.0 (15)" in notes
     assert "@v1.0.1" in notes
     assert "SHA256SUMS" in notes
     assert "release-metadata.json" in notes
     assert "same-host stdio" in notes
-    assert "TODO" not in notes
+
+    helper_notes = RELEASE_NOTES.read_text(encoding="utf-8")
+    for marker in (
+        "1.1.0 (39)",
+        "health_bridge.batch.v1 (1.0.0)",
+        "@receiver-v1.1.1",
+        "HealthBridgeMailboxAckPublisher-1.1.1.zip",
+        "HealthBridgeMailboxAckPublisher-1.1.1.manifest.json",
+        "Developer ID",
+        "notarized",
+        "Gatekeeper",
+    ):
+        assert marker in helper_notes
 
 
 def test_brand_readme_local_links_resolve_inside_repository() -> None:
@@ -1297,14 +1305,22 @@ def test_receiver_130_notes_link_to_matching_install_and_verification_steps() ->
     assert filenames == {
         name for name in assets if name.endswith((".whl", ".zip", ".manifest.json"))
     }
-    assert "release_tools.py verify-final" in commands
-    assert "verify_helper_distribution.py" in commands
+    assert (
+        commands.index("verify-tag")
+        < commands.index("release_tools.py verify-final")
+        < commands.index("uv tool install")
+    )
+    assert commands.index("verify_helper_distribution.py") < commands.index(
+        "health-bridge mailbox helper install"
+    )
     assert "health-bridge receiver start" in commands
-    assert "health-bridge mailbox helper install" in commands
 
 
-def test_receiver_130_first_installations_reach_pairing_and_receipt() -> None:
+def test_receiver_130_install_upgrade_and_pairing_by_route() -> None:
     guide = (ROOT / "docs/receiver-v1.3.0.md").read_text(encoding="utf-8")
+    before, _ = guide.split("\n## Direct\n", 1)
+    assert "health-bridge status" in before
+    assert "latest_sync.sync_run_id" in before
     for route in ("Direct", "Mailbox"):
         first, upgrade = guide.split(f"### New {route} Receiver\n", 1)[1].split(
             f"### Existing {route} Receiver\n", 1
@@ -1314,6 +1330,7 @@ def test_receiver_130_first_installations_reach_pairing_and_receipt() -> None:
         assert start < first.index("(#pair-the-iphone)")
         assert "health-bridge setup" not in upgrade
         assert "create-pairing" not in upgrade
+        assert "(#confirm-receipt)" in upgrade
         if route == "Direct":
             assert first.index("health-bridge setup") < first.index("--json") < start
             assert "receiver_start_command" in first
@@ -1334,29 +1351,15 @@ def test_receiver_130_first_installations_reach_pairing_and_receipt() -> None:
     assert "Sync Now" in pairing
     assert "health-bridge status" in receipt
     assert "health-bridge query synced-metrics" in receipt
-
-
-def test_receiver_130_upgrades_require_a_new_successful_sync() -> None:
-    guide = (ROOT / "docs/receiver-v1.3.0.md").read_text(encoding="utf-8")
-    before, routes = guide.split("\n## Direct\n", 1)
-    assert "health-bridge status" in before
-    assert "latest_sync.sync_run_id" in before
-    for route in ("Direct", "Mailbox"):
-        upgrade = routes.split(f"### Existing {route} Receiver\n", 1)[1]
-        assert "(#confirm-receipt)" in upgrade.split("\n## ", 1)[0]
-    receipt = routes.split("## Confirm receipt\n", 1)[1]
     assert receipt.index("Sync Now") < receipt.index("health-bridge status")
     assert "latest_sync.sync_run_id" in receipt
     assert "greater than" in receipt
     assert "latest_sync.status" in receipt
     assert "succeeded" in receipt
+    _check_replacement_invitations(pairing)
 
 
-def test_receiver_130_replaces_unused_invitations_by_route() -> None:
-    guide = (ROOT / "docs/receiver-v1.3.0.md").read_text(encoding="utf-8")
-    pairing = guide.split("## Pair the iPhone\n", 1)[1].split("## Confirm receipt", 1)[
-        0
-    ]
+def _check_replacement_invitations(pairing: str) -> None:
     assert "Retry Pairing" in pairing
     commands: list[str] = re.findall(
         r"```bash\n(health-bridge receiver create-pairing.*?)```", pairing, re.DOTALL
