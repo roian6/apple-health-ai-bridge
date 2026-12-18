@@ -29,7 +29,7 @@ final class CompanionConnectionPresentationAppTests: XCTestCase {
     }
 
     func testUnknownAndUnsupportedNutritionStillAllowOrdinarySync() async throws {
-        for capability in [NutritionReceiver.Capability.unsupported, .malformed] {
+        for capability in [NutritionReceiver.Capability.unsupported, .malformed, .legacy].shuffled() {
             let fixture = try NutritionFixture()
             defer { fixture.cleanup() }
             fixture.receiver.capability = capability
@@ -37,6 +37,8 @@ final class CompanionConnectionPresentationAppTests: XCTestCase {
             await vm.syncSupportedQuantityMetrics()
             let expected: NutritionSupport = capability == .unsupported ? .unsupported : .unknown
             XCTAssertEqual(vm.nutritionNotice, expected.notice)
+            XCTAssertFalse(vm.nutritionNotice.isEmpty)
+            XCTAssertTrue(fixture.receiver.batches.allSatisfy { !NutritionCompatibility.containsNutrition($0) })
             XCTAssertEqual(fixture.receiver.records.map(\.typeCode), ["weight"])
             XCTAssertEqual(try fixture.cursor("weight"), fixture.anchor)
             XCTAssertNil(try fixture.cursor("dietary_protein"))
@@ -114,36 +116,45 @@ final class CompanionConnectionPresentationAppTests: XCTestCase {
         XCTAssertEqual(viewModel.savedReceiverDestination, "receiver.example.test:9443")
     }
 
-    func testSuccessfulCheckReplacesPreviousFailureFeedback() async throws {
+    func testSuccessfulCheckPreservesPhaseAndDoesNotInventAcceptance() async throws {
+        for retry in [false, true].shuffled() {
+            try await checkSuccessfulConnection(retry: retry)
+        }
+    }
+
+    private func checkSuccessfulConnection(retry: Bool) async throws {
         let fixture = try NutritionFixture()
         defer { fixture.cleanup() }
-        fixture.receiver.capability = .offline
         let viewModel = try await fixture.makeViewModel()
         let originalStatus = viewModel.statusMessage
         let originalActivity = viewModel.activityLogMessages
         let originalPhase = viewModel.syncPresentation.phase
+        var failureMessage: String?
+        if retry {
+            fixture.receiver.capability = .offline
+            await viewModel.checkConnection()
+            let failure = try XCTUnwrap(viewModel.connectionCheckNotice)
+            XCTAssertTrue(failure.isError)
+            XCTAssertTrue(failure.message.contains("offline"))
+            XCTAssertFalse(viewModel.statusIsError)
+            XCTAssertEqual(viewModel.statusMessage, originalStatus)
+            XCTAssertEqual(viewModel.activityLogMessages, originalActivity)
+            XCTAssertEqual(viewModel.syncPresentation.phase, originalPhase)
+            failureMessage = failure.message
+            fixture.receiver.capability = .supported
+        }
         await viewModel.checkConnection()
-        let failure = try XCTUnwrap(viewModel.connectionCheckNotice)
-        XCTAssertTrue(failure.isError)
-        XCTAssertTrue(failure.message.contains("offline"))
-        XCTAssertFalse(viewModel.statusIsError)
-        XCTAssertEqual(viewModel.statusMessage, originalStatus)
-        XCTAssertEqual(viewModel.activityLogMessages, originalActivity)
-        XCTAssertEqual(viewModel.syncPresentation.phase, originalPhase)
-        fixture.receiver.capability = .supported
-
-        await viewModel.checkConnection()
-
+        XCTAssertEqual(viewModel.syncPresentation.phase, .permissionRequestNeeded)
         let success = try XCTUnwrap(viewModel.connectionCheckNotice)
         XCTAssertFalse(success.isError)
         XCTAssertTrue(success.message.contains("reachable"))
         XCTAssertFalse(success.message.contains("connected"))
-        XCTAssertEqual(fixture.receiver.routes.suffix(2), ["GET /health", "GET /health"])
+        XCTAssertEqual(fixture.receiver.routes, Array(repeating: "GET /health", count: retry ? 2 : 1))
         XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty)
         XCTAssertNil(try fixture.pairing.loadPending())
         XCTAssertTrue(fixture.reads.isEmpty)
         XCTAssertNil(viewModel.lastAcceptedTransferObservation)
-        XCTAssertNotEqual(success.message, failure.message)
+        XCTAssertNotEqual(success.message, failureMessage)
         XCTAssertFalse(viewModel.statusIsError)
         XCTAssertEqual(viewModel.statusMessage, originalStatus)
         XCTAssertEqual(viewModel.activityLogMessages, originalActivity)

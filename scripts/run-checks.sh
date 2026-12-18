@@ -218,19 +218,51 @@ check_suite() {
   ' "$2" || { printf 'Missing or incomplete %s\n' "$suite" >&2; exit 1; }
 }
 
+# These exact methods are shared with SwiftPM. Require a passing Core result for
+# each hosted exclusion while keeping the local unfiltered app target intact.
+core_cases=(
+  MailboxReceiverCapabilitiesTests/testPythonGoldenAndUnknownFieldSignatureBinding
+  MailboxReceiverCapabilitiesTests/testRejectsSignedWrongWrapperAndRequiredFields
+  MailboxReceiverCapabilitiesTests/testFalseDeclarationAndMalformedBounds
+  MailboxReceiverCapabilitiesTests/testTrustedKeyCannotBeReplacedByWrapper
+  NutritionCompatibilityTests/testMailboxCapabilitiesGoldenPrimitivesAndUnknownFieldTamper
+  NutritionCompatibilityTests/testCancelledNutritionPreparationCannotPublishPlan
+  NutritionCompatibilityTests/testPreparedSelectionCannotCreateProjection
+  NutritionCompatibilityTests/testChangedNutritionPayloadCannotPublishPlan
+  NutritionCompatibilityTests/testResetDuringNutritionPreparationCannotPublishPlan
+  NutritionCompatibilityTests/testChangedNutritionOwnerCannotPublishPlan
+  NutritionCompatibilityTests/testCapabilityRequiresBothSchemasAndJSONBoolean
+  NutritionCompatibilityTests/testCatalogOnlyNutritionIsWithheldWithoutDroppingSupportedCatalog
+  NutritionCompatibilityTests/testFutureNutritionDoesNotInheritFiveTypeCapability
+  NutritionCompatibilityTests/testHeldOriginalSurvivesProjectionACKAndReopen
+  NutritionCompatibilityTests/testSupportedCheckpointCanFinalizePastHeldNutrition
+  NutritionOrderingTests/testUncertainMixedParentFencesNewerWorkoutThroughReopenAndReselection
+  NutritionOrderingTests/testCapabilityUpgradeDoesNotReplayAcknowledgedOlderWorkout
+  NutritionOrderingTests/testSplitCheckpointWaitsForBothChildAcceptances
+  NutritionOrderingTests/testOrdinaryFinalEntryCompletesTransactionAfterSplitAcceptance
+  NutritionOrderingTests/testLegacyMixedQueueIsHeldWithoutDeletingOriginal
+  ReceiverCapabilityResolverTests/testMailboxNeverFallsBackToRetainedHTTP
+  ReceiverCapabilityResolverTests/testDirectUsesAuthenticatedConfiguration
+  ReceiverCapabilityResolverTests/testReplacementAndClosedAdmissionFenceLateSuccessAndFailure
+  ReceiverCapabilityResolverTests/testCancellationFencesLateSupportedResult
+  ReceiverCapabilityResolverTests/testLegacyHTTPRecordUsesDirectConfigurationWithoutRewritingPairing
+)
+
 run_app_tests() (
-  local lane="$1" suite simulator selection device runtime total=0
+  local lane="$1" suite method simulator selection device runtime total=0
   # Balance by XCTest duration. Keep storage, actor and provider tests on iOS.
   local first=(
-    HealthBridgeCompanionResetAdmissionTests:146
-    BackgroundAcceptedTransferObservationAppTests:16
-    CompanionConnectionPresentationAppTests:11 CompanionPairingInputAppTests:25
-    NutritionMailboxBackgroundStoreAppTests:1 MailboxReceiverCapabilitiesTests:9
-    NutritionCompatibilityTests:15 NutritionOrderingTests:10 ReceiverCapabilityResolverTests:5
+    HealthBridgeCompanionResetAdmissionTests:117
+    BackgroundAcceptedTransferObservationAppTests:15
+    CompanionConnectionPresentationAppTests:11 CompanionPairingInputAppTests:20
+    NutritionMailboxBackgroundStoreAppTests:1
+  )
+  local shared=(
+    MailboxReceiverCapabilitiesTests:5 NutritionCompatibilityTests:4 NutritionOrderingTests:5
   )
   local second=(
-    CompanionSyncPresentationAppTests:66 NutritionCompatibilityAppTests:27
-    MailboxForegroundLaunchCatchUpTests:49
+    CompanionSyncPresentationAppTests:48 NutritionCompatibilityAppTests:24
+    MailboxForegroundLaunchCatchUpTests:37
   )
   local suites=() filters=()
   local app_args=(
@@ -255,19 +287,25 @@ print(*max(phones)[1:])
   read -r simulator device runtime < <(printf '%s\n' "$selection")
   case "$lane" in
     shard-1)
-      suites=("${first[@]}")
-      for suite in "${first[@]}"; do
+      suites=("${first[@]}" "${shared[@]}")
+      for suite in "${suites[@]}"; do
         filters+=("-only-testing:HealthBridgeCompanionAppTests/${suite%:*}")
+      done
+      for method in "${core_cases[@]}"; do
+        [[ "$method" == ReceiverCapabilityResolverTests/* ]] && continue
+        filters+=("-skip-testing:HealthBridgeCompanionAppTests/$method")
       done ;;
     shard-2)
       # Run the complement so a newly added suite cannot silently disappear.
       suites=("${second[@]}")
-      for suite in "${first[@]}" ReceiverCapabilitiesTests; do
+      for suite in "${first[@]}" "${shared[@]}" ReceiverCapabilitiesTests ReceiverCapabilityResolverTests; do
         filters+=("-skip-testing:HealthBridgeCompanionAppTests/${suite%:*}")
       done ;;
     all)
       # Local and release fallback runs exercise the unfiltered target.
-      suites=("${first[@]}" "${second[@]}" ReceiverCapabilitiesTests:3)
+      suites=("${first[@]}" "${second[@]}" ReceiverCapabilitiesTests:3
+        MailboxReceiverCapabilitiesTests:9 NutritionCompatibilityTests:15
+        NutritionOrderingTests:10 ReceiverCapabilityResolverTests:5)
       filters=(-only-testing:HealthBridgeCompanionAppTests test) ;;
     *) usage ;;
   esac
@@ -351,13 +389,17 @@ run_native_lane() (
   case "$lane" in
     all|shard-1|shard-2) run_app_tests "$lane" ;;
     swift)
-      local parity
+      local parity method
       parity="$(mktemp -d "${TMPDIR:-/tmp}/bridge-replay.XXXXXXXX")"
       trap 'rm -r -- "$parity"' EXIT
       export HEALTH_BRIDGE_SYNTHETIC_REPLAY="$parity"
       swift test --scratch-path "$output/swift" --cache-path "$output/swift-cache" | tee "$output/swift.log"
       # These pure HTTP decoding cases are SwiftPM-only on hosted CI.
       check_suite ReceiverCapabilitiesTests:3 "$output/swift.log"
+      for method in "${core_cases[@]}"; do
+        grep -Fq "HealthBridgeCompanionCoreTests.${method/\// }]' passed" "$output/swift.log" ||
+          { printf 'Missing Core proof for %s\n' "$method" >&2; exit 1; }
+      done
       for stream in single packed control reset; do
         [[ -s "$parity/$stream-0.json" ]] || { echo "Missing Swift $stream export" >&2; exit 1; }
       done

@@ -711,7 +711,7 @@ def test_automatic_quantity_rechecks_lane_hold_atomically_with_enqueue() -> None
 
     app_tests = (
         Path("ios/HealthBridgeCompanion/Tests/HealthBridgeCompanionAppTests")
-        / "HealthBridgeCompanionResetAdmissionTests.swift"
+        / "MailboxForegroundLaunchCatchUpTests.swift"
     ).read_text(encoding="utf-8")
     assert "testMailboxQuantityRechecksSameLaneHoldAfterAutomaticRead" in app_tests
     assert (

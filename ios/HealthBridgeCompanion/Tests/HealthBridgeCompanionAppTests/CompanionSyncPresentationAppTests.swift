@@ -1,6 +1,7 @@
 import Foundation
 import HealthKit
 import os
+import SwiftUI
 import XCTest
 @testable import HealthBridgeCompanion
 
@@ -41,27 +42,38 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
     func testHealthAuthorizationNoticesKeepOpeningStateUntilRequestFinishes() async throws {
         let fixture = try NutritionFixture()
         defer { fixture.cleanup() }
-        let viewModel = try await fixture.makeViewModel()
-        // The Sync card is visible during a repeat permission request.
-        viewModel.healthPermissionsRequested = true
+        let model = try await fixture.makeViewModel()
+        model.healthPermissionsRequested = true
 
         let opening = "Opening Apple Health permissions..."
-        viewModel.healthPermissionNotice = opening
-        viewModel.isRequestingHealthPermissions = true
-        XCTAssertEqual(InlineNotice.healthAccess(viewModel, on: .healthData)?.message, opening)
-        XCTAssertEqual(InlineNotice.healthAccess(viewModel, on: .syncCard)?.message, opening)
-
-        viewModel.isRequestingHealthPermissions = false
-        viewModel.healthPermissionNotice = "Apple Health permission request completed."
-        XCTAssertEqual(InlineNotice.healthAccess(viewModel, on: .healthData)?.message, "Access request finished.")
-        XCTAssertEqual(InlineNotice.healthAccess(viewModel, on: .syncCard)?.message,
-                       "Access request finished. Only data you allow in Apple Health can sync.")
-
-        viewModel.healthPermissionNoticeIsError = true
-        viewModel.healthPermissionNotice = "Apple Health permission failed."
-        for surface in [InlineNotice.HealthAccessSurface.healthData, .syncCard] {
-            XCTAssertEqual(InlineNotice.healthAccess(viewModel, on: surface)?.message, viewModel.healthPermissionNotice)
+        let failure = "Apple Health permission failed."
+        let finished = "Access request finished."
+        let synced = finished + " Only data you allow in Apple Health can sync."
+        for (message, requesting, failed, healthData, sync) in [
+            (opening, true, false, opening, opening),
+            ("Apple Health permission request completed.", false, false, finished, synced),
+            (failure, false, true, failure, failure)
+        ] {
+            model.healthPermissionNotice = message
+            model.isRequestingHealthPermissions = requesting
+            model.healthPermissionNoticeIsError = failed
+            checkNotice(DataScopeView(viewModel: model), expected: healthData,
+                            symbol: failed ? "exclamationmark.triangle.fill" : "info.circle.fill")
+            checkNotice(ContentView(viewModel: model), expected: sync,
+                            symbol: failed ? "exclamationmark.circle.fill" : "info.circle.fill")
         }
+    }
+
+    private func checkNotice<Surface: View & DynamicProperty>(
+        _ surface: Surface, expected: String, symbol: String
+    ) {
+        var notices: [InlineNotice] = []
+        let host = UIHostingController(rootView: NoticeHost(surface: surface) { notices = $0 })
+        _ = host.sizeThatFits(in: CGSize(width: 430, height: 1200))
+        let context = String(describing: Surface.self)
+        XCTAssertEqual(notices.map(\.message), [expected], context)
+        XCTAssertEqual(notices.map(\.systemImage), [symbol], context)
+        XCTAssertEqual(notices.map(\.tint), [symbol == "info.circle.fill" ? .blue : .orange], context)
     }
 
     func testDirectQueueWithAutomaticSyncOffTellsUserToTapSyncNow() async throws {
@@ -423,18 +435,6 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
         XCTAssertEqual(fixture.receiver.batches.count, 1)
         XCTAssertNil(try fixture.outbox.pendingItem(id: item.id))
         XCTAssertTrue(viewModel.activityLogMessages.contains { $0.hasSuffix("Queued uploads sent") })
-    }
-
-    func testConnectionCheckDoesNotInventAcceptedTransfer() async throws {
-        let fixture = try NutritionFixture()
-        defer { fixture.cleanup() }
-        let viewModel = try await fixture.makeViewModel()
-
-        await viewModel.checkConnection()
-
-        XCTAssertFalse(viewModel.statusIsError)
-        XCTAssertNil(viewModel.lastAcceptedTransferObservation)
-        XCTAssertEqual(viewModel.syncPresentation.phase, .permissionRequestNeeded)
     }
 
     func testCursorOnlyTransferRecordsAcceptanceWithoutHealthSamples() async throws {
@@ -903,11 +903,9 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
     }
 
     func testMailboxArtifactCleanupRecoveryRequiresExactCommittedProof() async throws {
-        try await checkMailboxArtifactCleanupRecovery(manualOnly: false)
-    }
-
-    func testManualMailboxItemFailureRetriesEmptyFIFOUsingOnlyMatchingReceipt() async throws {
-        try await checkMailboxArtifactCleanupRecovery(manualOnly: true)
+        for manualOnly in [false, true].shuffled() {
+            try await checkMailboxArtifactCleanupRecovery(manualOnly: manualOnly)
+        }
     }
 
     private func checkMailboxArtifactCleanupRecovery(manualOnly: Bool) async throws {
@@ -1028,12 +1026,10 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
         XCTAssertEqual(fixture.base.receiver.batches.count, receiptCount)
     }
 
-    func testManualMailboxPostRenameHardeningFailurePreservesAcceptanceAcrossReopen() async throws {
-        try await checkManualMailboxCommitWithHardeningFailure(replaceGeneration: false)
-    }
-
-    func testManualMailboxPostRenameHardeningFailureDoesNotCreditReplacementGeneration() async throws {
-        try await checkManualMailboxCommitWithHardeningFailure(replaceGeneration: true)
+    func testMailboxHardeningFailureCreditsOnlyOriginalGenerationAcrossReopen() async throws {
+        for replaceGeneration in [false, true].shuffled() {
+            try await checkManualMailboxCommitWithHardeningFailure(replaceGeneration: replaceGeneration)
+        }
     }
 
     private func checkManualMailboxCommitWithHardeningFailure(replaceGeneration: Bool) async throws {
@@ -1153,20 +1149,11 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
         try await checkMailboxCancellationAtCommit(.beforeCommit)
     }
 
-    func testManualMailboxCancellationAfterAtomicCommitPreservesAcceptance() async throws {
-        try await checkMailboxCancellationAtCommit(.committedManual)
-    }
-
-    func testBoundedMailboxCancellationAfterAtomicCommitPreservesAcceptance() async throws {
-        try await checkMailboxCancellationAtCommit(.committedBounded)
-    }
-
-    func testBoundedMailboxCancellationAndCleanupFailurePreserveDurableAcceptance() async throws {
-        try await checkMailboxCancellationAtCommit(.cancelledWithCleanupError)
-    }
-
-    func testCancelledMailboxCommitDoesNotCreditAuthoritativeReplacement() async throws {
-        try await checkMailboxCancellationAtCommit(.replacedAfterCommit)
+    func testCancellationAfterMailboxCommitCreditsOnlyDurableOriginalAcceptance() async throws {
+        for scenario in [MailboxCommitCancellation.committedManual, .committedBounded,
+                         .cancelledWithCleanupError, .replacedAfterCommit].shuffled() {
+            try await checkMailboxCancellationAtCommit(scenario)
+        }
     }
 
     private func checkMailboxCancellationAtCommit(_ scenario: MailboxCommitCancellation) async throws {
@@ -1482,28 +1469,16 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
         XCTAssertTrue(try fixture.base.outbox.pendingItems().isEmpty)
     }
 
-    func testMailboxFreshScanCheckpointSupersedesStoredFailedCheckpoint() async throws {
-        try await checkStoredMailboxCheckpointRecovery(.freshScan)
+    func testStoredMailboxCheckpointRecoveryHonorsPositionAndGeneration() async throws {
+        for recovery in [StoredMailboxCheckpointRecovery.freshScan, .noNewToken, .conflictingPosition, .newGeneration].shuffled() {
+            try await checkStoredMailboxCheckpointRecovery(recovery)
+        }
     }
 
-    func testMailboxStoredCheckpointRetriesExactValueWithoutNewScanToken() async throws {
-        try await checkStoredMailboxCheckpointRecovery(.noNewToken)
-    }
-
-    func testMailboxStoredCheckpointRetryLeavesConflictingPositionAlone() async throws {
-        try await checkStoredMailboxCheckpointRecovery(.conflictingPosition)
-    }
-
-    func testMailboxStoredCheckpointRetryCannotCrossReceiverGeneration() async throws {
-        try await checkStoredMailboxCheckpointRecovery(.newGeneration)
-    }
-
-    func testManualSyncNowRetriesPendingMailboxCheckpointWithAutomaticSyncOffAndEmptyFIFO() async throws {
-        try await checkStoredMailboxCheckpointRecovery(.manualRetry)
-    }
-
-    func testManualSyncNowFullScanCannotClearConflictingMailboxCheckpoint() async throws {
-        try await checkStoredMailboxCheckpointRecovery(.manualConflict)
+    func testManualSyncRetriesOnlyMatchingPendingMailboxCheckpoint() async throws {
+        for recovery in [StoredMailboxCheckpointRecovery.manualRetry, .manualConflict].shuffled() {
+            try await checkStoredMailboxCheckpointRecovery(recovery)
+        }
     }
 
     private func checkStoredMailboxCheckpointRecovery(_ recovery: StoredMailboxCheckpointRecovery) async throws {
@@ -1663,32 +1638,18 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
         XCTAssertEqual(fixture.base.receiver.batches.count, receiverBatchCount)
     }
 
-    func testManualMailboxObservesVerifiedHeadDespiteLaterFullScanFailure() async throws {
-        try await checkManualMailboxAcceptanceAcrossFullScan(.verifiedHeadScanFailure)
+    func testManualMailboxFullScanRecordsOnlyVerifiedCurrentHead() async throws {
+        for scenario in [ManualMailboxFullScan.verifiedHeadScanFailure, .verifiedHeadConnectionChange,
+                         .unverifiedHeadScanFailure, .verifiedHeadScanSuccess].shuffled() {
+            try await checkManualMailboxAcceptanceAcrossFullScan(scenario)
+        }
     }
 
-    func testManualMailboxDoesNotAttributeVerifiedHeadAfterGenerationChangesDuringFullScan() async throws {
-        try await checkManualMailboxAcceptanceAcrossFullScan(.verifiedHeadConnectionChange)
-    }
-
-    func testManualMailboxFullScanFailureWithoutVerifiedHeadDoesNotRecordAcceptance() async throws {
-        try await checkManualMailboxAcceptanceAcrossFullScan(.unverifiedHeadScanFailure)
-    }
-
-    func testManualMailboxObservesVerifiedHeadExactlyOnceAfterSuccessfulFullScan() async throws {
-        try await checkManualMailboxAcceptanceAcrossFullScan(.verifiedHeadScanSuccess)
-    }
-
-    func testManualMailboxObservesVerifiedHeadDespiteLaterACKHydrationFailure() async throws {
-        try await checkManualMailboxAcceptanceAcrossFullScan(.verifiedHeadHydrationFailure)
-    }
-
-    func testManualMailboxDoesNotAttributeRetiredHeadAfterGenerationChangesBeforeACKHydration() async throws {
-        try await checkManualMailboxAcceptanceAcrossFullScan(.verifiedHeadStaleBeforeHydration)
-    }
-
-    func testManualMailboxACKHydrationFailureWithoutVerifiedHeadDoesNotRecordAcceptance() async throws {
-        try await checkManualMailboxAcceptanceAcrossFullScan(.unverifiedHeadHydrationFailure)
+    func testManualMailboxACKHydrationRecordsOnlyVerifiedCurrentHead() async throws {
+        for scenario in [ManualMailboxFullScan.verifiedHeadHydrationFailure, .verifiedHeadStaleBeforeHydration,
+                         .unverifiedHeadHydrationFailure].shuffled() {
+            try await checkManualMailboxAcceptanceAcrossFullScan(scenario)
+        }
     }
 
     private func checkManualMailboxAcceptanceAcrossFullScan(_ scenario: ManualMailboxFullScan) async throws {
@@ -2136,16 +2097,10 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
         )
     }
 
-    func testForegroundDirectSleepRejectsSiblingOnlyAcceptance() async throws {
-        try await checkForegroundDirectSleepCompletion(.siblingOnly)
-    }
-
-    func testForegroundDirectSleepRejectsTrackedACKWithPendingJournal() async throws {
-        try await checkForegroundDirectSleepCompletion(.pendingJournal)
-    }
-
-    func testForegroundDirectSleepRejectsTrackedACKWithDifferentManifest() async throws {
-        try await checkForegroundDirectSleepCompletion(.differentManifest)
+    func testForegroundDirectSleepRequiresTrackedACKAndFinalizedManifest() async throws {
+        for input in ForegroundDirectSleepCompletionInput.allCases.shuffled() {
+            try await checkForegroundDirectSleepCompletion(input)
+        }
     }
 
     private final class InterruptSleepRename: FileManager, @unchecked Sendable {
@@ -2449,9 +2404,8 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
         XCTAssertEqual(vm.pendingOutboxCount, 0)
     }
 
-    func testForegroundDirectSleepCompletesWithTrackedACKAndFinalizedManifest() async throws {
+    func testForegroundDirectSleepRecoversResetAndLargeJournalBeforeEnqueue() async throws {
         for interrupted in [false, true] { try await checkSleepRetryAfterReset(interruptedReset: interrupted) }
-        try await checkForegroundDirectSleepCompletion(.matching)
         try await checkSleepPages(mailbox: nil)
         try await checkLargeDirectSleepJournalBeforeEnqueue()
     }
@@ -2600,13 +2554,9 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
     }
 
     func testForegroundMailboxSleepRequiresProofForTheTrackedItem() async throws {
-        for input in ForegroundSleepCompletionInput.allCases where input != .pendingJournal {
+        for input in ForegroundSleepCompletionInput.allCases.shuffled() {
             try await checkForegroundMailboxSleepCompletion(input)
         }
-    }
-
-    func testForegroundMailboxSleepRejectsMatchingProofWithPendingJournal() async throws {
-        try await checkForegroundMailboxSleepCompletion(.pendingJournal)
     }
 
     private func checkForegroundMailboxSleepCompletion(_ input: ForegroundSleepCompletionInput) async throws {
@@ -2772,7 +2722,7 @@ private enum ManualSleepHoldEvidence: CaseIterable {
     case missing, malformed, readableWithoutCommittedProof, readableWithMalformedPayload
 }
 
-private enum ForegroundDirectSleepCompletionInput: Equatable {
+private enum ForegroundDirectSleepCompletionInput: CaseIterable, Equatable {
     case siblingOnly, pendingJournal, differentManifest, matching
 }
 
@@ -3045,5 +2995,28 @@ private final class AppNutritionAcceptanceHardeningFailure: FileManager, @unchec
             throw Fault.acceptedManifest
         }
         return try super.attributesOfItem(atPath: path)
+    }
+}
+
+// Install each screen's property wrappers before evaluating its body, including
+// ContentView's StateObject. Inspect the active SwiftUI branches, not the model.
+extension ContentView: @retroactive DynamicProperty {}
+extension DataScopeView: @retroactive DynamicProperty {}
+
+private struct NoticeHost<Surface: View & DynamicProperty>: View {
+    var surface: Surface
+    let report: ([InlineNotice]) -> Void
+
+    var body: some View {
+        let content = surface.body
+        report(Self.notices(in: content, depth: 48))
+        return content
+    }
+
+    private static func notices(in value: Any, depth: Int) -> [InlineNotice] {
+        if let notice = value as? InlineNotice { return [notice] }
+        let mirror = Mirror(reflecting: value)
+        guard depth > 0, mirror.displayStyle != .class else { return [] }
+        return mirror.children.flatMap { notices(in: $0.value, depth: depth - 1) }
     }
 }
