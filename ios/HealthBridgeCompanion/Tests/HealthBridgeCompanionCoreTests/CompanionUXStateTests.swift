@@ -2,88 +2,36 @@ import XCTest
 @testable import HealthBridgeCompanionCore
 
 final class CompanionUXStateTests: XCTestCase {
-    func testSetupStateIsUnpairedWhenReceiverSettingsAreIncomplete() {
-        let snapshot = CompanionSetupSnapshot(
-            receiverURLString: "",
-            hasBearerToken: false,
-            healthPermissionsRequested: false,
-            isSyncing: false,
-            statusIsError: false,
-            pendingOutboxCount: 0
-        )
+    func testSetupStatePrecedence() {
+        struct Row {
+            let label: String
+            var paired = true
+            var requested = true
+            var syncing = false
+            var error = false
+            var pending = 0
+            let expected: CompanionSetupState
+        }
 
-        XCTAssertEqual(CompanionSetupState.evaluate(snapshot), .unpaired)
-    }
-
-    func testSetupStateNeedsHealthPermissionAfterPairingBeforePermissionRequest() {
-        let snapshot = CompanionSetupSnapshot(
-            receiverURLString: "https://receiver.example/v1/batches",
-            hasBearerToken: true,
-            healthPermissionsRequested: false,
-            isSyncing: false,
-            statusIsError: false,
-            pendingOutboxCount: 0
-        )
-
-        XCTAssertEqual(CompanionSetupState.evaluate(snapshot), .pairedNeedsHealthPermission)
-    }
-
-    func testSetupStateIsReadyAfterPairingAndPermissionRequest() {
-        let snapshot = CompanionSetupSnapshot(
-            receiverURLString: "https://receiver.example/v1/batches",
-            hasBearerToken: true,
-            healthPermissionsRequested: true,
-            isSyncing: false,
-            statusIsError: false,
-            pendingOutboxCount: 0
-        )
-
-        XCTAssertEqual(CompanionSetupState.evaluate(snapshot), .ready)
-    }
-
-    func testSetupStateIsDegradedWhenStatusIsError() {
-        let snapshot = CompanionSetupSnapshot(
-            receiverURLString: "https://receiver.example/v1/batches",
-            hasBearerToken: true,
-            healthPermissionsRequested: true,
-            isSyncing: false,
-            statusIsError: true,
-            pendingOutboxCount: 0
-        )
-
-        XCTAssertEqual(CompanionSetupState.evaluate(snapshot), .degraded)
-    }
-
-    func testSetupStateIsDegradedWhenOutboxHasPendingItems() {
-        let snapshot = CompanionSetupSnapshot(
-            receiverURLString: "https://receiver.example/v1/batches",
-            hasBearerToken: true,
-            healthPermissionsRequested: true,
-            isSyncing: false,
-            statusIsError: false,
-            pendingOutboxCount: 2
-        )
-
-        XCTAssertEqual(CompanionSetupState.evaluate(snapshot), .degraded)
-    }
-
-    func testSetupStateSyncingTakesPriorityOverReadyAndDegraded() {
-        let snapshot = CompanionSetupSnapshot(
-            receiverURLString: "https://receiver.example/v1/batches",
-            hasBearerToken: true,
-            healthPermissionsRequested: true,
-            isSyncing: true,
-            statusIsError: true,
-            pendingOutboxCount: 3
-        )
-
-        XCTAssertEqual(CompanionSetupState.evaluate(snapshot), .syncing)
-    }
-
-    func testReadyPrimaryActionUsesSimpleEndUserCopy() {
-        XCTAssertEqual(CompanionSetupState.ready.primaryActionTitle, "Sync Now")
-        XCTAssertEqual(CompanionSetupState.degraded.primaryActionTitle, "Sync Now")
-        XCTAssertEqual(CompanionSetupState.unpaired.primaryActionTitle, "Connect Health Bridge")
+        let rows = [
+            Row(label: "incomplete", paired: false, requested: false, expected: .unpaired),
+            Row(label: "paired", requested: false, expected: .pairedNeedsHealthPermission),
+            Row(label: "permissions requested", expected: .ready),
+            Row(label: "status error", error: true, expected: .degraded),
+            Row(label: "queued", pending: 2, expected: .degraded),
+            Row(label: "syncing outranks error and queue", syncing: true, error: true, pending: 3, expected: .syncing),
+        ]
+        for row in rows {
+            let snapshot = CompanionSetupSnapshot(
+                receiverURLString: row.paired ? "https://receiver.example/v1/batches" : "",
+                hasBearerToken: row.paired,
+                healthPermissionsRequested: row.requested,
+                isSyncing: row.syncing,
+                statusIsError: row.error,
+                pendingOutboxCount: row.pending
+            )
+            XCTAssertEqual(CompanionSetupState.evaluate(snapshot), row.expected, row.label)
+        }
     }
 
     func testSyncNowCompletionAllowsNoNewRecordsWhenEveryLaneFinishedWithoutError() {

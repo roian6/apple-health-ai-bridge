@@ -368,25 +368,19 @@ final class DirectSleepFinalizationTests: XCTestCase {
         XCTAssertTrue(try reopened.uploadablePendingItems(for: binding).isEmpty)
     }
 
-    func testMixedLegacyRecoveryUsesSurvivingStepsPayloadBeforeRetiringIt() async throws {
-        try await assertMixedLegacyRecovery(stepsPayloadSurvives: true)
+    func testMixedLegacyRecoveryRequiresStepsPayloadProof() async {
+        for payload in StepsPayload.allCases {
+            await checkAsyncRow("legacy steps payload \(payload)") {
+                try await self.assertMixedLegacyRecovery(payload)
+            }
+        }
     }
 
-    func testMixedLegacyRecoveryCannotInferStepsProvenanceAfterPayloadIsGone() async throws {
-        try await assertMixedLegacyRecovery(stepsPayloadSurvives: false)
+    private enum StepsPayload: CaseIterable {
+        case present, missing, temporarilyUnreadable, corrupt
     }
 
-    func testMixedLegacyRecoveryRetainsUnreadableStepsForRetry() async throws {
-        try await assertMixedLegacyRecovery(stepsPayloadSurvives: true, temporarilyUnreadable: true)
-    }
-
-    func testMixedLegacyRecoveryDoesNotTrustCorruptedSurvivingStepsPayload() async throws {
-        try await assertMixedLegacyRecovery(stepsPayloadSurvives: true, corruptStepsPayload: true)
-    }
-
-    private func assertMixedLegacyRecovery(
-        stepsPayloadSurvives: Bool, corruptStepsPayload: Bool = false, temporarilyUnreadable: Bool = false
-    ) async throws {
+    private func assertMixedLegacyRecovery(_ payload: StepsPayload) async throws {
         let binding = "receiver-a"
         let checkpoint = FileOutboxCursorCheckpoint(
             receiverIdentity: binding, sourceKey: "mixed-source", cursorKind: "mixed-anchor", cursorValue: "accepted"
@@ -415,13 +409,13 @@ final class DirectSleepFinalizationTests: XCTestCase {
         object["transactions"] = transactions
         try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]).write(to: journal, options: .atomic)
         try FileManager.default.removeItem(at: sleepItem.fileURL)
-        if !stepsPayloadSurvives {
+        if payload == .missing {
             try FileManager.default.removeItem(at: steps.fileURL)
-        } else if corruptStepsPayload {
+        } else if payload == .corrupt {
             try Data("{}".utf8).write(to: steps.fileURL)
         }
-        let stepsProven = stepsPayloadSurvives && !corruptStepsPayload
-        if temporarilyUnreadable {
+        let stepsProven = payload == .present || payload == .temporarilyUnreadable
+        if payload == .temporarilyUnreadable {
             let files = FileManager.default
             try files.setAttributes([.posixPermissions: 0], ofItemAtPath: steps.fileURL.path)
             XCTAssertThrowsError(try Data(contentsOf: steps.fileURL))

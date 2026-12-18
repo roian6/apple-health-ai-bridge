@@ -1699,16 +1699,17 @@ final class ProductionMailboxDeliveryAckSelectionTests: XCTestCase {
 
 @MainActor
 final class ProductionMailboxPublicationSafetyTests: XCTestCase {
-    func testForegroundCancellationJoinsPublicationAndRetriesWithoutRetirement() async throws {
-        try await assertPublicationInterruption(background: false)
-    }
-
-    func testBackgroundCancellationJoinsPublicationAndRetriesWithoutRetirement() async throws {
-        try await assertPublicationInterruption(background: true)
-    }
-
-    func testBackgroundCancellationJoinsThrowingPublicationBeforeReportingCancellation() async throws {
-        try await assertPublicationInterruption(background: true, genericError: true)
+    func testCancellationJoinsPublicationAndRetriesWithoutRetirement() async {
+        let rows = [
+            ("foreground", false, false),
+            ("background", true, false),
+            ("background throwing publisher", true, true),
+        ]
+        for (label, background, genericError) in rows {
+            await checkAsyncRow(label) {
+                try await self.assertPublicationInterruption(background: background, genericError: genericError)
+            }
+        }
     }
 
     func testCurrentGenericPublicationErrorPreservesPhaseErrorAndRetryableArtifacts() async throws {
@@ -1717,24 +1718,21 @@ final class ProductionMailboxPublicationSafetyTests: XCTestCase {
         }
     }
 
-    func testForegroundRejectsStaleGenerationAfterSuccessfulPublication() async throws {
-        try await assertStalePublication(background: false, mutation: .generation, genericError: false)
+    func testForegroundRejectsStaleStateAfterSuccessfulPublication() async {
+        for mutation in [Mutation.generation, .ownership] {
+            await checkAsyncRow("foreground \(mutation)") {
+                try await self.assertStalePublication(background: false, mutation: mutation, genericError: false)
+            }
+        }
     }
 
-    func testBackgroundRejectsStaleGenerationAfterGenericPublicationError() async throws {
-        try await assertStalePublication(background: true, mutation: .generation, genericError: true)
-    }
-
-    func testForegroundRejectsChangedOwnershipAfterSuccessfulPublication() async throws {
-        try await assertStalePublication(background: false, mutation: .ownership, genericError: false)
-    }
-
-    func testBackgroundRejectsChangedOwnershipAfterGenericPublicationError() async throws {
-        try await assertStalePublication(background: true, mutation: .ownership, genericError: true)
-    }
-
-    func testBackgroundRejectsRevokedAdmissionAfterSuccessfulPublication() async throws {
-        try await assertStalePublication(background: true, mutation: .admission, genericError: false)
+    func testBackgroundRejectsStaleStateAfterPublication() async {
+        let rows: [(Mutation, Bool)] = [(.generation, true), (.ownership, true), (.admission, false)]
+        for (mutation, genericError) in rows {
+            await checkAsyncRow("background \(mutation), publisher threw \(genericError)") {
+                try await self.assertStalePublication(background: true, mutation: mutation, genericError: genericError)
+            }
+        }
     }
 
     func testForegroundRejectsSameNamePayloadAndEnvelopeTamperingDuringPublication() async throws {
