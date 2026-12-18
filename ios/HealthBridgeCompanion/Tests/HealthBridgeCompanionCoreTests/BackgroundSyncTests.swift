@@ -330,74 +330,44 @@ final class BackgroundSyncTests: XCTestCase {
         XCTAssertEqual(nextDate, now.addingTimeInterval(15 * 60))
     }
 
-    func testAutomaticQuantityCoverageIncludesEverySupportedCanonicalCandidate() {
-        XCTAssertEqual(
-            HealthBridgeBackgroundSync.supportedAutomaticQuantityTypeCodes,
-            GenericQuantityCoveragePolicy.supportedQuantityEntries().map(\.typeCode)
-        )
-        XCTAssertTrue(HealthBridgeBackgroundSync.supportedAutomaticQuantityTypeCodes.contains("oxygen_saturation"))
-        XCTAssertTrue(HealthBridgeBackgroundSync.supportedAutomaticQuantityTypeCodes.contains("weight"))
+    func testCanonicalAutomaticAndUnifiedReadCoverage() {
+        let quantities = GenericQuantityCoveragePolicy.supportedQuantityEntries().map(\.typeCode)
+        let dedicated = HealthBridgeHealthType.dedicatedSyncTypes.map(\.typeCode)
+        let rows = [
+            ("automatic", HealthBridgeBackgroundSync.supportedAutomaticQuantityTypeCodes, quantities),
+            ("unified", HealthBridgeBackgroundSync.supportedUnifiedReadTypeCodes, Set(dedicated + quantities).sorted()),
+        ]
+
+        for (label, actual, expected) in rows {
+            XCTAssertEqual(actual, expected, label)
+            XCTAssertEqual(Set(actual).count, actual.count, label)
+            XCTAssertTrue(actual.contains("oxygen_saturation"), label)
+            XCTAssertTrue(actual.contains("weight"), label)
+        }
     }
 
-    func testUnifiedReadCoverageExactlyMatchesDedicatedAndAutomaticQuantities() {
-        let expected = Array(Set(
-            HealthBridgeHealthType.dedicatedSyncTypes.map(\.typeCode)
-                + GenericQuantityCoveragePolicy.supportedQuantityEntries().map(\.typeCode)
-        )).sorted()
+    func testBackgroundDeliveryObservationRegistrationAndDisableCoverage() {
+        let dedicated = ["steps", "workout", "sleep_analysis"]
+        let supported = HealthBridgeBackgroundSync.supportedAutomaticQuantityTypeCodes
+        let known = Set(HealthBridgeBackgroundSync.allKnownBackgroundDeliveryHealthTypes.map(\.typeCode))
+        XCTAssertEqual(HealthBridgeBackgroundSync.observedHealthTypes.map(\.typeCode), dedicated, "default")
+        XCTAssertTrue(known.isSuperset(of: dedicated + supported), "disable all supported types")
 
-        XCTAssertEqual(HealthBridgeBackgroundSync.supportedUnifiedReadTypeCodes, expected)
-        XCTAssertEqual(
-            Set(HealthBridgeBackgroundSync.supportedUnifiedReadTypeCodes).count,
-            HealthBridgeBackgroundSync.supportedUnifiedReadTypeCodes.count
-        )
-    }
-
-    func testBackgroundDeliveryTracksValidatedForegroundLanesIncludingSleep() {
-        XCTAssertEqual(
-            HealthBridgeBackgroundSync.observedHealthTypes.map(\.typeCode),
-            ["steps", "workout", "sleep_analysis"]
-        )
-    }
-
-    func testObservedHealthTypesIncludeEveryAutomaticQuantityWithoutForegroundConfirmation() {
-        XCTAssertEqual(
-            HealthBridgeBackgroundSync.observedHealthTypes(
-                automaticQuantityTypeCodes: [
-                    "heart_rate",
-                    "active_energy",
-                    "oxygen_saturation",
-                ]
-            ).map(\.typeCode),
-            ["steps", "workout", "sleep_analysis", "energy", "heart_rate", "oxygen_saturation"]
-        )
-    }
-
-    func testAllKnownBackgroundDeliveryTypesIncludeEverySupportedAutomaticQuantityForDisable() {
-        let knownTypeCodes = Set(
-            HealthBridgeBackgroundSync.allKnownBackgroundDeliveryHealthTypes.map(\.typeCode)
-        )
-
-        XCTAssertTrue(knownTypeCodes.isSuperset(of: ["steps", "workout", "sleep_analysis"]))
-        XCTAssertTrue(
-            knownTypeCodes.isSuperset(
-                of: HealthBridgeBackgroundSync.supportedAutomaticQuantityTypeCodes
-            )
-        )
-    }
-
-    func testBackgroundDeliveryRegistrationPlanObservesEveryAvailableAutomaticQuantity() {
-        let plan = HealthBridgeBackgroundSync.backgroundDeliveryRegistrationPlan(
-            automaticQuantityTypeCodes: [
-                "heart_rate",
-                "oxygen_saturation",
-                "weight",
-            ]
-        )
-
-        XCTAssertEqual(
-            plan.observedHealthTypes.map(\.typeCode),
-            ["steps", "workout", "sleep_analysis", "heart_rate", "oxygen_saturation", "weight"]
-        )
+        let rows = [
+            ("dedicated", [], dedicated),
+            ("all supported", supported, dedicated + supported),
+            ("alias", ["heart_rate", "active_energy", "oxygen_saturation"],
+             dedicated + ["energy", "heart_rate", "oxygen_saturation"]),
+            ("canonical", ["heart_rate", "oxygen_saturation", "weight"],
+             dedicated + ["heart_rate", "oxygen_saturation", "weight"]),
+        ]
+        for (label, codes, expected) in rows {
+            let observed = HealthBridgeBackgroundSync.observedHealthTypes(automaticQuantityTypeCodes: codes)
+            let plan = HealthBridgeBackgroundSync.backgroundDeliveryRegistrationPlan(automaticQuantityTypeCodes: codes)
+            XCTAssertEqual(observed.map(\.typeCode), expected, label)
+            XCTAssertEqual(plan.observedHealthTypes.map(\.typeCode), expected, label)
+            XCTAssertTrue(known.isSuperset(of: expected), label)
+        }
     }
 
     func testQuantityObservationStorePersistsCanonicalObservedTypes() {

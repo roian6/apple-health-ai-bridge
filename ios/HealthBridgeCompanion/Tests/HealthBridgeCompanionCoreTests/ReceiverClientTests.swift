@@ -1474,17 +1474,25 @@ final class ReceiverClientTests: XCTestCase {
         )
         let invitation = try ReceiverPairingInvitation(jsonData: Data(validInvitationJSON.utf8))
         let requestStarted = expectation(description: "pairing request started")
+        let responseGate = DispatchSemaphore(value: 0)
+        let responseReleased = expectation(description: "pairing response released after cancellation")
         MockURLProtocol.requestHandler = { request in
             requestStarted.fulfill()
-            Thread.sleep(forTimeInterval: 0.15)
+            guard responseGate.wait(timeout: .now() + 5) == .success else {
+                XCTFail("Pairing response was never released")
+                throw URLError(.timedOut)
+            }
+            responseReleased.fulfill()
             return pairingCompletionResponse(for: request)
         }
 
         let task = Task {
             try await coordinator.pair(invitation: invitation)
         }
-        await fulfillment(of: [requestStarted], timeout: 1)
+        await fulfillment(of: [requestStarted], timeout: 5)
         task.cancel()
+        responseGate.signal()
+        await fulfillment(of: [responseReleased], timeout: 5)
 
         do {
             _ = try await task.value
