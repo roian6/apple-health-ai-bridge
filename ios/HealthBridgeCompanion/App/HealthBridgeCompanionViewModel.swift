@@ -410,7 +410,8 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     }
     @Published private var publishedPendingOutboxCount = 0
     @Published private var inlineUploadActive = false
-    @Published private(set) var backgroundInFlightCount = 0
+    @Published private var backgroundActivity = (inFlight: 0, settling: false)
+    var backgroundInFlightCount: Int { backgroundActivity.inFlight }
 
     var automaticSyncTimingSummary: String { automaticSyncDiagnosticStore.timingSummary }
 
@@ -419,13 +420,39 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         return backgroundInFlightCount + (inlineUploadActive ? 1 : 0)
     }
 
-    private func refreshInFlightCount() {
+    private func refreshBackgroundActivity(pendingItems: [FileOutboxItem]? = nil, reportHold: Bool = false) {
         #if os(iOS)
-        backgroundInFlightCount = backgroundUploader.inFlightCount(
-            binding: settingsStore.receiverBindingID, generation: settingsStore.receiverSettingsGenerationToken
+        let generation = settingsStore.receiverSettingsGenerationToken
+        var activity = backgroundUploader.uploadActivity(
+            binding: settingsStore.receiverBindingID, generation: generation
         )
+        if activity.inFlight == 0, activity.settling || (reportHold && pendingOutboxCount > 0) {
+            // A callback can record a permanent rejection before attempting
+            // sibling refill. Inspect this queue without consuming a probe.
+            if !checkBackgroundQueue(pendingItems, generation: generation, reportHold: reportHold) {
+                activity.settling = false
+            }
+        }
+        backgroundActivity = activity
         #endif
     }
+
+    private func checkBackgroundQueue(_ pendingItems: [FileOutboxItem]?, generation: String, reportHold: Bool) -> Bool {
+        guard let outbox, !usesMailboxTransport, !outbox.requiresLegacyDirectDrain else { return false }
+        do {
+            let items = try pendingItems ?? outbox.pendingItems()
+            guard try outbox.acceptedFinalizationHold() == nil else { return false }
+            guard let reason = try outbox.directHold(items, generation: generation) else { return true }
+            if reportHold, !inlineUploadActive, connectionIssue == nil, pairingInputError == nil,
+               syncPresentation.phase == .directQueued {
+                noteDirectHold(reason)
+            }
+            return false
+        } catch {
+            return false
+        }
+    }
+
     @Published private var hasPublishedMailboxItem = false
     var pendingOutboxCount: Int {
         get { publishedPendingOutboxCount }
@@ -591,10 +618,11 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         backgroundUploader = uploader
         uploader.flightChanged = { [weak self] in
             guard let self else { return }
-            self.refreshInFlightCount()
-            if let count = self.trustedPendingOutboxCount() { self.pendingOutboxCount = count }
+            let queue = try? self.outbox?.pendingQueueSnapshot()
+            if let queue { self.pendingOutboxCount = queue.count }
+            self.refreshBackgroundActivity(pendingItems: queue?.items, reportHold: true)
         }
-        refreshInFlightCount()
+        refreshBackgroundActivity()
     }
 
     var prefersBackgroundHandoff: @MainActor () -> Bool = {
@@ -1229,7 +1257,8 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             usesMailboxTransport: usesMailboxTransport,
             backgroundSyncEnabled: backgroundSyncEnabled,
             hasPublishedMailboxItem: hasPublishedMailboxItem,
-            inFlightCount: inFlightCount
+            inFlightCount: inFlightCount,
+            isSettlingBackgroundUploads: backgroundActivity.settling && acceptedFinalizationHold == nil
         )
     }
 
@@ -1887,7 +1916,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 // One attempt per pass. Only a published task owns delivery.
                 attemptedHandoff = true
                 handedOff = await self.handoffAutomaticDirectHead(outbox, to: target, barrier: barrier)
-                self.refreshInFlightCount()
+                self.refreshBackgroundActivity()
                 return handedOff
             }
             if !items.isEmpty { _ = await self.automaticDirectHandoff?() }
@@ -5214,7 +5243,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         }
         let budget = application.backgroundTimeRemaining
         let oldestFile = items.compactMap { try? $0.fileURL.resourceValues(forKeys: [.creationDateKey]).creationDate }.min()
-        refreshInFlightCount()
+        refreshBackgroundActivity()
         let active = min(items.count, inFlightCount)
         draft.noteOpportunity(AutomaticSyncOpportunityTiming(
             app: state, protectedDataAvailable: application.isProtectedDataAvailable,
@@ -8973,7 +9002,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 return state.phase == .published || state.phase == .providerObserved
             }
             pendingOutboxCount = queue.count
-            refreshInFlightCount()
+            refreshBackgroundActivity(pendingItems: queue.items)
             acceptedFinalizationHold = try outbox?.acceptedFinalizationHold()
         } catch FileOutboxCompatibilityError.unverifiedDirectLedger {
             privateStorageAdmissionReady = false

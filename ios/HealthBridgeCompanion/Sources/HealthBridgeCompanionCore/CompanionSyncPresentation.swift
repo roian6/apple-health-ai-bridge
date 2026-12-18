@@ -39,7 +39,8 @@ public struct CompanionSyncPresentation: Equatable, Sendable {
         usesMailboxTransport: Bool,
         backgroundSyncEnabled: Bool,
         hasPublishedMailboxItem: Bool,
-        inFlightCount: Int = 0
+        inFlightCount: Int = 0,
+        isSettlingBackgroundUploads: Bool = false
     ) {
         if hasPendingPrivateStorageRecovery {
             phase = .recoveryRequired
@@ -65,6 +66,8 @@ public struct CompanionSyncPresentation: Equatable, Sendable {
             phase = .ready
         }
 
+        let active = max(0, min(snapshot.pendingOutboxCount, inFlightCount))
+        var counts: String { "\(snapshot.pendingOutboxCount - active) queued on this iPhone, \(active) in flight." }
         switch phase {
         case .recoveryRequired:
             (title, detail, symbol, tone) = (
@@ -103,19 +106,22 @@ public struct CompanionSyncPresentation: Equatable, Sendable {
                 "heart.text.square", .attention
             )
         case .syncing:
-            let active = max(0, min(snapshot.pendingOutboxCount, inFlightCount))
-            let waiting = max(0, snapshot.pendingOutboxCount - active)
             (title, detail, symbol, tone) = (
                 "Syncing",
-                "\(waiting) queued on this iPhone, \(active) in flight.",
+                usesMailboxTransport ? counts : "Checking for changes and syncing available data.",
                 "arrow.triangle.2.circlepath", .active
             )
         case .directQueued:
-            let active = min(snapshot.pendingOutboxCount, inFlightCount)
             if active > 0 {
                 (title, detail, symbol, tone) = (
-                    "Sending queued uploads",
-                    "\(snapshot.pendingOutboxCount - active) queued on this iPhone, \(active) in flight.",
+                    "Sending queued uploads", counts,
+                    "arrow.triangle.2.circlepath", .active
+                )
+                break
+            }
+            if isSettlingBackgroundUploads {
+                (title, detail, symbol, tone) = (
+                    "Updating upload queue", "Checking which uploads still need to be sent.",
                     "arrow.triangle.2.circlepath", .active
                 )
                 break

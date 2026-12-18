@@ -27,14 +27,19 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
 
     private let receiverSettingsStore: ReceiverSettingsStore
     private let acceptedTransferStore: LastAcceptedTransferObservationStore
+    private let waitForRefillExpiry: @MainActor @Sendable (Duration) async throws -> Void
 
     init(
         receiverSettingsStore: ReceiverSettingsStore = ReceiverSettingsStore(),
         acceptedTransferStore: LastAcceptedTransferObservationStore = LastAcceptedTransferObservationStore(),
-        taskOwnershipStore: FileBackgroundUploadTaskOwnershipStore? = nil
+        taskOwnershipStore: FileBackgroundUploadTaskOwnershipStore? = nil,
+        waitForRefillExpiry: @escaping @MainActor @Sendable (Duration) async throws -> Void = {
+            try await Task.sleep(for: $0)
+        }
     ) {
         self.receiverSettingsStore = receiverSettingsStore
         self.acceptedTransferStore = acceptedTransferStore
+        self.waitForRefillExpiry = waitForRefillExpiry
         super.init()
         if let taskOwnershipStore {
             self.taskOwnershipStore = taskOwnershipStore
@@ -51,15 +56,76 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
     private var redirectCounts: [Int: Int] = [:]
     private var networkTimings: [Int: AutomaticSyncNetworkTiming] = [:]
 
-    @MainActor
-    func inFlightCount(binding: String?, generation: String) -> Int {
-        guard let records = try? taskOwnershipStore?.records() else { return 0 }
-        let received = eventFinalizationCoordinator.pendingIDsSnapshot()
-        return records.filter {
-            !received.contains($0.taskID) && $0.receiverBindingID == binding
-                && $0.receiverGeneration == generation && $0.completion == nil
-        }.count
+    // Presentation only. Durable ownership and pending event IDs can outlive
+    // a failed finalization, so neither is evidence of ongoing work.
+    private var completingTaskIDs = Set<Int>()
+    // nil while admission is closed or cancellation is draining. A callback
+    // on the delegate queue cannot register progress across either boundary.
+    private var pendingRefills: [UUID: (binding: String, generation: String)]?
+    @MainActor private var deferredRefill: (id: UUID, arm: UUID, expiry: Task<Void, Never>)? {
+        didSet { oldValue?.expiry.cancel() }
     }
+
+    @MainActor
+    func uploadActivity(binding: String?, generation: String) -> (inFlight: Int, settling: Bool) {
+        guard let records = try? taskOwnershipStore?.records() else { return (0, false) }
+        let current = records.filter { $0.receiverBindingID == binding && $0.receiverGeneration == generation }
+        let received = eventFinalizationCoordinator.pendingIDsSnapshot()
+        return stateLock.withLock {
+            let active = current.filter {
+                !completingTaskIDs.contains($0.taskID) && !received.contains($0.taskID) && $0.completion == nil
+            }.count
+            let finalizing = current.contains { completingTaskIDs.contains($0.taskID) || reconciling.contains($0.taskID) }
+            let refilling = pendingRefills?.contains { id, scope in
+                scope.binding == binding && scope.generation == generation && (id != deferredRefill?.id || received.isEmpty)
+            } == true
+            return (active, cancellationFlight == nil && (finalizing || refilling))
+        }
+    }
+
+    private func beginRefillPresentation(binding: String, generation: String) -> UUID {
+        let id = UUID()
+        stateLock.withLock { pendingRefills?[id] = (binding, generation) }
+        return id
+    }
+
+    @MainActor
+    private func endRefillPresentation(_ id: UUID) {
+        // Only extend a still-valid refill. iOS may never deliver the finish
+        // notification. Expiry affects the card, never the pending wake.
+        if refillAfterEvents, deferredRefill == nil, stateLock.withLock({ pendingRefills?[id] != nil }) {
+            // Successive wakes may defer the same refill ID. Each deadline
+            // owns only its own wait, even if cancellation races with expiry.
+            let arm = UUID()
+            let expiry = Task { @MainActor [weak self, waitForRefillExpiry] in
+                do { try await waitForRefillExpiry(.seconds(3)) } catch { return }
+                guard let self, self.deferredRefill?.arm == arm else { return }
+                self.deferredRefill = nil
+                self.removeRefillPresentation(id)
+            }
+            deferredRefill = (id, arm, expiry)
+        } else {
+            removeRefillPresentation(id)
+        }
+    }
+
+    @MainActor
+    private func removeRefillPresentation(_ id: UUID) {
+        if stateLock.withLock({ pendingRefills?.removeValue(forKey: id) != nil }) { flightChanged?() }
+    }
+
+    @MainActor
+    private func resetRefillPresentation() {
+        deferredRefill = nil
+        let enabled = automaticContinuationAdmissionIsOpen && cancellationFlight == nil
+        let changed = stateLock.withLock {
+            let hadRefills = pendingRefills?.isEmpty == false
+            pendingRefills = enabled ? [:] : nil
+            return hadRefills
+        }
+        if changed { flightChanged?() }
+    }
+
     private lazy var taskOwnershipStore: FileBackgroundUploadTaskOwnershipStore? = {
         guard let fileURL = Self.defaultTaskOwnershipFileURL() else { return nil }
         return try? FileBackgroundUploadTaskOwnershipStore(fileURL: fileURL)
@@ -151,8 +217,10 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
 
     @MainActor
     func setAutomaticContinuationAdmissionOpen(_ isOpen: Bool) {
+        let changed = automaticContinuationAdmissionIsOpen != isOpen
         automaticContinuationAdmissionIsOpen = isOpen
         if !isOpen { refillAfterEvents = false }
+        if changed { resetRefillPresentation() }
     }
 
     @MainActor
@@ -181,12 +249,22 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
 
     #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
     var testConfiguration: URLSessionConfiguration?
+    @MainActor var testCapabilitySession: URLSession?
+    @MainActor var refillExpiry: Task<Void, Never>? { deferredRefill?.expiry }
 
     @MainActor
     func retainUnfinishedCancellationForTesting(taskID: Int) {
         pendingCancellationFinalizationTaskIDs.insert(taskID)
     }
     #endif
+
+    @MainActor
+    private var capabilityClient: ReceiverClient {
+        #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+        if let testCapabilitySession { return ReceiverClient(session: testCapabilitySession) }
+        #endif
+        return ReceiverClient()
+    }
 
     private lazy var session: URLSession = {
         #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
@@ -311,7 +389,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
         )
         if collectionBarrier != nil, hasNutrition { return 0 }
         let support = hasNutrition
-            ? await ReceiverClient().nutritionSupport(forBatchURL: receiverURL, bearerToken: bearerToken)
+            ? await capabilityClient.nutritionSupport(forBatchURL: receiverURL, bearerToken: bearerToken)
             : NutritionSupport.unknown
         guard isUploadAllowed(), !Task.isCancelled else { return 0 }
         guard let scheduledItemIDs = await currentScheduledItemIDs() else {
@@ -485,9 +563,11 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
             return await self.performPendingUploadCancellation()
         }
         cancellationFlight = (flightID, task)
+        resetRefillPresentation()
         let result = await task.value
         if cancellationFlight?.id == flightID {
             cancellationFlight = nil
+            resetRefillPresentation()
         }
         return result
     }
@@ -815,6 +895,9 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
                 Task { @MainActor [weak self] in
                     guard let self, self.refillAfterEvents else { return }
                     self.refillAfterEvents = false
+                    let id = self.deferredRefill?.id
+                    self.deferredRefill = nil
+                    defer { if let id { self.endRefillPresentation(id) } }
                     await self.scheduleNextDirectUploadIfPossible()
                 }
             })
@@ -1022,7 +1105,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
                 continue
             }
             await cancellationBarrier.complete(record.taskID)
-            let confirmed = removalConfirmation(taskID: record.taskID, refill: finalizationOutcome == .retired)
+            let confirmed = removalConfirmation(taskID: record.taskID, descriptor: descriptor, refill: finalizationOutcome == .retired)
             do {
                 try taskOwnershipStore.removeFinalized(record) { confirmed() }
                 flightChanged?()
@@ -1034,11 +1117,21 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
 
     // The store confirms removal exactly once, possibly on a later locked
     // read. Complete the wake independently of any subsequent network work.
-    private func removalConfirmation(taskID: Int, refill: Bool) -> @Sendable () -> Void {
+    private func removalConfirmation(
+        taskID: Int, descriptor: DirectUploadCompletionDescriptor, refill: Bool
+    ) -> @Sendable () -> Void {
         { [weak self, eventFinalizationCoordinator] in
             Self.dispatchCompletionHandler(eventFinalizationCoordinator.complete(taskID))
-            if refill {
-                Task { @MainActor [weak self] in await self?.scheduleNextDirectUploadIfPossible() }
+            // Bridge the gap before the refill task starts, including a
+            // removal confirmed by a later read on the delegate queue.
+            if refill, let id = self?.beginRefillPresentation(
+                binding: descriptor.receiverBindingID, generation: descriptor.receiverGeneration
+            ) {
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    defer { self.endRefillPresentation(id) }
+                    await self.scheduleNextDirectUploadIfPossible()
+                }
             }
         }
     }
@@ -1125,6 +1218,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
         stateLock.lock()
         let redirectCount = redirectCounts.removeValue(forKey: taskID)
         let timing = networkTimings.removeValue(forKey: taskID)
+        completingTaskIDs.insert(taskID)
         stateLock.unlock()
         eventFinalizationCoordinator.begin(taskID)
         let completionBarrier = cancellationBarrier
@@ -1158,6 +1252,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
             descriptor = nil
         }
         guard let descriptor else {
+            _ = stateLock.withLock { completingTaskIDs.remove(taskID) }
             Task {
                 await completionBarrier.complete(taskID)
                 Self.dispatchCompletionHandler(finalizationCoordinator.complete(taskID))
@@ -1193,7 +1288,10 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
             guard let self else { return }
             self.leasedTaskIDs.remove(taskID)
             self.flightChanged?()
-            defer { self.flightChanged?() }
+            defer {
+                _ = self.stateLock.withLock { self.completingTaskIDs.remove(taskID) }
+                self.flightChanged?()
+            }
             guard self.reconciling.insert(taskID).inserted else { return }
             defer { self.reconciling.remove(taskID) }
             AutomaticSyncDiagnosticStore().updateStage(descriptor.itemID) {
@@ -1209,7 +1307,9 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
             await completionBarrier.complete(taskID)
             let retrySibling = finalizationOutcome == .retained && completion.sleepMinimumResetEpoch == nil
                 && (error as? URLError)?.code != .cancelled && ![401, 403].contains(statusCode ?? 0)
-            let confirmed = self.removalConfirmation(taskID: taskID, refill: finalizationOutcome == .retired || retrySibling)
+            let confirmed = self.removalConfirmation(
+                taskID: taskID, descriptor: descriptor, refill: finalizationOutcome == .retired || retrySibling
+            )
             if needsJournal {
                 guard let taskOwnershipStore = self.taskOwnershipStore else { return }
                 let owner = BackgroundUploadTaskOwnership(
