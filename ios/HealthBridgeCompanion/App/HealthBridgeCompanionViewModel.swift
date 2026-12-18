@@ -420,13 +420,31 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         return backgroundInFlightCount + (inlineUploadActive ? 1 : 0)
     }
 
-    private func refreshBackgroundActivity() {
+    private func refreshBackgroundActivity(pendingItems: [FileOutboxItem]? = nil) {
         #if os(iOS)
-        backgroundActivity = backgroundUploader.uploadActivity(
-            binding: settingsStore.receiverBindingID, generation: settingsStore.receiverSettingsGenerationToken
+        let generation = settingsStore.receiverSettingsGenerationToken
+        var activity = backgroundUploader.uploadActivity(
+            binding: settingsStore.receiverBindingID, generation: generation
         )
+        if activity.settling, activity.inFlight == 0 {
+            // A callback can record a permanent rejection before attempting
+            // sibling refill. Inspect this queue without consuming a probe.
+            activity.settling = canShowBackgroundSettlement(pendingItems, generation: generation)
+        }
+        backgroundActivity = activity
         #endif
     }
+
+    private func canShowBackgroundSettlement(_ pendingItems: [FileOutboxItem]?, generation: String) -> Bool {
+        guard let outbox, !usesMailboxTransport, !outbox.requiresLegacyDirectDrain else { return false }
+        do {
+            let items = try pendingItems ?? outbox.pendingItems()
+            return try outbox.acceptedFinalizationHold() == nil && outbox.directHold(items, generation: generation) == nil
+        } catch {
+            return false
+        }
+    }
+
     @Published private var hasPublishedMailboxItem = false
     var pendingOutboxCount: Int {
         get { publishedPendingOutboxCount }
@@ -592,8 +610,9 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         backgroundUploader = uploader
         uploader.flightChanged = { [weak self] in
             guard let self else { return }
-            if let count = self.trustedPendingOutboxCount() { self.pendingOutboxCount = count }
-            self.refreshBackgroundActivity()
+            let queue = try? self.outbox?.pendingQueueSnapshot()
+            if let queue { self.pendingOutboxCount = queue.count }
+            self.refreshBackgroundActivity(pendingItems: queue?.items)
         }
         refreshBackgroundActivity()
     }
@@ -8975,7 +8994,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 return state.phase == .published || state.phase == .providerObserved
             }
             pendingOutboxCount = queue.count
-            refreshBackgroundActivity()
+            refreshBackgroundActivity(pendingItems: queue.items)
             acceptedFinalizationHold = try outbox?.acceptedFinalizationHold()
         } catch FileOutboxCompatibilityError.unverifiedDirectLedger {
             privateStorageAdmissionReady = false
