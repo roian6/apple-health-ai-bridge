@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import sys
 import time
 from contextlib import closing, contextmanager
 from http import HTTPStatus
+from subprocess import run
 from threading import Event
 from typing import TYPE_CHECKING
 
@@ -33,36 +35,93 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
-@pytest.mark.parametrize("requests", [30, 200])
+def _observe_saves(monkeypatch: pytest.MonkeyPatch) -> Event:
+    saved = Event()
+
+    @contextmanager
+    def observe_save(
+        path: Path, *, nonblocking: bool
+    ) -> Generator[sqlite3.Connection, None, None]:
+        with connect_database(path, nonblocking=nonblocking) as connection:
+            yield connection
+        saved.set()
+
+    monkeypatch.setattr(diagnostics, "connect_database", observe_save)
+    return saved
+
+
+@pytest.mark.parametrize(
+    ("requests", "unauthorized"), [(30, False), (200, False), (35, True), (250, True)]
+)
 def test_pinned_wal_reader_preserves_full_upload_capacity(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, requests: int
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    requests: int,
+    *,
+    unauthorized: bool,
+) -> None:
+    _check_wal_uploads(tmp_path, monkeypatch, requests, unauthorized=unauthorized)
+
+
+def test_pinned_wal_reader_under_low_descriptor_limit(tmp_path: Path) -> None:
+    # Give the server a fresh descriptor table independent of pytest capture.
+    script = """
+import resource, sys, pytest
+from pathlib import Path
+from tests.receiver.test_concurrent_wal import _check_wal_uploads
+_, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+resource.setrlimit(resource.RLIMIT_NOFILE, (260, hard))
+with pytest.MonkeyPatch.context() as patch:
+    _check_wal_uploads(Path(sys.argv[1]), patch, 250, unauthorized=False)
+"""
+    _ = run([sys.executable, "-c", script, str(tmp_path)], check=True, timeout=30)
+
+
+def _check_wal_uploads(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    requests: int,
+    *,
+    unauthorized: bool,
 ) -> None:
     db = tmp_path / "db"
     _ = create_receiver_token(db, label="synthetic", token=TOKEN)
     with connect_database(db) as setup:
         assert setup.execute("pragma journal_mode=wal").fetchone() == ("wal",)
 
-    flushed = observe_flush(monkeypatch)
-    with running_receiver(db) as port, connect_database(db) as reader:
-        _ = reader.execute("begin")
-        assert fetch_one_int(reader, "select count(*) from sync_runs") == 0
-        # Span multiple flush intervals, including deferred writes.
-        for _ in range(5):
-            flushed.clear()
-            for _ in range(requests // 5):
-                assert diagnostic_request(port, b"", path="/unknown") == 404
-            assert flushed.wait(3)
-            assert background_diagnostic_headroom_available(min_free_slots=240)
+    ready = Event()
+    flushed = observe_flush(monkeypatch, ready=ready)
+    saved = _observe_saves(monkeypatch)
+    with running_receiver(db) as port:
+        # Wait for the worker's first idle interval, after startup WAL cleanup.
+        assert ready.wait(3)
+        assert saved.is_set()
+        saved.clear()
+        with connect_database(db) as reader:
+            _ = reader.execute("begin")
+            assert fetch_one_int(reader, "select count(*) from sync_runs") == 0
+            assert background_diagnostic_headroom_available(min_free_slots=253)
+            for _ in range(5):
+                flushed.clear()
+                for _ in range(requests // 5):
+                    assert diagnostic_request(port, b"", path="/unknown") == 404
+                assert flushed.wait(3)
+                assert background_diagnostic_headroom_available(min_free_slots=240)
 
-        # Each legacy upload uses four connections. Six fit under the
-        # 256-slot limit with diagnostics disabled and must still fit here.
-        for _ in range(6):
-            reply = post_raw_batch(port, TOKEN, FIXTURE_PATH.read_bytes())
-            assert (reply.status, reply.body) == (202, SUCCESS_BODY)
-        assert fetch_one_int(reader, "select count(*) from sync_runs") == 0
+            body = FIXTURE_PATH.read_bytes()
+            if unauthorized:
+                assert post_raw_batch(port, "invalid", body).status == 401
+            replies = [post_raw_batch(port, TOKEN, body) for _ in range(6)]
+            assert [reply.status for reply in replies] == [202] * 6
+            assert all(reply.body == SUCCESS_BODY for reply in replies)
+            assert fetch_one_int(reader, "select count(*) from sync_runs") == 0
+            assert not saved.is_set()
 
     with connect_database(db) as check:
         assert fetch_one_int(check, "select count(*) from sync_runs") == 6
+        assert fetch_one_int(
+            check, "select count(*) from receiver_http where status=401"
+        ) == int(unauthorized)
         assert (
             fetch_one_int(
                 check, "select sum(count) from receiver_http where status=404"
@@ -79,32 +138,24 @@ def test_pinned_wal_reader_preserves_full_upload_capacity(
         assert check.execute("pragma integrity_check").fetchone() == ("ok",)
 
 
+@pytest.mark.parametrize("drain_on_close", [False, True])
 def test_deferred_counts_are_bounded_and_resume_without_new_requests(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, drain_on_close: bool
 ) -> None:
     db = tmp_path / "db"
     initialize_database(db)
     flushed = observe_flush(monkeypatch)
-    allowed, saved = Event(), Event()
+    allowed, saved = Event(), _observe_saves(monkeypatch)
     now = time.time()
 
     def available(**_kwargs: int) -> bool:
         return allowed.is_set()
-
-    @contextmanager
-    def observe_save(
-        path: Path, *, nonblocking: bool
-    ) -> Generator[sqlite3.Connection, None, None]:
-        with connect_database(path, nonblocking=nonblocking) as connection:
-            yield connection
-        saved.set()
 
     monkeypatch.setattr(time, "time", lambda: now)
     monkeypatch.setattr(diagnostics, "_CAPACITY", 2)
     monkeypatch.setattr(
         diagnostics, "background_diagnostic_headroom_available", available
     )
-    monkeypatch.setattr(diagnostics, "connect_database", observe_save)
     with closing(ReceiverDiagnostics(db)) as writer:
         for route in (Route.OTHER, Route.BATCHES, Route.PAIRING, Route.OTHER):
             flushed.clear()
@@ -113,8 +164,10 @@ def test_deferred_counts_are_bounded_and_resume_without_new_requests(
                 assert flushed.wait(3)
         assert not saved.is_set()
         allowed.set()
-        assert saved.wait(3)
+        if not drain_on_close:
+            assert saved.wait(3)
     report = read_report(db)
+    assert report.service == "stopped"
     assert {row.route: row.count for row in report.http_24h} == {
         "other": 2,
         "batches": 1,

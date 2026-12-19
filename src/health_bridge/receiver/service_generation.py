@@ -16,6 +16,7 @@ from health_bridge.storage._database_lock_files import (
 from health_bridge.storage._database_locks import database_file_lock
 
 _SEQUENCE_PREFIX: Final = b"HB-receiver-v1:"
+_PENDING_PREFIX: Final = _SEQUENCE_PREFIX[:-1] + b"\0"
 _SEQUENCE_BYTES: Final = 8
 _SEQUENCE_SIZE: Final = len(_SEQUENCE_PREFIX) + _SEQUENCE_BYTES
 _TICKET_BYTES: Final = 16
@@ -30,15 +31,19 @@ _RECEIVER_LOCK: Final = DatabaseLockPlan(
 )
 
 
-def _receiver_sequence(fd: int) -> tuple[int, bytes]:
+def _receiver_sequence(fd: int) -> tuple[int | None, bytes]:
     data = os.pread(fd, _RECEIVER_SIZE + 1, 0)
     header, ticket = data[:_SEQUENCE_SIZE], data[_SEQUENCE_SIZE:]
-    # A short first write leaves a zero-filled header. An interrupted
-    # upgrade leaves the complete legacy sequence followed by a short ticket.
+    # The first header can be zero-filled, a torn prefix from an older
+    # receiver, or staged but missing the final publication byte.
     if not data or (
-        0 < len(ticket) <= _TICKET_BYTES and header == bytes(_SEQUENCE_SIZE)
+        0 < len(ticket) <= _TICKET_BYTES
+        and (
+            _SEQUENCE_PREFIX[:-1].startswith(header.rstrip(b"\0"))
+            or header.startswith(_PENDING_PREFIX)
+        )
     ):
-        return secrets.randbits(62), ticket
+        return None, ticket
     if _SEQUENCE_SIZE <= len(data) <= _RECEIVER_SIZE and header.startswith(
         _SEQUENCE_PREFIX
     ):
@@ -73,6 +78,29 @@ def register_receiver_start(db_path: Path) -> bytes:
         retire_database_descriptor(fd, database_file=False)
 
 
+def _write_sequence(fd: int, data: bytes, offset: int) -> None:
+    if os.pwrite(fd, data, offset) != len(data):
+        message = "incomplete receiver generation write"
+        raise OSError(message)
+    os.fsync(fd)
+
+
+def _advance_generation(fd: int, previous: int | None) -> int:
+    generation = (secrets.randbits(62) if previous is None else previous) + 1
+    if generation >= 1 << 63:
+        message = "receiver generation out of range"
+        raise OSError(message)
+    counter = generation.to_bytes(_SEQUENCE_BYTES, "big")
+    if previous is None:
+        # Sync the complete counter before publishing it with one byte.
+        # The ticket and the inode shared by competing starts stay intact.
+        _write_sequence(fd, _PENDING_PREFIX + counter, 0)
+        _write_sequence(fd, _SEQUENCE_PREFIX[-1:], len(_SEQUENCE_PREFIX) - 1)
+    else:
+        _write_sequence(fd, counter, len(_SEQUENCE_PREFIX))
+    return generation
+
+
 def receiver_generation(db_path: Path, ticket: bytes, *, advance: bool) -> int | None:
     """Only the most recently registered start may reserve or claim."""
     require_private_parent(db_path.parent)
@@ -83,15 +111,4 @@ def receiver_generation(db_path: Path, ticket: bytes, *, advance: bool) -> int |
         generation, latest = _receiver_sequence(fd)
         if len(ticket) != _TICKET_BYTES or ticket != latest:
             return None
-        if not advance:
-            return generation
-        generation += 1
-        if generation >= 1 << 63:
-            message = "receiver generation out of range"
-            raise OSError(message)
-        data = _SEQUENCE_PREFIX + generation.to_bytes(_SEQUENCE_BYTES, "big")
-        if os.pwrite(fd, data, 0) != len(data):
-            message = "incomplete receiver generation write"
-            raise OSError(message)
-        os.fsync(fd)
-        return generation
+        return _advance_generation(fd, generation) if advance else generation

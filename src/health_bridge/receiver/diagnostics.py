@@ -145,9 +145,9 @@ _CAPACITY: Final = 256
 _POLL_SECONDS: Final = 0.05
 _FLUSH_SECONDS: Final = 0.2
 _DRAIN_SECONDS: Final = 0.5
-# A pinned WAL reader retains roughly ten descriptors per connection. Allow
-# one background save alongside it and leave room for six four-open uploads.
-_MIN_FREE_SLOTS: Final = 252
+# A reader can pin every validation descriptor until its scope ends.
+# Even one diagnostic open can displace an upload. Wait for all slots.
+_MIN_FREE_SLOTS: Final = 256
 
 
 @dataclass(slots=True)
@@ -395,16 +395,15 @@ class ReceiverDiagnostics:
             _ = connection.execute("begin immediate")
             if self._cancelled.is_set():
                 return
-            # Check first claims and unclaimed drains under SQLite's write
-            # lock. Older stores used random or clock-based generations.
+            # A busy store can defer the first claim until shutdown. Verify
+            # the latest ticket under SQLite's write lock even for that drain.
             if not self._saved_pulse and self._generation != receiver_generation(
                 self.db_path, self._ticket, advance=False
             ):
                 self._cancelled.set()
                 return
-            draining_unclaimed = not self._saved_pulse and self._stop.is_set()
-            if not draining_unclaimed and not self._write_service(
-                connection, pulse, stopped=stopped
+            if not self._write_service(
+                connection, pulse, stopped=stopped or self._stop.is_set()
             ):
                 self._cancelled.set()
                 return
@@ -428,8 +427,7 @@ class ReceiverDiagnostics:
                 connection.rollback()
                 return
         rows.clear()
-        if not draining_unclaimed:
-            self._saved_pulse = pulse
+        self._saved_pulse = pulse
 
     def _write_service(
         self, connection: sqlite3.Connection, pulse: int, *, stopped: bool

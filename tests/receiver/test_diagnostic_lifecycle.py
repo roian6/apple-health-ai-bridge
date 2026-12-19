@@ -53,7 +53,9 @@ if TYPE_CHECKING:
 REJECTED = Observation(Route.OTHER, HTTPStatus.NOT_FOUND, 1)
 
 
-def observe_flush(monkeypatch: pytest.MonkeyPatch) -> Event:
+def observe_flush(
+    monkeypatch: pytest.MonkeyPatch, *, ready: Event | None = None
+) -> Event:
     # Wait for the worker to finish a flush containing the submitted event.
     seen: set[DiagnosticLog] = set()
     flushed = Event()
@@ -67,6 +69,8 @@ def observe_flush(monkeypatch: pytest.MonkeyPatch) -> Event:
 
     def finish(log: DiagnosticLog, lost: int, *, stopped: bool) -> None:
         summarize(log, lost, stopped=stopped)
+        if ready is not None:
+            ready.set()
         if log in seen:
             seen.remove(log)
             flushed.set()
@@ -426,6 +430,71 @@ finally:
             assert current == generation + 1
         generation = current
     assert after_fault == header
+
+
+def test_interrupted_first_generation_recovers_across_restarts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = tmp_path / "db"
+    initialize_database(db)
+    # Limit the header write only after the complete ticket is in place.
+    fault = """
+import resource, signal, sys, pytest
+from pathlib import Path
+from health_bridge.receiver.service_generation import (
+    register_receiver_start, receiver_generation,
+)
+db = Path(sys.argv[1])
+ticket = register_receiver_start(db)
+signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+_, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+resource.setrlimit(resource.RLIMIT_FSIZE, (7, hard))
+with pytest.raises(OSError):
+    receiver_generation(db, ticket, advance=True)
+"""
+    _ = run([sys.executable, "-c", fault, str(db)], check=True, timeout=10)
+    lock = tmp_path / "db.receiver.lock"
+    assert lock.read_bytes()[:23] == b"HB-rece" + bytes(16)
+    flushed = observe_flush(monkeypatch)
+    generations: list[int] = []
+    for count in (1, 2):
+        flushed.clear()
+        with closing(ReceiverDiagnostics(db)) as writer:
+            writer.record(REJECTED)
+            assert flushed.wait(3)
+            assert read_report(db).service == "recent_heartbeat"
+        report = read_report(db)
+        assert report.service == "stopped"
+        assert report.http_24h[0].count == count
+        with connect_database(db) as connection:
+            generations.append(
+                fetch_one_int(connection, "select generation from receiver_service")
+            )
+    assert generations[1] == generations[0] + 1
+
+
+def test_first_generation_cannot_be_claimed_before_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = tmp_path / "db"
+    ticket = register_receiver_start(db)
+    fsync = os.fsync
+
+    def interrupt_after_sync(fd: int) -> None:
+        fsync(fd)
+        message = "interrupted after staging"
+        raise OSError(message)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", interrupt_after_sync)
+        with pytest.raises(OSError, match="interrupted after staging"):
+            _ = receiver_generation(db, ticket, advance=True)
+    assert receiver_generation(db, ticket, advance=False) is None
+    latest = register_receiver_start(db)
+    assert receiver_generation(db, ticket, advance=True) is None
+    published = receiver_generation(db, latest, advance=True)
+    assert published is not None
+    assert receiver_generation(db, latest, advance=False) == published
 
 
 @pytest.mark.parametrize(
