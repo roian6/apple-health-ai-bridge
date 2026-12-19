@@ -64,7 +64,12 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
     // on the delegate queue cannot register progress across either boundary.
     private var pendingRefills: [UUID: (binding: String, generation: String)]?
     private var disconnectSettlements = 0
-    @MainActor private var disconnectGeneration = UUID()
+    private var disconnectGeneration = UUID()
+    // Capture before any suspension or deferred confirmation. A rejected
+    // disconnect reopens admission only for work from the new generation.
+    private var refillGeneration: UUID? {
+        stateLock.withLock { disconnectSettlements == 0 ? disconnectGeneration : nil }
+    }
     @MainActor private var deferredRefill: (id: UUID, arm: UUID, expiry: Task<Void, Never>)? {
         didSet { oldValue?.expiry.cancel() }
     }
@@ -87,11 +92,12 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
         }
     }
 
-    private func beginRefillPresentation(binding: String, generation: String) -> UUID? {
+    private func beginRefillPresentation(_ descriptor: DirectUploadCompletionDescriptor, generation: UUID) -> UUID? {
         stateLock.withLock {
-            guard disconnectSettlements == 0, pendingRefills != nil else { return nil }
+            guard disconnectSettlements == 0, disconnectGeneration == generation,
+                  pendingRefills != nil else { return nil }
             let id = UUID()
-            pendingRefills?[id] = (binding, generation)
+            pendingRefills?[id] = (descriptor.receiverBindingID, descriptor.receiverGeneration)
             return id
         }
     }
@@ -211,10 +217,12 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
     // error state. Keep the whole request inside the no-refill interval.
     @MainActor
     func beginDisconnectSettlement() -> () -> Void {
-        stateLock.withLock { disconnectSettlements += 1 }
+        stateLock.withLock {
+            disconnectSettlements += 1
+            disconnectGeneration = UUID()
+        }
         // Settling a receipt can release the system completion after this
         // request returns. Invalidate the wake's refill before that happens.
-        disconnectGeneration = UUID()
         refillAfterEvents = false
         resetRefillPresentation()
         return { [self] in stateLock.withLock { disconnectSettlements -= 1 } }
@@ -760,13 +768,12 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
     }
 
     @MainActor
-    private func scheduleNextDirectUploadIfPossible() async {
+    private func scheduleNextDirectUploadIfPossible(generation: UUID) async {
         guard automaticContinuationAdmissionIsOpen, !exclusiveTransfer,
-              stateLock.withLock({ disconnectSettlements == 0 }),
+              refillGeneration == generation,
               let outboxDirectory = currentOutboxDirectory() else {
             return
         }
-        let generation = disconnectGeneration
         let settingsStore = receiverSettingsStore
         do {
             guard let scope = try settingsStore.directUploadSnapshot(),
@@ -781,7 +788,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
                 receiverBindingID: scope.binding,
                 refilling: true,
                 isUploadAllowed: { [weak self] in
-                    self?.disconnectGeneration == generation && self?.automaticContinuationAdmissionIsOpen == true
+                    self?.refillGeneration == generation && self?.automaticContinuationAdmissionIsOpen == true
                         && self?.exclusiveTransfer == false && (try? settingsStore.directUploadSnapshot()) == scope
                 }
             )
@@ -1133,15 +1140,16 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
         if identifier == Self.sessionIdentifier {
             // A callback may free a slot before didFinishEvents. Give iOS
             // its completion first, then recheck admission once for this wake.
+            let generation = refillGeneration
             Self.dispatchCompletionHandler(eventFinalizationCoordinator.setCompletionHandler { [weak self] in
                 completionHandler()
                 Task { @MainActor [weak self] in
-                    guard let self, self.refillAfterEvents else { return }
+                    guard let self, let generation, self.refillGeneration == generation, self.refillAfterEvents else { return }
                     self.refillAfterEvents = false
                     let id = self.deferredRefill?.id
                     self.deferredRefill = nil
                     defer { if let id { self.endRefillPresentation(id) } }
-                    await self.scheduleNextDirectUploadIfPossible()
+                    await self.scheduleNextDirectUploadIfPossible(generation: generation)
                 }
             })
             _ = session
@@ -1336,6 +1344,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
 
     @MainActor
     func recoverPersistedTaskCompletions() async {
+        let generation = refillGeneration
         defer { flightChanged?() }
         guard let taskOwnershipStore, (try? taskOwnershipStore.retryCompletions()) != nil,
               let records = try? taskOwnershipStore.records() else { return }
@@ -1357,7 +1366,9 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
                 continue
             }
             await cancellationBarrier.complete(record.taskID)
-            let confirmed = removalConfirmation(taskID: record.taskID, descriptor: descriptor, refill: finalizationOutcome == .retired)
+            let confirmed = removalConfirmation(
+                taskID: record.taskID, descriptor: descriptor, generation: finalizationOutcome == .retired ? generation : nil
+            )
             do {
                 try taskOwnershipStore.removeFinalized(record) { confirmed() }
                 flightChanged?()
@@ -1370,22 +1381,22 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
     // The store confirms removal exactly once, possibly on a later locked
     // read. Complete the wake independently of any subsequent network work.
     private func removalConfirmation(
-        taskID: Int, descriptor: DirectUploadCompletionDescriptor, refill: Bool
+        taskID: Int, descriptor: DirectUploadCompletionDescriptor, generation: UUID?
     ) -> @Sendable () -> Void {
         // A delayed confirmation must retain the original no-refill decision
         // even if disconnect has already rejected a nonempty queue.
-        let allowRefill = refill && stateLock.withLock { disconnectSettlements == 0 && pendingRefills != nil }
+        let allowRefill = stateLock.withLock {
+            disconnectSettlements == 0 && disconnectGeneration == generation && pendingRefills != nil
+        }
         return { [weak self, eventFinalizationCoordinator] in
             Self.dispatchCompletionHandler(eventFinalizationCoordinator.complete(taskID))
             // Bridge the gap before the refill task starts, including a
             // removal confirmed by a later read on the delegate queue.
-            if allowRefill, let id = self?.beginRefillPresentation(
-                binding: descriptor.receiverBindingID, generation: descriptor.receiverGeneration
-            ) {
+            if allowRefill, let generation, let id = self?.beginRefillPresentation(descriptor, generation: generation) {
                 Task { @MainActor [weak self] in
                     guard let self, self.stateLock.withLock({ self.pendingRefills?[id] != nil }) else { return }
                     defer { self.endRefillPresentation(id) }
-                    await self.scheduleNextDirectUploadIfPossible()
+                    await self.scheduleNextDirectUploadIfPossible(generation: generation)
                 }
             }
         }
@@ -1463,6 +1474,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let generation = refillGeneration
         let callback = ContinuousClock.now
         let callbackDate = Date()
         let taskID = task.taskIdentifier
@@ -1570,7 +1582,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
             let retrySibling = finalizationOutcome == .retained && completion.sleepMinimumResetEpoch == nil
                 && (error as? URLError)?.code != .cancelled && ![401, 403].contains(statusCode ?? 0)
             let confirmed = self.removalConfirmation(
-                taskID: taskID, descriptor: descriptor, refill: finalizationOutcome == .retired || retrySibling
+                taskID: taskID, descriptor: descriptor, generation: finalizationOutcome == .retired || retrySibling ? generation : nil
             )
             if needsJournal {
                 guard let taskOwnershipStore = self.taskOwnershipStore else { return }

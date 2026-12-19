@@ -2611,6 +2611,70 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         XCTAssertEqual(try live.owners.records().map(\.itemID), [held.id])
     }
 
+    func testManualHoldSurvivesPostDrainStatusFailure() async throws {
+        try await checkPostDrainHold(failLedger: false)
+        try await checkPostDrainHold(failLedger: true)
+    }
+
+    private func checkPostDrainHold(failLedger: Bool) async throws {
+        let fixture = try Issue63StreamFixture()
+        let base = fixture.base
+        defer { base.cleanUp() }
+        let runtime = try await makeIssue63StreamRuntime(fixture, eligible: ["steps"], foreground: false)
+        let live = try LiveUploads(base)
+        let held = try live.enqueue("steps")
+        try journalLegacyAcceptance(held, owners: live.owners, binding: live.binding, generation: live.generation)
+        await live.recover()
+        let vm = runtime.viewModel
+        vm.observeBackgroundUploads(live.uploader)
+        live.uploader.flightChanged?()
+        vm.directApplicationState = { (true, 30) }
+        if failLedger {
+            vm.requestBackgroundSyncEnabled(false)
+            await vm.waitForAutomaticSyncDisableCleanup()
+        }
+        XCTAssertEqual(vm.backgroundSyncEnabled, !failLedger)
+        let pending = try failLedger ? base.pending() : base.admit(["steps"])
+        var authorized: [String] = []
+        fixture.authorize = { [weak vm] types in
+            authorized.append(contentsOf: types)
+            if types != ["steps"] { vm?.noteSceneLeftActive() }
+        }
+        let ledger = base.root.appendingPathComponent("tasks")
+        let saved = try Data(contentsOf: ledger)
+        var injected = false
+        let observation = vm.$activityLogMessages.sink { _ in
+            guard !injected, vm.statusMessage.hasPrefix("Nothing was sent.") else { return }
+            injected = true
+            if failLedger {
+                // Make just this synchronous status read undecodable.
+                do {
+                    try Data().write(to: ledger)
+                    live.uploader.flightChanged?()
+                    try saved.write(to: ledger)
+                } catch { XCTFail("Could not inject the ledger fault") }
+                return
+            }
+            // A status refresh reads the generation first, then the binding.
+            base.tokenStore.failSecondLoad = true
+            live.uploader.flightChanged?()
+            XCTAssertFalse(base.tokenStore.failSecondLoad)
+            XCTAssertFalse(base.tokenStore.failNextLoad)
+        }
+        defer { observation.cancel() }
+        await runtime.automaticSyncRuntime.runManualSync()
+        await vm.waitForBootstrapAndForegroundWork()
+        XCTAssertTrue(injected, vm.statusMessage)
+        XCTAssertTrue(authorized.isEmpty)
+        XCTAssertTrue(base.rawReadStarts.isEmpty)
+        XCTAssertTrue(base.dailyRequests.isEmpty)
+        XCTAssertEqual(try base.pending(), pending)
+        XCTAssertEqual(try base.stepCursor(), base.previousAnchor)
+        XCTAssertEqual(try live.queue.pendingItems(), [held])
+        XCTAssertEqual(try live.owners.records().map(\.itemID), [held.id])
+        XCTAssertTrue(base.recorder.payloads.isEmpty)
+    }
+
     func testHeldNutritionReceiptAllowsIndependentManualRetry() async throws {
         let fixture = try Issue63StreamFixture()
         let base = fixture.base
@@ -2700,6 +2764,63 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         XCTAssertTrue(try live.owners.records().isEmpty)
         XCTAssertEqual(try live.queue.pendingItems(), [other])
         XCTAssertEqual(base.recorder.payloads.count, 2)
+    }
+
+    func testDelayedOwnerConfirmationCannotRefillAfterDisconnect() async throws {
+        for replay in [false, true] {
+            let fixture = try Issue63StreamFixture()
+            let base = fixture.base
+            defer { base.cleanUp() }
+            let runtime = try await makeIssue63StreamRuntime(fixture, eligible: [], foreground: false, realUploads: true)
+            let files = OwnerRemovalFault()
+            let live = try LiveUploads(base, ownerFiles: files)
+            let vm = runtime.viewModel
+            vm.observeBackgroundUploads(live.uploader)
+            live.uploader.setAutomaticContinuationAdmissionOpen(true)
+            let item = try live.enqueue("heart_rate")
+            let barrier = BackgroundURLSessionOutboxUploader.CollectionBarrier()
+            defer { barrier.release() }
+            let result = try await live.schedule(barrier)
+            XCTAssertEqual(result.resumed, [item.id])
+            await waitForJournal(live, settled: false)
+            let finished = expectation(description: "Delayed removal completes the wake exactly once")
+            finished.assertForOverFulfill = true
+            live.uploader.setBackgroundCompletionHandler(forSessionIdentifier: BackgroundURLSessionOutboxUploader.sessionIdentifier) {
+                finished.fulfill()
+            }
+            live.uploader.urlSessionDidFinishEvents(forBackgroundURLSession: URLSession.shared)
+            if replay {
+                base.tokenStore.locked = true
+                barrier.release()
+                await waitForJournal(live, settled: true)
+                base.tokenStore.locked = false
+            }
+            files.deferUnlink = true
+            let blocked = expectation(description: "Removal awaits a later ledger read")
+            let prior = live.uploader.flightChanged
+            live.uploader.flightChanged = {
+                prior?()
+                if files.unlinkDeferred {
+                    live.uploader.flightChanged = prior
+                    blocked.fulfill()
+                }
+            }
+            if replay { await live.uploader.recoverPersistedTaskCompletions() } else { barrier.release() }
+            await fulfillment(of: [blocked], timeout: 8)
+            XCTAssertTrue(try live.queue.pendingItems().isEmpty)
+            let other = try live.enqueue("weight")
+            guard case .rejected(_, 1, true) = await vm.disconnectReceiver() else {
+                return XCTFail("The pending removal must reject disconnect")
+            }
+            XCTAssertTrue(files.deferUnlink)
+            files.deferUnlink = false
+            XCTAssertTrue(try live.owners.records().isEmpty)
+            await fulfillment(of: [finished], timeout: 8)
+            await waitForJournal(live, settled: true)
+            XCTAssertTrue(live.uploader.automaticContinuationAdmissionIsOpen)
+            XCTAssertEqual(try live.queue.pendingItems(), [other])
+            XCTAssertEqual(base.recorder.payloads.count, 1)
+        }
     }
 
     func testRoundFiveDisconnectReadFailureCannotRefillOnRejectionRefresh() async throws {
@@ -10223,12 +10344,17 @@ final class MemoryReceiverTokenStore: ReceiverTokenStoring {
     var rejectNextEmptySave = false
     var locked = false
     var failNextLoad = false
+    var failSecondLoad = false
     var invalidData = false
 
     func loadToken() throws -> String {
         if failNextLoad {
             failNextLoad = false
             throw CocoaError(.fileReadNoPermission)
+        }
+        if failSecondLoad {
+            failSecondLoad = false
+            failNextLoad = true
         }
         if invalidData { throw KeychainReceiverTokenStoreError.invalidData }
         if locked { throw CocoaError(.fileReadNoPermission) }

@@ -222,6 +222,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                   vm.directApplicationState().active, vm.manualDirectForeground == nil else { return false }
             vm.manualDirectForeground = true
             defer {
+                vm.manualDirectReceiptHeld = false
                 vm.manualDirectForeground = nil
                 if !vm.taskUIPublicationIsSuppressed { vm.isSyncing = false }
             }
@@ -242,10 +243,12 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                           try vm.settingsStore.directUploadSnapshot() == original else { return false }
                     try vm.requireCurrentConnectionGeneration(original.generation)
                     self.paused = nil
+                    // Keep the verified hold for this entire lease, even with
+                    // automatic sync off. Status refreshes are best effort.
+                    vm.manualDirectReceiptHeld = try !vm.heldReceiptIDs(binding: original.binding).isEmpty
                     // The preflight, dirty reads and manual FIFO share this
                     // lease. Steps must flush in place instead of reacquiring.
                     if vm.automaticSyncRuntimeIsReady {
-                        vm.hasHeldDirectReceipt = try !vm.heldReceiptIDs(binding: original.binding).isEmpty
                         vm.manualDirectPrepass = true
                         defer { vm.manualDirectPrepass = false }
                         _ = try await processPendingTypes()
@@ -331,7 +334,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
 
             // Flush independent work first. A new manual read cannot assume
             // that the held upload advanced its HealthKit cursor.
-            if viewModel.hasHeldDirectReceipt {
+            if viewModel.manualDirectReceiptHeld {
                 viewModel.noteDirectHold(.legacyReceipt)
                 return false
             }
@@ -495,7 +498,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 activity.settling = false
             }
         }
-        hasHeldDirectReceipt = activity.heldReceipt
+        hasHeldDirectReceipt = manualDirectReceiptHeld || activity.heldReceipt
         backgroundActivity = (activity.inFlight, activity.settling)
         #endif
     }
@@ -677,6 +680,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     private var trackedSyncTasks: [UUID: Task<Void, Never>] = [:]
     private var directOutboxTransferRequestCount = 0
     private var manualDirectPrepass = false
+    private var manualDirectReceiptHeld = false
     // A scene exit ends this pass even if UIKit reports active again before
     // a suspended health check or query returns. Already sealed work can drain.
     private var manualDirectForeground: Bool?
@@ -5005,7 +5009,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         let exactGeneration = [typeCode: generation]
         // Manual reads use the serial FIFO. Until the receipt is resolved,
         // preserve observer debt and let Sync Now drain independent sealed files.
-        if manualDirectPrepass && hasHeldDirectReceipt {
+        if manualDirectPrepass && manualDirectReceiptHeld {
             return .deferredCovering(exactGeneration)
         }
         #if os(iOS)
@@ -8892,6 +8896,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             throw CancellationError()
         }
         let receiptIDs = try heldReceiptIDs(binding: receiverIdentity)
+        if manualDirectForeground != nil, !receiptIDs.isEmpty { manualDirectReceiptHeld = true }
         let heldFiles = receiptIDs.intersection(allPending.map(\.id))
         let holdsMissingSleep = receiptIDs != heldFiles
         var protectedIDs = retainedOwners.union(heldFiles)

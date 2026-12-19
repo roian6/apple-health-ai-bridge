@@ -59,8 +59,12 @@ def test_background_event_completion_waits_for_persistent_finalization() -> None
     # A deferred refill must never hold the system wake open for network work.
     handler = text.split("eventFinalizationCoordinator.setCompletionHandler {", 1)[1]
     handler = handler.split("_ = session", 1)[0]
-    assert handler.index("completionHandler()") < handler.index(
-        "await self.scheduleNextDirectUploadIfPossible()"
+    assert (
+        handler.index("completionHandler()")
+        < handler.index("self.refillGeneration == generation")
+        < handler.index(
+            "await self.scheduleNextDirectUploadIfPossible(generation: generation)"
+        )
     )
 
 
