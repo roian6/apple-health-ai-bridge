@@ -2187,6 +2187,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
     func testRecoveredRemovalRefillsOneSlotWhileTwoRemainLeased() async throws {
         for finishFirst in [false, true] {
             try await exerciseThreeLeases(finishWake: finishFirst, refill: true)
+            try await exerciseThreeLeases(finishWake: finishFirst, refill: true, rejectDisconnect: true)
         }
         try await checkBackgroundSettlement(.refill)
         try await checkBackgroundSettlement(.deferredRefill)
@@ -3797,7 +3798,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         #endif
     }
 
-    private func exerciseThreeLeases(finishWake: Bool, refill: Bool = false) async throws {
+    private func exerciseThreeLeases(finishWake: Bool, refill: Bool = false, rejectDisconnect: Bool = false) async throws {
         #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
         let fixture = try AutomaticStepsFaultFixture()
         defer { fixture.cleanUp() }
@@ -3867,7 +3868,14 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
                 finished.fulfill()
             }
             uploader.setAutomaticContinuationAdmissionOpen(true)
-            responses.resumeOne()
+            if rejectDisconnect {
+                guard case .rejected(_, 4, true) = await runtime.viewModel.disconnectReceiver() else {
+                    return XCTFail("All four files must block disconnect before the first response")
+                }
+                XCTAssertFalse(uploader.refillAfterEvents)
+                XCTAssertTrue(uploader.automaticContinuationAdmissionIsOpen)
+            }
+            XCTAssertTrue(responses.resumeOne())
             if finishWake {
                 let received = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
                     (try? ownership.records().contains { $0.completion != nil }) == true

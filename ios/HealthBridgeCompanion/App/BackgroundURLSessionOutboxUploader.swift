@@ -223,7 +223,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
         }
         // Settling a receipt can release the system completion after this
         // request returns. Invalidate the wake's refill before that happens.
-        refillAfterEvents = false
+        refillAfterEventsGeneration = nil
         resetRefillPresentation()
         return { [self] in stateLock.withLock { disconnectSettlements -= 1 } }
     }
@@ -377,13 +377,14 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
     @MainActor private var reconciling = Set<Int>()
 
     @MainActor private(set) var automaticContinuationAdmissionIsOpen = false
-    @MainActor private(set) var refillAfterEvents = false
+    @MainActor private var refillAfterEventsGeneration: UUID?
+    @MainActor var refillAfterEvents: Bool { refillAfterEventsGeneration != nil }
 
     @MainActor
     func setAutomaticContinuationAdmissionOpen(_ isOpen: Bool) {
         let changed = automaticContinuationAdmissionIsOpen != isOpen
         automaticContinuationAdmissionIsOpen = isOpen
-        if !isOpen { refillAfterEvents = false }
+        if !isOpen { refillAfterEventsGeneration = nil }
         if changed { resetRefillPresentation() }
     }
 
@@ -493,7 +494,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
         receiverGeneration: String,
         receiverBindingID: String,
         collectionBarrier: CollectionBarrier? = nil,
-        refilling: Bool = false,
+        refillRequestGeneration: UUID? = nil,
         remainingRescans: Int = BackgroundOutboxUploadPlanner.defaultMaxTaskCount,
         allowCapabilityCheck: @MainActor () -> Bool = {
             UIApplication.shared.applicationState == .active
@@ -563,10 +564,10 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
             heldSleep = nil
         }
         func currentEventsAllowScheduling() -> Bool {
-            guard !refilling || isUploadAllowed() else { return false }
+            guard refillRequestGeneration == nil || isUploadAllowed() else { return false }
             let state = eventFinalizationCoordinator.stateSnapshot()
             if state.pendingIDs.isEmpty {
-                if refilling, !state.isIdle { refillAfterEvents = true }
+                if let refillRequestGeneration, !state.isIdle { refillAfterEventsGeneration = refillRequestGeneration }
                 return state.isIdle
             }
             return state.pendingIDs.isSubset(of: retainedIDs)
@@ -628,7 +629,8 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
             return try await schedulePendingUploads(
                 outbox: outbox, receiverURL: receiverURL, bearerToken: bearerToken,
                 receiverGeneration: receiverGeneration, receiverBindingID: receiverBindingID,
-                collectionBarrier: collectionBarrier, remainingRescans: remainingRescans - 1,
+                collectionBarrier: collectionBarrier, refillRequestGeneration: refillRequestGeneration,
+                remainingRescans: remainingRescans - 1,
                 allowCapabilityCheck: allowCapabilityCheck, isUploadAllowed: isUploadAllowed
             )
         }
@@ -786,7 +788,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
                 bearerToken: scope.direct.bearerToken,
                 receiverGeneration: scope.generation,
                 receiverBindingID: scope.binding,
-                refilling: true,
+                refillRequestGeneration: generation,
                 isUploadAllowed: { [weak self] in
                     self?.refillGeneration == generation && self?.automaticContinuationAdmissionIsOpen == true
                         && self?.exclusiveTransfer == false && (try? settingsStore.directUploadSnapshot()) == scope
@@ -1138,14 +1140,14 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
         completionHandler: @escaping () -> Void
     ) {
         if identifier == Self.sessionIdentifier {
-            // A callback may free a slot before didFinishEvents. Give iOS
-            // its completion first, then recheck admission once for this wake.
-            let generation = refillGeneration
+            // A rejected disconnect can separate wake registration from a
+            // later callback. Recheck the callback's generation after completing iOS work.
             Self.dispatchCompletionHandler(eventFinalizationCoordinator.setCompletionHandler { [weak self] in
                 completionHandler()
                 Task { @MainActor [weak self] in
-                    guard let self, let generation, self.refillGeneration == generation, self.refillAfterEvents else { return }
-                    self.refillAfterEvents = false
+                    guard let self, let generation = self.refillAfterEventsGeneration,
+                          self.refillGeneration == generation else { return }
+                    self.refillAfterEventsGeneration = nil
                     let id = self.deferredRefill?.id
                     self.deferredRefill = nil
                     defer { if let id { self.endRefillPresentation(id) } }
