@@ -5294,6 +5294,15 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         var counts: (reads: Int, writes: Int, onMain: Bool) { lock.withLock { (reads, writes, onMain) } }
         var stallRead = false
         var stallWrite = false
+        var stallMove = false
+
+        override func moveItem(at source: URL, to destination: URL) throws {
+            if stallMove && destination.lastPathComponent == "diagnostics.json" {
+                entered.fulfill()
+                if release.wait(timeout: .now() + 5) == .timedOut { XCTFail("Revocation waited on commit") }
+            }
+            try super.moveItem(at: source, to: destination)
+        }
 
         private func observe(write: Bool) {
             let stall = lock.withLock {
@@ -5444,6 +5453,162 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
             XCTAssertFalse(files.counts.onMain)
             XCTAssertFalse(FileManager.default.fileExists(atPath: store.fileURL.path))
         }
+    }
+
+    func testTimingOptOutRevokesPendingRenameAndCheckpointEdits() async throws {
+        enum OptOut: CaseIterable { case preferenceOnly, disabled, reenabled }
+        for (checkpoint, mode) in [false, true].flatMap({ checkpoint in OptOut.allCases.map { (checkpoint, $0) } }) {
+            let fixture = try AutomaticStepsFaultFixture()
+            defer { fixture.cleanUp() }
+            let files = DiagnosticFiles()
+            let (model, store) = try diagnosticModel(fixture, files: files)
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: fixture.suiteName))
+            files.stallWrite = true
+            store.measure(.pending, types: ["weight"], now: Date())
+            await fulfillment(of: [files.entered], timeout: 5)
+            defaults.set(false, forKey: AutomaticSyncDiagnosticStore.timingPreference)
+            if mode != .preferenceOnly { model.showActivityDiagnostics(advanced: true, timings: false) }
+            if mode == .reenabled { defaults.set(true, forKey: AutomaticSyncDiagnosticStore.timingPreference) }
+            if checkpoint { store.noteEvent(.trigger) }
+            files.release.signal()
+            _ = await store.loadPresentation(timings: false)
+            XCTAssertNil(store.measurement(.pending, type: "weight"))
+            XCTAssertEqual(store.counter(for: .trigger)?.count, checkpoint ? 1 : nil)
+            XCTAssertEqual(FileManager.default.fileExists(atPath: store.fileURL.path), checkpoint)
+        }
+    }
+
+    func testCommitStallCannotBlockDiagnosticRevocation() async throws {
+        for durable in [true, false] {
+            for disconnect in [false, true] {
+                let fixture = try AutomaticStepsFaultFixture()
+                defer { fixture.cleanUp() }
+                let files = DiagnosticFiles()
+                let (model, store) = try diagnosticModel(fixture, files: files)
+                await model.bootstrap()
+                files.stallMove = true
+                let file = store.fileURL
+                struct Writer: @unchecked Sendable {
+                    let manager: FileManager
+                    func commit() { AutomaticSyncDiagnosticStore(fileURL: url, fileManager: manager).noteEvent(.trigger) }
+                    let url: URL
+                }
+                let target = Writer(manager: files, url: file)
+                let writer = Task.detached {
+                    if durable { target.commit() }
+                }
+                if !durable { store.measure(.pending, types: ["weight"], now: Date()) }
+                await fulfillment(of: [files.entered], timeout: 5)
+                if disconnect {
+                    let result = await model.disconnectReceiver()
+                    XCTAssertEqual(result, .disconnected(pendingOutboxCount: 0))
+                } else {
+                    await model.clearPendingOutbox()
+                    XCTAssertFalse(model.statusIsError)
+                }
+                files.release.signal()
+                await writer.value
+                _ = await store.loadPresentation(timings: true)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+            }
+        }
+    }
+
+    func testMailboxProviderFailureCannotBecomePartialSuccess() async throws {
+        for (existing, cancel) in [(false, false), (true, false), (false, true), (true, true)] {
+            let fixture = try NutritionMailboxFixture(nativePairing: true)
+            defer { fixture.base.cleanup() }
+            try fixture.writeCapabilities()
+            let settings = BackgroundSyncSettingsStore(userDefaults: fixture.base.defaults)
+            try settings.setEnabledDurably(true)
+            CompanionHealthPermissionRequestStore(userDefaults: fixture.base.defaults).recordCompletedRequest(
+                runtimeTypeCodes: HealthKitReadTypeCatalog.availableTypeCodes(
+                    forTypeCodes: HealthBridgeBackgroundSync.supportedUnifiedReadTypeCodes
+                )
+            )
+            fixture.base.values = ["weight": 70]
+            let model = try await fixture.base.makeViewModel(mailbox: fixture, eligibleTypeCodes: ["weight"])
+            if existing { _ = try fixture.base.enqueueMixed() }
+            try settings.markPendingObserverTypeCodes(["weight"])
+            var failed = false
+            fixture.beforeDeliveryComponents = {
+                if !failed {
+                    failed = true
+                    if cancel { throw CancellationError() }
+                    throw MailboxLocatorError.symbolicLink
+                }
+            }
+            let runtime = AutomaticSyncRuntime(viewModel: model, platform: .init(beginBackgroundOwner: { _ in {} }))
+            await runtime.runAutomaticSync(reason: .scheduledRefresh)
+            XCTAssertTrue(failed)
+            XCTAssertFalse(try fixture.base.outbox.pendingItems().isEmpty)
+            if !existing { XCTAssertTrue(fixture.base.reads.contains("weight")) }
+            let diagnostics = AutomaticSyncDiagnosticStore(fileURL: fixture.base.root.appendingPathComponent("diagnostics.json"))
+            if cancel { XCTAssertEqual(diagnostics.latestRecord?.failure?.category, .cancellation) }
+            else { XCTAssertEqual(diagnostics.latestRecord?.failure?.stage, .transport) }
+            XCTAssertEqual(settings.lastRun?.succeeded, false)
+            XCTAssertEqual(model.automaticSyncRunLine, "Last background sync was interrupted.")
+        }
+    }
+
+    func testRejectedPartialLifecycleKeepsUnfinishedMarker() async throws {
+        let fixture = try Issue63StreamFixture()
+        defer { fixture.base.cleanUp() }
+        let defaults = try XCTUnwrap(RejectingStartMarkerDefaults(suiteName: fixture.base.suiteName))
+        let runtime = try await makeIssue63StreamRuntime(
+            fixture, eligible: ["heart_rate", "weight"], foreground: true, runDefaults: defaults
+        )
+        let model = runtime.viewModel
+        _ = try fixture.base.admit(["heart_rate", "weight"])
+        defaults.rejectedOutcome = "partial"
+        defaults.reject = true
+        let engine = AutomaticSyncEngine(
+            pendingStore: model.automaticSyncSettingsStore,
+            processType: { type, pending in
+                type == "weight" ? .noPayload : .deferredCovering([type: pending[type]!])
+            },
+            performOpportunity: { opportunity, process in
+                _ = await model.performAutomaticSyncOpportunity(opportunity: opportunity, processPendingTypes: process)
+            }
+        )
+        try await engine.requestRun(reason: .launchCatchUp)
+        XCTAssertFalse(defaults.reject)
+        XCTAssertEqual(defaults.succeededAtRejection, false)
+        XCTAssertTrue(model.hasTransientPrivateStorageFailure)
+        let reopened = try XCTUnwrap(BackgroundSyncSettingsStore(userDefaults: defaults).lastRun)
+        XCTAssertFalse(reopened.succeeded)
+        XCTAssertEqual(reopened.outcome, .accepted)
+        XCTAssertNil(reopened.finishedAt)
+        XCTAssertEqual(model.automaticSyncRunLine, "Last background sync started but did not finish.")
+    }
+
+    func testClearedGenerationAndFutureDailyProbeRecordPartialProgress() async throws {
+        let fixture = try AutomaticStepsFaultFixture()
+        defer { fixture.cleanUp() }
+        fixture.emptyStepsDailyRead = true
+        let runtime = try await makeIssue63InlineRuntime(fixture)
+        let initial = try fixture.admit(["steps"])
+        await runtime.automaticSyncRuntime.runAutomaticSync(reason: .observerBatch(typeCodes: ["steps"]))
+        let model = runtime.viewModel
+        let settings = model.automaticSyncSettingsStore
+        try settings.markPendingObserverTypeCodes(["weight"])
+        let engine = AutomaticSyncEngine(
+            pendingStore: settings,
+            processType: { type, pending in
+                type == "weight" ? .noPayload : .deferredCovering([type: pending[type]!])
+            },
+            performOpportunity: { opportunity, process in
+                _ = await model.performAutomaticSyncOpportunity(opportunity: opportunity, processPendingTypes: process)
+            }
+        )
+        try await engine.requestRun(reason: .scheduledRefresh)
+        XCTAssertEqual(try fixture.pending(), initial)
+        XCTAssertEqual(settings.lastRun?.outcome, .partial)
+        XCTAssertEqual(settings.lastRun?.succeeded, true)
+        XCTAssertEqual(model.automaticSyncRunLine, "Last sync made progress. More data remains to sync.")
+        try await engine.requestRun(reason: .scheduledRefresh)
+        XCTAssertEqual(settings.lastRun?.outcome, .waitingForCoverage)
+        XCTAssertEqual(settings.lastRun?.succeeded, false)
     }
 
     func testHealthyPartialRunPersistsProgressAndRealInterruptionsStillFail() async throws {
@@ -10756,6 +10921,7 @@ private final class DroppedRecoveryDefaults: UserDefaults {
 private final class RejectingStartMarkerDefaults: UserDefaults, @unchecked Sendable {
     var reject = false
     var rejectedOutcome = "accepted"
+    private(set) var succeededAtRejection: Bool?
     var onGenerationRead: (() -> Void)?
 
     override func object(forKey defaultName: String) -> Any? {
@@ -10765,6 +10931,7 @@ private final class RejectingStartMarkerDefaults: UserDefaults, @unchecked Senda
 
     override func synchronize() -> Bool {
         if reject, string(forKey: "healthBridge.backgroundSync.lastOutcome") == rejectedOutcome {
+            succeededAtRejection = bool(forKey: "healthBridge.backgroundSync.lastSucceeded")
             reject = false
             return false
         }
@@ -12660,7 +12827,10 @@ extension HealthBridgeCompanionResetAdmissionTests {
         let success = await runtime.automaticSyncRuntime.handleDirectProcessing()
         XCTAssertFalse(success)
         XCTAssertFalse(defaults.reject)
+        XCTAssertEqual(defaults.succeededAtRejection, false)
         XCTAssertTrue(runtime.viewModel.hasTransientPrivateStorageFailure)
+        XCTAssertEqual(runtime.viewModel.automaticSyncSettingsStore.lastRun?.succeeded, false)
+        XCTAssertEqual(runtime.viewModel.automaticSyncRunLine, "Last background sync started but did not finish.")
         XCTAssertTrue(try queue.pendingItems().isEmpty)
         let store = AutomaticSyncDiagnosticStore(fileURL: fixture.base.root.appendingPathComponent("diagnostics.json"))
         XCTAssertEqual(store.latestRecord?.runOutcome, .failed)

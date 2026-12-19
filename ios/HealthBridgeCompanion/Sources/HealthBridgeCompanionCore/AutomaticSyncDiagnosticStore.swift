@@ -10,18 +10,22 @@ public final class AutomaticSyncDiagnosticStore {
     private var sealedAt: [UUID: ContinuousClock.Instant] = [:]
     @MainActor private static var lastFinalization: (URL, ContinuousClock.Instant)?
 
-    // A durable checkpoint can absorb pending timing edits without waiting for
-    // the utility queue. Only the final rename competes with invalidation.
+    // Only the file lock spans I/O. Revocation takes the state lock alone,
+    // even while an atomic replacement is in progress.
     private typealias Edit = @Sendable (inout Snapshot) -> Void
     private struct Batch {
         let id = UUID()
+        let preferences: UserDefaults
         var edits: [Edit] = []
         var scheduled = false
     }
 
     private static let utility = DispatchQueue(label: "HealthBridge.diagnostics", qos: .utility)
-    private static let lock = NSLock()
+    private static let fileLock = NSLock()
+    private static let stateLock = NSLock()
     nonisolated(unsafe) private static var pending: [URL: Batch] = [:]
+    // The file lock admits one commit at a time, including durable checkpoints.
+    nonisolated(unsafe) private static var committing: (url: URL, timings: Bool)?
 
     // Only immutable file configuration crosses queues. The shared manager is
     // thread-safe. Injected managers must also support concurrent access.
@@ -40,9 +44,9 @@ public final class AutomaticSyncDiagnosticStore {
     }
 
     private func enqueue(_ edit: @escaping Edit) {
-        let id = Self.lock.withLock { () -> UUID? in
+        let id = Self.stateLock.withLock { () -> UUID? in
             guard (Self.pending[fileURL]?.edits.count ?? 0) < 512 else { return nil }
-            Self.pending[fileURL, default: Batch()].edits.append(edit)
+            Self.pending[fileURL, default: Batch(preferences: preferences)].edits.append(edit)
             guard Self.pending[fileURL]?.scheduled == false else { return nil }
             Self.pending[fileURL]?.scheduled = true
             return Self.pending[fileURL]?.id
@@ -52,20 +56,31 @@ public final class AutomaticSyncDiagnosticStore {
     }
 
     private func flush(_ id: UUID) {
-        let edits = Self.lock.withLock { () -> [Edit] in
-            guard Self.pending[fileURL]?.id == id else { return [] }
+        let batch = Self.stateLock.withLock { () -> Batch? in
+            guard Self.pending[fileURL]?.id == id else { return nil }
             Self.pending[fileURL]?.scheduled = false
-            return Self.pending[fileURL]?.edits ?? []
+            return Self.pending[fileURL]
         }
-        guard !edits.isEmpty else { return }
-        var snapshot = readSnapshot()
-        for edit in edits { edit(&snapshot) }
-        // A later enqueue schedules a combined batch. A checkpoint, reset or
-        // disconnect revokes this batch even if protection or encoding stalled.
+        guard let batch else { return }
         do {
-            try persist(snapshot, batch: id)
+            var snapshot = Self.fileLock.withLock { readSnapshot() }
+            for edit in batch.edits { edit(&snapshot) }
+            let temporary = try prepare(snapshot)
+            defer { try? fileManager.removeItem(at: temporary) }
+            try Self.fileLock.withLock {
+                // A checkpoint can consume this batch while the utility queue
+                // encodes it. A new edit schedules a combined batch instead.
+                guard Self.stateLock.withLock({
+                    guard Self.pending[fileURL]?.id == id, Self.pending[fileURL]?.scheduled == false else { return false }
+                    Self.pending[fileURL] = nil
+                    Self.committing = (fileURL, true)
+                    return true
+                }) else { return }
+                defer { Self.stateLock.withLock { Self.committing = nil } }
+                _ = try commit(temporary, consent: batch.preferences)
+            }
         } catch {
-            Self.lock.withLock {
+            Self.stateLock.withLock {
                 if Self.pending[fileURL]?.id == id, Self.pending[fileURL]?.scheduled == false {
                     Self.pending[fileURL] = nil
                 }
@@ -74,8 +89,13 @@ public final class AutomaticSyncDiagnosticStore {
     }
 
     @MainActor
-    func invalidateTimings() {
-        Self.lock.withLock { Self.pending[fileURL] = nil }
+    func invalidateTimings(reset: Bool = true) {
+        Self.stateLock.withLock {
+            Self.pending[fileURL] = nil
+            if Self.committing?.url == fileURL {
+                Self.committing = reset ? nil : (fileURL, false)
+            }
+        }
         sealedAt.removeAll()
         if Self.lastFinalization?.0 == fileURL { Self.lastFinalization = nil }
     }
@@ -84,7 +104,7 @@ public final class AutomaticSyncDiagnosticStore {
     func loadPresentation(timings: Bool) async -> (lanes: String?, timing: String) {
         await withCheckedContinuation { continuation in
             Self.utility.async { [location] in
-                let records = location.open().readSnapshot().records
+                let records = Self.fileLock.withLock { location.open().readSnapshot().records }
                 continuation.resume(returning: (
                     records.last?.latestLaneSummary, timings ? Self.timingSummary(records) : ""
                 ))
@@ -205,7 +225,7 @@ public final class AutomaticSyncDiagnosticStore {
     private static let allowedTypes = Set(HealthBridgeBackgroundSync.allKnownBackgroundDeliveryHealthTypes.map(\.typeCode))
 
     func measurement(_ stage: Stage, type: String) -> Measurement? {
-        Self.lock.withLock { recoveringSnapshot().stages?[type]?[stage] }
+        Self.fileLock.withLock { recoveringSnapshot().stages?[type]?[stage] }
     }
 
     func measure(_ stage: Stage, types: Set<String>, now: Date, ages: [String: AutomaticSyncPendingAgeBucket] = [:]) {
@@ -304,92 +324,111 @@ public final class AutomaticSyncDiagnosticStore {
     }
 
     public func counter(for event: Event) -> Counter? {
-        Self.lock.withLock { recoveringSnapshot().events?[event] }
+        Self.fileLock.withLock { recoveringSnapshot().events?[event] }
     }
 
     public func noteEvent(_ event: Event, now: Date = Date()) {
-        Self.lock.lock()
-        defer { Self.lock.unlock() }
-        var snapshot = recoveringSnapshot()
-        snapshot.increment(event, now: now)
-        _ = persistFailOpen(snapshot)
+        checkpoint { snapshot, _ in
+            snapshot.increment(event, now: now)
+            return true
+        }
     }
 
     @discardableResult
     public func noteDelivery(itemID: UUID, outcome: AutomaticSyncDeliveryOutcome, now: Date = Date()) -> Bool {
-        Self.lock.lock()
-        defer { Self.lock.unlock() }
-        var snapshot = recoveringSnapshot()
-        var matched = false
-        var lanes = Set<String>()
-        for index in snapshot.records.indices {
-            if timingEnabled && outcome == .accepted {
-                for lane in snapshot.records[index].causalChain?.lanes ?? [] where lane.pendingItems.contains(itemID) {
-                    if let type = lane.typeCode { lanes.insert(type) }
+        checkpoint { snapshot, timings in
+            var matched = false
+            var lanes = Set<String>()
+            for index in snapshot.records.indices {
+                if timings && outcome == .accepted {
+                    for lane in snapshot.records[index].causalChain?.lanes ?? [] where lane.pendingItems.contains(itemID) {
+                        if let type = lane.typeCode { lanes.insert(type) }
+                    }
+                }
+                if snapshot.records[index].causalChain?.noteDelivery(itemID: itemID, outcome: outcome, now: now) == true {
+                    matched = true
                 }
             }
-            if snapshot.records[index].causalChain?.noteDelivery(itemID: itemID, outcome: outcome, now: now) == true {
-                matched = true
+            guard matched else { return false }
+            if outcome == .accepted {
+                snapshot.increment(.acknowledgment, now: now)
+                snapshot.measure(.ack, types: lanes, now: now)
             }
+            return true
         }
-        guard matched else { return false }
-        if outcome == .accepted {
-            snapshot.increment(.acknowledgment, now: now)
-            snapshot.measure(.ack, types: lanes, now: now)
-        }
-        return persistFailOpen(snapshot)
     }
 
     public var history: [AutomaticSyncDiagnosticRecord] {
-        Self.lock.withLock { recoveringSnapshot().records }
+        Self.fileLock.withLock { recoveringSnapshot().records }
     }
 
     public var latestRecord: AutomaticSyncDiagnosticRecord? {
         history.last
     }
 
+    private func filtered(_ record: AutomaticSyncDiagnosticRecord, timings: Bool) -> AutomaticSyncDiagnosticRecord {
+        // A draft may have begun before opt-out.
+        guard !timings, var chain = record.causalChain, chain.opportunity != nil else { return record }
+        var result = record
+        chain.opportunity = nil
+        for index in chain.lanes.indices { chain.lanes[index].timing = nil }
+        result.causalChain = chain
+        return result
+    }
+
     @discardableResult
     public func record(_ record: AutomaticSyncDiagnosticRecord) -> Bool {
-        Self.lock.lock()
-        defer { Self.lock.unlock() }
-        var snapshot = recoveringSnapshot()
-        snapshot.records = boundedRecords(snapshot.records + [record])
-        return persistFailOpen(snapshot)
+        checkpoint { snapshot, timings in
+            let record = filtered(record, timings: timings)
+            snapshot.records = boundedRecords(snapshot.records + [record])
+            return true
+        }
     }
 
     @discardableResult
     public func recordAccepted(_ record: AutomaticSyncDiagnosticRecord) -> Bool {
-        Self.lock.lock()
-        defer { Self.lock.unlock() }
-        var snapshot = recoveringSnapshot()
-        snapshot.records = snapshot.records.map {
-            $0.runOutcome == .accepted
-                ? $0.replacingRunOutcome(.interrupted)
-                : $0
+        checkpoint { snapshot, timings in
+            let record = filtered(record, timings: timings)
+            snapshot.records = snapshot.records.map {
+                $0.runOutcome == .accepted
+                    ? $0.replacingRunOutcome(.interrupted)
+                    : $0
+            }
+            // Observer-error retention may already have checkpointed this local run.
+            snapshot.records.removeAll { $0.runID == record.runID }
+            snapshot.records = boundedRecords(snapshot.records + [record])
+            return true
         }
-        // Observer-error retention may already have checkpointed this local run.
-        snapshot.records.removeAll { $0.runID == record.runID }
-        snapshot.records = boundedRecords(snapshot.records + [record])
-        return persistFailOpen(snapshot)
     }
 
     @discardableResult
     public func recordFinal(_ record: AutomaticSyncDiagnosticRecord) -> Bool {
-        Self.lock.lock()
-        defer { Self.lock.unlock() }
-        var snapshot = recoveringSnapshot()
-        if let index = snapshot.records.indices.reversed().first(where: {
-            snapshot.records[$0].runID == record.runID
-        }) {
-            var merged = record
-            if let previous = snapshot.records[index].causalChain {
-                merged.causalChain?.mergeDelivery(from: previous)
+        checkpoint { snapshot, timings in
+            let record = filtered(record, timings: timings)
+            if let index = snapshot.records.indices.reversed().first(where: {
+                snapshot.records[$0].runID == record.runID
+            }) {
+                var merged = record
+                if var previous = snapshot.records[index].causalChain, let current = record.causalChain {
+                    // Compaction may move a measured tail into the retained prefix.
+                    // Consume each matching observation once, even on reentry.
+                    if previous.truncated {
+                        var retained = previous.lanes
+                        previous.lanes = current.lanes.map { lane in
+                            guard let match = retained.firstIndex(where: {
+                                $0.lane == lane.lane && $0.typeCode == lane.typeCode && $0.queryTimeBucket == lane.queryTimeBucket
+                            }) else { return lane }
+                            return retained.remove(at: match)
+                        }
+                    }
+                    merged.causalChain?.mergeDelivery(from: previous)
+                }
+                snapshot.records[index] = merged
+            } else {
+                snapshot.records = boundedRecords(snapshot.records + [record])
             }
-            snapshot.records[index] = merged
-        } else {
-            snapshot.records = boundedRecords(snapshot.records + [record])
+            return true
         }
-        return persistFailOpen(snapshot)
     }
 
     @discardableResult
@@ -397,19 +436,18 @@ public final class AutomaticSyncDiagnosticStore {
         _ latency: TimeInterval,
         runID: UUID
     ) -> Bool {
-        Self.lock.lock()
-        defer { Self.lock.unlock() }
-        var snapshot = recoveringSnapshot()
-        guard let index = snapshot.records.indices.reversed().first(where: {
-            snapshot.records[$0].runID == runID
-                && snapshot.records[$0].wakeSource == .healthKitObserver
-                && snapshot.records[$0].observerCompletionLatencyBucket == .pending
-        }) else {
-            return false
+        checkpoint { snapshot, _ in
+            guard let index = snapshot.records.indices.reversed().first(where: {
+                snapshot.records[$0].runID == runID
+                    && snapshot.records[$0].wakeSource == .healthKitObserver
+                    && snapshot.records[$0].observerCompletionLatencyBucket == .pending
+            }) else {
+                return false
+            }
+            snapshot.records[index] = snapshot.records[index]
+                .replacingObserverCompletionLatency(.bucket(for: latency))
+            return true
         }
-        snapshot.records[index] = snapshot.records[index]
-            .replacingObserverCompletionLatency(.bucket(for: latency))
-        return persistFailOpen(snapshot)
     }
 
     public func pendingSnapshot(
@@ -432,21 +470,23 @@ public final class AutomaticSyncDiagnosticStore {
         }
 
         let currentTimeBucket = Int(now.timeIntervalSince1970 / 900)
-        Self.lock.lock()
-        defer { Self.lock.unlock() }
-        var snapshot = recoveringSnapshot()
-        snapshot.pendingSinceBucketByLane = snapshot.pendingSinceBucketByLane.filter {
-            currentKeys[$0.key] != nil
-        }
         var newlyObservedKeys = Set<String>()
-        for key in currentKeys.keys
-            where snapshot.pendingSinceBucketByLane[key] == nil {
-            snapshot.pendingSinceBucketByLane[key] = currentTimeBucket
-            newlyObservedKeys.insert(key)
+        var pending: [String: Int] = [:]
+        checkpoint { snapshot, _ in
+            snapshot.pendingSinceBucketByLane = snapshot.pendingSinceBucketByLane.filter {
+                currentKeys[$0.key] != nil
+            }
+            newlyObservedKeys.removeAll()
+            for key in currentKeys.keys
+                where snapshot.pendingSinceBucketByLane[key] == nil {
+                snapshot.pendingSinceBucketByLane[key] = currentTimeBucket
+                newlyObservedKeys.insert(key)
+            }
+            pending = snapshot.pendingSinceBucketByLane
+            return true
         }
-        _ = persistFailOpen(snapshot)
 
-        guard let oldest = snapshot.pendingSinceBucketByLane.min(by: {
+        guard let oldest = pending.min(by: {
             if $0.value == $1.value { return $0.key < $1.key }
             return $0.value < $1.value
         }),
@@ -485,16 +525,24 @@ public final class AutomaticSyncDiagnosticStore {
     }
 
 
-    // Called with lock held. Keep edits visible across store instances, including
-    // the final checkpoint that removes a delivery's temporary item reference.
     private func recoveringSnapshot() -> Snapshot {
+        Self.stateLock.withLock { Self.committing = (fileURL, false) }
+        defer { Self.stateLock.withLock { Self.committing = nil } }
         var snapshot = readSnapshot()
         let previousCount = snapshot.pendingSinceBucketByLane.count
         snapshot.pendingSinceBucketByLane = snapshot.pendingSinceBucketByLane.filter {
             Self.pendingLaneKeys.contains($0.key)
         }
-        if snapshot.pendingSinceBucketByLane.count != previousCount { try? persist(snapshot) }
-        for edit in Self.pending[fileURL]?.edits ?? [] { edit(&snapshot) }
+        if snapshot.pendingSinceBucketByLane.count != previousCount {
+            if let temporary = try? prepare(snapshot) {
+                defer { try? fileManager.removeItem(at: temporary) }
+                _ = try? commit(temporary, consent: nil)
+            }
+        }
+        if let batch = Self.stateLock.withLock({ Self.pending[fileURL] }),
+           batch.preferences.bool(forKey: Self.timingPreference) {
+            for edit in batch.edits { edit(&snapshot) }
+        }
         return snapshot
     }
 
@@ -515,14 +563,45 @@ public final class AutomaticSyncDiagnosticStore {
         }
     }
 
-    private func persistFailOpen(_ snapshot: Snapshot) -> Bool {
-        Self.pending[fileURL] = nil
+    // Rebuild only the durable checkpoint if consent changes
+    // during encoding or publication. A reset revokes the whole transaction.
+    @discardableResult
+    private func checkpoint(_ change: (inout Snapshot, Bool) -> Bool) -> Bool {
+        Self.fileLock.lock()
+        defer { Self.fileLock.unlock() }
+        let batch = Self.stateLock.withLock {
+            Self.committing = (fileURL, true)
+            return Self.pending.removeValue(forKey: fileURL)
+        }
+        defer { Self.stateLock.withLock { Self.committing = nil } }
+        let original = readSnapshot()
+        var consent = batch?.preferences ?? (timingEnabled ? preferences : nil)
         do {
-            try persist(snapshot)
-            return true
+            while Self.stateLock.withLock({ Self.committing != nil }) {
+                var snapshot = original
+                if !canCommit(consent) { consent = nil }
+                if let batch, consent != nil {
+                    for edit in batch.edits { edit(&snapshot) }
+                }
+                let changed = change(&snapshot, consent != nil)
+                guard changed || (batch != nil && consent != nil) else { return false }
+                let temporary = try prepare(snapshot)
+                defer { try? fileManager.removeItem(at: temporary) }
+                if try commit(temporary, consent: consent) { return changed }
+                guard consent != nil else { return false }
+                consent = nil
+            }
         } catch {
-            try? fileManager.removeItem(at: fileURL)
             return false
+        }
+        return false
+    }
+
+    private func canCommit(_ consent: UserDefaults?) -> Bool {
+        guard consent?.bool(forKey: Self.timingPreference) != false else { return false }
+        return Self.stateLock.withLock {
+            guard let active = Self.committing, active.url == fileURL else { return false }
+            return consent == nil || active.timings
         }
     }
 
@@ -562,7 +641,7 @@ public final class AutomaticSyncDiagnosticStore {
         throw StoreError.privacyMetadataVerificationFailed
     }
 
-    private func persist(_ snapshot: Snapshot, batch: UUID? = nil) throws {
+    private func prepare(_ snapshot: Snapshot) throws -> URL {
         let directory = fileURL.deletingLastPathComponent()
         try fileManager.createDirectory(
             at: directory,
@@ -574,38 +653,43 @@ public final class AutomaticSyncDiagnosticStore {
         let temporaryURL = directory.appendingPathComponent(
             "diagnostic-write-\(UUID().uuidString.lowercased()).tmp"
         )
-        defer { try? fileManager.removeItem(at: temporaryURL) }
-
-        let data = try compactData(snapshot)
-        try data.write(to: temporaryURL, options: .atomic)
-        try applyFilePrivacyMetadata(at: temporaryURL)
-        try verifyFilePrivacyMetadata(at: temporaryURL)
-
-        if let batch {
-            // The protected temporary file is on the same volume. Rename keeps
-            // its verified metadata and requires no post-commit repair window.
-            try Self.lock.withLock {
-                guard Self.pending[fileURL]?.id == batch, Self.pending[fileURL]?.scheduled == false else { return }
-                guard rename(temporaryURL.path, fileURL.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
-                Self.pending[fileURL] = nil
-            }
-            return
+        do {
+            let data = try compactData(snapshot)
+            try data.write(to: temporaryURL, options: .atomic)
+            try applyFilePrivacyMetadata(at: temporaryURL)
+            try verifyFilePrivacyMetadata(at: temporaryURL)
+        } catch {
+            try? fileManager.removeItem(at: temporaryURL)
+            throw error
         }
 
-        #if os(Linux)
-        // Foundation's Linux replaceItemAt does not implement Darwin replacement semantics.
-        guard Glibc.rename(temporaryURL.path, fileURL.path) == 0 else {
-            throw CocoaError(.fileWriteUnknown)
-        }
-        #else
-        if fileManager.fileExists(atPath: fileURL.path) {
-            _ = try fileManager.replaceItemAt(fileURL, withItemAt: temporaryURL)
+        return temporaryURL
+    }
+
+    // Always under fileLock, never under stateLock. If revocation races the
+    // syscall itself, restore the previous protected file before allowing
+    // any reader or subsequent writer to observe the revoked contents.
+    private func commit(_ temporary: URL, consent: UserDefaults?) throws -> Bool {
+        let exists = fileManager.fileExists(atPath: fileURL.path)
+        let backup = temporary.appendingPathExtension("previous")
+        defer { try? fileManager.removeItem(at: backup) }
+        guard canCommit(consent) else { return false }
+        if exists {
+            #if os(Linux)
+            try fileManager.linkItem(at: fileURL, to: backup)
+            guard Glibc.rename(temporary.path, fileURL.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
+            #else
+            _ = try fileManager.replaceItemAt(
+                fileURL, withItemAt: temporary, backupItemName: backup.lastPathComponent,
+                options: [.usingNewMetadataOnly, .withoutDeletingBackupItem]
+            )
+            #endif
         } else {
-            try fileManager.moveItem(at: temporaryURL, to: fileURL)
+            try fileManager.moveItem(at: temporary, to: fileURL)
         }
-        #endif
-        try applyFilePrivacyMetadata(at: fileURL)
-        try verifyFilePrivacyMetadata(at: fileURL)
+        if (try? verifyFilePrivacyMetadata(at: fileURL)) != nil, canCommit(consent) { return true }
+        if !exists || rename(backup.path, fileURL.path) != 0 { try? fileManager.removeItem(at: fileURL) }
+        return false
     }
 
     private func applyDirectoryPrivacyMetadata(at directory: URL) throws {

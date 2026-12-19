@@ -487,6 +487,9 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     func showActivityDiagnostics(advanced: Bool, timings: Bool) -> Task<Void, Never>? {
         diagnosticsRevision += 1
         let revision = diagnosticsRevision
+        if !timings && !automaticSyncDiagnosticStore.timingEnabled {
+            automaticSyncDiagnosticStore.invalidateTimings(reset: false)
+        }
         showingTimings = advanced && timings
         if !showingTimings, !automaticSyncTimingSummary.isEmpty { automaticSyncTimingSummary = "" }
         guard advanced, timings || automaticSyncLaneDetails.isEmpty else { return nil }
@@ -5923,10 +5926,18 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             diagnostic.noteCompletion(.failed)
             return
         }
+        // A later successful read or publication cannot undo a failed FIFO phase.
+        func noteMailboxResult(_ result: AutomaticSyncMailboxReconciliationResult) {
+            switch result {
+            case .completed: break
+            case .failed, .terminalHold: diagnostic.noteTransportFailure()
+            case .cancelled: diagnostic.noteFailure(.classified(stage: .unknown, isCancellation: true))
+            }
+        }
         if settingsStore.activeTransport == .mailbox,
            pendingOutbox > 0 || pendingMailboxCheckpointWrite != nil
                || currentMailboxDeliveryFailures.contains(where: { $0.itemOwnership != nil }) {
-            _ = await reconcileMailboxDeliveryIfNeeded(at: .beforePayloadGeneration)
+            noteMailboxResult(await reconcileMailboxDeliveryIfNeeded(at: .beforePayloadGeneration))
         }
         sealedSequences = 0
         sealedFiles = 0
@@ -5990,7 +6001,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                     throw CancellationError()
                 }
                 if (trustedPendingOutboxCount() ?? 0) > 0 {
-                    _ = await reconcileMailboxDeliveryIfNeeded(at: .afterDurableEnqueue)
+                    noteMailboxResult(await reconcileMailboxDeliveryIfNeeded(at: .afterDurableEnqueue))
                 }
             }
         } catch {
@@ -6042,12 +6053,12 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 } == true
         )
         let outcome: BackgroundSyncRunOutcome
-        if waitingForCoverage { outcome = .waitingForCoverage }
-        else if partial { outcome = .partial }
+        if partial { outcome = .partial }
+        else if waitingForCoverage { outcome = .waitingForCoverage }
         else if failed || incomplete { outcome = .interrupted }
         else { outcome = .completed }
         let summary: String
-        if waitingForCoverage {
+        if outcome == .waitingForCoverage {
             summary = "Daily coverage is incomplete. Automatic sync will check again when eligible."
         } else if incomplete {
             summary = "Background refresh deferred with durable work remaining; pending_outbox=\(pendingOutboxCount)."
