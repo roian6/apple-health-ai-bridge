@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.guardrails.mailbox_publication_guard import SwiftLexer
+from tests.guardrails.mailbox_publication_guard import SwiftLexer, swift_block_end
 
 ROOT = Path(__file__).resolve().parents[2]
 VIEW_MODEL = ROOT / "ios/HealthBridgeCompanion/App/HealthBridgeCompanionViewModel.swift"
@@ -749,6 +749,52 @@ def test_transient_private_storage_failure_is_retryable_not_destructive() -> Non
     assert "hasTransientPrivateStorageFailure" not in content_view[retry_end:reset_end]
 
 
+def _grant_body(source: str, name: str) -> str:
+    structure = SwiftLexer(source).views().structure
+    start = structure.index(f"private func {name}() async")
+    opening = structure.index("{", start)
+    return source[opening + 1 : swift_block_end(structure, opening)]
+
+
+def _assert_exit_retry(body: str) -> None:
+    structure = SwiftLexer(body).views().structure
+    retries = list(
+        re.finditer(
+            r"\bdefer\s*\{\s*scheduleRetry\s*\(\s*scope\s*:\s*scope\s*\)\s*\}",
+            structure,
+        )
+    )
+    assert len(retries) == 1
+    prefix = structure[: retries[0].start()]
+    assert prefix.count("{") == prefix.count("}"), "Retry must cover the grant"
+    assert "#if" not in prefix
+    assert retries[0].end() < structure.index("engine.requestRun(")
+
+
+@pytest.mark.parametrize("grant", ["refreshGrant", "processingGrant"])
+@pytest.mark.parametrize(
+    "replacement",
+    [
+        "",
+        "// RETRY",
+        "/* RETRY */",
+        'let text = "RETRY"',
+        "if false { RETRY }",
+        "#if false\nRETRY\n#endif",
+    ],
+)
+def test_grant_guard_rejects_missing_exit_retry(grant: str, replacement: str) -> None:
+    runtime = AUTOMATIC_SYNC_RUNTIME.read_text()
+    body = _grant_body(runtime, grant)
+    retry = "defer { scheduleRetry(scope: scope) }"
+    mutated = runtime.replace(
+        body, body.replace(retry, replacement.replace("RETRY", retry))
+    )
+    assert mutated != runtime
+    with pytest.raises(AssertionError):
+        _assert_exit_retry(_grant_body(mutated, grant))
+
+
 def test_bg_task_cancellation_propagates_to_bootstrap_and_sync_children() -> None:
     source = VIEW_MODEL.read_text(encoding="utf-8")
     app = APP.read_text(encoding="utf-8")
@@ -777,13 +823,18 @@ def test_bg_task_cancellation_propagates_to_bootstrap_and_sync_children() -> Non
     request = background_sync[request_start:request_end]
     assert "withTaskCancellationHandler" in request
     assert "request.task.cancel()" in request
-    handler_start = runtime.index("func handleBackgroundRefresh() async")
-    handler_end = runtime.index("func runAutomaticSync(", handler_start)
-    handler = runtime[handler_start:handler_end]
+    handler = _grant_body(runtime, "refreshGrant")
+    processing = _grant_body(runtime, "processingGrant")
+    _assert_exit_retry(handler)
+    _assert_exit_retry(processing)
+    assert processing.index("noteProcessingRequestConsumed()") < processing.index(
+        "defer {"
+    )
+    assert "reason: .directProcessing" in processing
     assert "engine.requestRun(" in handler
     assert "bootstrapBeforeRun: true" in handler
-    assert handler.index("engine.requestRun(") < handler.index(
-        "platform.scheduleRefresh(viewModel)"
+    assert handler.index("platform.scheduleRefresh(viewModel)") < handler.index(
+        "engine.requestRun("
     )
     assert handler.count("platform.scheduleRefresh(viewModel)") == 1
     assert re.search(
@@ -792,7 +843,6 @@ def test_bg_task_cancellation_propagates_to_bootstrap_and_sync_children() -> Non
             (
                 r"try\? await engine\.requestRun\(\s*",
                 r"reason: \.scheduledRefresh,\s*bootstrapBeforeRun: true\s*\)\s*",
-                r"platform\.scheduleRefresh\(viewModel\)",
             ),
         ),
         handler,

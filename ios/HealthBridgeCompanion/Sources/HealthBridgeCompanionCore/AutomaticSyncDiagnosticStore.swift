@@ -88,6 +88,31 @@ public final class AutomaticSyncDiagnosticStore {
         return lines.joined(separator: "\n")
     }
 
+    enum Stage: String, Codable {
+        case observer, admitted, admissionFailed, assertion, completion, selected
+        case locked, dependency, waiting, pressure, budget, queryEmpty, queryRecords, queryFailed
+        case seal, handoff, expiry, ack, pending, submission, grant
+    }
+
+    struct Measurement: Codable, Equatable {
+        var count: Int
+        var latest: Date
+        var pendingAge: AutomaticSyncPendingAgeBucket?
+    }
+
+    private static let allowedTypes = Set(HealthBridgeBackgroundSync.allKnownBackgroundDeliveryHealthTypes.map(\.typeCode))
+
+    func measurement(_ stage: Stage, type: String) -> Measurement? {
+        recoveringSnapshot().stages?[type]?[stage]
+    }
+
+    func measure(_ stage: Stage, types: Set<String>, now: Date, ages: [String: AutomaticSyncPendingAgeBucket] = [:]) {
+        guard timingEnabled, !types.isEmpty else { return }
+        var snapshot = recoveringSnapshot()
+        snapshot.measure(stage, types: types, now: now, ages: ages)
+        _ = persistFailOpen(snapshot)
+    }
+
     public enum Event: String, Codable, Sendable {
         case trigger, lockedRead, read, enqueue, expiration, acknowledgment
     }
@@ -99,6 +124,18 @@ public final class AutomaticSyncDiagnosticStore {
 
     private struct Snapshot: Codable {
         var events: [Event: Counter]?
+        var stages: [String: [Stage: Measurement]]?
+
+        mutating func measure(_ stage: Stage, types: Set<String>, now: Date, ages: [String: AutomaticSyncPendingAgeBucket] = [:]) {
+            for type in types.intersection(AutomaticSyncDiagnosticStore.allowedTypes) {
+                if stages == nil { stages = [:] }
+                let count = stages?[type]?[stage]?.count ?? 0
+                stages?[type, default: [:]][stage] = Measurement(
+                    count: min(Int.max - 1, max(0, count)) + 1, latest: now,
+                    pendingAge: ages[type]
+                )
+            }
+        }
 
         mutating func increment(_ event: Event, now: Date) {
             guard let bucket = AutomaticSyncLaneEvidence.timeBucket(now) else { return }
@@ -178,13 +215,22 @@ public final class AutomaticSyncDiagnosticStore {
     public func noteDelivery(itemID: UUID, outcome: AutomaticSyncDeliveryOutcome, now: Date = Date()) -> Bool {
         var snapshot = recoveringSnapshot()
         var matched = false
+        var lanes = Set<String>()
         for index in snapshot.records.indices {
+            if timingEnabled && outcome == .accepted {
+                for lane in snapshot.records[index].causalChain?.lanes ?? [] where lane.pendingItems.contains(itemID) {
+                    if let type = lane.typeCode { lanes.insert(type) }
+                }
+            }
             if snapshot.records[index].causalChain?.noteDelivery(itemID: itemID, outcome: outcome, now: now) == true {
                 matched = true
             }
         }
         guard matched else { return false }
-        if outcome == .accepted { snapshot.increment(.acknowledgment, now: now) }
+        if outcome == .accepted {
+            snapshot.increment(.acknowledgment, now: now)
+            snapshot.measure(.ack, types: lanes, now: now)
+        }
         return persistFailOpen(snapshot)
     }
 
@@ -330,7 +376,8 @@ public final class AutomaticSyncDiagnosticStore {
             defer { try? handle.close() }
             let data = try handle.read(upToCount: Self.maximumStorageBytes + 1) ?? Data()
             guard data.count <= Self.maximumStorageBytes else { return .empty }
-            let snapshot = try JSONDecoder().decode(Snapshot.self, from: data)
+            var snapshot = try JSONDecoder().decode(Snapshot.self, from: data)
+            snapshot.stages = snapshot.stages?.filter { Self.allowedTypes.contains($0.key) }
             let allowedPending = snapshot.pendingSinceBucketByLane.filter {
                 Self.pendingLaneKeys.contains($0.key)
             }

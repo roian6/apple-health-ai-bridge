@@ -610,6 +610,21 @@ public enum HealthKitSleepReaderError: Error, Equatable {
 public final class HealthKitSleepReader: @unchecked Sendable {
     public static let boundaryExpansionSeconds: TimeInterval = 36 * 60 * 60
 
+    static func pageLimit(hasAnchor: Bool) -> Int {
+        hasAnchor ? DirectBatchPacker.maximumRecords : HKObjectQueryNoLimit
+    }
+
+    static func needsConfirmation(limit: Int, added: Int, deleted: Int) -> Bool {
+        limit != HKObjectQueryNoLimit && added + deleted >= limit
+    }
+
+    static func validatePage(_ page: HealthKitAnchoredSleepChanges, after previous: String?) throws {
+        guard !page.mayHaveMoreChanges || (page.anchorCursorValue != previous
+            && HealthKitAnchoredCursorPolicy.hasUsableCursorValue(page.anchorCursorValue)) else {
+            throw HealthKitSleepReaderError.anchorUnavailable
+        }
+    }
+
     private let healthStore: HKHealthStore
 
     public init(healthStore: HKHealthStore = HKHealthStore()) {
@@ -674,7 +689,7 @@ public final class HealthKitSleepReader: @unchecked Sendable {
 
         // A replacement must include the complete baseline. For an
         // established history only HealthKit can supply a valid page anchor.
-        let limit = anchor == nil ? HKObjectQueryNoLimit : DirectBatchPacker.maximumRecords
+        let limit = Self.pageLimit(hasAnchor: anchor != nil)
         return try await executeCancellableHealthKitQuery(healthStore: healthStore) { completion in
             let query = HKAnchoredObjectQuery(
                 type: sleepType,
@@ -706,8 +721,9 @@ public final class HealthKitSleepReader: @unchecked Sendable {
                         deletedSamples: deletedSamples,
                         anchorCursorValue: cursorValue,
                         receivedAt: receivedAt,
-                        mayHaveMoreChanges: limit != HKObjectQueryNoLimit
-                            && (samples?.count ?? 0) + (deletedObjects?.count ?? 0) >= limit
+                        mayHaveMoreChanges: Self.needsConfirmation(
+                            limit: limit, added: samples?.count ?? 0, deleted: deletedObjects?.count ?? 0
+                        )
                     )))
                 } catch {
                     completion(.failure(error))
