@@ -31,7 +31,7 @@ def database_lifecycle_lock(
     create: bool,
     nonblocking: bool = False,
 ) -> Generator[None, None, None]:
-    with _database_file_lock(
+    with database_file_lock(
         db_path,
         DatabaseLockPlan(
             suffix=DATABASE_LIFECYCLE_LOCK_SUFFIX,
@@ -55,7 +55,7 @@ def database_access_lock(
 ) -> Generator[None, None, None]:
     with (
         database_descriptor_lifetime(db_path),
-        _database_file_lock(
+        database_file_lock(
             db_path,
             DatabaseLockPlan(
                 suffix=DATABASE_ACCESS_LOCK_SUFFIX,
@@ -71,10 +71,10 @@ def database_access_lock(
 
 
 @contextmanager
-def _database_file_lock(
+def database_file_lock(
     db_path: Path,
     plan: DatabaseLockPlan,
-) -> Generator[None, None, None]:
+) -> Generator[int | None, None, None]:
     if os.name != "posix":
         message = "database file locking is unavailable on this platform"
         raise OSError(message)
@@ -114,7 +114,7 @@ def _database_file_lock(
                             exclusive=plan.exclusive,
                             nonblocking=plan.nonblocking,
                         ):
-                            yield
+                            yield lock_fd
                     finally:
                         if database_fd is not None:
                             retire_database_descriptor(database_fd)
