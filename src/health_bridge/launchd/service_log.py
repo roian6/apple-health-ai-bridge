@@ -77,6 +77,15 @@ class _ServiceLog(TextIOBase):
         return len(s)
 
 
+def write_service_event(line: str) -> bool:
+    """Bypass handlers that may have captured the original launchd fd."""
+    stream = sys.stderr
+    if not isinstance(stream, _ServiceLog):
+        return False
+    _ = stream.write(line + "\n")
+    return True
+
+
 @contextmanager
 def bounded_service_stderr(*, managed: bool) -> Generator[None, None, None]:
     if not managed:

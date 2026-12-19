@@ -1,4 +1,5 @@
 import os
+import stat
 from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -13,6 +14,7 @@ class _DescriptorLifetime:
     # Counts overlapping access scopes; descriptors retire only after SQLite closes.
     users: int = 0
     retired: list[int] = field(default_factory=list)
+    validated: dict[int, tuple[int, int, bool]] = field(default_factory=dict)
 
 
 _MUTEX: Final = RLock()
@@ -22,12 +24,26 @@ _CURRENT: Final[ContextVar[_DescriptorLifetime | None]] = ContextVar(
     default=None,
 )
 _MAX_RETIRED: Final = 256
+# A save validates the database and up to three sidecars three times, plus
+# the database flock. Leave the rest of the budget to primary operations
+# when a reader pins those descriptors across multiple background saves.
+_BACKGROUND_LIMIT: Final = 16
+
+
+def resolve_database_path(path: Path, *, strict: bool = False) -> Path:
+    try:
+        return path.resolve(strict=strict)
+    except (RuntimeError, OSError, ValueError):
+        message = "database path is unavailable"
+        raise OSError(message) from None
 
 
 @contextmanager
-def database_descriptor_lifetime(db_path: Path) -> Generator[None, None, None]:
+def database_descriptor_lifetime(
+    db_path: Path, *, background: bool = False
+) -> Generator[None, None, None]:
     with _MUTEX:
-        path = db_path.resolve()
+        path = resolve_database_path(db_path)
         try:
             entry = db_path.stat(follow_symlinks=False)
             identity = (entry.st_dev, entry.st_ino)
@@ -35,7 +51,8 @@ def database_descriptor_lifetime(db_path: Path) -> Generator[None, None, None]:
             identity = None
         owner = _OWNERS.get(identity) if identity is not None else None
         owner = owner or _OWNERS.get(path) or _DescriptorLifetime()
-        if owner.users + len(owner.retired) >= _MAX_RETIRED:
+        limit = _BACKGROUND_LIMIT if background else _MAX_RETIRED
+        if owner.users + len(owner.retired) >= limit:
             message = "database descriptor lifetime is busy"
             raise BlockingIOError(message)
         owner.users += 1
@@ -56,7 +73,31 @@ def database_descriptor_lifetime(db_path: Path) -> Generator[None, None, None]:
                     del _OWNERS[key]
 
 
-def register_database_descriptor(fd: int) -> None:
+def borrow_database_descriptor(path: Path, *, writable: bool) -> int | None:
+    """Reuse only idle, previously validated descriptors of the same access mode."""
+    owner = _CURRENT.get()
+    if owner is None:
+        return None
+    try:
+        entry = path.stat(follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    access = os.R_OK | os.W_OK if writable else os.R_OK
+    if not stat.S_ISREG(entry.st_mode) or not os.access(path, access):
+        return None
+    key = (entry.st_dev, entry.st_ino, writable)
+    with _MUTEX:
+        if _OWNERS.get((entry.st_dev, entry.st_ino)) is not owner:
+            return None
+        for index, fd in enumerate(owner.retired):
+            if owner.validated.get(fd) == key:
+                # The caller repeats ownership, link and path identity checks.
+                # Remove it from circulation until that scope retires it again.
+                return owner.retired.pop(index)
+    return None
+
+
+def register_database_descriptor(fd: int, *, writable: bool) -> None:
     owner = _CURRENT.get()
     if owner is None:
         return
@@ -67,6 +108,7 @@ def register_database_descriptor(fd: int) -> None:
         if existing is not owner:
             message = "database identity changed during descriptor acquisition"
             raise OSError(message)
+        owner.validated[fd] = (*identity, writable)
 
 
 def retire_database_descriptor(fd: int, *, database_file: bool = True) -> None:

@@ -11,6 +11,7 @@ from health_bridge.private_files import (
     require_private_parent,
 )
 from health_bridge.storage._database_descriptors import (
+    borrow_database_descriptor,
     register_database_descriptor,
     retire_database_descriptor,
 )
@@ -95,6 +96,31 @@ def open_database_lock_fd(
     if create:
         ensure_private_directory(db_path.parent)
     require_private_parent(db_path.parent)
+    fd = (
+        borrow_database_descriptor(db_path, writable=create)
+        if create or optional_sidecar
+        else None
+    )
+    if fd is None:
+        fd = _open_database_fd(db_path, create=create)
+    try:
+        entry = os.fstat(fd)
+        if (
+            optional_sidecar
+            and entry.st_nlink == 0
+            and stat.S_ISREG(entry.st_mode)
+            and (not hasattr(os, "getuid") or entry.st_uid == os.getuid())
+        ):
+            _ = db_path.stat(follow_symlinks=False)
+        validate_database_lock_stat(db_path, entry)
+        register_database_descriptor(fd, writable=create)
+    except OSError:
+        retire_database_descriptor(fd)
+        raise
+    return fd
+
+
+def _open_database_fd(db_path: Path, *, create: bool) -> int:
     access_mode = os.O_RDWR if create else os.O_RDONLY
     flags = (
         access_mode
@@ -115,20 +141,6 @@ def open_database_lock_fd(
                 raise
     else:
         fd = os.open(db_path, flags)
-    try:
-        entry = os.fstat(fd)
-        if (
-            optional_sidecar
-            and entry.st_nlink == 0
-            and stat.S_ISREG(entry.st_mode)
-            and (not hasattr(os, "getuid") or entry.st_uid == os.getuid())
-        ):
-            _ = db_path.stat(follow_symlinks=False)
-        validate_database_lock_stat(db_path, entry)
-        register_database_descriptor(fd)
-    except OSError:
-        retire_database_descriptor(fd)
-        raise
     return fd
 
 

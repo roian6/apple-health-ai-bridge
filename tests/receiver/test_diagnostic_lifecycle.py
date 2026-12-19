@@ -1,0 +1,312 @@
+from __future__ import annotations
+
+import logging
+import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, redirect_stderr
+from http import HTTPStatus
+from subprocess import run
+from threading import Event, Thread
+from typing import TYPE_CHECKING
+
+import pytest
+
+from health_bridge.launchd.models import service_paths
+from health_bridge.launchd.service_log import bounded_service_stderr
+from health_bridge.private_files import ensure_private_directory
+from health_bridge.receiver import server as receiver
+from health_bridge.receiver.diagnostic_log import DiagnosticLog
+from health_bridge.receiver.diagnostics import Observation, ReceiverDiagnostics, Route
+from health_bridge.receiver.direct_http_acceptance import DirectHTTPAcceptance
+from health_bridge.receiver.doctor import read_report
+from health_bridge.receiver.tokens import create_receiver_token
+from health_bridge.storage import database
+from health_bridge.storage.database import connect_database, initialize_database
+from tests.receiver.test_diagnostic_safety import diagnostic_request
+from tests.receiver.test_diagnostics import TOKEN
+from tests.receiver.test_legacy_http_contract import (
+    FIXTURE_PATH,
+    post_raw_batch,
+    running_receiver,
+)
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from health_bridge.receiver.batch_acceptance import BatchAcceptanceInput
+    from health_bridge.receiver.direct_http_acceptance import DirectHTTPAcceptanceResult
+
+REJECTED = Observation(Route.OTHER, HTTPStatus.NOT_FOUND, 1)
+
+
+def _observe_flush(monkeypatch: pytest.MonkeyPatch) -> Event:
+    # Wait for the worker to finish a flush containing the submitted event.
+    seen: set[DiagnosticLog] = set()
+    flushed = Event()
+    admit = DiagnosticLog.admit
+    summarize = DiagnosticLog.summarize
+
+    def track(log: DiagnosticLog, outcome: str, status: int = 0) -> bool:
+        if status == HTTPStatus.NOT_FOUND:
+            seen.add(log)
+        return admit(log, outcome, status)
+
+    def finish(log: DiagnosticLog, lost: int, *, stopped: bool) -> None:
+        summarize(log, lost, stopped=stopped)
+        if log in seen:
+            seen.remove(log)
+            flushed.set()
+
+    monkeypatch.setattr(DiagnosticLog, "admit", track)
+    monkeypatch.setattr(DiagnosticLog, "summarize", finish)
+    return flushed
+
+
+def test_writer_survives_cyclic_database_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    db = tmp_path / "PRIVATE_PATH.sqlite"
+    initialize_database(db)
+    flushed = _observe_flush(monkeypatch)
+    errors: list[str] = []
+
+    def capture(args: threading.ExceptHookArgs) -> None:
+        errors.append(str(args.exc_value))
+        flushed.set()
+
+    monkeypatch.setattr(threading, "excepthook", capture)
+    with closing(ReceiverDiagnostics(db)) as writer:
+        moved = db.rename(tmp_path / "backup")
+        db.symlink_to(db)
+        try:
+            writer.record(REJECTED)
+            assert flushed.wait(3)
+        finally:
+            _ = moved.replace(db)
+        assert not errors
+        assert "PRIVATE_PATH" not in caplog.text
+        assert "counters_unavailable" in caplog.text
+        writer.record(REJECTED)
+    report = read_report(db)
+    assert report.http_24h[0].count == report.dropped_events == 1
+
+
+def test_managed_start_sanitizes_cyclic_home(tmp_path: Path) -> None:
+    home = tmp_path / "PRIVATE_HOME"
+    home.symlink_to(home)
+    result = run(
+        [
+            "health-bridge",
+            "receiver",
+            "start",
+            "--service-config",
+            str(home / "config"),
+        ],
+        env={**os.environ, "HOME": str(home)},
+        check=False,
+        capture_output=True,
+        timeout=15,
+        text=True,
+    )
+    assert result.returncode == 1
+    assert "PRIVATE_HOME" not in result.stdout + result.stderr
+    assert "Traceback" not in result.stderr
+
+
+def test_wal_reader_and_diagnostic_flushes_leave_upload_capacity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = tmp_path / "db"
+    _ = create_receiver_token(db, label="synthetic", token=TOKEN)
+    flushed = _observe_flush(monkeypatch)
+    with running_receiver(db) as port:
+        with connect_database(db) as reader:
+            assert reader.execute("pragma journal_mode=wal").fetchone() == ("wal",)
+            _ = reader.execute("begin")
+            assert reader.execute("select count(*) from receiver_http").fetchone() == (
+                0,
+            )
+            for _ in range(30):
+                flushed.clear()
+                assert diagnostic_request(port, b"", path="/other") == 404
+                assert flushed.wait(3)
+            for _ in range(20):
+                reply = post_raw_batch(port, TOKEN, FIXTURE_PATH.read_bytes())
+                assert reply.status == 202
+            assert reader.execute("select count(*) from sync_runs").fetchone() == (0,)
+        assert post_raw_batch(port, TOKEN, FIXTURE_PATH.read_bytes()).status == 202
+    with connect_database(db) as connection:
+        assert connection.execute("select count(*) from sync_runs").fetchone() == (21,)
+        assert connection.execute("pragma integrity_check").fetchone() == ("ok",)
+
+
+def test_late_committed_request_cannot_restart_writer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = tmp_path / "db"
+    _ = create_receiver_token(db, label="synthetic", token=TOKEN)
+    committed, resume = Event(), Event()
+    accept = DirectHTTPAcceptance.accept
+    writers: list[ReceiverDiagnostics] = []
+
+    def pause(
+        acceptance: DirectHTTPAcceptance, value: BatchAcceptanceInput
+    ) -> DirectHTTPAcceptanceResult:
+        result = accept(acceptance, value)
+        committed.set()
+        assert resume.wait(5)
+        return result
+
+    def start(path: Path) -> ReceiverDiagnostics:
+        writer = ReceiverDiagnostics(path)
+        writers.append(writer)
+        return writer
+
+    monkeypatch.setattr(DirectHTTPAcceptance, "accept", pause)
+    monkeypatch.setattr(receiver, "ReceiverDiagnostics", start)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                with running_receiver(db) as port:
+                    reply = pool.submit(
+                        post_raw_batch, port, TOKEN, FIXTURE_PATH.read_bytes()
+                    )
+                    assert committed.wait(3)
+            finally:
+                resume.set()
+            assert reply.result(timeout=3).status == 202
+            assert len(writers) == 1
+            assert read_report(db).service == "stopped"
+    finally:
+        for writer in writers:
+            writer.close()
+
+
+def test_concurrent_first_access_shares_writer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entered, other, release = Event(), Event(), Event()
+
+    def start(path: Path) -> ReceiverDiagnostics:
+        if entered.is_set():
+            other.set()
+        entered.set()
+        assert release.wait(3)
+        return ReceiverDiagnostics(path)
+
+    monkeypatch.setattr(receiver, "ReceiverDiagnostics", start)
+    with (
+        receiver.build_receiver_server(tmp_path / "db", "127.0.0.1", 0) as server,
+        ThreadPoolExecutor(max_workers=2) as pool,
+    ):
+        first = pool.submit(lambda: server.diagnostics)
+        assert entered.wait(3)
+        second = pool.submit(lambda: server.diagnostics)
+        _ = other.wait(0.2)
+        release.set()
+        with closing(first.result(timeout=3)), closing(second.result(timeout=3)):
+            assert first.result() is second.result()
+
+
+@pytest.mark.parametrize("timeout", [True, False])
+def test_stalled_writer_cannot_stop_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, timeout: bool
+) -> None:
+    db = tmp_path / "db"
+    initialize_database(db)
+    blocked, resume = Event(), Event()
+    workers: list[Thread] = []
+
+    def stall(*_args: object, **_kwargs: object) -> None:
+        workers.append(threading.current_thread())
+        blocked.set()
+        assert resume.wait(5)
+
+    with closing(ReceiverDiagnostics(db)) as first:
+        with monkeypatch.context() as patch:
+            patch.setattr(DiagnosticLog, "event", stall)
+            first.record(REJECTED)
+            assert blocked.wait(3)
+            if timeout:
+                first.close()
+        flushed = _observe_flush(monkeypatch)
+        with closing(ReceiverDiagnostics(db)) as successor:
+            try:
+                successor.record(REJECTED)
+                assert flushed.wait(3)
+                assert read_report(db).service == "recent_heartbeat"
+            finally:
+                resume.set()
+                first.close()
+                workers[0].join(timeout=3)
+            assert not workers[0].is_alive()
+            report = read_report(db)
+            assert report.service == "recent_heartbeat"
+            assert report.http_24h[0].count == 1
+
+
+def test_live_writer_cannot_replace_newer_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = tmp_path / "db"
+    initialize_database(db)
+    flushed = _observe_flush(monkeypatch)
+    with closing(ReceiverDiagnostics(db)) as first:
+        first.record(REJECTED)
+        assert flushed.wait(3)
+        flushed.clear()
+        with closing(ReceiverDiagnostics(db)) as second:
+            second.record(REJECTED)
+            assert flushed.wait(3)
+            first.record(REJECTED)
+            first.close()
+            report = read_report(db)
+            assert report.service == "recent_heartbeat"
+            assert report.http_24h[0].count == 2
+    assert read_report(db).service == "stopped"
+
+
+def test_service_generation_upgrade_preserves_legacy_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = tmp_path / "db"
+    with monkeypatch.context() as legacy:
+        legacy.setattr(database, "MIGRATION_IDS", database.MIGRATION_IDS[:16])
+        initialize_database(db)
+        with connect_database(db) as connection:
+            _ = connection.execute(
+                "insert into receiver_service values (1, 1, 2, 1, 7)"
+            )
+    previous = read_report(db)
+    initialize_database(db)
+    initialize_database(db)
+    assert previous.service == "stopped"
+    assert previous.dropped_events == 7
+    upgraded = read_report(db)
+    assert upgraded.service == previous.service
+    assert upgraded.dropped_events == previous.dropped_events
+
+
+@pytest.mark.parametrize("configured", [True, False])
+def test_managed_events_always_rotate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, configured: bool
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    paths = service_paths(tmp_path)
+    ensure_private_directory(paths.state_dir)
+    limit = 1 << 20
+    _ = paths.stderr_log.write_bytes(b"old\n" * (limit // 4))
+    paths.stderr_log.chmod(0o600)
+    before = paths.stderr_log.stat()
+    logger = logging.getLogger("health_bridge.receiver.diagnostics")
+    monkeypatch.setattr(logger, "propagate", False)
+    with paths.stderr_log.open("a") as stream, redirect_stderr(stream):
+        handler = logging.StreamHandler(stream)
+        monkeypatch.setattr(logger, "handlers", [handler] if configured else [])
+        with bounded_service_stderr(managed=True):
+            DiagnosticLog().warning("counters_unavailable")
+    after = paths.stderr_log.stat()
+    assert after.st_ino == before.st_ino
+    assert 0 < after.st_size <= limit
+    assert paths.stderr_log.read_bytes().count(b"counters_unavailable") == 1

@@ -23,6 +23,15 @@ if TYPE_CHECKING:
 
 DEFAULT_RECEIVER_HOST: Final = "127.0.0.1"
 DEFAULT_RECEIVER_PORT: Final = 8765
+_STARTUP_ERRORS: Final = (
+    OSError,
+    sqlite3.Error,
+    RuntimeError,
+    ValueError,
+    OverflowError,
+    MailboxConnectionError,
+    MailboxKeyStoreError,
+)
 
 
 class TransportSelector(Protocol):
@@ -78,20 +87,16 @@ def run_receiver_start(
                 _run_receiver(options, dependencies)
             except typer.Exit:
                 raise
-            except (
-                OSError,
-                sqlite3.Error,
-                RuntimeError,
-                ValueError,
-                OverflowError,
-                MailboxConnectionError,
-                MailboxKeyStoreError,
-            ):
+            except _STARTUP_ERRORS:
                 # The CLI is the disclosure boundary for storage, bind and
                 # service errors. Even exception messages can contain paths.
                 typer.echo("receiver_start_failed", err=True)
                 raise typer.Exit(code=1) from None
-    except OSError:
+    except typer.Exit:
+        raise
+    except _STARTUP_ERRORS:
+        # Context entry and teardown can fail before a private stream is
+        # available. Never print the underlying error or use an unverified fd.
         raise typer.Exit(code=1) from None
 
 

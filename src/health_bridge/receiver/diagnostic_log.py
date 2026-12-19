@@ -10,6 +10,8 @@ from collections import Counter
 from contextlib import suppress
 from typing import Final, final
 
+from health_bridge.launchd.service_log import write_service_event
+
 _LOGGER = logging.getLogger("health_bridge.receiver.diagnostics")
 _LOGGER.setLevel(logging.INFO)
 _PERIOD: Final = 60
@@ -19,6 +21,8 @@ _PER_OUTCOME: Final = 5
 
 def _emit(level: int, line: str) -> None:
     with suppress(OSError, ValueError):
+        if write_service_event(line):
+            return
         if _LOGGER.hasHandlers():
             _LOGGER.log(level, "%s", line)
         else:

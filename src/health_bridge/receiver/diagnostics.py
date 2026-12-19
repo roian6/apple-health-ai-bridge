@@ -7,13 +7,13 @@ import secrets
 import sqlite3
 import time
 from collections import OrderedDict
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from http import HTTPStatus
-from itertools import count
 from queue import Empty, Full, Queue
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from typing import TYPE_CHECKING, Final, final
 
 from health_bridge.receiver.diagnostic_log import DiagnosticLog
@@ -136,6 +136,7 @@ def _prune_http(connection: sqlite3.Connection) -> None:
 
 _CAPACITY: Final = 256
 _FLUSH_SECONDS: Final = 0.05
+_DRAIN_SECONDS: Final = 0.5
 
 
 @dataclass(slots=True)
@@ -157,6 +158,7 @@ class ReceiverDiagnostics:
 
     def __init__(self, db: Path) -> None:
         self.db_path = db
+        self._generation = secrets.randbits(63)
         self._started = int(time.time())
         self._pulse = self._started
         self._next_heartbeat = 0.0
@@ -164,11 +166,13 @@ class ReceiverDiagnostics:
         self._key = secrets.token_bytes(32)
         self._recent: OrderedDict[bytes, None] = OrderedDict()
         self._queue: Queue[tuple[int, Observation]] = Queue(_CAPACITY)
-        self._overflows = count()
-        self._snapshots = 0
+        self._state = Lock()
+        self._overflows = 0
         self._dropped = 0
         self._storage_losses = 0
         self._stop = Event()
+        self._cancelled = Event()
+        self._deadline = 0.0
         self._log = DiagnosticLog()
         self._thread = Thread(target=self._run, daemon=True)
         self._thread.start()
@@ -193,23 +197,32 @@ class ReceiverDiagnostics:
             client_version(user_agent),
         )
 
-    def heartbeat(self, *, stopped: bool = False) -> None:
-        now = time.monotonic()
-        if stopped or now >= self._next_heartbeat:
-            self._next_heartbeat = now + HEARTBEAT_SECONDS
-            self._pulse = int(time.time())
-        if stopped:
-            self._stop.set()
+    def heartbeat(self) -> None:
+        with self._state:
+            now = time.monotonic()
+            if not self._stop.is_set() and now >= self._next_heartbeat:
+                self._next_heartbeat = now + HEARTBEAT_SECONDS
+                self._pulse = int(time.time())
 
     def close(self) -> None:
-        self.heartbeat(stopped=True)
-        self._thread.join(timeout=0.5)
+        # Stop admission before the final drain. Never hold the producer lock
+        # across I/O or join, even when multiple callers close concurrently.
+        with self._state:
+            if not self._stop.is_set():
+                self._deadline = time.monotonic() + _DRAIN_SECONDS
+                self._pulse = int(time.time())
+                self._stop.set()
+        self._thread.join(timeout=max(0.0, self._deadline - time.monotonic()))
+        self._cancelled.set()
 
     def record(self, event: Observation) -> None:
-        try:
-            self._queue.put_nowait((int(time.time()), event))
-        except Full:
-            _ = next(self._overflows)
+        with self._state:
+            if self._stop.is_set() or self._cancelled.is_set():
+                return
+            try:
+                self._queue.put_nowait((int(time.time()), event))
+            except Full:
+                self._overflows += 1
 
     def _replay(self, batch: BatchSummary) -> int:
         key = batch.fingerprint
@@ -256,22 +269,34 @@ class ReceiverDiagnostics:
         self._log.event(fields, accepted=batch is not None)
 
     def _run(self) -> None:
-        while not self._stop.wait(_FLUSH_SECONDS):
-            self._flush(stopped=False)
-        self._flush(stopped=True)
+        while not self._cancelled.is_set():
+            stopped = self._stop.wait(_FLUSH_SECONDS)
+            try:
+                # Claim the generation before entering a potentially stalled
+                # log sink. If storage is busy, the ordinary flush still logs
+                # the events and accounts for any failed save.
+                if not self._saved_pulse:
+                    with suppress(sqlite3.Error, OSError):
+                        self._save({}, stopped=False)
+                self._flush(stopped=stopped)
+            except Exception:  # noqa: BLE001 - never disclose worker tracebacks.
+                with suppress(Exception):
+                    self._log.warning("diagnostics_unavailable")
+            if stopped:
+                return
 
     def _flush(self, *, stopped: bool) -> None:
         rows: _Buckets = {}
         for _ in range(_CAPACITY):
+            if self._cancelled.is_set():
+                return
             try:
                 now, event = self._queue.get_nowait()
             except Empty:
                 break
             self._aggregate(rows, now, event)
-        # Each nonblocking producer increments the counter on overflow. Subtract
-        # this single consumer's reads so increments during a flush aren't lost.
-        overflows = next(self._overflows) - self._snapshots
-        self._snapshots += 1
+        with self._state:
+            overflows = self._overflows
         previous = self._dropped
         self._dropped = overflows + self._storage_losses
         if (
@@ -290,7 +315,8 @@ class ReceiverDiagnostics:
                 self._dropped = overflows + self._storage_losses
                 if stopped and rows:
                     self._save_final_pulse()
-        self._log.summarize(self._dropped - previous, stopped=stopped)
+        if not self._cancelled.is_set():
+            self._log.summarize(self._dropped - previous, stopped=stopped)
 
     def _save_final_pulse(self) -> None:
         try:
@@ -299,14 +325,19 @@ class ReceiverDiagnostics:
             self._log.warning("heartbeat_unavailable")
 
     def _save(self, rows: _Buckets, *, stopped: bool) -> None:
-        pulse = self._pulse
+        if self._cancelled.is_set():
+            return
+        with self._state:
+            pulse = self._pulse
         with connect_database(self.db_path, nonblocking=True) as connection:
-            _ = connection.execute(
-                """insert or replace into receiver_service
-                (singleton, started_at, heartbeat, stopped, dropped_events)
-                values (1, ?, ?, ?, ?)""",
-                (self._started, pulse, stopped, self._dropped),
-            )
+            # Check cancellation after obtaining the write lock. A replacement
+            # may have committed while this worker was waiting for storage.
+            _ = connection.execute("begin immediate")
+            if self._cancelled.is_set():
+                return
+            if not self._write_service(connection, pulse, stopped=stopped):
+                self._cancelled.set()
+                return
             _ = connection.executemany(
                 _UPSERT,
                 [
@@ -323,4 +354,30 @@ class ReceiverDiagnostics:
                 ],
             )
             _prune_http(connection)
+            if self._cancelled.is_set():
+                connection.rollback()
+                return
         self._saved_pulse = pulse
+
+    def _write_service(
+        self, connection: sqlite3.Connection, pulse: int, *, stopped: bool
+    ) -> bool:
+        # Only the initial save can claim the singleton. Fence subsequent
+        # writes in the same transaction as the counters, even for restarts
+        # within the same second or in another process.
+        if not self._saved_pulse:
+            _ = connection.execute(
+                """insert or replace into receiver_service
+                (singleton, started_at, heartbeat, stopped, dropped_events, generation)
+                values (1, ?, ?, ?, ?, ?)""",
+                (self._started, pulse, stopped, self._dropped, self._generation),
+            )
+            return True
+        return (
+            connection.execute(
+                """update receiver_service set heartbeat=?, stopped=?, dropped_events=?
+               where singleton=1 and generation=?""",
+                (pulse, stopped, self._dropped, self._generation),
+            ).rowcount
+            == 1
+        )

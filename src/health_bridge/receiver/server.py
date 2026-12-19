@@ -8,6 +8,7 @@ from collections.abc import Callable, Mapping
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from socket import socket
 from threading import Lock
 from typing import ClassVar, Final, Self, TypeAlias, assert_never, cast, final
 from urllib.parse import urlparse
@@ -135,8 +136,6 @@ class PairingRedeemRateLimiter:
 
 
 class ReceiverHTTPServer(ThreadingHTTPServer):
-    _diagnostics: ReceiverDiagnostics | None = None
-
     def __init__(  # noqa: PLR0913 - explicit transport dependencies.
         self,
         host: str,
@@ -148,6 +147,9 @@ class ReceiverHTTPServer(ThreadingHTTPServer):
         mailbox_worker: MailboxRuntimeWorker | None = None,
     ) -> None:
         self.db_path: Path = db_path
+        self._diagnostics_lock: Lock = Lock()
+        self._diagnostics: ReceiverDiagnostics | None = None
+        self._closed: bool = False
         self.mailbox_key_store: MailboxKeyStore | None = mailbox_key_store
         self.mailbox_connection_store: MailboxConnectionStore | None = (
             mailbox_connection_store
@@ -161,20 +163,32 @@ class ReceiverHTTPServer(ThreadingHTTPServer):
     @property
     def diagnostics(self) -> ReceiverDiagnostics:
         """Bind counters and replay state to the active store, including QA servers."""
-        recorder = self._diagnostics
-        if recorder is None or recorder.db_path != self.db_path:
-            if recorder is not None:
-                recorder.heartbeat(stopped=True)
-            recorder = ReceiverDiagnostics(self.db_path)
-            self._diagnostics = recorder
-        return recorder
+        with self._diagnostics_lock:
+            recorder = self._diagnostics
+            if self._closed:
+                if recorder is None:
+                    message = "receiver closed before startup"
+                    raise RuntimeError(message)
+                return recorder
+            db = self.db_path
+            if recorder is None or recorder.db_path != db:
+                if recorder is not None:
+                    recorder.close()
+                recorder = ReceiverDiagnostics(db)
+                self._diagnostics = recorder
+            return recorder
+
+    def _stop_diagnostics(self) -> None:
+        with self._diagnostics_lock:
+            self._closed = True
+            recorder = self._diagnostics
+        if recorder is not None:
+            recorder.close()
 
     @override
     def server_close(self) -> None:
+        self._stop_diagnostics()
         super().server_close()
-        if self._diagnostics is not None:
-            self._diagnostics.close()
-            self._diagnostics = None
 
     @override
     def serve_forever(self, poll_interval: float = 0.5) -> None:
@@ -182,8 +196,7 @@ class ReceiverHTTPServer(ThreadingHTTPServer):
         try:
             super().serve_forever(poll_interval)
         finally:
-            if self._diagnostics is not None:
-                self._diagnostics.heartbeat(stopped=True)
+            self._stop_diagnostics()
 
     @override
     def service_actions(self) -> None:
@@ -203,6 +216,17 @@ class ReceiverRequestHandler(BaseHTTPRequestHandler):
     _route: Route = Route.OTHER
     _reason: Reason | None = None
     _batch: BatchSummary | None = None
+
+    def __init__(
+        self,
+        request: socket,
+        client_address: tuple[str, int],
+        server: ReceiverHTTPServer,
+    ) -> None:
+        # Authentication, ingest, replay detection and the response all
+        # belong to one store, even if it is retired while we read the body.
+        self._recorder: ReceiverDiagnostics = server.diagnostics
+        super().__init__(request, client_address, server)
 
     @override
     def handle_one_request(self) -> None:
@@ -227,7 +251,7 @@ class ReceiverRequestHandler(BaseHTTPRequestHandler):
         """Observe the selected response, including stdlib HTTP parser errors."""
         if not isinstance(code, int) or code == HTTPStatus.OK:
             return
-        self.receiver_server.diagnostics.record(
+        self._recorder.record(
             Observation(
                 self._route,
                 HTTPStatus(code),
@@ -313,14 +337,14 @@ class ReceiverRequestHandler(BaseHTTPRequestHandler):
         body = self._read_body()
         if body is None:
             return
-        result = DirectHTTPAcceptance(self.receiver_server.db_path).accept(
+        result = DirectHTTPAcceptance(self._recorder.db_path).accept(
             BatchAcceptanceInput(exact_bytes=body, principal=principal)
         )
         # BasedPyright rejects an unreachable default; terminal assert_never follows.
         match result:  # noqa: RUF100 -- no-excuse marker "# noqa: MATCH_OK"
             case DirectBatchAccepted(ingest_result=ingest_result):
                 agents = self.headers.get_all("User-Agent", [])
-                self._batch = self.receiver_server.diagnostics.accepted(
+                self._batch = self._recorder.accepted(
                     ingest_result,
                     body,
                     principal.installation_id_hash,
@@ -384,7 +408,7 @@ class ReceiverRequestHandler(BaseHTTPRequestHandler):
                 payload,
             )
             completion = redeem_pairing_invitation(
-                self.receiver_server.db_path,
+                self._recorder.db_path,
                 invitation_secret=payload.invitation_secret,
                 invitation_code=payload.invitation_code,
                 installation_id=payload.installation_id,
@@ -479,7 +503,7 @@ class ReceiverRequestHandler(BaseHTTPRequestHandler):
         if separator == "" or scheme.lower() != "bearer" or empty_token:
             return None
         return authenticate_receiver_token_principal(
-            self.receiver_server.db_path,
+            self._recorder.db_path,
             token,
         )
 

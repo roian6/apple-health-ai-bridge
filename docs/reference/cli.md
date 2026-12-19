@@ -183,8 +183,11 @@ Migration `015_receiver_diagnostics` adds local HTTP counts for the current
 and previous 1,439 UTC minutes. Duration buckets (JSON only) count request
 handling through response selection below 100 ms (`under_100_ms`) or above
 one second (`over_1s`). The remaining requests took 100–1,000 ms.
-Counters update asynchronously. The service reports dropped observations
-when its queue fills or a write fails. Stderr includes rate-limited JSON
+Counters update asynchronously. The service can drop observations when its
+queue fills or database access is busy. It reports losses on the next
+successful write. Shutdown allows up to half a second to drain the queue.
+Migration `017_receiver_service_generation` prevents an older writer from
+marking a replacement service as stopped. Stderr includes rate-limited JSON
 examples and interval totals. The LaunchAgent rotates its private stderr
 file in place at 1 MiB, retaining up to half of the file.
 

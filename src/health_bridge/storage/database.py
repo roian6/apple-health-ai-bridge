@@ -9,6 +9,7 @@ from health_bridge.private_files import (
     apply_private_file_mode,
 )
 from health_bridge.storage._database_descriptors import (
+    resolve_database_path,
     retire_database_descriptor,
 )
 from health_bridge.storage._database_lock_files import (
@@ -65,6 +66,7 @@ MIGRATION_IDS: Final = (
     "014_uv_raw_aggregation",
     "015_receiver_diagnostics",
     "016_receiver_run_origin",
+    "017_receiver_service_generation",
 )
 
 
@@ -116,13 +118,17 @@ def _connect_database_under_lifecycle(
     nonblocking: bool = False,
 ) -> Generator[sqlite3.Connection, None, None]:
     with database_access_lock(
-        db_path, exclusive=False, create=not nonblocking, nonblocking=nonblocking
+        db_path,
+        exclusive=False,
+        create=not nonblocking,
+        nonblocking=nonblocking,
+        background=nonblocking,
     ):
         protected_identity = _protect_database_files(db_path, create=not nonblocking)
         try:
             connection = (
                 sqlite3.connect(
-                    f"{db_path.resolve(strict=True).as_uri()}?mode=rw",
+                    f"{resolve_database_path(db_path, strict=True).as_uri()}?mode=rw",
                     uri=True,
                     timeout=0.05,
                 )
@@ -166,7 +172,7 @@ def connect_readonly_database(
         nonblocking=True,
     ):
         require_quiescent_database(db_path)
-        resolved = db_path.resolve(strict=True)
+        resolved = resolve_database_path(db_path, strict=True)
         uri = f"{resolved.as_uri()}?mode=ro&immutable=1"
         connection = sqlite3.connect(uri, uri=True)
         try:

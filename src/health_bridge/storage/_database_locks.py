@@ -52,9 +52,10 @@ def database_access_lock(
     exclusive: bool,
     create: bool,
     nonblocking: bool = False,
+    background: bool = False,
 ) -> Generator[None, None, None]:
     with (
-        database_descriptor_lifetime(db_path),
+        database_descriptor_lifetime(db_path, background=background),
         _database_file_lock(
             db_path,
             DatabaseLockPlan(
