@@ -1,15 +1,11 @@
 import os
 import sqlite3
-import stat
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Final
 
-from health_bridge.private_files import (
-    PRIVATE_FILE_MODE,
-    apply_private_file_mode,
-)
+from health_bridge.private_files import apply_private_file_mode
 from health_bridge.storage._database_descriptors import (
     current_descriptor_lifetime,
     resolve_database_path,
@@ -20,7 +16,6 @@ from health_bridge.storage._database_lock_files import (
     open_database_lock_fd,
     require_path_identity,
     require_quiescent_database,
-    validate_database_lock_stat,
 )
 from health_bridge.storage._database_locks import (
     database_access_lock,
@@ -79,25 +74,22 @@ MIGRATION_IDS: Final = (
 def _protect_database_files(db_path: Path, *, create: bool) -> tuple[int, int]:
     identity = _protect_database_file(db_path, create=create)
     for suffix in SQLITE_PRIVATE_SIDECAR_SUFFIXES:
-        sidecar = Path(f"{db_path}{suffix}")
-        try:
-            entry = sidecar.stat(follow_symlinks=False)
-            # Avoid pinning a descriptor across every WAL turnover. Only
-            # permission repairs need an open shared-memory descriptor.
-            if suffix == "-shm" and stat.S_IMODE(entry.st_mode) == PRIVATE_FILE_MODE:
-                validate_database_lock_stat(sidecar, entry)
-                require_path_identity(sidecar, entry)
-                continue
-            _ = _protect_database_file(sidecar, create=False, optional_sidecar=True)
-        except FileNotFoundError:
-            continue
+        _protect_sidecar(Path(f"{db_path}{suffix}"))
     return identity
+
+
+def _protect_sidecar(path: Path) -> None:
+    with suppress(FileNotFoundError):
+        _ = path.stat(follow_symlinks=False)
+        _ = _protect_database_file(path, create=False, optional_sidecar=True)
 
 
 def _protect_database_file(
     path: Path, *, create: bool, optional_sidecar: bool = False
 ) -> tuple[int, int]:
-    fd = open_database_lock_fd(path, create=create, optional_sidecar=optional_sidecar)
+    fd = open_database_lock_fd(
+        path, create=create, optional_sidecar=optional_sidecar, reuse=True
+    )
     try:
         entry = os.fstat(fd)
         require_path_identity(path, entry)
@@ -187,6 +179,10 @@ def _open_database(
         # so a writer can validate and commit while this read is blocked.
         # SQLite itself pins the linked sidecars once the read succeeds.
         _ = fetch_one_int(connection, "pragma schema_version")
+        # The first read may have created shared memory. Register its inode
+        # before yielding so even rejected lock aliases share its lifetime.
+        with owner.transitions:
+            _protect_sidecar(Path(f"{db_path}-shm"))
         yield connection, identity
     finally:
         with owner.transitions:

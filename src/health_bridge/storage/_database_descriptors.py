@@ -1,3 +1,4 @@
+import errno
 import os
 import stat
 from collections.abc import Generator
@@ -6,7 +7,26 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import RLock
-from typing import Final
+from typing import Final, TypeAlias
+
+_Identity: TypeAlias = tuple[int, int]
+
+
+def _other_open_files(retired: set[int]) -> set[_Identity]:
+    # Inspect descriptors without opening any aliases. /dev/fd also lists
+    # the directory descriptor, which may already be closed during iteration.
+    identities: set[_Identity] = set()
+    for path in Path("/dev/fd").iterdir():
+        if not path.name.isdecimal() or int(path.name) in retired:
+            continue
+        try:
+            entry = os.fstat(int(path.name))
+        except OSError as exc:
+            if exc.errno != errno.EBADF:
+                raise
+        else:
+            identities.add((entry.st_dev, entry.st_ino))
+    return identities
 
 
 @dataclass(slots=True)
@@ -16,26 +36,41 @@ class DescriptorLifetime:
     retired: list[int] = field(default_factory=list)
     validated: dict[int, tuple[int, int, bool]] = field(default_factory=dict)
     transitions: RLock = field(default_factory=RLock)
-    reclaimable: set[int] = field(default_factory=set)
+    sidecars: set[_Identity] = field(default_factory=set)
 
     def reclaim_unlinked_sidecars(self) -> None:
         # Called under transitions after SQLite close or a failed open.
-        # Only the journal and WAL data file are safe to close early. An
-        # external unlink of shared memory says nothing about SQLite's locks.
+        # Once unlinked, SQLite cannot reopen an inode by path. It can still
+        # hold POSIX locks through an existing descriptor, so only close a
+        # group of aliases if every descriptor for that inode is retired.
         with _MUTEX:
-            for fd in self.reclaimable.intersection(self.retired):
+            if self.users == 1 or not self.sidecars:
+                return
+            candidates: dict[int, _Identity] = {}
+            for fd in self.retired:
                 entry = os.fstat(fd)
-                if entry.st_nlink:
+                identity = (entry.st_dev, entry.st_ino)
+                if not entry.st_nlink and identity in self.sidecars:
+                    candidates[fd] = identity
+            if not candidates:
+                return
+            try:
+                live = _other_open_files(set(candidates))
+            except OSError:
+                # Without a complete inventory defer to the last access scope.
+                return
+            for fd, identity in candidates.items():
+                if identity in live:
                     continue
                 self.retired.remove(fd)
-                self.reclaimable.remove(fd)
+                self.sidecars.discard(identity)
                 _ = self.validated.pop(fd, None)
-                _ = _OWNERS.pop((entry.st_dev, entry.st_ino), None)
+                _ = _OWNERS.pop(identity, None)
                 os.close(fd)
 
 
 _MUTEX: Final = RLock()
-_OWNERS: Final[dict[Path | tuple[int, int], DescriptorLifetime]] = {}
+_OWNERS: Final[dict[Path | _Identity, DescriptorLifetime]] = {}
 _CURRENT: Final[ContextVar[DescriptorLifetime | None]] = ContextVar(
     "database_descriptors",
     default=None,
@@ -122,7 +157,7 @@ def borrow_database_descriptor(path: Path, *, writable: bool) -> int | None:
     return None
 
 
-def register_database_descriptor(fd: int, *, writable: bool, reclaimable: bool) -> None:
+def register_database_descriptor(fd: int, *, writable: bool, sidecar: bool) -> None:
     owner = _CURRENT.get()
     if owner is None:
         return
@@ -134,8 +169,24 @@ def register_database_descriptor(fd: int, *, writable: bool, reclaimable: bool) 
             message = "database identity changed during descriptor acquisition"
             raise OSError(message)
         owner.validated[fd] = (*identity, writable)
-        if reclaimable:
-            owner.reclaimable.add(fd)
+        if sidecar:
+            owner.sidecars.add(identity)
+
+
+def _shared_memory_owner(identity: _Identity) -> DescriptorLifetime | None:
+    # A caller can switch to WAL inside a transaction scope, creating shared
+    # memory after validation. Check active database paths on rejected links.
+    for path, owner in _OWNERS.items():
+        if not isinstance(path, Path):
+            continue
+        try:
+            entry = Path(f"{path}-shm").stat(follow_symlinks=False)
+        except OSError:
+            continue
+        if (entry.st_dev, entry.st_ino) == identity:
+            owner.sidecars.add(identity)
+            return owner
+    return None
 
 
 def retire_database_descriptor(
@@ -146,13 +197,18 @@ def retire_database_descriptor(
     # and access scope has finished; SQLite manages its own descriptors separately.
     with _MUTEX:
         entry = os.fstat(fd)
-        owner = _OWNERS.get((entry.st_dev, entry.st_ino))
+        identity = (entry.st_dev, entry.st_ino)
+        owner = _OWNERS.get(identity)
+        if owner is None and entry.st_nlink > 1:
+            owner = _shared_memory_owner(identity)
+            if owner is not None:
+                _OWNERS[identity] = owner
         if owner is None and database_file:
             owner = _CURRENT.get()
             # A sidecar unlinked between open and validation is eligible for
             # cleanup, never reuse. Preserve any existing inode owner's locks.
             if owner is not None and vanished_sidecar and not entry.st_nlink:
-                owner.reclaimable.add(fd)
+                owner.sidecars.add(identity)
         if owner is None:
             os.close(fd)
         else:

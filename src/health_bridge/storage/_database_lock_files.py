@@ -1,6 +1,7 @@
 import os
 import stat
 import sys
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
@@ -73,15 +74,26 @@ def require_darwin_lock_identities(
 
 
 def open_lock_file_fd(lock_path: Path, plan: DatabaseLockPlan) -> int | None:
-    if plan.create:
-        create_private_lock(lock_path)
-    flags = os.O_RDWR | getattr(os, "O_CLOEXEC", 0) | os.O_NOFOLLOW
     try:
-        fd = os.open(lock_path, flags)
+        return _open_private_lock(lock_path, create=plan.create)
     except FileNotFoundError:
         if plan.optional_lock_file:
             return None
         raise
+
+
+def _open_private_lock(lock_path: Path, *, create: bool) -> int:
+    flags = os.O_RDWR | getattr(os, "O_CLOEXEC", 0) | os.O_NOFOLLOW
+    # Refuse known aliases without opening another descriptor on a locked
+    # inode. Revalidate the actual descriptor in case the path was swapped.
+    fd = None
+    if create:
+        ensure_private_directory(lock_path.parent)
+        with suppress(FileExistsError):
+            fd = os.open(lock_path, flags | os.O_CREAT | os.O_EXCL, 0o600)
+    if fd is None:
+        validate_lock_stat(lock_path, lock_path.stat(follow_symlinks=False))
+        fd = os.open(lock_path, flags)
     try:
         validate_lock_stat(lock_path, os.fstat(fd))
     except OSError:
@@ -91,19 +103,16 @@ def open_lock_file_fd(lock_path: Path, plan: DatabaseLockPlan) -> int | None:
 
 
 def open_database_lock_fd(
-    db_path: Path, *, create: bool, optional_sidecar: bool = False
+    db_path: Path, *, create: bool, optional_sidecar: bool = False, reuse: bool = False
 ) -> int:
     if create:
         ensure_private_directory(db_path.parent)
     require_private_parent(db_path.parent)
-    fd = (
-        borrow_database_descriptor(db_path, writable=create)
-        if create or optional_sidecar
-        else None
-    )
+    # Locks and permission checks can reuse an idle descriptor even for a
+    # non-creating background save. Snapshot header reads use a fresh open.
+    fd = borrow_database_descriptor(db_path, writable=create) if reuse else None
     if fd is None:
         fd = _open_database_fd(db_path, create=create)
-    reclaimable = optional_sidecar and db_path.name.endswith(("-journal", "-wal"))
     vanished = False
     try:
         entry = os.fstat(fd)
@@ -115,10 +124,10 @@ def open_database_lock_fd(
         ):
             # Both a missing path and a replacement leave the old inode
             # unlinked. Only absence is an optional-sidecar success.
-            vanished = reclaimable
+            vanished = True
             _ = db_path.stat(follow_symlinks=False)
         validate_database_lock_stat(db_path, entry)
-        register_database_descriptor(fd, writable=create, reclaimable=reclaimable)
+        register_database_descriptor(fd, writable=create, sidecar=optional_sidecar)
     except OSError:
         retire_database_descriptor(fd, vanished_sidecar=vanished)
         raise
@@ -187,15 +196,7 @@ def _ensure_owned_private_lock_directory(directory: Path) -> None:
 def _open_stable_database_lock_fd(db_path: Path) -> tuple[Path, int]:
     lock_path = _stable_database_lock_path(db_path)
     _ensure_owned_private_lock_directory(lock_path.parent)
-    create_private_lock(lock_path)
-    flags = os.O_RDWR | getattr(os, "O_CLOEXEC", 0) | os.O_NOFOLLOW
-    fd = os.open(lock_path, flags)
-    try:
-        validate_lock_stat(lock_path, os.fstat(fd))
-    except OSError:
-        retire_database_descriptor(fd, database_file=False)
-        raise
-    return lock_path, fd
+    return lock_path, _open_private_lock(lock_path, create=True)
 
 
 def validate_database_lock_stat(
@@ -221,19 +222,6 @@ def require_path_identity(path: Path, opened_stat: os.stat_result) -> None:
     ):
         message = f"locked path changed during acquisition: {path}"
         raise OSError(message)
-
-
-def create_private_lock(lock_path: Path) -> None:
-    ensure_private_directory(lock_path.parent)
-    flags = os.O_RDWR | getattr(os, "O_CLOEXEC", 0) | os.O_NOFOLLOW
-    try:
-        fd = os.open(lock_path, flags | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        fd = os.open(lock_path, flags)
-    try:
-        validate_lock_stat(lock_path, os.fstat(fd))
-    finally:
-        retire_database_descriptor(fd, database_file=False)
 
 
 def require_quiescent_database(db_path: Path) -> None:

@@ -187,7 +187,7 @@ def _database_file_lock(
                     nonblocking=plan.nonblocking,
                 ):
                     database_fd = (
-                        open_database_lock_fd(db_path, create=plan.create)
+                        open_database_lock_fd(db_path, create=plan.create, reuse=True)
                         if plan.lock_database and sys.platform != "darwin"
                         else None
                     )

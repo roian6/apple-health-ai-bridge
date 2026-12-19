@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from threading import Barrier, Event, current_thread
 from typing import TYPE_CHECKING
@@ -15,6 +16,11 @@ from health_bridge.receiver.diagnostics import ReceiverDiagnostics
 from health_bridge.receiver.tokens import create_receiver_token
 from health_bridge.storage import _database_lock_files as lock_files
 from health_bridge.storage import database
+from health_bridge.storage._database_locks import (
+    receiver_generation,
+    register_receiver_start,
+)
+from health_bridge.storage._migration_backup_files import read_regular_file
 from health_bridge.storage.database import connect_database, database_access_lock
 from health_bridge.storage.sqlite_rows import fetch_one_int
 from health_bridge.storage.sync_runs import insert_sync_run
@@ -31,6 +37,8 @@ from tests.receiver.test_legacy_http_contract import (
 
 if TYPE_CHECKING:
     import sqlite3
+    from collections.abc import Generator
+    from subprocess import Popen
 
     from health_bridge.contract import HealthBridgeBatchV1
     from health_bridge.storage.models import IngestResult
@@ -109,12 +117,8 @@ def test_detached_wal_connection_preserves_upload_capacity(tmp_path: Path) -> No
         assert _committed(db) == 40
 
 
-@pytest.mark.parametrize("mode", [0o600, 0o644])
-def test_unlinked_shm_preserves_active_writer_exclusion(
-    tmp_path: Path, mode: int
-) -> None:
-    db = _wal_store(tmp_path)
-    shm = Path(f"{db}-shm")
+@contextmanager
+def _competing_writer(db: Path) -> Generator[Popen[str], None, None]:
     contender = """
 import sqlite3, sys
 connection = sqlite3.connect(sys.argv[1], timeout=0)
@@ -131,17 +135,133 @@ for line in sys.stdin:
         print("wrote")
 """
     with connect_database(db) as writer:
+        assert writer.execute("pragma journal_mode=wal").fetchone() == ("wal",)
         _ = writer.execute("begin immediate")
         _ = writer.execute("delete from sync_runs")
         with line_process([sys.executable, "-u", "-c", contender, str(db)]) as other:
             assert receive(other) == "attached"
-            shm.chmod(mode)
-            with connect_database(db):
-                assert send(other, "try") == "SQLITE_BUSY"
-                shm.unlink()
+            assert send(other, "try") == "SQLITE_BUSY"
+            yield other
             assert send(other, "try") == "SQLITE_BUSY"
             writer.rollback()
             assert send(other, "try") == "wrote"
+
+
+@pytest.mark.parametrize("mode", [0o600, 0o644])
+def test_unlinked_shm_preserves_active_writer_exclusion(
+    tmp_path: Path, mode: int
+) -> None:
+    db = _wal_store(tmp_path)
+    shm = Path(f"{db}-shm")
+    with _competing_writer(db) as other:
+        shm.chmod(mode)
+        with connect_database(db):
+            assert send(other, "try") == "SQLITE_BUSY"
+            shm.unlink()
+
+
+@pytest.mark.parametrize(
+    "suffix", [".receiver.lock", ".access.lock", ".lifecycle.lock"]
+)
+@pytest.mark.parametrize("create", [True, False])
+def test_rejected_shm_alias_preserves_writer_exclusion(
+    tmp_path: Path, suffix: str, *, create: bool
+) -> None:
+    db = _wal_store(tmp_path)
+    lock = Path(f"{db}{suffix}")
+    displaced = tmp_path / "displaced"
+
+    def acquire() -> None:
+        if suffix != ".receiver.lock":
+            with connect_database(db, nonblocking=not create):
+                pytest.fail("accepted a hard-linked lock")
+        elif create:
+            _ = register_receiver_start(db)
+        else:
+            _ = receiver_generation(db, bytes(16), advance=False)
+
+    with _competing_writer(db) as other:
+        with connect_database(db):
+            pass
+        if lock.exists():
+            _ = lock.rename(displaced)
+        lock.hardlink_to(Path(f"{db}-shm"))
+        try:
+            assert send(other, "try") == "SQLITE_BUSY"
+            with pytest.raises(OSError, match="invalid database lock file"):
+                acquire()
+        finally:
+            lock.unlink()
+            if displaced.exists():
+                _ = displaced.rename(lock)
+
+
+@pytest.mark.parametrize(
+    "suffix", [".receiver.lock", ".pre-008_delivery_receipts.sha256"]
+)
+@pytest.mark.parametrize("switch_to_wal", [False, True])
+def test_shm_alias_substituted_during_open_preserves_writer_exclusion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str, *, switch_to_wal: bool
+) -> None:
+    db = _wal_store(tmp_path)
+    if switch_to_wal:
+        with connect_database(db) as setup:
+            assert setup.execute("pragma journal_mode=delete").fetchone() == ("delete",)
+    lock = Path(f"{db}{suffix}")
+    lock.touch(mode=0o600)
+    real_open = os.open
+
+    def substitute(
+        path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        flags: int,
+        mode: int = 0o777,
+        *,
+        dir_fd: int | None = None,
+    ) -> int:
+        if path == lock and not flags & os.O_EXCL:
+            lock.unlink()
+            lock.hardlink_to(Path(f"{db}-shm"))
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    with _competing_writer(db), monkeypatch.context() as patch:
+        patch.setattr(os, "open", substitute)
+        try:
+            if suffix == ".receiver.lock":
+                with pytest.raises(OSError, match="invalid database lock file"):
+                    _ = receiver_generation(db, bytes(16), advance=False)
+            else:
+                with pytest.raises(OSError, match="private regular file"):
+                    _ = read_regular_file(lock)
+        finally:
+            lock.unlink()
+
+
+@pytest.mark.parametrize("background", [False, True])
+def test_repeated_shm_repairs_preserve_upload_capacity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, background: bool
+) -> None:
+    db = _wal_store(tmp_path)
+    shm = Path(f"{db}-shm")
+    flushed = observe_flush(monkeypatch)
+    with connect_database(db) as idle:
+        assert idle.execute("pragma journal_mode=delete").fetchone() == ("delete",)
+        with connect_database(db) as setup:
+            assert setup.execute("pragma journal_mode=wal").fetchone() == ("wal",)
+        with running_receiver(db) as port:
+            assert diagnostic_request(port, b"", path="/other") == 404
+            assert flushed.wait(3)
+            repaired = 0
+            for _ in range(300):
+                try:
+                    with connect_database(db, nonblocking=background):
+                        shm.chmod(0o644)
+                except BlockingIOError:
+                    break
+                assert not shm.exists()
+                repaired += 1
+            reply = post_raw_batch(port, TOKEN, FIXTURE_PATH.read_bytes())
+            assert (repaired, reply.status, reply.body) == (300, 202, SUCCESS_BODY)
+        assert _committed(db) == 1
 
 
 def test_replaced_journals_preserve_upload_capacity(
