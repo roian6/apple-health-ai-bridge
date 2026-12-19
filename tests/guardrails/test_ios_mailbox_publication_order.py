@@ -4,11 +4,12 @@ from dataclasses import dataclass
 import pytest
 
 from tests.guardrails import test_ios_mailbox_ack_diagnostics as guards
+from tests.guardrails.viewmodel_sources import declaration_bounds
 
-_MANUAL = "private func uploadPendingOutbox("
+_MANUAL = "internal func uploadPendingOutbox("
 _SCHEDULER = "private func schedulePendingBackgroundOutboxUploadsNow("
 _FOREGROUND = "private func reconcileForegroundMailboxDelivery("
-_BOUNDED = "private func reconcileMailboxDeliveryIfNeeded("
+_BOUNDED = "internal func reconcileMailboxDeliveryIfNeeded("
 _TARGET_FENCE = "try requireCurrentPayloadDeliveryTarget(target)"
 _GENERATION_FENCE = "try requireCurrentConnectionGeneration(expectedGeneration)"
 _SUSPENSION = "Mailbox publication must not suspend again"
@@ -168,8 +169,7 @@ def mutated_view_model(
     scope: str, replacements: tuple[tuple[str, str], ...]
 ) -> _InMemoryViewModel:
     source = guards.VIEW_MODEL.read_text(encoding="utf-8")
-    start = source.index(scope)
-    end = source.index("\n    }", start)
+    start, end = declaration_bounds(source, scope)
     branch = source[start:end]
     for before, after in replacements:
         assert branch.count(before) == 1

@@ -11,14 +11,15 @@ from tests.guardrails.mailbox_manual_completion_contract import (
     assert_new_mailbox_finalization_contract,
 )
 from tests.guardrails.test_ios_mailbox_publication_order import mutated_view_model
+from tests.guardrails.viewmodel_sources import VMSource
 
-_MANUAL: Final = "private func uploadPendingOutbox("
+_MANUAL: Final = "internal func uploadPendingOutbox("
 _INSERT: Final = "completedOperations.insert(.persistScanCheckpoint)"
 _CAS: Final = "write.canRetry(from: backgroundSyncStore.mailboxAckScanCheckpoint("
 _PERSIST: Final = """try backgroundSyncStore.persistMailboxAckScanCheckpoint(
                             write.checkpoint, receiverGeneration: expectedGeneration
                         )"""
-_BOUNDED: Final = "private func reconcileMailboxDeliveryIfNeeded("
+_BOUNDED: Final = "internal func reconcileMailboxDeliveryIfNeeded("
 _MANUAL_CANCEL: Final = """} catch let cancellation as CancellationError {
                 throw cancellation
             } catch {
@@ -202,7 +203,7 @@ def test_mailbox_attribution_requires_current_owner_and_admitted_outbox(
     monkeypatch: pytest.MonkeyPatch, check: str
 ) -> None:
     mutant = mutated_view_model(
-        "private func recordNewMailboxFinalization(", ((check, "true"),)
+        "internal func recordNewMailboxFinalization(", ((check, "true"),)
     )
     monkeypatch.setattr(guards, "VIEW_MODEL", mutant)
 
@@ -659,11 +660,11 @@ def test_journal_signals_between_atomic_write_and_hardening(before: str) -> None
 
 
 def test_automatic_quantity_rechecks_lane_hold_atomically_with_enqueue() -> None:
-    source = Path(
-        "ios/HealthBridgeCompanion/App/HealthBridgeCompanionViewModel.swift"
-    ).read_text(encoding="utf-8")
+    source = VMSource().read_text(encoding="utf-8")
     enqueue_start = source.index("private func enqueuePayloads(")
-    enqueue_end = source.index("private func ", enqueue_start + 20)
+    enqueue_end = source.index(
+        "internal func retryPrivateStoreInitialization(", enqueue_start + 20
+    )
     enqueue = source[enqueue_start:enqueue_end]
     validation = enqueue.index("try validateDurableEnqueue()")
     write = enqueue.index("outbox.enqueueSequence(")
@@ -674,12 +675,15 @@ def test_automatic_quantity_rechecks_lane_hold_atomically_with_enqueue() -> None
     hold_start = source.index(
         "private func requireNoPendingAutomaticMailboxProgressHold("
     )
-    hold_end = source.index("private func ", hold_start + 20)
+    hold_end = source.index("internal func deliveryStatusMessage(", hold_start + 20)
     hold = source[hold_start:hold_end]
     assert "automaticMailboxHeldTypeCodes([typeCode], in: outbox)" in hold
 
-    held_codes_start = source.index("private func automaticMailboxHeldTypeCodes(")
-    held_codes_end = source.index("private func ", held_codes_start + 20)
+    held_codes_start = source.index("internal func automaticMailboxHeldTypeCodes(")
+    held_codes_end = source.index(
+        "private func requireNoPendingAutomaticMailboxProgressHold(",
+        held_codes_start + 20,
+    )
     held_codes = source[held_codes_start:held_codes_end]
     assert "pendingProgressHolds(" in held_codes
     assert "intersecting: typeCodes" in held_codes
@@ -699,7 +703,9 @@ def test_automatic_quantity_rechecks_lane_hold_atomically_with_enqueue() -> None
     )
 
     quantity_start = source.index("private func syncQuantityMetrics(")
-    quantity_end = source.index("private func ", quantity_start + 20)
+    quantity_end = source.index(
+        "internal func capturePayloadDeliveryTarget(", quantity_start + 20
+    )
     quantity = source[quantity_start:quantity_end]
     assert "guard mode == .background, case .mailbox = target.route" in quantity
     assert "validateDurableEnqueue:" in quantity
