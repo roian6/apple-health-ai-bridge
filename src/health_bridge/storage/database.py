@@ -63,6 +63,7 @@ MIGRATION_IDS: Final = (
     "012_catalogue_coverage_index",
     "013_mailbox_enrollment",
     "014_uv_raw_aggregation",
+    "015_receiver_diagnostics",
 )
 
 

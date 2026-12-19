@@ -5,6 +5,7 @@ import sqlite3
 import stat
 import sys
 from contextlib import suppress
+from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias, cast
 from urllib.error import HTTPError, URLError
@@ -33,6 +34,7 @@ from health_bridge.private_files import (
     ensure_private_directory,
     write_private_text_file,
 )
+from health_bridge.receiver.doctor import read_report, render_report
 from health_bridge.receiver.invitations import (
     ReceiverDeviceSelectionError,
     list_receiver_devices,
@@ -129,6 +131,18 @@ class PurgeRecoveryRequiredError(OSError):
         self.quarantined_paths: tuple[Path, ...] = quarantined_paths
         self.truncated_paths: tuple[Path, ...] = truncated_paths
         self.residual_paths: tuple[Path, ...] = residual_paths
+
+
+@receiver_app.command("doctor")
+def receiver_doctor(
+    db: Annotated[Path, typer.Option("--db", help="Local receiver database.")],
+    as_json: Annotated[bool, typer.Option("--json", help="Emit JSON.")] = False,
+) -> None:
+    """Inspect local receiver activity and errors without reading health values."""
+    report = read_report(db)
+    typer.echo(json.dumps(asdict(report)) if as_json else render_report(report))
+    if report.database == "unavailable":
+        raise typer.Exit(code=1)
 
 
 @receiver_app.command("purge")

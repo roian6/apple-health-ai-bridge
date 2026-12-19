@@ -142,6 +142,7 @@ recorded period; it may select only a later nap.
 | Command | Inputs | Output and effects |
 | --- | --- | --- |
 | `health-bridge receiver start` | Optional `--host` (`127.0.0.1`), `--port` (8765); `--db` or `--service-config`; optional `--mailbox-root`, `--icloud-container-identifier` | Runs the HTTP receiver until stopped. Service config supplies validated mailbox settings; conflicting CLI overrides are rejected. No single JSON result. |
+| `health-bridge receiver doctor` | Optional `--json` | Read-only local check of database access, service heartbeat, accepted runs and recent HTTP outcomes. Exits 1 if the database is unavailable. |
 | `health-bridge receiver create-token` | `--label STRING`; exactly one of `--print-secret` or `--output-secret PATH` | Creates a token. Secret JSON has `label`, `token`, `token_prefix`, `warning` strings. File mode prints `label`, `secret_file`, `token_prefix`, `warning` instead. Refuses implicit secret stdout; output failure revokes the new token. |
 | `health-bridge receiver create-pairing` | `--label STRING`, `--receiver-url STRING`; options below | Creates a single-use invitation by default and outputs JSON or a private setup page. |
 | `health-bridge receiver list-devices` | Optional `--include-revoked` flag (false) | JSON `devices` array with string `device_ref`, `label`, `platform`, `last_paired_at`, and nullable string `revoked_at`. Empty list is valid. |
@@ -164,6 +165,23 @@ secret output private; neither the guide nor its examples need a live credential
 Purge statuses include `dry-run`, `purged`, `already-absent`, and
 `recovery-required`. A busy/unsafe store or failed recovery exits 1. Follow the
 reported recovery instructions before restarting the receiver.
+
+### Diagnosing unattended sync
+
+Run `health-bridge receiver doctor --db "$db"` on the receiver host. A heartbeat
+older than 90 seconds is stale. Check the service and private `/health` route.
+Run counts cover 24 hours. Ages measure the last successful Direct or Mailbox
+ingest containing each record family. A run can be empty or repeat old records.
+Check the phone separately for source freshness and delivery confirmation.
+
+Migration `015_receiver_diagnostics` adds local HTTP counts for the current
+and previous 1,439 UTC minutes. The receiver writes JSON lines to stderr for
+accepted batches and HTTP errors. Durations cover request handling through
+response selection. Counters are best effort if storage is busy or unavailable.
+Replays count byte-identical accepted batches among the last 512 distinct
+requests in this receiver process. The optional `User-Agent` must match a
+version such as `iOS/1.2.4-b60` exactly. Treat it as a client claim.
+Keep reports and service logs private because they reveal activity timing.
 
 ## Mailbox
 
