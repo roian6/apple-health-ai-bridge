@@ -88,6 +88,24 @@ struct MailboxLocatorV1Tests {
         }
     }
 
+    @Test("rejects a regular file at a lane before changing its permissions")
+    func resolveWhenLaneIsRegularFile() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let manager = LocatorFileManager(fixture: fixture)
+        func resolve() throws -> MailboxResolvedLocatorV1 {
+            try MailboxLocatorV1.resolve(receiverComponent: receiver, deviceComponent: device, fileManager: manager)
+        }
+        let lane = try #require(resolve().lanes[.acks])
+        try manager.removeItem(at: lane)
+        let file = URL(fileURLWithPath: lane.path, isDirectory: false)
+        try Data("synthetic".utf8).write(to: file)
+        try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+
+        #expect(throws: MailboxLocatorError.pathNotDirectory) { try resolve() }
+        #expect(try permissions(of: file) == 0o600)
+    }
+
     @Test("detects a lane replaced by a symlink after resolution")
     func revalidateWhenLaneIsReplaced() throws {
         let fixture = try Fixture()

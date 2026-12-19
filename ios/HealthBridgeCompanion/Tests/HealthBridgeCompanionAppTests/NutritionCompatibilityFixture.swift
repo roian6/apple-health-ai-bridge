@@ -97,6 +97,10 @@ final class NutritionReceiver: @unchecked Sendable {
             if capabilityValue != .supported && NutritionCompatibility.containsNutrition(batch) {
                 return (422, Data())
             }
+            if statusValue == 409 {
+                let conflict = #"{"error":"sleep_baseline_reset_epoch_conflict","minimum_reset_epoch":2}"#
+                return (409, Data(conflict.utf8))
+            }
             if statusValue == 202 {
                 for sample in batch.samples { recordsValue[sample.clientRecordID] = sample }
                 for workout in batch.workouts {
@@ -210,6 +214,7 @@ final class NutritionFixture {
 
     func makeViewModel(
         bootstrap: Bool = true,
+        sleepEpochToken: NutritionTokenStore = NutritionTokenStore(),
         mailbox: NutritionMailboxFixture? = nil,
         pairingOverride: ReceiverPairingStateStore? = nil,
         backgroundSyncStore: BackgroundSyncSettingsStore? = nil,
@@ -258,7 +263,7 @@ final class NutritionFixture {
             cursorStore: deliveryCursors, cursorStoreFileURL: cursors.fileURL,
             sleepManifestStore: sleepStore,
             sleepManifestFileURL: root.appendingPathComponent("sleep.json"),
-            sleepResetEpochStore: SleepResetEpochStore(tokenStore: NutritionTokenStore(), epochFloorProvider: { 1 }),
+            sleepResetEpochStore: SleepResetEpochStore(tokenStore: sleepEpochToken, epochFloorProvider: { 1 }),
             mailboxKeyStore: mailbox?.keys ?? MailboxKeyStore(service: suite, keychain: NutritionKeychain()),
             readAnchoredSleepChanges: readAnchoredSleepChanges,
             // Manual sync can enter Steps after a Mailbox ACK. Keep fixtures

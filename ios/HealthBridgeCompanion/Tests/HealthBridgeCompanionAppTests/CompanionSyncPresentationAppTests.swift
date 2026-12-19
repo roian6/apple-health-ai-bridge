@@ -79,24 +79,36 @@ final class CompanionDurabilityAppTests: XCTestCase {
     }
 
     func testQueuedSleepCannotComplete() async throws {
-        enum Scenario: CaseIterable { case automatic, behind, retry, accepted }
+        enum Scenario: CaseIterable { case automatic, behind, retry, conflict, accepted }
         for scenario in Scenario.allCases {
             let fixture = try NutritionFixture()
             defer { fixture.cleanup() }
             try BackgroundSyncSettingsStore(userDefaults: fixture.defaults).setEnabledDurably(scenario == .automatic)
-            let vm = try await fixture.makeViewModel(readAnchoredSleepChanges: { _, _, now in
+            let epoch = NutritionTokenStore()
+            let vm = try await fixture.makeViewModel(sleepEpochToken: epoch, readAnchoredSleepChanges: { _, _, now in
                 .init(addedSamples: [
                     .init(uuid: UUID(), stage: "core", start: now.addingTimeInterval(-3600), end: now)
                 ], deletedSamples: [], anchorCursorValue: fixture.anchor, receivedAt: now)
             })
             if scenario == .behind { _ = try fixture.enqueueMixed() }
             if scenario == .retry { fixture.receiver.status = 503 }
+            if scenario == .conflict { fixture.receiver.status = 409 }
             let result = await vm.syncRecentSleepSessions(executionMode: scenario == .automatic ? .automatic : .foreground)
             let file = fixture.root.appendingPathComponent("sleep.json")
             let store = try FileSleepSyncManifestStore(fileURL: file)
             let reopened = try FileOutbox(directory: fixture.outbox.directoryURL)
             let queue = try reopened.pendingItems()
             XCTAssertEqual(result, scenario == .accepted, vm.statusMessage)
+            if scenario == .conflict {
+                XCTAssertEqual(fixture.receiver.batches.count, 1)
+                XCTAssertTrue(vm.statusIsError)
+                XCTAssertTrue(vm.statusMessage.contains("newer Sleep reset epoch"), vm.statusMessage)
+                XCTAssertEqual(try epoch.loadToken(), "3")
+                XCTAssertNil(try store.loadPendingTransition())
+                XCTAssertNil(try store.loadManifest())
+                XCTAssertTrue(queue.isEmpty)
+                continue
+            }
             if scenario == .accepted {
                 XCTAssertNil(try store.loadPendingTransition())
                 XCTAssertEqual(try store.loadManifest()?.anchorCursorValue, fixture.anchor)

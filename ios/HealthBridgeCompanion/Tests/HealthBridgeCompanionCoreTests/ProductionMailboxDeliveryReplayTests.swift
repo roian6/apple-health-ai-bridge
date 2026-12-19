@@ -684,7 +684,8 @@ final class ProductionMailboxDeliveryReplayTests: XCTestCase {
 
     func testLogicalPriorityAndOrdinarySplitRecovery() async throws {
         try await checkPublishedHeadBeforeOrdinaryRecovery()
-        for priority in [true, false] {
+        enum Path: CaseIterable { case priority, ordinary, publicAcknowledgment }
+        for path in Path.allCases {
             let fixture = try ForegroundReplayFixture()
             defer { fixture.removeTemporaryStores() }
             let outbox = fixture.outbox
@@ -711,26 +712,39 @@ final class ProductionMailboxDeliveryReplayTests: XCTestCase {
                 $0.id != fixture.first.id && $0.id != fixture.second.id
             })
             let original = try Data(contentsOf: sibling.fileURL)
-            // Only corrupt the later split after the head has passed validation.
-            fixture.cursors.afterWrite = { try (original + Data([32])).write(to: sibling.fileURL) }
-            if priority {
+            let record = try XCTUnwrap(outbox.finalizationRecordReadyForDelivery(
+                itemID: fixture.first.id, ownership: owner
+            ))
+            // Damage the later split only after the head has passed validation.
+            let damage = { try (original + Data([32])).write(to: sibling.fileURL) }
+            switch path {
+            case .priority:
+                fixture.cursors.afterWrite = damage
                 let snapshot = try XCTUnwrap(outbox.pendingFIFOHeadSnapshot(receiverIdentity: fixture.binding))
                 let finalizer = OutboxDeliveryCursorFinalizer(
                     outbox: outbox, cursorStore: fixture.cursors, proofStore: fixture.proofs,
                     pendingGenerationStore: fixture.pendingGenerations, fifoHeadSnapshot: snapshot
                 )
                 try finalizer.finalize(context)
-            } else {
+            case .ordinary:
+                fixture.cursors.afterWrite = damage
                 let finalizer = OutboxDeliveryCursorFinalizer(outbox: outbox, cursorStore: fixture.cursors)
                 XCTAssertThrowsError(try finalizer.finalize(context)) { error in
                     XCTAssertEqual(error as? FileOutboxNutritionError, .invalidSplit)
                 }
+            case .publicAcknowledgment:
+                try damage()
+                XCTAssertThrowsError(try outbox.acknowledgeFinalizationRecord(record)) { error in
+                    XCTAssertEqual(error as? FileOutboxNutritionError, .invalidSplit)
+                }
             }
-            XCTAssertEqual(fixture.cursors.writes, [fixture.firstCheckpoint.cursorValue])
+            XCTAssertEqual(fixture.cursors.writes, path == .publicAcknowledgment ? [] : [fixture.firstCheckpoint.cursorValue])
             XCTAssertThrowsError(try outbox.pendingItems())
             try original.write(to: sibling.fileURL)
             try fixture.reopenOutbox()
             XCTAssertEqual(try fixture.outbox.deliveryState(for: fixture.first.id)?.ownership, owner)
+            let reopened = OutboxDeliveryCursorFinalizer(outbox: fixture.outbox, cursorStore: fixture.cursors)
+            XCTAssertTrue(try reopened.isFinalized(context), "Replayed transaction after \(path)")
         }
     }
 

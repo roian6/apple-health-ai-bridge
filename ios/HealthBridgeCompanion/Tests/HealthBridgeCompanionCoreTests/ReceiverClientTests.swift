@@ -1516,6 +1516,7 @@ final class ReceiverClientTests: XCTestCase {
                 let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
                 defer { defaults.removePersistentDomain(forName: suite) }
                 let active = MemoryReceiverTokenStore()
+                let backup = MemoryReceiverTokenStore()
                 let marker = MemoryReceiverTokenStore()
                 let pending = MemoryReceiverTokenStore()
                 func state() -> ReceiverPairingStateStore {
@@ -1524,7 +1525,9 @@ final class ReceiverClientTests: XCTestCase {
                         cancellationStore: marker
                     )
                 }
-                let settings = ReceiverSettingsStore(userDefaults: defaults, tokenStore: active)
+                let settings = ReceiverSettingsStore(
+                    userDefaults: defaults, tokenStore: active, preCutoverBackupStore: backup
+                )
                 for index in 1...7 {
                     try settings.save(receiverURLString: "https://receiver.example/v1/batches",
                                       bearerToken: "synthetic-\(index)")
@@ -1545,7 +1548,9 @@ final class ReceiverClientTests: XCTestCase {
                 if newer {
                     try settings.save(receiverURLString: "https://next.example/v1/batches", bearerToken: "synthetic-8")
                 }
-                let reopened = ReceiverSettingsStore(userDefaults: defaults, tokenStore: active)
+                let reopened = ReceiverSettingsStore(
+                    userDefaults: defaults, tokenStore: active, preCutoverBackupStore: backup
+                )
                 let reader = ReceiverPairingCoordinator(client: makeClient(), stateStore: state(), settingsStore: reopened)
                 XCTAssertEqual(try state().pendingCancellationExpectedGeneration(), "g7")
                 XCTAssertTrue(try reader.finishPendingCancellationIfNeeded())
@@ -1573,6 +1578,7 @@ final class ReceiverClientTests: XCTestCase {
             defer { defaults.removePersistentDomain(forName: suite) }
             let marker = MemoryReceiverTokenStore()
             let active = MemoryReceiverTokenStore()
+            let backup = MemoryReceiverTokenStore()
             let pending = MemoryReceiverTokenStore()
             let installation = MemoryReceiverTokenStore()
             func state() -> ReceiverPairingStateStore {
@@ -1589,12 +1595,14 @@ final class ReceiverClientTests: XCTestCase {
             }
             var durableIntent: String?
             let key = "receiverTerminalCancellationGeneration"
-            let settings = ReceiverSettingsStore(userDefaults: defaults, tokenStore: active, synchronize: {
+            let settings = ReceiverSettingsStore(
+                userDefaults: defaults, tokenStore: active, preCutoverBackupStore: backup
+            ) {
                 let intent = defaults.string(forKey: key)
                 do { try write(intent == nil ? "clear-intent" : "intent") } catch { return false }
                 durableIntent = intent
                 return true
-            })
+            }
             try settings.save(receiverURLString: "https://receiver.example/v1/batches", bearerToken: "synthetic")
             _ = try state().stage(invitation: ReceiverPairingInvitation(jsonData: Data(validInvitationJSON.utf8)))
             active.beforeSave = { _ in try write("active") }
@@ -1617,7 +1625,9 @@ final class ReceiverClientTests: XCTestCase {
             pending.beforeSave = nil
             marker.beforeSave = nil
             defaults.set(durableIntent, forKey: key)
-            let reopened = ReceiverSettingsStore(userDefaults: defaults, tokenStore: active)
+            let reopened = ReceiverSettingsStore(
+                userDefaults: defaults, tokenStore: active, preCutoverBackupStore: backup
+            )
             let reader = ReceiverPairingCoordinator(client: makeClient(), stateStore: state(), settingsStore: reopened)
             _ = try reader.finishPendingCancellationIfNeeded()
             XCTAssertEqual(try reopened.loadBearerToken(), "")

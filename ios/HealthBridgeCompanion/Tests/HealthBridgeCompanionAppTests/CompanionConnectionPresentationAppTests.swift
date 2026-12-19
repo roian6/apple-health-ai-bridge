@@ -33,6 +33,11 @@ final class CompanionConnectionPresentationAppTests: XCTestCase {
     }
 
     func testConnectionProbeRevalidatesAfterExclusiveHandoff() async throws {
+        try await checkProbeHandoff(cancel: false)
+        try await checkProbeHandoff(cancel: true)
+    }
+
+    private func checkProbeHandoff(cancel: Bool) async throws {
         let fixture = try NutritionFixture()
         defer { fixture.cleanup() }
         let vm = try await fixture.makeViewModel()
@@ -41,12 +46,20 @@ final class CompanionConnectionPresentationAppTests: XCTestCase {
         var handoffs = 0
         fixture.duringDirectHandoff = { [weak vm] in
             handoffs += 1
-            vm?.bearerToken = ""
+            if cancel {
+                XCTAssertEqual(vm?.canSendConnectionTest, true)
+                withUnsafeCurrentTask { $0?.cancel() }
+            } else {
+                vm?.bearerToken = ""
+            }
         }
-        await vm.sendConnectionTestBatch()
+        let probe = Task { await vm.sendConnectionTestBatch() }
+        await probe.value
+        XCTAssertEqual(probe.isCancelled, cancel)
         XCTAssertEqual(handoffs, 1)
+        XCTAssertEqual(vm.canSendConnectionTest, cancel)
         XCTAssertTrue(vm.statusIsError)
-        XCTAssertTrue(vm.statusMessage.contains("no longer ready"), vm.statusMessage)
+        XCTAssertEqual(vm.statusMessage, "Connection test stopped because receiver settings are no longer ready.")
         XCTAssertTrue(fixture.receiver.routes.isEmpty)
         XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty)
         XCTAssertEqual(fixture.settings.receiverSettingsGenerationToken, generation)
