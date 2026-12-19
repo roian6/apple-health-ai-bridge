@@ -41,9 +41,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
         self.acceptedTransferStore = acceptedTransferStore
         self.waitForRefillExpiry = waitForRefillExpiry
         super.init()
-        if let taskOwnershipStore {
-            self.taskOwnershipStore = taskOwnershipStore
-        }
+        cachedOwnershipStore = taskOwnershipStore
     }
 
     private let stateLock = NSLock()
@@ -139,10 +137,15 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
         if changed { flightChanged?() }
     }
 
-    private lazy var taskOwnershipStore: FileBackgroundUploadTaskOwnershipStore? = {
-        guard let fileURL = Self.defaultTaskOwnershipFileURL() else { return nil }
-        return try? FileBackgroundUploadTaskOwnershipStore(fileURL: fileURL)
-    }()
+    private var cachedOwnershipStore: FileBackgroundUploadTaskOwnershipStore?
+    private var taskOwnershipStore: FileBackgroundUploadTaskOwnershipStore? {
+        stateLock.withLock {
+            if let cachedOwnershipStore { return cachedOwnershipStore }
+            guard let fileURL = Self.defaultTaskOwnershipFileURL() else { return nil }
+            cachedOwnershipStore = try? FileBackgroundUploadTaskOwnershipStore(fileURL: fileURL)
+            return cachedOwnershipStore
+        }
+    }
     @MainActor private var cancellationFlight: (
         id: UUID,
         task: Task<BackgroundUploadCancellationResult, Never>

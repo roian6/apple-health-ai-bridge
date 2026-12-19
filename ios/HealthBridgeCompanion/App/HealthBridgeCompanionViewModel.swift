@@ -727,14 +727,23 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 viewModel: self, expectedGeneration: owner.receiverGeneration
             )
         }
-        uploader.flightChanged = { [weak self] in
-            guard let self else { return }
+        var busyScope: String?
+        uploader.flightChanged = { [weak self, weak uploader] in
+            guard let self, let uploader, self.backgroundUploader === uploader else { return }
             let queue = try? self.outbox?.pendingQueueSnapshot()
             if let queue { self.pendingOutboxCount = queue.count }
             self.refreshBackgroundActivity(pendingItems: queue?.items, reportHold: true)
             self.manualUploadWaiter?.yield(())
+            let scope = self.automaticSyncConnectionGeneration
+            let settled = busyScope == scope
+            busyScope = self.backgroundActivity.inFlight > 0 || self.backgroundActivity.settling ? scope : nil
+            if settled, busyScope == nil, uploader.automaticContinuationAdmissionIsOpen,
+               self.manualDirectForeground == nil, !self.automaticReadWasLocked {
+                self.automaticSyncRuntime?.continueAfterUploads()
+            }
         }
         refreshBackgroundActivity()
+        if backgroundInFlightCount > 0 || backgroundActivity.settling { busyScope = automaticSyncConnectionGeneration }
     }
 
     enum DirectExecutionContext {
@@ -771,16 +780,19 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     private var directPacker: DirectBatchPacker?
     private var sealedSequences = 0
     private var sealedFiles = 0
+    private var activeLaunch = false
+    private var limitedDailyLane: String?
     var canStartDirectRead: Bool {
         guard canContinueManualDirect else { return false }
         guard let directPacker else { return true }
-        // Admit complete factory sequences. Never truncate a chunked
-        // transaction to fit the ordinary four-sequence collection budget.
+        // Active launches can drain successive windows as uploads retire.
+        // Never truncate a factory sequence to fit a collection budget.
+        if activeLaunch { return !requiresHandoff && (try? directHighWater()) == false }
         // An overdue shared-anchor read needs two files. Leave its daily
         // slot free until raw is acknowledged and the second pass begins.
         let reserveDaily = reservedDirectTurn == "steps" && automaticDirectRawStepsGeneration != nil
             && automaticDirectReentryTypes == nil
-        let limit = reserveDaily ? 3 : 4
+        let limit = requiresHandoff ? AutomaticReadPlan.fileLimit : (reserveDaily ? 3 : 4)
         #if os(iOS)
         if requiresHandoff {
             guard directApplicationState().remaining > 0.5, (try? directHighWater()) == false else { return false }
@@ -4888,7 +4900,8 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         #if os(iOS)
         directOpportunity = opportunity
         leftForeground = requiresHandoff
-        defer { directOpportunity = nil; leftForeground = false }
+        activeLaunch = opportunity.reason == .launchCatchUp && !leftForeground
+        defer { directOpportunity = nil; leftForeground = false; activeLaunch = false }
         #endif
         backgroundSyncStatus = "Processing durable Apple Health changes."
         if case .observer(let typeCode) = opportunity.reason {
@@ -5126,6 +5139,9 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 plan, highWater: highWater, held: automaticDirectPendingTypes ?? []
             )
         }
+        // Only unread lanes and explicit dependencies can reenter this launch.
+        // A successful ACK alone must never repeat an already attempted read.
+        if activeLaunch { automaticDirectDeferredTypes.formUnion(plan.ordered) }
         var ordered = plan.ordered
         if let reservedDirectTurn, ordered.contains(reservedDirectTurn) {
             ordered = [reservedDirectTurn] + ordered.filter { $0 != reservedDirectTurn }
@@ -5134,8 +5150,13 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         // A single read may consume all remaining files. Give an aged
         // dependency the first available slot before any such read starts.
         // Fresh discovery still yields to independent work.
-        let independent = ordered.filter { !NutritionCompatibility.isNutrition($0) || $0 == reservedDirectTurn }
-        return independent + ordered.filter { NutritionCompatibility.isNutrition($0) && $0 != reservedDirectTurn }
+        func priority(_ type: String) -> Int {
+            if type == reservedDirectTurn { return 0 }
+            if NutritionCompatibility.isNutrition(type) { return 4 }
+            if plan.probes.contains(type) { return 3 }
+            return type != "steps" && usesDailyActivityProjection(type) ? 2 : 1
+        }
+        return ordered.sorted { priority($0) < priority($1) }
     }
 
     func processAutomaticSyncType(
@@ -5146,6 +5167,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
            (try? directHighWater()) != false, let generation = pendingGenerations[typeCode] {
             return .deferredCovering([typeCode: generation])
         }
+        if activeLaunch { automaticDirectDeferredTypes.remove(typeCode) }
         if directPacker != nil { collectingGenerations = pendingGenerations }
         let scope = automaticSyncConnectionGeneration
         stage(.selected, typeCode)
@@ -5541,7 +5563,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             }
             try requireCurrentConnectionGeneration(expectedGeneration)
 
-            if requiresHandoff, !canStartDirectRead {
+            if requiresHandoff, limitedDailyLane != nil || !canStartDirectRead {
                 return .deferredCovering(pendingGenerationRetirements)
             }
             if !mailbox, let binding = settingsStore.receiverBindingID, automaticDirectPendingTypes != nil {
@@ -5888,6 +5910,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         }
         sealedSequences = 0
         sealedFiles = 0
+        limitedDailyLane = nil
         inlineRemaining = 24
         inlineDeadline = nil
         defer { inlineDeadline = nil; inlineRemaining = nil }
@@ -5900,9 +5923,10 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             if settingsStore.activeTransport == .directHTTP {
                 var reentryTypes: Set<String>?
                 var acknowledgedRawStepsGeneration: Int?
-                // One collection pass is independent of receiver availability.
-                // One bounded reentry resolves raw-before-projection dependencies after ACK.
-                for _ in 0..<2 {
+                // Only an active launch can reopen collection after making
+                // upload progress. All other passes retain one dependency retry.
+                var retriedDependencies = false
+                while !Task.isCancelled {
                     let collection = try await collectAutomaticDirectTypes(
                         processPendingTypes, reentryTypes: reentryTypes,
                         acknowledgedRawStepsGeneration: acknowledgedRawStepsGeneration
@@ -5910,6 +5934,10 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                     collectedNewPayloads = collectedNewPayloads || collection.enqueuedPayloads
                     handedOff = collection.handedOff
                     processedAllPending = try collection.processing.get()
+                    // Rotate the statistics slot separately from raw attempts.
+                    if let lane = limitedDailyLane {
+                        try backgroundSyncStore.advanceAutomaticSyncContinuation(after: lane, in: [lane])
+                    }
                     // An owned background task must never be cancelled by our inline flush.
                     if handedOff || requiresHandoff { break }
                     reentryTypes = collection.deferredTypes
@@ -5924,6 +5952,17 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                         try Task.checkCancellation()
                         try requireCurrentConnectionGeneration(expectedGeneration)
                         guard flushed, let remaining = trustedPendingOutboxCount() else { break }
+                        if activeLaunch {
+                            guard !requiresHandoff, !collection.deferredTypes.isEmpty,
+                                  remaining < queued || !retriedDependencies else { break }
+                            let next = directProcessingSnapshot()
+                            let ready = next.ready.intersection(collection.deferredTypes)
+                            guard next.work == .pending, !ready.isEmpty, try !directHighWater() else { break }
+                            if remaining >= queued { retriedDependencies = true }
+                            acknowledgedRawStepsGeneration = collection.rawStepsGeneration
+                            reentryTypes = ready
+                            continue
+                        }
                         if remaining > 0 || statusIsError {
                             // An unrelated hold cannot consume the reserved daily
                             // turn. Reenter only for a proven raw generation.
@@ -5936,7 +5975,8 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                         }
                         acknowledgedRawStepsGeneration = collection.rawStepsGeneration
                     }
-                    if collection.deferredTypes.isEmpty { break }
+                    if retriedDependencies || collection.deferredTypes.isEmpty { break }
+                    retriedDependencies = true
                 }
                 finishedDirectCollection = true
             } else {
@@ -6565,7 +6605,13 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 receiverBindingID: receiverBindingID, sourceKey: sourceKey, typeCodes: typeCodes
             )
             let start = min(replayStart, repairStart ?? replayStart)
-            if executionMode == .automatic, requiresHandoff, !canStartDirectRead { return .heldForProgress }
+            if executionMode == .automatic, requiresHandoff {
+                guard canStartDirectRead else { return .heldForProgress }
+                if automaticDirectPendingTypes != nil {
+                    guard limitedDailyLane == nil else { return .heldForProgress }
+                    limitedDailyLane = typeCodes.first
+                }
+            }
             let observationOrder = try outbox.reserveDailyProjectionObservation(
                 for: observationOwner(receiverBindingID), directTypes: target.route == .mailbox ? [] : typeCodes
             )
@@ -7850,7 +7896,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                     try requireCurrentPayloadDeliveryTarget(target)
                     guard let outbox else { throw CompanionPrivateStorageError.outboxUnavailable }
                     if mode == .background, automaticDirectPendingTypes != nil, usesDailyActivityProjection(typeCode),
-                       let pending = pendingGenerationRetirements[typeCode],
+                       limitedDailyLane == nil, let pending = pendingGenerationRetirements[typeCode],
                        let earned = try outbox.takeDailyQuantityTurn(
                            type: typeCode, binding: receiverBindingID, connection: target.generation, pending: pending
                        ) {

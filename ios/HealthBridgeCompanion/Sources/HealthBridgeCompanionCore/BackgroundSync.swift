@@ -93,13 +93,14 @@ enum AutomaticReadPriority {
 
 struct AutomaticReadPlan {
     static let maximumProbes = 2
+    static let fileLimit = 8
     let ordered: [String]
     let probes: Set<String>
     let waitingForCoverage: Set<String>
     let deferredProbes: Int
 
     static func highWater(files: Int, bytes: Int) -> Bool {
-        files >= 4 || bytes >= 8_000_000
+        files >= fileLimit || bytes >= 8_000_000
     }
 
     init(continuation: [String], priorities: [String: AutomaticReadPriority], highWater: Bool) {
@@ -314,8 +315,21 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
     private let performOpportunity: PerformOpportunity
     private let startOwner: StartOwner
     @MainActor private var activeTask: Task<Result<Void, Error>, Never>?
-    @MainActor private(set) var activeReason: AutomaticSyncReason?
-    @MainActor private var trailingOpportunity: Opportunity?
+    // Keep each contribution until dispatch so cancelling a grant removes
+    // exactly its bootstrap, delivery requirement and diagnostic reason.
+    @MainActor private var current: [Opportunity] = []
+    @MainActor private var trailing: [Opportunity] = []
+    @MainActor private var grantWaiters: [UUID: FollowerResultWaiter] = [:]
+    @MainActor private var pass: Task<Void, Error>?
+    @MainActor var isRunning: Bool { activeTask != nil }
+    @MainActor var activeReason: AutomaticSyncReason? { combined?.reason }
+    @MainActor var includesLaunch: Bool { current.contains { $0.reason == .launchCatchUp } }
+    @MainActor var hasGrant: Bool { current.contains { grantWaiters[$0.diagnosticRunID] != nil } }
+    @MainActor private var combined: Opportunity? {
+        guard let first = current.first else { return nil }
+        return current.dropFirst().reduce(first) { $0.coalescing($1) }
+    }
+    private let ownsExecution: @MainActor @Sendable () -> Bool
 
     @MainActor
     private final class OwnerCompletion {
@@ -390,10 +404,12 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
         startOwner: StartOwner? = nil,
         selectReads: SelectReads? = nil,
         localBoundary: @escaping LocalBoundary = { _, _ in },
+        ownsExecution: @escaping @MainActor @Sendable () -> Bool = { true },
         canStartAutomaticRead: @escaping @MainActor @Sendable () -> Bool = { true }
     ) {
         self.canStartAutomaticRead = canStartAutomaticRead
         self.localBoundary = localBoundary
+        self.ownsExecution = ownsExecution
         self.selectReads = selectReads
         self.pendingStore = pendingStore
         self.processType = processType
@@ -417,12 +433,25 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
         bootstrapBeforeRun: Bool = false,
         processingRequestID: UUID? = nil
     ) async throws {
+        let grant = bootstrapBeforeRun || processingRequestID != nil
+        if grant || reason == .launchCatchUp { try Task.checkCancellation() }
+        if grant { grantWaiters[diagnosticRunID] = FollowerResultWaiter() }
         let request = requestRunTask(for: Opportunity(
             reason: reason,
             diagnosticRunID: diagnosticRunID,
             bootstrapBeforeRun: bootstrapBeforeRun,
             processingRequestIDs: processingRequestID.map { [$0] } ?? []
         ))
+        if let waiter = grantWaiters[diagnosticRunID] {
+            let result = await withTaskCancellationHandler {
+                await waiter.wait()
+            } onCancel: {
+                Task { @MainActor in await self.cancelGrant(diagnosticRunID) }
+            }
+            guard let result else { throw CancellationError() }
+            try result.get()
+            return
+        }
         guard request.ownsTask else {
             let waiter = FollowerResultWaiter()
             Task { @MainActor in
@@ -461,17 +490,43 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
     }
 
     @MainActor
+    private func cancelGrant(_ id: UUID) async {
+        guard let waiter = grantWaiters.removeValue(forKey: id) else { return }
+        trailing.removeAll { $0.diagnosticRunID == id }
+        if let index = current.firstIndex(where: { $0.diagnosticRunID == id }) {
+            current.remove(at: index)
+            if current.isEmpty || !ownsExecution() {
+                pass?.cancel()
+                _ = await pass?.result
+            }
+        }
+        waiter.cancel()
+    }
+
+    @MainActor
+    func sceneLeftActive() {
+        trailing.removeAll { $0.reason == .launchCatchUp }
+        current.removeAll { $0.reason == .launchCatchUp }
+        if !ownsExecution() { pass?.cancel() }
+    }
+
+    @MainActor
+    func expireAssertion() {
+        // The assertion's deadline cannot revoke a queued system grant.
+        trailing.removeAll { !$0.reason.observerTypeCodes.isEmpty }
+        if !hasGrant { pass?.cancel() }
+    }
+
+    @MainActor
     public func cancelActiveOwner() {
-        trailingOpportunity = nil
+        trailing.removeAll()
         activeTask?.cancel()
     }
 
     @MainActor
     public func cancelAndWait() async {
-        trailingOpportunity = nil
-        guard let activeTask else { return }
-        activeTask.cancel()
-        _ = await activeTask.value
+        cancelActiveOwner()
+        _ = await activeTask?.value
     }
 
     @MainActor
@@ -479,45 +534,44 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
         for opportunity: Opportunity
     ) -> (task: Task<Result<Void, Error>, Never>, ownsTask: Bool) {
         if let activeTask {
-            trailingOpportunity = trailingOpportunity?.coalescing(opportunity) ?? opportunity
+            trailing.append(opportunity)
             return (activeTask, false)
         }
-        trailingOpportunity = nil
+        current = [opportunity]
         let ownerCompletion = OwnerCompletion()
-        let task = Task { @MainActor [weak self] () -> Result<Void, Error> in
+        let task = Task { @MainActor () -> Result<Void, Error> in
             defer { ownerCompletion.finish() }
-            guard let self else { return .success(()) }
-            let result: Result<Void, Error>
-            do {
-                try await self.performSingleOpportunity(opportunity)
-                while !Task.isCancelled, let trailingOpportunity = self.trailingOpportunity {
-                    self.trailingOpportunity = nil
-                    try await self.performSingleOpportunity(trailingOpportunity)
+            var result: Result<Void, Error> = .success(())
+            repeat {
+                let work = Task { @MainActor in
+                    guard let opportunity = self.combined else { return }
+                    guard self.ownsExecution() || Task.isCancelled else { throw CancellationError() }
+                    try await self.performOpportunity(opportunity) {
+                        try await self.processStableSnapshot(reason: opportunity.reason)
+                    }
                 }
-                result = .success(())
-            } catch {
-                result = .failure(error)
-            }
+                self.pass = work
+                result = await withTaskCancellationHandler {
+                    await work.result
+                } onCancel: {
+                    work.cancel()
+                }
+                self.pass = nil
+                for request in self.current {
+                    self.grantWaiters.removeValue(forKey: request.diagnosticRunID)?.complete(result)
+                }
+                self.current = self.trailing
+                self.trailing.removeAll()
+            } while !Task.isCancelled && !self.current.isEmpty
+            self.current.removeAll()
             self.activeTask = nil
-            self.activeReason = nil
-            self.trailingOpportunity = nil
+            for waiter in self.grantWaiters.values { waiter.cancel() }
+            self.grantWaiters.removeAll()
             return result
         }
         activeTask = task
-        activeReason = opportunity.reason
-        ownerCompletion.install(startOwner {
-            task.cancel()
-        })
+        ownerCompletion.install(startOwner { task.cancel() })
         return (task, true)
-    }
-
-    @MainActor
-    private func performSingleOpportunity(_ opportunity: Opportunity) async throws {
-        activeReason = opportunity.reason
-        try await performOpportunity(opportunity) { [weak self] in
-            guard let self else { return false }
-            return try await self.processStableSnapshot(reason: opportunity.reason)
-        }
     }
 
     @MainActor
@@ -1559,8 +1613,17 @@ public final class BackgroundSyncSettingsStore {
     func reserveDeferredTurn(_ ordered: [String], eligible: Set<String>) -> String? {
         var schedule = loadSchedule()
         var waits = (schedule.deferredTurns ?? [:]).filter { eligible.contains($0.key) }
-        let reserved = ordered.filter { waits[$0, default: 0] >= 2 }
-            .max { waits[$0, default: 0] < waits[$1, default: 0] }
+        // A long-silent device can have no recent scheduling hints. Admit
+        // its oldest debt immediately, retaining rotation for missed turns.
+        let dates = (try? pendingReadDates()) ?? [:]
+        let overdue = Date().addingTimeInterval(-3 * 86_400)
+        let reserved = ordered.filter {
+            eligible.contains($0) && (waits[$0, default: 0] >= 2 || (dates[$0] ?? .distantFuture) <= overdue)
+        }.min {
+            let lhs = waits[$0, default: 0], rhs = waits[$1, default: 0]
+            if lhs != rhs { return lhs > rhs }
+            return (dates[$0] ?? .distantFuture) < (dates[$1] ?? .distantFuture)
+        }
         for type in eligible {
             waits[type] = min(99, max(0, waits[type, default: 0])) + 1
         }
@@ -1671,18 +1734,7 @@ public final class BackgroundSyncSettingsStore {
             schedule.firstWake = now
             saveSchedule(schedule)
         }
-        if let last = schedule.lastSweep, last <= now, now.timeIntervalSince(last) < Schedule.cooldown { return }
-        let candidates = AutomaticSyncTriggerPolicy.selectedTypeCodes(
-            for: reason, selectedEligibleTypeCodes: eligible, pendingGenerations: pending
-        ).filter {
-            guard pending[$0] == nil else { return false }
-            guard let checked = schedule.lastCheck[$0] else {
-                // A new installation can reconcile immediately on launch or refresh.
-                // Avoid turning the first observer burst into an exhaustive sweep.
-                return reason.observerTypeCodes.isEmpty || now.timeIntervalSince(schedule.firstWake ?? now) >= Schedule.staleInterval
-            }
-            return checked > now || now.timeIntervalSince(checked) >= Schedule.staleInterval
-        }
+        let candidates = staleCandidates(for: reason, eligible: eligible, pending: Set(pending.keys), now: now)
         let ordered = candidates.sorted { lhs, rhs in
             let left = schedule.lastCheck[lhs] ?? .distantPast
             let right = schedule.lastCheck[rhs] ?? .distantPast
@@ -1698,6 +1750,22 @@ public final class BackgroundSyncSettingsStore {
         schedule.lastSweep = now
         schedule.lastProbe = last
         saveSchedule(schedule)
+    }
+
+    func staleCandidates(
+        for reason: AutomaticSyncReason, eligible: [String], pending: Set<String>, now: Date
+    ) -> [String] {
+        let schedule = loadSchedule()
+        if let last = schedule.lastSweep, last <= now, now.timeIntervalSince(last) < Schedule.cooldown { return [] }
+        return GenericQuantityCoveragePolicy.canonicalTypeCodes(for: eligible).filter {
+            guard !pending.contains($0) else { return false }
+            guard let checked = schedule.lastCheck[$0] else {
+                // A new installation can reconcile immediately on launch or refresh.
+                // Avoid turning the first observer burst into an exhaustive sweep.
+                return reason.observerTypeCodes.isEmpty || now.timeIntervalSince(schedule.firstWake ?? now) >= Schedule.staleInterval
+            }
+            return checked > now || now.timeIntervalSince(checked) >= Schedule.staleInterval
+        }
     }
 
     func speculativeReads(_ pending: [String: Int]) throws -> [String: AutomaticReadPriority] {

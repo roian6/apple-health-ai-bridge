@@ -72,7 +72,7 @@ final class AutomaticSyncContinuationTests: XCTestCase {
                 return .deferredCovering(pending.filter { $0.key == lane })
             }, selectReads: { order, pending in
                 let plan = AutomaticReadPlan(continuation: order, priorities: try store.speculativeReads(pending),
-                    highWater: AutomaticReadPlan.highWater(files: minute == 0 ? 4 : 0, bytes: 0))
+                    highWater: AutomaticReadPlan.highWater(files: minute == 0 ? 8 : 0, bytes: 0))
                 let reserved = store.reserveDeferredTurn(plan.ordered, eligible: Set(plan.ordered))
                 return reserved.map { first in [first] + plan.ordered.filter { $0 != first } } ?? plan.ordered
             }, canStartAutomaticRead: { budget > 0 })
@@ -152,7 +152,7 @@ final class AutomaticSyncContinuationTests: XCTestCase {
         try store.admitStaleTypes(for: .launchCatchUp, eligible: ["hydration", "flights_climbed"], pending: [:])
         try store.markPendingObserverTypeCodes(["sleep_analysis", "steps", "heart_rate"])
         let changed = ["heart_rate", "sleep_analysis", "steps"]
-        for (files, bytes) in [(4, 0), (1, 8_000_000)] {
+        for (files, bytes) in [(8, 0), (1, 8_000_000)] {
             let owner = reopen()
             var reads: [String] = []
             let engine = AutomaticSyncEngine(pendingStore: owner, processType: { type, _ in
@@ -174,7 +174,7 @@ final class AutomaticSyncContinuationTests: XCTestCase {
         priorities["distance_swimming"] = .probe
         priorities["nike_fuel"] = .probe
         let plan = AutomaticReadPlan(continuation: ["flights_climbed", "distance_swimming", "nike_fuel", "hydration"],
-                                     priorities: priorities, highWater: AutomaticReadPlan.highWater(files: 3, bytes: 7_999_999))
+                                     priorities: priorities, highWater: AutomaticReadPlan.highWater(files: 7, bytes: 7_999_999))
         XCTAssertEqual(plan.ordered, ["hydration", "flights_climbed", "distance_swimming"])
         XCTAssertEqual(plan.deferredProbes, 1)
     }
