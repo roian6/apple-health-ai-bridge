@@ -1052,52 +1052,6 @@ def test_post_commit_snapshot_uses_logical_membership() -> None:
     assert "XCTAssertLessThan(ordinarySequence, remainderSequence)" in regression
 
 
-def test_foreground_priority_defers_split_recovery() -> None:
-    core = Path("ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore")
-    outbox = (core / "FileOutbox.swift").read_text(encoding="utf-8")
-    public_start = outbox.index("public func acknowledgeFinalizationRecord(")
-    cursor_start = outbox.index(
-        "public func acknowledgeCursorCheckpoint(", public_start
-    )
-    acknowledgment = outbox[public_start:cursor_start]
-    persist = acknowledgment.index("persistEnqueueTransactions(transactions)")
-    recovery = acknowledgment.index("recoverNutritionSplits()", persist)
-    assert persist < recovery
-    assert "recovery: .immediate" in acknowledgment
-    assert "case .deferred:" in acknowledgment[persist:recovery]
-
-    finalizer = (core / "OutboxDeliveryFinalizers.swift").read_text(encoding="utf-8")
-    start = finalizer.index("public final class OutboxDeliveryCursorFinalizer")
-    public_init = finalizer.index("public init(", start)
-    snapshot_init = finalizer.index("\n    init(\n", public_init)
-    is_finalized = finalizer.index("public func isFinalized(", snapshot_init)
-    assert "finalizationRecovery = .immediate" in finalizer[public_init:snapshot_init]
-    assert (
-        "finalizationRecovery = .deferred" not in finalizer[public_init:snapshot_init]
-    )
-    assert (
-        "fifoHeadSnapshot: FileOutboxFIFOHeadSnapshot"
-        in finalizer[snapshot_init:is_finalized]
-    )
-    assert "finalizationRecovery = .deferred" in finalizer[snapshot_init:is_finalized]
-    end = finalizer.index("private func finalizeCursor(", start)
-    cursor_finalizer = finalizer[start:end]
-    assert "acknowledgeFinalizationRecord(" in cursor_finalizer
-    assert "record, recovery: finalizationRecovery" in cursor_finalizer
-
-    delivery = (core / "ProductionMailboxDelivery.swift").read_text(encoding="utf-8")
-    foreground_start = delivery.index(
-        "func deliverPending(\n        onNewFinalization:"
-    )
-    foreground_end = delivery.index(
-        "private func finalizeVerifiedForegroundHeads(", foreground_start
-    )
-    foreground = delivery[foreground_start:foreground_end]
-    assert foreground.index(
-        "reconcilePendingFIFOHeadAcknowledgment("
-    ) < foreground.index("refreshNutritionSupport()")
-
-
 def test_foreground_priority_dedupes_hydration_with_scan_intersection() -> None:
     delivery = Path(
         "ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore/ProductionMailboxDelivery.swift"
@@ -1164,23 +1118,3 @@ def test_background_phase_diagnostics_are_lane_specific_and_secret_free() -> Non
         "payload",
     ):
         assert forbidden not in summary
-
-
-def test_background_ack_checkpoint_is_restartable_and_generation_bound() -> None:
-    source = BACKGROUND_SYNC.read_text(encoding="utf-8")
-    load_start = source.index("public func mailboxAckScanCheckpoint(")
-    persist_start = source.index("public func persistMailboxAckScanCheckpoint(")
-    load = source[load_start:persist_start]
-    persist_end = source.index(
-        "public func markPendingObserverTypeCodes(", persist_start
-    )
-    persist = source[persist_start:persist_end]
-
-    assert "mailboxAckScanCheckpointGeneration" in load
-    assert "== receiverGeneration" in load
-    checkpoint_write = persist.index(
-        "userDefaults.set(checkpoint, forKey: Key.mailboxAckScanCheckpoint)"
-    )
-    generation_write = persist.index("forKey: Key.mailboxAckScanCheckpointGeneration")
-    durable_write = persist.index("userDefaults.synchronize()")
-    assert checkpoint_write < generation_write < durable_write

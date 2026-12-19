@@ -15,12 +15,14 @@ if TYPE_CHECKING:
 ROOT: Final = Path(__file__).resolve().parents[2]
 RUNNER: Final = ROOT / "scripts/run-checks.sh"
 APP_CASES: Final = {
+    "AutomaticReaderEvidenceAppTests": 1,
     "BackgroundAcceptedTransferObservationAppTests": 15,
-    "CompanionConnectionPresentationAppTests": 11,
-    "CompanionPairingInputAppTests": 20,
-    "CompanionSyncPresentationAppTests": 48,
-    "HealthBridgeCompanionResetAdmissionTests": 175,
-    "MailboxForegroundLaunchCatchUpTests": 37,
+    "CompanionConnectionPresentationAppTests": 14,
+    "CompanionDurabilityAppTests": 3,
+    "CompanionPairingInputAppTests": 21,
+    "CompanionSyncPresentationAppTests": 49,
+    "HealthBridgeCompanionResetAdmissionTests": 176,
+    "MailboxForegroundLaunchCatchUpTests": 39,
     "MailboxReceiverCapabilitiesTests": 9,
     "NutritionCompatibilityAppTests": 24,
     "NutritionCompatibilityTests": 15,
@@ -349,7 +351,7 @@ def test_hosted_shards_cover_every_suite_once_on_disposable_devices(
 ) -> None:
     environment, calls = tools
     covered: set[str] = set()
-    for shard, count in ((1, 236), (2, 109)):
+    for shard, count in ((1, 242), (2, 115)):
         _ = subprocess.run(
             ["/bin/bash", str(RUNNER), "native-builds", "full", f"shard-{shard}"],
             env=environment,
