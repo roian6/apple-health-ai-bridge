@@ -9,6 +9,7 @@ from health_bridge.receiver.batch_acceptance import (
     PreparedBatch,
 )
 from health_bridge.receiver.tokens import ReceiverTokenPrincipal
+from tests.guardrails import file_outbox_sources as outbox_sources
 
 IOS_ROOT = Path("ios/HealthBridgeCompanion")
 PROJECT = IOS_ROOT / "HealthBridgeCompanion.xcodeproj/project.pbxproj"
@@ -28,6 +29,10 @@ CURATED_CORE = {
     "DeliveryProtocolV1Payload.swift",
     "BatchV1.swift",
     "FileOutbox.swift",
+    "FileOutboxDirect.swift",
+    "FileOutboxJournal.swift",
+    "FileOutboxMailbox.swift",
+    "FileOutboxTypes.swift",
     "HealthTypeRegistry.swift",
     "NutritionCompatibility.swift",
     "ReceiverCapabilities.swift",
@@ -165,6 +170,9 @@ def test_qa_target_compiles_exact_healthkit_free_mailbox_harness_closure() -> No
 
     # Then: exact-byte mailbox code is present and production/HealthKit code is absent.
     assert members == CURATED_CORE | QA_APP_SOURCES
+    assert {name for name in members if name.startswith("FileOutbox")} == {
+        path.name for path in outbox_sources.SHARED
+    }
     assert not any(
         forbidden in member
         for member in members
@@ -180,9 +188,13 @@ def test_qa_target_compiles_exact_healthkit_free_mailbox_harness_closure() -> No
 
 
 def test_shared_outbox_keeps_receiver_settings_out_of_mailbox_qa() -> None:
-    outbox = IOS_ROOT / "Sources/HealthBridgeCompanionCore/FileOutbox.swift"
     # Both QA targets share the outbox, but exclude the app's settings store.
     # Check references as well as the declaration, including nested branches.
+    for outbox in (*outbox_sources.SHARED, *outbox_sources.SHIPPING_ONLY):
+        _assert_settings_guarded(outbox)
+
+
+def _assert_settings_guarded(outbox: Path) -> None:
     guards: list[str] = []
     for line in outbox.read_text(encoding="utf-8").splitlines():
         directive = line.strip()
@@ -196,6 +208,7 @@ def test_shared_outbox_keeps_receiver_settings_out_of_mailbox_qa() -> None:
             _ = guards.pop()
         elif "ReceiverSettingsStore" in line:
             assert "!HEALTH_BRIDGE_MAILBOX_QA" in guards, directive
+    assert not guards, outbox
 
 
 def test_qa_entitlements_and_outbox_never_fall_back_to_production() -> None:

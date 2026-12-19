@@ -27,6 +27,7 @@ from health_bridge.private_files import write_private_text_file
 
 if TYPE_CHECKING:
     from health_bridge.contract._hbjcs1 import JsonValue
+    from health_bridge.mailbox_qa.archive_provenance import QALaneName
 
 PlistValue: TypeAlias = (
     str | int | bool | bytes | list["PlistValue"] | dict[str, "PlistValue"]
@@ -62,6 +63,10 @@ QA_SOURCE_MEMBERS: Final = frozenset(
         "DeliveryProtocolV1Payload.swift",
         "BatchV1.swift",
         "FileOutbox.swift",
+        "FileOutboxDirect.swift",
+        "FileOutboxJournal.swift",
+        "FileOutboxMailbox.swift",
+        "FileOutboxTypes.swift",
         "HealthTypeRegistry.swift",
         "NutritionCompatibility.swift",
         "ReceiverCapabilities.swift",
@@ -115,8 +120,8 @@ class Arguments(argparse.Namespace):
     database_namespace: str = ""
     app_path: Path = Path()
     project: Path = Path()
-    scheme_name: str = QA_SCHEME
-    target_name: str = QA_TARGET
+    scheme_name: QALaneName = QA_SCHEME
+    target_name: QALaneName = QA_TARGET
     info_plist: Path = Path()
     entitlements_plist: Path = Path()
     inventory: Path = Path()
