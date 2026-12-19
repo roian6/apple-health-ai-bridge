@@ -328,6 +328,12 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 }
             }
 
+            // Flush independent work first. A new manual read cannot assume
+            // that the held upload advanced its HealthKit cursor.
+            if viewModel.hasHeldDirectReceipt {
+                viewModel.noteDirectHold(.legacyReceipt)
+                return false
+            }
             paused = nil
             while let lane = remaining.popFirst() {
                 guard viewModel.canContinueManualDirect else { return false }
@@ -488,7 +494,8 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 activity.settling = false
             }
         }
-        backgroundActivity = activity
+        hasHeldDirectReceipt = activity.heldReceipt
+        backgroundActivity = (activity.inFlight, activity.settling)
         #endif
     }
 
@@ -528,7 +535,9 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     }
     @Published private(set) var hasPendingSleepTransition = false
     @Published private var acceptedFinalizationHold: AcceptedFinalizationHold?
+    @Published private var hasHeldDirectReceipt = false
     var acceptedFinalizationRecoveryMessage: String? {
+        if hasHeldDirectReceipt { return FileOutbox.DirectHold.legacyReceipt.correctiveAction }
         guard let hold = acceptedFinalizationHold,
               hold.affectedTypeCodes.contains(HealthBridgeHealthType.sleepAnalysis.typeCode) else { return nil }
         switch hold.reason {
@@ -1021,18 +1030,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         self.readAnchoredQuantityChanges = readAnchoredQuantityChanges
         self.requestProjectionReadAuthorization = requestProjectionReadAuthorization
         self.scheduleDirectBackgroundUploads = scheduleDirectBackgroundUploads
-        #if os(iOS)
-        self.retainedBackgroundUploadOwnership = retainedBackgroundUploadOwnership ?? {
-            itemID, receiverGeneration, receiverBindingID in
-            BackgroundURLSessionOutboxUploader.shared.hasRetainedTaskOwnership(
-                itemID: itemID,
-                receiverGeneration: receiverGeneration,
-                receiverBindingID: receiverBindingID
-            )
-        }
-        #else
         self.retainedBackgroundUploadOwnership = retainedBackgroundUploadOwnership
-        #endif
         self.cancelInheritedLegacyUploads = cancelInheritedLegacyUploads
         self.terminalBackgroundPayloadDrain = terminalBackgroundPayloadDrain
         self.platformBackgroundPayloadDrain = platformBackgroundPayloadDrain
@@ -1267,6 +1265,13 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             if ready != nil { return (.pending, generation) }
             if let hold = try outbox.directHold(items, generation: scope.generation) {
                 return (.held(hold), generation)
+            }
+            let held = try heldReceiptIDs(binding: scope.binding)
+            if !held.isEmpty, try outbox.directUploadWindow(
+                items, generation: scope.generation, owned: held.intersection(items.map(\.id)),
+                limit: 1, now: .distantFuture, accountForProbe: false
+            ).isEmpty {
+                return (.held(.legacyReceipt), generation)
             }
             return (items.isEmpty ? .empty : .pending, generation)
         } catch {
@@ -1594,6 +1599,10 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     }
 
     func disconnectReceiver() async -> DisconnectReceiverOutcome {
+        #if os(iOS)
+        let finishSettlement = backgroundUploader.beginDisconnectSettlement()
+        defer { finishSettlement() }
+        #endif
         guard terminalUserActionAdmissionIsOpen else {
             return .rejected(
                 message: "Another connection change is already in progress. Your saved server connection was not changed.",
@@ -3131,6 +3140,10 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             let hold = try outbox.acceptedFinalizationHold()
             if !taskUIPublicationIsSuppressed { acceptedFinalizationHold = hold }
             if hold != nil {
+                receiptsBlockTransition = true
+            } else if pendingItemCount == 0, settingsStore.activeTransport == .directHTTP,
+                      let binding = settingsStore.receiverBindingID, try !heldReceiptIDs(binding: binding).isEmpty {
+                // A missing file can still be recoverable from the Sleep journal.
                 receiptsBlockTransition = true
             } else if pendingItemCount == 0 {
                 let mayRetirePlainDirectReceipts = outboxIdentityAdmissionWasReady
@@ -8507,9 +8520,26 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         hasTransientPrivateStorageFailure = false
     }
 
+    private func heldReceiptIDs(binding: String) throws -> Set<String> {
+        #if os(iOS)
+        return try backgroundUploader.heldReceiptIDs(binding: binding)
+        #else
+        return []
+        #endif
+    }
+
     private func backgroundOwnsSleepUpload(_ transition: SleepSyncPendingTransition) async -> Bool {
-        guard let itemID = transition.outboxItemID, let retainedBackgroundUploadOwnership else { return false }
-        return await retainedBackgroundUploadOwnership(itemID, transition.connectionGeneration, transition.receiverBindingID)
+        guard let itemID = transition.outboxItemID else { return false }
+        if let retainedBackgroundUploadOwnership {
+            return await retainedBackgroundUploadOwnership(itemID, transition.connectionGeneration, transition.receiverBindingID)
+        }
+        #if os(iOS)
+        return backgroundUploader.hasRetainedTaskOwnership(
+            itemID: itemID, receiverGeneration: transition.connectionGeneration, receiverBindingID: transition.receiverBindingID
+        )
+        #else
+        return false
+        #endif
     }
 
     private func matchingPendingSleepOutboxItems(
@@ -8861,7 +8891,10 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
               try outbox.uploadablePendingItems(for: receiverIdentity) == allPending else {
             throw CancellationError()
         }
-        var protectedIDs = retainedOwners
+        let receiptIDs = try heldReceiptIDs(binding: receiverIdentity)
+        let heldFiles = receiptIDs.intersection(allPending.map(\.id))
+        let holdsMissingSleep = receiptIDs != heldFiles
+        var protectedIDs = retainedOwners.union(heldFiles)
         #if os(iOS)
         if hasNutrition {
             for item in allPending where backgroundUploader.hasRetainedTaskOwnership(
@@ -8882,13 +8915,14 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         while !pendingItems.isEmpty {
             let item: FileOutboxItem
             let first = pendingItems[pendingItems.startIndex]
-            if try executionMode == .automatic || outbox.exceedsDirectLimit(first) {
+            if try executionMode == .automatic || !receiptIDs.isEmpty || outbox.exceedsDirectLimit(first) {
                 guard let next = try outbox.directUploadWindow(
                     Array(pendingItems), generation: expectedGeneration, owned: protectedIDs, limit: 1, now: directRetryNow()
                 ).first else {
-                    if executionMode == .foreground { throw BatchSizeError.oversizedPendingUpload }
+                    if executionMode == .foreground && receiptIDs.isEmpty { throw BatchSizeError.oversizedPendingUpload }
                     break
                 }
+                if holdsMissingSleep, try outbox.preparedNutritionPayload(for: next)?.mayContainSleep != false { break }
                 item = next
             } else {
                 item = first

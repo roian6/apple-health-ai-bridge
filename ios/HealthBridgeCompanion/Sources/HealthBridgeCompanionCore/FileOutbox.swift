@@ -2878,7 +2878,7 @@ public final class FileOutbox {
         Set(try loadManifest()?.directRetries?.compactMap { $0.value.uncertain || $0.value.auth ? $0.key : nil } ?? [])
     }
 
-    enum DirectHold: Equatable, CaseIterable { case credentials, rejected, oversized, legacyLedger, sleepGeneration }
+    enum DirectHold: Equatable, CaseIterable { case credentials, rejected, oversized, legacyLedger, sleepGeneration, legacyReceipt }
 
     // The unpublished group owns every sequence number, including a prefix
     // already renamed by an older writer. Never install it just to skip it.

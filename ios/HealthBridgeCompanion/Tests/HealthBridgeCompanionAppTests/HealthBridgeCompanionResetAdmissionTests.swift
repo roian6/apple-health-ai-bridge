@@ -2465,6 +2465,156 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         live.uploader.flightChanged = prior
     }
 
+    private func journalLegacyAcceptance(
+        _ item: FileOutboxItem, owners: FileBackgroundUploadTaskOwnershipStore, binding: String, generation: String
+    ) throws {
+        let bytes = Data(#"{"statusCode":202,"hadTransportError":false,"countsMatched":true}"#.utf8)
+        // A fresh session can allocate the first task identifier again.
+        try owners.begin(.init(
+            taskID: 1, itemID: item.id, receiverGeneration: generation, receiverBindingID: binding,
+            completion: JSONDecoder().decode(BackgroundUploadTaskCompletion.self, from: bytes)
+        ))
+    }
+
+    func testRoundFivePayloadlessLegacySleepReceiptBlocksRecreationAcrossSyncs() async throws {
+        let fixture = try DirectSleepPreparationFixture()
+        defer { fixture.cleanUp() }
+        let generation = fixture.settings.receiverSettingsGenerationToken
+        let binding = try XCTUnwrap(fixture.settings.receiverBindingID)
+        let transition = try XCTUnwrap(SleepSyncBatchFactory.makeAnchoredSleepTransition(
+            previousManifest: fixture.initialManifest,
+            changes: .init(addedSamples: [], deletedSamples: [], anchorCursorValue: fixture.nextAnchor, receivedAt: Date()),
+            receiverSettingsGeneration: generation, historyDepth: .allAvailable, historyStartDate: nil
+        ))
+        let bytes = try HealthBridgeBatchEncoder().encode(transition.batch)
+        let item = try fixture.outbox.enqueue(bytes, receiverIdentity: binding)
+        let pending = SleepSyncPendingTransition(payload: bytes, manifest: transition.manifest,
+            receiverBindingID: binding, connectionGeneration: generation, outboxItemID: item.id)
+        let sleep = try FileSleepSyncManifestStore(fileURL: fixture.root.appendingPathComponent("sleep-sync-manifest-v1.json"))
+        try sleep.saveManifest(fixture.initialManifest)
+        try sleep.savePendingTransition(pending)
+        let path = fixture.root.appendingPathComponent("tasks")
+        try journalLegacyAcceptance(item, owners: FileBackgroundUploadTaskOwnershipStore(fileURL: path),
+                                    binding: binding, generation: generation)
+        try FileManager.default.removeItem(at: item.fileURL)
+        let queue = try FileOutbox(directory: fixture.outbox.directoryURL)
+        let owners = try FileBackgroundUploadTaskOwnershipStore(fileURL: path)
+        let uploader = BackgroundURLSessionOutboxUploader(receiverSettingsStore: fixture.settings, taskOwnershipStore: owners)
+        uploader.testConfiguration = .ephemeral
+        uploader.testConfiguration?.protocolClasses = [PayloadFenceURLProtocol.self]
+        _ = try? await uploader.schedulePendingUploads(
+            outbox: queue, receiverURL: XCTUnwrap(URL(string: fixture.settings.receiverURLString)),
+            bearerToken: fixture.settings.loadBearerToken(), receiverGeneration: generation,
+            receiverBindingID: binding, isUploadAllowed: { false }
+        )
+        XCTAssertEqual(try owners.records().map(\.itemID), [item.id])
+        var attempts = 0
+        let runtime = try await makeIssue96CodecRuntime(fixture, store: sleep, outbox: queue, beforeBootstrap: { vm in
+            vm.observeBackgroundUploads(uploader)
+            vm.observeSleepEnqueueAttemptForTesting = { attempts += 1 }
+        })
+        for _ in 0..<2 {
+            await runtime.automaticSyncRuntime.runAutomaticSync(reason: .launchCatchUp)
+            await runtime.viewModel.waitForBootstrapAndForegroundWork()
+            XCTAssertEqual(try owners.records().map(\.itemID), [item.id])
+            XCTAssertEqual(attempts, 0)
+            XCTAssertTrue(fixture.recorder.payloads.isEmpty)
+            XCTAssertTrue(try queue.pendingItems().isEmpty)
+            XCTAssertEqual(try sleep.loadPendingTransition(), pending)
+            XCTAssertEqual(try sleep.loadManifest(), fixture.initialManifest)
+            XCTAssertEqual(try fixture.background.loadPendingObserverTypeCodeGenerations(), fixture.generations)
+            XCTAssertNil(runtime.viewModel.lastAcceptedTransferObservation)
+        }
+    }
+
+    func testRoundFiveColdLegacyHoldAllowsOnlyIndependentDirectUploads() async throws {
+        let fixture = try Issue63StreamFixture()
+        let base = fixture.base
+        defer { base.cleanUp() }
+        let live = try LiveUploads(base)
+        let held = try live.enqueue("heart_rate")
+        let dependent = try live.enqueue("heart_rate")
+        let independent = try live.enqueue("weight")
+        let expected = try Data(contentsOf: independent.fileURL)
+        try journalLegacyAcceptance(held, owners: live.owners, binding: live.binding, generation: live.generation)
+        let cold = try LiveUploads(base)
+        await cold.recover()
+        let runtime = try await makeIssue63StreamRuntime(fixture, eligible: [], foreground: false, cold: true)
+        let vm = runtime.viewModel
+        vm.observeBackgroundUploads(cold.uploader)
+        vm.directApplicationState = { (false, 0) }
+        await vm.bootstrap()
+        await runtime.automaticSyncRuntime.waitForForegroundCatchUp()
+        await vm.waitForBootstrapAndForegroundWork()
+        XCTAssertTrue(vm.automaticSyncRuntimeIsReady, vm.statusMessage)
+        XCTAssertEqual(vm.backgroundInFlightCount, 0)
+        let barrier = BackgroundURLSessionOutboxUploader.CollectionBarrier()
+        let result = try await cold.schedule(barrier)
+        barrier.release()
+        await waitForJournal(cold, settled: true)
+        XCTAssertEqual(result.resumed, [independent.id])
+        XCTAssertEqual(base.recorder.payloads, [expected])
+        XCTAssertEqual(try cold.queue.pendingItems(), [held, dependent])
+        let manual = try cold.enqueue("respiratory_rate")
+        let manualBytes = try Data(contentsOf: manual.fileURL)
+        vm.directApplicationState = { (true, 30) }
+        var entered = false
+        _ = await vm.performManualSyncOpportunity { entered = true; return true }
+        await vm.waitForBootstrapAndForegroundWork()
+        XCTAssertTrue(entered)
+        XCTAssertEqual(base.recorder.payloads, [expected, manualBytes])
+        XCTAssertEqual(try cold.queue.pendingItems(), [held, dependent])
+        XCTAssertEqual(try cold.owners.records().map(\.itemID), [held.id])
+        XCTAssertFalse(vm.hasQueuedDirectUploads)
+        XCTAssertTrue(vm.acceptedFinalizationRecoveryMessage?.contains("Reset Private Sync State") == true)
+        guard case .rejected(let message, _, true) = await vm.disconnectReceiver() else {
+            return XCTFail("The held receipt must block disconnect")
+        }
+        XCTAssertTrue(message.contains("Recovery"))
+        XCTAssertFalse(message.contains("tap Sync Now"))
+    }
+
+    func testRoundFiveDisconnectReadFailureCannotRefillOnRejectionRefresh() async throws {
+        let fixture = try Issue63StreamFixture()
+        let base = fixture.base
+        defer { base.cleanUp() }
+        let runtime = try await makeIssue63StreamRuntime(fixture, eligible: [], foreground: false, realUploads: true)
+        let files = OwnerRemovalFault()
+        let live = try LiveUploads(base, ownerFiles: files)
+        let vm = runtime.viewModel
+        vm.observeBackgroundUploads(live.uploader)
+        live.uploader.setAutomaticContinuationAdmissionOpen(true)
+        let item = try live.enqueue("heart_rate")
+        let barrier = BackgroundURLSessionOutboxUploader.CollectionBarrier()
+        let result = try await live.schedule(barrier)
+        XCTAssertEqual(result.resumed, [item.id])
+        await waitForJournal(live, settled: false)
+        files.deferUnlink = true
+        let blocked = expectation(description: "A retired but owner removal remains pending")
+        let prior = live.uploader.flightChanged
+        live.uploader.flightChanged = {
+            prior?()
+            if files.unlinkDeferred {
+                live.uploader.flightChanged = prior
+                blocked.fulfill()
+            }
+        }
+        barrier.release()
+        await fulfillment(of: [blocked], timeout: 8)
+        XCTAssertTrue(try live.queue.pendingItems().isEmpty)
+        let other = try live.enqueue("weight")
+        files.releaseAfterNextFailure = true
+        guard case .rejected(_, 1, true) = await vm.disconnectReceiver() else {
+            return XCTFail("Unreadable receipts must reject disconnect")
+        }
+        XCTAssertFalse(files.deferUnlink)
+        XCTAssertTrue(try live.owners.records().isEmpty)
+        await waitForJournal(live, settled: true)
+        XCTAssertEqual(try live.queue.pendingItems(), [other])
+        XCTAssertEqual(base.recorder.payloads.count, 1)
+        XCTAssertTrue(live.uploader.automaticContinuationAdmissionIsOpen)
+    }
+
     func testRoundFourLegacyAcceptedReceiptSurvivesColdRecoveryAndSecondWake() async throws {
         let base = try AutomaticStepsFaultFixture()
         defer { base.cleanUp() }
@@ -10021,11 +10171,13 @@ private final class RejectingStartMarkerDefaults: UserDefaults, @unchecked Senda
 
 private final class OwnerRemovalFault: FileManager, @unchecked Sendable {
     var deferUnlink = false
+    var releaseAfterNextFailure = false
     private(set) var unlinkDeferred = false
 
     override func removeItem(at url: URL) throws {
         if deferUnlink {
             unlinkDeferred = true
+            if releaseAfterNextFailure { deferUnlink = false }
             throw CocoaError(.fileWriteUnknown)
         }
         try super.removeItem(at: url)
