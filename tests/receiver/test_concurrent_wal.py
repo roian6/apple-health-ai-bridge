@@ -77,6 +77,53 @@ def test_wal_turnover_drains_descriptors_with_overlapping_access(
     assert _committed(db) == 1
 
 
+def test_idle_rollback_connection_does_not_pin_later_wal_sidecars(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "receiver.sqlite"
+    database.initialize_database(db)
+    with connect_database(db) as idle:
+        with connect_database(db) as setup:
+            assert setup.execute("pragma journal_mode=wal").fetchone() == ("wal",)
+        for _ in range(135):
+            with connect_database(db) as other:
+                assert fetch_one_int(other, "select count(*) from sync_runs") == 0
+        assert idle.execute("pragma integrity_check").fetchone() == ("ok",)
+
+
+def test_paused_wal_opener_preserves_upload_capacity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = _wal_store(tmp_path)
+    _disable_diagnostic_saves(monkeypatch)
+    paused, resume = Event(), Event()
+
+    def pause_before_join(connection: sqlite3.Connection, sql: str) -> int:
+        if sql == "pragma schema_version" and current_thread().name.startswith(
+            "opener"
+        ):
+            paused.set()
+            assert resume.wait(15)
+        return fetch_one_int(connection, sql)
+
+    monkeypatch.setattr(database, "fetch_one_int", pause_before_join)
+    with (
+        running_receiver(db) as port,
+        ThreadPoolExecutor(max_workers=1, thread_name_prefix="opener") as pool,
+    ):
+        reader = pool.submit(_committed, db)
+        try:
+            assert paused.wait(3)
+            body = FIXTURE_PATH.read_bytes()
+            for _ in range(40):
+                reply = post_raw_batch(port, TOKEN, body)
+                assert (reply.status, reply.body) == (202, SUCCESS_BODY)
+        finally:
+            resume.set()
+        assert reader.result(timeout=5) == 40
+    assert _committed(db) == 40
+
+
 def test_last_close_cannot_unlink_sidecar_during_validation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

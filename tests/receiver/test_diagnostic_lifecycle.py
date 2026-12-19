@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import logging
+import multiprocessing
 import os
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, nullcontext, redirect_stderr
 from http import HTTPStatus
@@ -265,6 +267,42 @@ def test_stalled_writer_cannot_stop_replacement(
             successor.record(REJECTED)
             assert flushed.wait(3)
             assert read_report(db).http_24h[0].count == 2
+
+
+def _stop_writer_ahead_of_clock(db: Path) -> None:
+    now, now_ns = time.time, time.time_ns
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(time, "time", lambda: now() + 30)
+        patch.setattr(time, "time_ns", lambda: now_ns() + 30_000_000_000)
+        flushed = _observe_flush(patch)
+        with closing(ReceiverDiagnostics(db)) as writer:
+            writer.record(REJECTED)
+            assert flushed.wait(5)
+        assert read_report(db).service == "stopped"
+
+
+def test_clock_rollback_between_processes_preserves_replacement_writer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = tmp_path / "db"
+    initialize_database(db)
+    previous = multiprocessing.get_context("spawn").Process(
+        target=_stop_writer_ahead_of_clock, args=(db,)
+    )
+    previous.start()
+    previous.join(timeout=15)
+    assert previous.exitcode == 0
+    flushed = _observe_flush(monkeypatch)
+    with closing(ReceiverDiagnostics(db)) as replacement:
+        for count in (1, 2):
+            flushed.clear()
+            replacement.heartbeat()
+            replacement.record(Observation(Route.PAIRING, HTTPStatus.NOT_FOUND, 1))
+            assert flushed.wait(3)
+            report = read_report(db)
+            assert report.service == "recent_heartbeat"
+            assert [o.count for o in report.http_24h if o.route == "pairing"] == [count]
+    assert read_report(db).service == "stopped"
 
 
 def test_live_writer_cannot_replace_newer_generation(

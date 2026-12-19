@@ -116,6 +116,11 @@ def open_database_lock_fd(
         register_database_descriptor(
             fd, writable=create, sidecar=db_path if optional_sidecar else None
         )
+    except FileNotFoundError:
+        retire_database_descriptor(
+            fd, vanished_sidecar=db_path if optional_sidecar else None
+        )
+        raise
     except OSError:
         retire_database_descriptor(fd)
         raise

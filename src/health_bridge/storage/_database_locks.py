@@ -1,4 +1,5 @@
 import os
+import secrets
 import sys
 from collections.abc import Generator
 from contextlib import contextmanager
@@ -6,6 +7,7 @@ from pathlib import Path
 from typing import Final
 
 import health_bridge.storage._database_lock_files as database_lock_files
+from health_bridge.private_files import require_private_parent
 from health_bridge.storage._database_descriptors import (
     database_descriptor_lifetime,
     retire_database_descriptor,
@@ -21,6 +23,45 @@ from health_bridge.storage._database_lock_files import (
 
 DATABASE_LIFECYCLE_LOCK_SUFFIX: Final = ".lifecycle.lock"
 DATABASE_ACCESS_LOCK_SUFFIX: Final = ".access.lock"
+_SEQUENCE_PREFIX: Final = b"HB-receiver-v1:"
+_SEQUENCE_BYTES: Final = 8
+
+
+def receiver_generation(db_path: Path, *, advance: bool) -> int:
+    """Order receiver starts independently of the clock and SQLite contention."""
+    require_private_parent(db_path.parent)
+    plan = DatabaseLockPlan(
+        suffix=".receiver.lock",
+        exclusive=advance,
+        create=advance,
+        nonblocking=True,
+        lock_database=False,
+        optional_lock_file=False,
+    )
+    with _database_file_lock(db_path, plan) as fd:
+        if fd is None:
+            raise FileNotFoundError
+        size = len(_SEQUENCE_PREFIX) + _SEQUENCE_BYTES
+        data = os.pread(fd, size + 1, 0)
+        if not data and advance:
+            # Start a distinct sequence if a store was restored without its locks.
+            generation = secrets.randbits(62)
+        elif len(data) == size and data.startswith(_SEQUENCE_PREFIX):
+            generation = int.from_bytes(data[-_SEQUENCE_BYTES:], "big")
+        else:
+            message = "invalid receiver generation file"
+            raise OSError(message)
+        if generation >= (1 << 63) - int(advance):
+            message = "receiver generation out of range"
+            raise OSError(message)
+        if advance:
+            generation += 1
+            data = _SEQUENCE_PREFIX + generation.to_bytes(_SEQUENCE_BYTES, "big")
+            if os.pwrite(fd, data, 0) != size:
+                message = "incomplete receiver generation write"
+                raise OSError(message)
+            os.fsync(fd)
+        return generation
 
 
 @contextmanager
@@ -75,7 +116,7 @@ def database_access_lock(
 def _database_file_lock(
     db_path: Path,
     plan: DatabaseLockPlan,
-) -> Generator[None, None, None]:
+) -> Generator[int | None, None, None]:
     if os.name != "posix":
         message = "database file locking is unavailable on this platform"
         raise OSError(message)
@@ -115,7 +156,7 @@ def _database_file_lock(
                             exclusive=plan.exclusive,
                             nonblocking=plan.nonblocking,
                         ):
-                            yield
+                            yield lock_fd
                     finally:
                         if database_fd is not None:
                             retire_database_descriptor(database_fd)

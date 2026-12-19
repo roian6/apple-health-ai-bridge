@@ -17,6 +17,7 @@ from threading import Event, Lock, Thread
 from typing import TYPE_CHECKING, Final, final
 
 from health_bridge.receiver.diagnostic_log import DiagnosticLog
+from health_bridge.storage._database_locks import receiver_generation
 from health_bridge.storage.database import connect_database
 
 if TYPE_CHECKING:
@@ -139,23 +140,20 @@ _FLUSH_SECONDS: Final = 0.05
 _DRAIN_SECONDS: Final = 0.5
 
 
-@final
-class _GenerationClock:
-    """Order starts before scheduling worker I/O, including same-clock-tick starts."""
-
-    def __init__(self) -> None:
-        self._lock = Lock()
-        self._last = 0
-
-    def start(self) -> int:
-        with self._lock:
-            self._last = max(time.time_ns(), self._last + 1)
-            # Original 017 generations were nonnegative random integers.
-            # Ordered generations sort before them, newest first.
-            return -self._last
-
-
-_GENERATIONS: Final = _GenerationClock()
+def _reserve_generation(db: Path) -> int | None:
+    # Serialize simultaneous starts before scheduling either writer. A stuck
+    # lock must not block service startup. Never retry an unordered start
+    # after the worker has been scheduled and a successor could have claimed.
+    deadline = time.monotonic() + _FLUSH_SECONDS
+    while True:
+        try:
+            return receiver_generation(db, advance=True)
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(0.005)
+        except OSError:
+            return None
 
 
 @dataclass(slots=True)
@@ -177,7 +175,7 @@ class ReceiverDiagnostics:
 
     def __init__(self, db: Path) -> None:
         self.db_path = db
-        self._generation = _GENERATIONS.start()
+        self._generation = _reserve_generation(db)
         self._started = int(time.time())
         self._pulse = self._started
         self._next_heartbeat = 0.0
@@ -348,6 +346,9 @@ class ReceiverDiagnostics:
     def _save(self, rows: _Buckets, *, stopped: bool) -> None:
         if self._cancelled.is_set():
             return
+        if self._generation is None:
+            message = "receiver generation unavailable"
+            raise OSError(message)
         with self._state:
             pulse = self._pulse
         with connect_database(self.db_path, nonblocking=True) as connection:
@@ -356,19 +357,17 @@ class ReceiverDiagnostics:
             _ = connection.execute("begin immediate")
             if self._cancelled.is_set():
                 return
+            # Check first claims and unclaimed drains under SQLite's write
+            # lock. Older stores used random or clock-based generations.
+            if not self._saved_pulse and self._generation != receiver_generation(
+                self.db_path, advance=False
+            ):
+                self._cancelled.set()
+                return
             draining_unclaimed = not self._saved_pulse and self._stop.is_set()
-            if draining_unclaimed:
-                # Drain counters without acquiring the service row. Discard
-                # even those counters if a successor already took over.
-                if (
-                    connection.execute(
-                        "select 1 from receiver_service where generation < ?",
-                        (self._generation,),
-                    ).fetchone()
-                    is not None
-                ):
-                    return
-            elif not self._write_service(connection, pulse, stopped=stopped):
+            if not draining_unclaimed and not self._write_service(
+                connection, pulse, stopped=stopped
+            ):
                 self._cancelled.set()
                 return
             _ = connection.executemany(
@@ -404,8 +403,7 @@ class ReceiverDiagnostics:
                 on conflict(singleton) do update set
                     started_at=excluded.started_at, heartbeat=excluded.heartbeat,
                     stopped=excluded.stopped, dropped_events=excluded.dropped_events,
-                    generation=excluded.generation
-                where receiver_service.generation > excluded.generation""",
+                    generation=excluded.generation""",
                 (self._started, pulse, stopped, self._dropped, self._generation),
             )
             return claim.rowcount == 1

@@ -111,6 +111,41 @@ def test_real_commit_can_remove_opened_journal_but_cannot_replace_it(
         assert fetch_one_int(connection, "select count(*) from synthetic_race") == 1
 
 
+def test_disappearing_journals_preserve_reader_capacity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = tmp_path / "synthetic.sqlite"
+    initialize_database(db)
+    journal = Path(f"{db}-journal")
+    real_open = os.open
+
+    with connect_database(db) as writer:
+        _ = writer.execute("create table synthetic_race (value integer)")
+
+        def commit_after_open(
+            path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+            flags: int,
+            mode: int = 0o777,
+            *,
+            dir_fd: int | None = None,
+        ) -> int:
+            fd = real_open(path, flags, mode, dir_fd=dir_fd)
+            if path == journal:
+                writer.commit()
+                assert os.fstat(fd).st_nlink == 0
+            return fd
+
+        monkeypatch.setattr(os, "open", commit_after_open)
+        for count in range(1, 301):
+            _ = writer.execute("insert into synthetic_race values (1)")
+            with connect_database(db) as reader:
+                assert (
+                    fetch_one_int(reader, "select count(*) from synthetic_race")
+                    == count
+                )
+        assert writer.execute("pragma integrity_check").fetchone() == ("ok",)
+
+
 @pytest.mark.parametrize("kind", ["symlink", "hardlink", "fifo"])
 def test_present_invalid_sidecar_is_not_treated_as_vanished(
     tmp_path: Path, kind: Literal["symlink", "hardlink", "fifo"]

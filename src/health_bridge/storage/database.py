@@ -171,19 +171,26 @@ def _open_database(
             if nonblocking
             else sqlite3.connect(db_path)
         )
-        owner.connections += 1
+    wal_attached = False
     try:
         with owner.transitions:
             _verify_database_files(db_path, identity, create=not nonblocking)
         _ = connection.execute("pragma foreign_keys = on")
-        # Join the WAL before handing the connection to a caller that
-        # may idle. A bare sqlite3.connect does not pin its sidecars.
+        # A bare connection cannot pin WAL sidecars. Read outside transitions
+        # so a writer can validate and commit while this read is blocked.
+        # SQLite itself pins the linked sidecars once the read succeeds.
         _ = fetch_one_int(connection, "pragma schema_version")
+        # An idle rollback-mode connection does not participate if another
+        # connection subsequently enables WAL.
+        if connection.execute("pragma journal_mode").fetchone() == ("wal",):
+            with owner.transitions:
+                owner.wal_connections += 1
+                wal_attached = True
         yield connection, identity
     finally:
         with owner.transitions:
             connection.close()
-            owner.connection_closed()
+            owner.connection_closed(wal_attached=wal_attached)
 
 
 def _verify_database_files(
