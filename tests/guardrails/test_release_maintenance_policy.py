@@ -388,6 +388,7 @@ def test_count_distinct_reviewers_under_stricter_rules(
     ("field", "value"),
     [
         ("conclusion", "failure"),
+        ("conclusion", "cancelled"),
         ("conclusion", "skipped"),
         ("status", "in_progress"),
         ("head_sha", "b" * 40),
@@ -396,13 +397,14 @@ def test_count_distinct_reviewers_under_stricter_rules(
         ("event", "pull_request"),
     ],
 )
+@pytest.mark.parametrize("workflow", ["python.yml", "ios.yml"])
 def test_checks_bind_successful_main_push_execution(
-    graph: ReleaseGraph, field: str, value: str
+    graph: ReleaseGraph, field: str, value: str, workflow: str
 ) -> None:
     payload = graph.read()
     route = (
         PREFIX
-        + f"/actions/workflows/python.yml/runs?head_sha={graph.target}"
+        + f"/actions/workflows/{workflow}/runs?head_sha={graph.target}"
         + "&event=push&per_page=100&page=1"
     )
     runs = obj(payload[route])["workflow_runs"]
