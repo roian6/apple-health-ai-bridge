@@ -960,23 +960,6 @@ def test_ios_pairing_errors_allow_retry_and_confirmed_cancellation() -> None:
     assert "metrics.redirectCount" in background_uploader
 
 
-def test_different_setup_link_is_rejected_before_bootstrap_retry() -> None:
-    view_model = Path(
-        "ios/HealthBridgeCompanion/App/HealthBridgeCompanionViewModel.swift"
-    ).read_text(encoding="utf-8")
-    import_start = view_model.index("func importPairingURL(_ url: URL) async")
-    import_end = view_model.index("private func performImportPairingURL", import_start)
-    implementation = view_model[import_start:import_end]
-
-    decision = "ReceiverIncomingPairingPolicy.decision"
-    rejection = "case .rejectDifferentPending:"
-    bootstrap = "await bootstrap()"
-    assert decision in implementation
-    assert rejection in implementation
-    assert implementation.index(rejection) < implementation.index(bootstrap)
-    assert "A different pairing is already pending" in implementation
-
-
 def test_ios_companion_declares_healthkit_background_delivery_capability() -> None:
     # Given / When
     entitlements = _parse_plist(ENTITLEMENTS_PLIST)
@@ -1363,37 +1346,6 @@ def test_ios_pairing_cancel_and_repair_stops_inflight_sync_before_deletion() -> 
     first_cancellation = receiver_client.index("try Task.checkCancellation()")
     promotion = receiver_client.index("try settingsStore.save(")
     assert first_cancellation < promotion
-
-
-def test_ios_pairing_cancellation_marker_precedes_receiver_deletion() -> None:
-    receiver_client = Path(
-        "ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore/ReceiverClient.swift"
-    ).read_text()
-    marker_begin_start = receiver_client.index("public func beginPendingCancellation(")
-    coordinator_cancel_start = receiver_client.index(
-        "public func cancelPendingPairing(", marker_begin_start
-    )
-    marker_begin_body = receiver_client[marker_begin_start:coordinator_cancel_start]
-    settings_marker = marker_begin_body.index(
-        "settingsStore.beginTerminalCancellationIntent("
-    )
-    state_marker = marker_begin_body.index("stateStore.beginPendingCancellation(")
-    assert settings_marker < state_marker
-
-    finish_start = receiver_client.index(
-        "public func finishPendingCancellationIfNeeded(", coordinator_cancel_start
-    )
-    coordinator_cancel_body = receiver_client[coordinator_cancel_start:finish_start]
-    marker_begin = coordinator_cancel_body.index("beginPendingCancellation(")
-    finish_call = coordinator_cancel_body.index("finishPendingCancellationIfNeeded(")
-    assert marker_begin < finish_call
-
-    finish_end = receiver_client.index("private func complete(", finish_start)
-    finish_body = receiver_client[finish_start:finish_end]
-    active_clear = finish_body.index("settingsStore.clearReceiverSettings(")
-    pending_clear = finish_body.rindex("stateStore.clearPending()")
-    marker_clear = finish_body.rindex("finishPendingCancellation()")
-    assert active_clear < pending_clear < marker_clear
 
 
 def test_ios_pairing_waits_for_all_foreground_and_background_upload_paths() -> None:

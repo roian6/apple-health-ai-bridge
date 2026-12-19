@@ -4,6 +4,55 @@ import XCTest
 
 @MainActor
 final class CompanionConnectionPresentationAppTests: XCTestCase {
+    func testQueuedProbeAndVisibleScope() async throws {
+        let fixture = try NutritionFixture()
+        defer { fixture.cleanup() }
+        let vm = try await fixture.makeViewModel()
+        XCTAssertEqual(vm.automaticSyncScopeSummary, "All supported Apple Health data you allow. iOS decides background timing.")
+        fixture.receiver.status = 503
+        await vm.sendConnectionTestBatch()
+        XCTAssertTrue(vm.statusIsError, vm.statusMessage)
+        XCTAssertFalse(vm.statusMessage.contains("accepted"))
+        XCTAssertNil(vm.lastAcceptedTransferObservation)
+        XCTAssertEqual(try fixture.outbox.pendingItems().count, 1)
+        let queued = vm.statusMessage
+        await vm.checkConnection()
+        let notice = try XCTUnwrap(vm.connectionCheckNotice)
+        XCTAssertTrue(notice.message.contains("reachable"))
+        XCTAssertFalse(notice.message.contains("passed"))
+        XCTAssertEqual(vm.statusMessage, queued)
+        XCTAssertTrue(vm.statusIsError)
+        XCTAssertNil(vm.lastAcceptedTransferObservation)
+
+        fixture.receiver.status = 202
+        await vm.sendConnectionTestBatch()
+        XCTAssertFalse(vm.statusIsError, vm.statusMessage)
+        XCTAssertTrue(vm.statusMessage.contains("Receiver accepted test batch"))
+        XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty)
+        XCTAssertTrue(fixture.reads.isEmpty)
+    }
+
+    func testConnectionProbeRevalidatesAfterExclusiveHandoff() async throws {
+        let fixture = try NutritionFixture()
+        defer { fixture.cleanup() }
+        let vm = try await fixture.makeViewModel()
+        XCTAssertTrue(vm.canSendConnectionTest)
+        let generation = fixture.settings.receiverSettingsGenerationToken
+        var handoffs = 0
+        fixture.duringDirectHandoff = { [weak vm] in
+            handoffs += 1
+            vm?.bearerToken = ""
+        }
+        await vm.sendConnectionTestBatch()
+        XCTAssertEqual(handoffs, 1)
+        XCTAssertTrue(vm.statusIsError)
+        XCTAssertTrue(vm.statusMessage.contains("no longer ready"), vm.statusMessage)
+        XCTAssertTrue(fixture.receiver.routes.isEmpty)
+        XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty)
+        XCTAssertEqual(fixture.settings.receiverSettingsGenerationToken, generation)
+        XCTAssertNil(vm.lastAcceptedTransferObservation)
+    }
+
     func testPublishedMailboxUploadExplainsWhenToResume() {
         let presentation = CompanionSyncPresentation(
             snapshot: CompanionSetupSnapshot(
@@ -231,6 +280,50 @@ final class CompanionConnectionPresentationAppTests: XCTestCase {
         XCTAssertEqual(fixture.base.receiver.httpRequests, 0)
         XCTAssertTrue(try fixture.base.outbox.pendingItems().isEmpty)
         XCTAssertTrue(fixture.base.receiver.batches.isEmpty)
+    }
+
+    func testClosedAdmissionTimelineAndReopen() async throws {
+        let fixture = try NutritionFixture()
+        defer { fixture.cleanup() }
+        let entered = expectation(description: "Disconnect owns the drain")
+        let release = BackgroundURLSessionOutboxUploader.CollectionBarrier()
+        defer { release.release() }
+        let vm = try await fixture.makeViewModel(terminalBackgroundPayloadDrain: {
+            entered.fulfill()
+            await release.wait()
+            return false
+        })
+        let generation = fixture.settings.receiverSettingsGenerationToken
+        let binding = fixture.settings.receiverBindingID
+        let disconnect = Task { @MainActor in await vm.disconnectReceiver() }
+        await fulfillment(of: [entered], timeout: 5)
+        XCTAssertFalse(vm.canChangeHealthHistoryDepth)
+        XCTAssertFalse(vm.canSendConnectionTest)
+        XCTAssertFalse(vm.backgroundRefreshSchedulingAdmissionIsOpen)
+        let before = vm.statusMessage
+        let log = vm.activityLogMessages
+        vm.statusMessage = "Late result"
+        vm.setHealthHistoryDepthOption("last_30_days")
+        await vm.checkConnection()
+        await vm.importPairingURL(try XCTUnwrap(URL(string: "healthbridge://pair")))
+        XCTAssertEqual(vm.statusMessage, before)
+        XCTAssertEqual(vm.activityLogMessages, log)
+        XCTAssertEqual(vm.healthHistoryDepth, .allAvailable)
+        XCTAssertNil(vm.pairingInputError)
+        XCTAssertTrue(fixture.receiver.routes.isEmpty)
+        XCTAssertEqual(fixture.settings.receiverSettingsGenerationToken, generation)
+        release.release()
+        guard case .rejected(let message, 0, true) = await disconnect.value else {
+            return XCTFail("Incomplete drain must preserve the current connection")
+        }
+        XCTAssertTrue(message.contains("Background uploads"))
+        XCTAssertTrue(vm.statusIsError)
+        XCTAssertTrue(vm.statusMessage.contains("Disconnect failed"))
+        XCTAssertTrue(vm.canChangeHealthHistoryDepth)
+        XCTAssertTrue(vm.canSendConnectionTest)
+        XCTAssertEqual(fixture.settings.receiverBindingID, binding)
+        XCTAssertEqual(fixture.settings.receiverSettingsGenerationToken, generation)
+        XCTAssertNil(fixture.settings.terminalCancellationExpectedGeneration)
     }
 
     func testHistoryRangeCannotChangeDuringDisconnectDrainAndReopensAfterRelease() async throws {

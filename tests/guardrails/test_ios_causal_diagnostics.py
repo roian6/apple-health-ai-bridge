@@ -7,20 +7,6 @@ IOS = ROOT / "ios/HealthBridgeCompanion"
 CORE = IOS / "Sources/HealthBridgeCompanionCore"
 
 
-def test_each_automatic_healthkit_query_has_typed_start_and_result_seams() -> None:
-    source = (IOS / "App/HealthBridgeCompanionViewModel.swift").read_text()
-    for query in (
-        "let changes: HealthKitAnchoredStepChanges",
-        "let aggregates: [HealthKitDailyActivityAggregate]",
-        "let changes: HealthKitAnchoredWorkoutChanges",
-        "let changes: HealthKitAnchoredSleepChanges",
-        "let changes: HealthKitAnchoredQuantityChanges",
-    ):
-        start = source.index(query)
-        assert "noteAutomaticSyncQueryStarted(" in source[start - 180 : start]
-        assert "noteAutomaticSyncQueryResult(" in source[start : start + 900]
-
-
 def test_local_outbox_evidence_is_not_payload_or_receiver_proof() -> None:
     source = (CORE / "FileOutbox.swift").read_text()
     enqueue_start = source.index("public func enqueueSequence(")

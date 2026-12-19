@@ -119,19 +119,6 @@ def test_view_model_registers_and_syncs_unified_automatic_coverage() -> None:
     ) in call
 
 
-def test_connection_check_does_not_report_queued_test_payload_as_passed() -> None:
-    source = VIEW_MODEL.read_text()
-    check_connection = source.split("func checkConnection() async", 1)[1].split(
-        "func performPrimaryAction() async", 1
-    )[0]
-    send_test = source.split("func sendConnectionTestBatch() async", 1)[1].split(
-        "func syncRecentStepCounts", 1
-    )[0]
-
-    assert "Connection check passed. Queued uploads" not in check_connection
-    assert "statusIsError = deliveryResult.directUpload == nil" in send_test
-
-
 def test_background_entry_points_pass_explicit_sync_reasons() -> None:
     runtime = AUTOMATIC_SYNC_RUNTIME.read_text()
     app = APP.read_text()

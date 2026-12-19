@@ -177,6 +177,8 @@ final class NutritionFixture {
     let anchor: String
     var values: [String: Double] = ["weight": 70, "dietary_protein": 12]
     var reads: [String] = []
+    var beforeQuantityRead: ((String, String?, Date?, Date) throws -> Void)?
+    var duringDirectHandoff: (() -> Void)?
     var acceptedTransferResetEpochURL: URL {
         root.appendingPathComponent("accepted-transfer").appendingPathComponent("reset-epoch")
     }
@@ -207,6 +209,7 @@ final class NutritionFixture {
     }
 
     func makeViewModel(
+        bootstrap: Bool = true,
         mailbox: NutritionMailboxFixture? = nil,
         pairingOverride: ReceiverPairingStateStore? = nil,
         backgroundSyncStore: BackgroundSyncSettingsStore? = nil,
@@ -242,7 +245,9 @@ final class NutritionFixture {
             receiverClient: client, settingsStore: settings,
             pairingStateStore: pairingOverride ?? pairing,
             backgroundSyncStore: backgroundSyncStore,
-            automaticSyncDiagnosticStore: AutomaticSyncDiagnosticStore(fileURL: root.appendingPathComponent("diagnostics.json")),
+            automaticSyncDiagnosticStore: AutomaticSyncDiagnosticStore(
+                fileURL: root.appendingPathComponent("diagnostics.json"), preferences: defaults
+            ),
             healthPermissionRequestStore: CompanionHealthPermissionRequestStore(userDefaults: defaults),
             healthHistoryDepthStore: HealthHistoryDepthSelectionStore(userDefaults: defaults),
             historicalBackfillStateStore: HealthHistoricalBackfillStateStore(userDefaults: defaults),
@@ -271,7 +276,10 @@ final class NutritionFixture {
                 BackgroundUploadCancellationResult(cancelledCount: 0, fullyFinalized: true)
             },
             terminalBackgroundPayloadDrain: terminalBackgroundPayloadDrain,
-            platformBackgroundPayloadDrain: { true },
+            platformBackgroundPayloadDrain: { [weak self] in
+                self?.duringDirectHandoff?()
+                return true
+            },
             productionMailboxDelivery: mailbox.map { fixture in
                 { @MainActor in
                     fixture.delivery(outbox: deliveryOutbox, cursorStore: deliveryCursors,
@@ -280,6 +288,7 @@ final class NutritionFixture {
             },
             readAnchoredQuantityChanges: { [self] type, previous, start, now in
                 reads.append(type)
+                try beforeQuantityRead?(type, previous, start, now)
                 if ids[type] == nil { ids[type] = UUID() }
                 let samples: [HealthKitQuantitySampleSummary]
                 if let value = values[type], previous != anchor {
@@ -296,7 +305,7 @@ final class NutritionFixture {
             },
             requestProjectionReadAuthorization: requestReadAuthorization
         )
-        await vm.bootstrap()
+        if bootstrap { await vm.bootstrap() }
         return vm
     }
 

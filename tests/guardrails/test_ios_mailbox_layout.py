@@ -8,12 +8,6 @@ IOS_ROOT = ROOT / "ios" / "HealthBridgeCompanion"
 PROJECT = IOS_ROOT / "HealthBridgeCompanion.xcodeproj" / "project.pbxproj"
 ENTITLEMENTS = IOS_ROOT / "App" / "HealthBridgeCompanion.entitlements"
 INFO_PLIST = IOS_ROOT / "App" / "Info.plist"
-LAYOUT_SOURCE = (
-    IOS_ROOT / "Sources" / "HealthBridgeCompanionCore" / "MailboxLayoutV1.swift"
-)
-LOCATOR_SOURCE = (
-    IOS_ROOT / "Sources" / "HealthBridgeCompanionCore" / "MailboxLocatorV1.swift"
-)
 DEVICE_BUILD = ROOT / "scripts" / "ios-device-build.sh"
 
 
@@ -54,38 +48,3 @@ def test_signed_build_derives_and_embeds_full_source_commit() -> None:
         / "HealthBridgeCompanionCore"
         / "HealthBridgeAppIdentity.swift"
     ).read_text(encoding="utf-8")
-
-
-def test_layout_source_closes_name_and_filesystem_boundaries() -> None:
-    layout = LAYOUT_SOURCE.read_text(encoding="utf-8")
-    locator = LOCATOR_SOURCE.read_text(encoding="utf-8")
-
-    for required in (
-        'rootDirectoryName = "HealthBridgeMailbox"',
-        'versionDirectoryName = "v1"',
-        "case deliveries",
-        "case acks",
-        "case pairing",
-        "case quarantine",
-        'case delivery = "hbd"',
-        'case acknowledgment = "hba"',
-        'case invitation = "hbi"',
-        'case completion = "hbc"',
-        'case quarantine = "hbq"',
-        "maximumDeliveryBytes: Int64 = 2_097_152",
-        "maximumMetadataBytes: Int64 = 65_536",
-        'temporarySuffix = "tmp"',
-    ):
-        assert required in layout
-    for required in (
-        "lstat(",
-        "S_IFLNK",
-        "S_IFDIR",
-        "pathReplaced",
-        "containerUnavailable",
-        "posixPermissions",
-        "applicationSupportDirectory",
-        "relativeDevicePath",
-        ".atomic",
-    ):
-        assert required in locator

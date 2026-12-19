@@ -7,6 +7,78 @@ import XCTest
 #if os(macOS)
 @MainActor
 final class ProductionMailboxDeliveryReplayTests: XCTestCase {
+    func testExactHeadBeforeBoundedFallback() async throws {
+        for miss in [false, true] {
+            let fixture = try ForegroundReplayFixture()
+            defer { fixture.removeTemporaryStores() }
+            var candidates: [String] = []
+            fixture.prepareCandidate = { url in
+                candidates.append(url.lastPathComponent)
+                if miss && candidates.count == 1 { return false }
+                return MailboxAckScanner.prepareCandidateForBoundedRead(url)
+            }
+            let delivery = try fixture.delivery()
+            let publication = try await delivery.publishPendingFIFOHead()
+            XCTAssertEqual(publication.attemptedCount, 1)
+            XCTAssertEqual(publication.inspectedAcknowledgmentEntryCount, 0)
+            XCTAssertTrue(candidates.isEmpty)
+            let ack = try fixture.publishAck(for: fixture.first)
+            let report = try await delivery.reconcilePendingFIFOHeadAcknowledgment(
+                afterAcknowledgmentCheckpoint: nil, maximumAcknowledgmentFiles: 2
+            )
+            XCTAssertEqual(candidates, Array(repeating: ack.url.lastPathComponent, count: miss ? 3 : 1))
+            XCTAssertEqual(report.inspectedAcknowledgmentEntryCount, miss ? 1 : 0)
+            XCTAssertEqual(report.finalizedItemIDs, [fixture.first.id])
+            XCTAssertEqual(report.scannedFinalCount, 1)
+            XCTAssertEqual(report.scannedByteCount, Int64(ack.bytes.count))
+            XCTAssertEqual(report.ackCleanupFailureCount, 0)
+            // A fallback reopens the selected file for cleanup. Exact background hits leave cleanup to foreground.
+            XCTAssertEqual(FileManager.default.fileExists(atPath: ack.url.path), !miss)
+            XCTAssertEqual(try fixture.outbox.pendingItems().map(\.id), [fixture.second.id])
+        }
+    }
+
+    func testCommitCallbackAtAtomicReplacement() async throws {
+        let fixture = try ForegroundReplayFixture()
+        defer { fixture.removeTemporaryStores() }
+        try await fixture.publishPending()
+        let outbox = fixture.outbox
+        let id = fixture.first.id
+        let owner = try XCTUnwrap(outbox.deliveryState(for: id)?.ownership)
+        var reports: [OutboxDeliveryOwnershipV1] = []
+        func reconcile() async throws {
+            _ = try await fixture.delivery().reconcilePendingFIFOHeadAcknowledgment(
+                afterAcknowledgmentCheckpoint: nil,
+                onNewFinalization: { ownership in
+                    XCTAssertEqual(try? outbox.mailboxBoundItemsForAckScanning()
+                        .first(where: { $0.id == id })?.deliveryState?.phase, .committedFinalized)
+                    reports.append(ownership)
+                }
+            )
+        }
+        try await reconcile()
+        XCTAssertTrue(reports.isEmpty)
+        _ = try fixture.publishAck(for: fixture.first)
+        fixture.ackScanFault = { boundary in
+            if boundary == .beforeCandidateOpen { throw CancellationError() }
+        }
+        do {
+            try await reconcile()
+            XCTFail("Expected cancellation before commit")
+        } catch let error as ProductionMailboxItemDeliveryError {
+            XCTAssertEqual(error.phase, .scanAck)
+        }
+        XCTAssertTrue(reports.isEmpty)
+        fixture.ackScanFault = { _ in }
+        try await reconcile()
+        XCTAssertEqual(reports, [owner])
+        try fixture.reopenOutbox()
+        XCTAssertEqual(try fixture.outbox.deliveryState(for: id)?.ownership, owner)
+        XCTAssertEqual(try fixture.outbox.deliveryState(for: id)?.phase, .committedFinalized)
+        try await reconcile()
+        XCTAssertEqual(reports, [owner])
+    }
+
     func testStandalonePayloadPublicationFailureKeepsMailboxFIFORecoverable() async throws {
         let files = PayloadPublicationFault()
         let fixture = try ForegroundReplayFixture(fileManager: files)
@@ -608,6 +680,93 @@ final class ProductionMailboxDeliveryReplayTests: XCTestCase {
         }
         try original.write(to: url, options: .atomic)
         XCTAssertEqual(try reopen(), turn)
+    }
+
+    func testLogicalPriorityAndOrdinarySplitRecovery() async throws {
+        try await checkPublishedHeadBeforeOrdinaryRecovery()
+        for priority in [true, false] {
+            let fixture = try ForegroundReplayFixture()
+            defer { fixture.removeTemporaryStores() }
+            let outbox = fixture.outbox
+            try fixture.stage(fixture.first, through: .providerObserved)
+            _ = try fixture.publishAck(for: fixture.first)
+            fixture.cursors.rejectWrites = true
+            do {
+                _ = try await fixture.delivery().reconcilePendingFIFOHeadAcknowledgment(
+                    afterAcknowledgmentCheckpoint: nil
+                )
+                XCTFail("Expected a verified head with an interrupted cursor write")
+            } catch ProductionMailboxDeliveryPhaseError.consumeAck {}
+            fixture.cursors.rejectWrites = false
+            let state = try XCTUnwrap(outbox.deliveryState(for: fixture.first.id))
+            XCTAssertEqual(state.phase, .ackVerified)
+            let owner = try XCTUnwrap(state.ownership)
+            let context = OutboxDeliveryFinalizationContext(itemID: fixture.first.id, ownership: owner)
+
+            try await outbox.prepareNutritionCompatibility()
+            try outbox.prepareNutritionProjection(
+                for: fixture.second, payloads: (fixture.payload, fixture.payload), cursors: []
+            )
+            let sibling = try XCTUnwrap(outbox.pendingItems().first {
+                $0.id != fixture.first.id && $0.id != fixture.second.id
+            })
+            let original = try Data(contentsOf: sibling.fileURL)
+            // Only corrupt the later split after the head has passed validation.
+            fixture.cursors.afterWrite = { try (original + Data([32])).write(to: sibling.fileURL) }
+            if priority {
+                let snapshot = try XCTUnwrap(outbox.pendingFIFOHeadSnapshot(receiverIdentity: fixture.binding))
+                let finalizer = OutboxDeliveryCursorFinalizer(
+                    outbox: outbox, cursorStore: fixture.cursors, proofStore: fixture.proofs,
+                    pendingGenerationStore: fixture.pendingGenerations, fifoHeadSnapshot: snapshot
+                )
+                try finalizer.finalize(context)
+            } else {
+                let finalizer = OutboxDeliveryCursorFinalizer(outbox: outbox, cursorStore: fixture.cursors)
+                XCTAssertThrowsError(try finalizer.finalize(context)) { error in
+                    XCTAssertEqual(error as? FileOutboxNutritionError, .invalidSplit)
+                }
+            }
+            XCTAssertEqual(fixture.cursors.writes, [fixture.firstCheckpoint.cursorValue])
+            XCTAssertThrowsError(try outbox.pendingItems())
+            try original.write(to: sibling.fileURL)
+            try fixture.reopenOutbox()
+            XCTAssertEqual(try fixture.outbox.deliveryState(for: fixture.first.id)?.ownership, owner)
+        }
+    }
+
+    private func checkPublishedHeadBeforeOrdinaryRecovery() async throws {
+        let fixture = try ForegroundReplayFixture()
+        defer { fixture.removeTemporaryStores() }
+        let outbox = fixture.outbox
+        try await outbox.prepareNutritionCompatibility()
+        try outbox.prepareNutritionProjection(
+            for: fixture.first, payloads: (fixture.payload, fixture.payload), cursors: []
+        )
+        let child = try XCTUnwrap(outbox.nutritionCompatibleItems(for: fixture.binding, support: .unknown).first)
+        XCTAssertNotEqual(child.id, fixture.first.id)
+        try fixture.stage(child, through: .published)
+        let acknowledgment = try fixture.publishAck(for: child)
+        try await outbox.prepareNutritionCompatibility()
+        let prior = Set(try outbox.pendingItems().map(\.id))
+        try outbox.prepareNutritionProjection(
+            for: fixture.second, payloads: (fixture.payload, fixture.payload), cursors: []
+        )
+        let later = try XCTUnwrap(outbox.pendingItems().first { !prior.contains($0.id) })
+        let original = try Data(contentsOf: later.fileURL)
+        try (original + Data([32])).write(to: later.fileURL)
+        let snapshot = try XCTUnwrap(outbox.pendingFIFOHeadSnapshot(receiverIdentity: fixture.binding))
+        XCTAssertEqual(snapshot.item.id, child.id)
+        var reports = 0
+        do {
+            _ = try await fixture.delivery().deliverPending { _ in reports += 1 }
+            XCTFail("The ordinary pass must surface the damaged split")
+        } catch FileOutboxNutritionError.invalidSplit {}
+        XCTAssertEqual(reports, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: acknowledgment.url.path))
+        let committed = try XCTUnwrap(outbox.mailboxBoundItemsForAckScanning().first { $0.id == child.id })
+        XCTAssertEqual(committed.deliveryState?.phase, .committedFinalized)
+        XCTAssertTrue(fixture.cursors.writes.isEmpty)
+        try original.write(to: later.fileURL)
     }
 
     func testForegroundPriorityObservesPublishedSnapshotBeforeLaterSplitRecoveryFault() async throws {
@@ -2384,6 +2543,7 @@ private final class ForegroundReplayFixture {
     private let envelopeIDs = ReplayEnvelopeIDs()
     private let publisher: any MailboxEnvelopePublishing
     private let isCancelled: () -> Bool
+    var prepareCandidate: MailboxAckScanner.PrepareCandidate = MailboxAckScanner.prepareCandidateForBoundedRead
     var ackScanFault: MailboxAckScanner.Fault = { _ in }
     var observe: MailboxTransport.Observe = { url, digest in
         mailboxSHA256(try Data(contentsOf: url)) == digest
@@ -2615,7 +2775,7 @@ private final class ForegroundReplayFixture {
                 context: ackContext,
                 lookup: lookup,
                 locate: { locator },
-                fault: ackScanFault
+                fault: ackScanFault, prepareCandidate: prepareCandidate
             ),
             locate: { locator }
         )
@@ -2839,6 +2999,7 @@ private final class ForegroundReplayFixture {
 
 private final class ReplayCursorStore: SyncCursorStoring {
     private let storage = CountingSyncCursorStore()
+    var afterWrite: (() throws -> Void)?
     var rejectWrites = false
     private(set) var writes: [String] = []
 
@@ -2850,6 +3011,7 @@ private final class ReplayCursorStore: SyncCursorStoring {
         if rejectWrites { throw CocoaError(.fileWriteUnknown) }
         try storage.saveCursorValue(value, receiverBindingID: receiverBindingID, sourceKey: sourceKey, cursorKind: cursorKind)
         writes.append(value)
+        try afterWrite?()
     }
 }
 
