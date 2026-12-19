@@ -1,0 +1,189 @@
+from __future__ import annotations
+
+import os
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Barrier, Event, current_thread
+from typing import TYPE_CHECKING
+
+import pytest
+
+from health_bridge import ingest
+from health_bridge.private_files import apply_private_file_mode
+from health_bridge.receiver.diagnostics import ReceiverDiagnostics
+from health_bridge.receiver.tokens import create_receiver_token
+from health_bridge.storage import _database_lock_files as lock_files
+from health_bridge.storage import database
+from health_bridge.storage.database import connect_database, database_access_lock
+from health_bridge.storage.sqlite_rows import fetch_one_int
+from health_bridge.storage.sync_runs import insert_sync_run
+from tests.receiver.test_diagnostics import TOKEN
+from tests.receiver.test_legacy_http_contract import (
+    FIXTURE_PATH,
+    SUCCESS_BODY,
+    post_raw_batch,
+    running_receiver,
+)
+
+if TYPE_CHECKING:
+    import sqlite3
+
+    from health_bridge.contract import HealthBridgeBatchV1
+    from health_bridge.storage.models import IngestResult
+    from health_bridge.storage.sync_runs import RunOrigin
+
+
+def _wal_store(tmp_path: Path) -> Path:
+    db = tmp_path / "receiver.sqlite"
+    _ = create_receiver_token(db, label="synthetic", token=TOKEN)
+    with connect_database(db) as connection:
+        assert connection.execute("pragma journal_mode=wal").fetchone() == ("wal",)
+    return db
+
+
+def _disable_diagnostic_saves(monkeypatch: pytest.MonkeyPatch) -> None:
+    def skip(*_args: object, **_kwargs: object) -> None:
+        pass
+
+    monkeypatch.setattr(ReceiverDiagnostics, "_save", skip)
+
+
+def _committed(db: Path) -> int:
+    with connect_database(db) as connection:
+        assert connection.execute("pragma integrity_check").fetchone() == ("ok",)
+        return fetch_one_int(
+            connection, "select count(*) from sync_runs where status='succeeded'"
+        )
+
+
+def test_wal_turnover_drains_descriptors_with_overlapping_access(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = _wal_store(tmp_path)
+    _disable_diagnostic_saves(monkeypatch)
+    # Keep one access scope alive across successive last-close boundaries.
+    # Each round creates and unlinks both WAL sidecars on a new inode.
+    with (
+        running_receiver(db) as port,
+        database_access_lock(db, exclusive=False, create=False),
+    ):
+        for _ in range(135):
+            with connect_database(db) as reader:
+                assert fetch_one_int(reader, "select count(*) from sync_runs") == 0
+                with connect_database(db) as other:
+                    assert fetch_one_int(other, "select count(*) from sync_runs") == 0
+        reply = post_raw_batch(port, TOKEN, FIXTURE_PATH.read_bytes())
+        assert (reply.status, reply.body) == (202, SUCCESS_BODY)
+    assert _committed(db) == 1
+
+
+def test_last_close_cannot_unlink_sidecar_during_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = _wal_store(tmp_path)
+    active, validating, release, closing, closed = (Event() for _ in range(5))
+    real_open = os.open
+
+    def pause(
+        path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        flags: int,
+        mode: int = 0o777,
+        *,
+        dir_fd: int | None = None,
+    ) -> int:
+        fd = real_open(path, flags, mode, dir_fd=dir_fd)
+        if path == Path(f"{db}-wal") and current_thread().name.startswith("validation"):
+            validating.set()
+            assert release.wait(5)
+        return fd
+
+    def hold() -> None:
+        with connect_database(db) as connection:
+            assert fetch_one_int(connection, "select count(*) from sync_runs") == 0
+            active.set()
+            assert validating.wait(5)
+            closing.set()
+        closed.set()
+
+    with (
+        ThreadPoolExecutor(max_workers=1) as writers,
+        ThreadPoolExecutor(max_workers=1, thread_name_prefix="validation") as readers,
+    ):
+        writer = writers.submit(hold)
+        assert active.wait(3)
+        monkeypatch.setattr(os, "open", pause)
+        reader = readers.submit(_committed, db)
+        try:
+            assert closing.wait(3)
+            assert not closed.wait(0.2)
+        finally:
+            release.set()
+        writer.result(timeout=5)
+        assert reader.result(timeout=5) == 0
+
+
+@pytest.mark.parametrize("cleanup", [True, False])
+def test_upload_acknowledges_only_committed_transactions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, cleanup: bool
+) -> None:
+    db = _wal_store(tmp_path)
+    _disable_diagnostic_saves(monkeypatch)
+    inserted, fault = Event(), Event()
+    unlock = lock_files.flock_unlock
+
+    def observe_insert(
+        connection: sqlite3.Connection,
+        fixture_name: str,
+        result: IngestResult,
+        batch: HealthBridgeBatchV1 | None,
+        *,
+        origin: RunOrigin,
+    ) -> int:
+        run = insert_sync_run(connection, fixture_name, result, batch, origin=origin)
+        inserted.set()
+        return run
+
+    def fail_validation(fd: int, path: Path) -> None:
+        if inserted.is_set() and not fault.is_set():
+            fault.set()
+            raise PermissionError
+        apply_private_file_mode(fd, path)
+
+    def fail_cleanup(fd: int) -> None:
+        unlock(fd)
+        if inserted.is_set() and not fault.is_set():
+            fault.set()
+            raise OSError
+
+    with running_receiver(db) as port, monkeypatch.context() as patch:
+        patch.setattr(ingest, "insert_sync_run", observe_insert)
+        if cleanup:
+            patch.setattr(lock_files, "flock_unlock", fail_cleanup)
+        else:
+            patch.setattr(database, "apply_private_file_mode", fail_validation)
+        reply = post_raw_batch(port, TOKEN, FIXTURE_PATH.read_bytes())
+    assert fault.is_set()
+    assert reply.status == (202 if cleanup else 500)
+    assert _committed(db) == int(cleanup)
+
+
+@pytest.mark.parametrize("diagnostics", [False, True])
+def test_concurrent_wal_uploads_match_acknowledgements(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, diagnostics: bool
+) -> None:
+    db = _wal_store(tmp_path)
+    if not diagnostics:
+        _disable_diagnostic_saves(monkeypatch)
+    body = FIXTURE_PATH.read_bytes()
+    start = Barrier(4)
+
+    def client(port: int) -> int:
+        _ = start.wait(timeout=5)
+        replies = [post_raw_batch(port, TOKEN, body) for _ in range(50)]
+        return sum(
+            (reply.status, reply.body) == (202, SUCCESS_BODY) for reply in replies
+        )
+
+    with running_receiver(db) as port, ThreadPoolExecutor(max_workers=4) as pool:
+        accepted = sum(pool.map(client, [port] * 4))
+    assert _committed(db) == accepted == 200

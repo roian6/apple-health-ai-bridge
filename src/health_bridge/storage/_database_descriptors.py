@@ -10,16 +10,41 @@ from typing import Final
 
 
 @dataclass(slots=True)
-class _DescriptorLifetime:
+class DescriptorLifetime:
     # Counts overlapping access scopes; descriptors retire only after SQLite closes.
     users: int = 0
     retired: list[int] = field(default_factory=list)
     validated: dict[int, tuple[int, int, bool]] = field(default_factory=dict)
+    transitions: RLock = field(default_factory=RLock)
+    connections: int = 0
+    sidecars: set[int] = field(default_factory=set)
+    journals: set[int] = field(default_factory=set)
+
+    def connection_closed(self) -> None:
+        # Called under transitions, after SQLite close. Access scopes can
+        # overlap indefinitely even when no SQLite connection remains.
+        self.connections -= 1
+        # SQLite locks the database and WAL shared memory, never the rollback
+        # journal. A completed transaction can unlink a journal even while
+        # another connection remains open. Keep all WAL descriptors pinned
+        # until last close, and always retain linked files.
+        candidates = self.journals if self.connections else self.sidecars
+        with _MUTEX:
+            for fd in candidates.intersection(self.retired):
+                entry = os.fstat(fd)
+                if entry.st_nlink:
+                    continue
+                self.retired.remove(fd)
+                self.sidecars.remove(fd)
+                self.journals.discard(fd)
+                _ = self.validated.pop(fd, None)
+                _ = _OWNERS.pop((entry.st_dev, entry.st_ino), None)
+                os.close(fd)
 
 
 _MUTEX: Final = RLock()
-_OWNERS: Final[dict[Path | tuple[int, int], _DescriptorLifetime]] = {}
-_CURRENT: Final[ContextVar[_DescriptorLifetime | None]] = ContextVar(
+_OWNERS: Final[dict[Path | tuple[int, int], DescriptorLifetime]] = {}
+_CURRENT: Final[ContextVar[DescriptorLifetime | None]] = ContextVar(
     "database_descriptors",
     default=None,
 )
@@ -50,7 +75,7 @@ def database_descriptor_lifetime(
         except FileNotFoundError:
             identity = None
         owner = _OWNERS.get(identity) if identity is not None else None
-        owner = owner or _OWNERS.get(path) or _DescriptorLifetime()
+        owner = owner or _OWNERS.get(path) or DescriptorLifetime()
         limit = _BACKGROUND_LIMIT if background else _MAX_RETIRED
         if owner.users + len(owner.retired) >= limit:
             message = "database descriptor lifetime is busy"
@@ -71,6 +96,14 @@ def database_descriptor_lifetime(
                     os.close(fd)
                 for key in [key for key, value in _OWNERS.items() if value is owner]:
                     del _OWNERS[key]
+
+
+def current_descriptor_lifetime() -> DescriptorLifetime:
+    owner = _CURRENT.get()
+    if owner is None:
+        message = "database access lock required"
+        raise RuntimeError(message)
+    return owner
 
 
 def borrow_database_descriptor(path: Path, *, writable: bool) -> int | None:
@@ -97,7 +130,9 @@ def borrow_database_descriptor(path: Path, *, writable: bool) -> int | None:
     return None
 
 
-def register_database_descriptor(fd: int, *, writable: bool) -> None:
+def register_database_descriptor(
+    fd: int, *, writable: bool, sidecar: Path | None
+) -> None:
     owner = _CURRENT.get()
     if owner is None:
         return
@@ -109,6 +144,10 @@ def register_database_descriptor(fd: int, *, writable: bool) -> None:
             message = "database identity changed during descriptor acquisition"
             raise OSError(message)
         owner.validated[fd] = (*identity, writable)
+        if sidecar is not None:
+            owner.sidecars.add(fd)
+            if sidecar.name.endswith("-journal"):
+                owner.journals.add(fd)
 
 
 def retire_database_descriptor(fd: int, *, database_file: bool = True) -> None:

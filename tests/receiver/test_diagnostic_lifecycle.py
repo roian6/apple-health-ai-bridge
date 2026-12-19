@@ -4,7 +4,7 @@ import logging
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, redirect_stderr
+from contextlib import ExitStack, closing, nullcontext, redirect_stderr
 from http import HTTPStatus
 from subprocess import run
 from threading import Event, Thread
@@ -33,6 +33,7 @@ from tests.receiver.test_legacy_http_contract import (
 
 if TYPE_CHECKING:
     from pathlib import Path
+    from typing import Literal
 
     from health_bridge.receiver.batch_acceptance import BatchAcceptanceInput
     from health_bridge.receiver.direct_http_acceptance import DirectHTTPAcceptanceResult
@@ -87,7 +88,10 @@ def test_writer_survives_cyclic_database_path(
         assert not errors
         assert "PRIVATE_PATH" not in caplog.text
         assert "counters_unavailable" in caplog.text
+        flushed.clear()
         writer.record(REJECTED)
+        assert flushed.wait(3)
+        assert read_report(db).service == "recent_heartbeat"
     report = read_report(db)
     assert report.http_24h[0].count == report.dropped_events == 1
 
@@ -120,9 +124,10 @@ def test_wal_reader_and_diagnostic_flushes_leave_upload_capacity(
     db = tmp_path / "db"
     _ = create_receiver_token(db, label="synthetic", token=TOKEN)
     flushed = _observe_flush(monkeypatch)
+    with connect_database(db) as setup:
+        assert setup.execute("pragma journal_mode=wal").fetchone() == ("wal",)
     with running_receiver(db) as port:
         with connect_database(db) as reader:
-            assert reader.execute("pragma journal_mode=wal").fetchone() == ("wal",)
             _ = reader.execute("begin")
             assert reader.execute("select count(*) from receiver_http").fetchone() == (
                 0,
@@ -209,9 +214,14 @@ def test_concurrent_first_access_shares_writer(
             assert first.result() is second.result()
 
 
-@pytest.mark.parametrize("timeout", [True, False])
+@pytest.mark.parametrize("denied", [False, True])
+@pytest.mark.parametrize("state", ["timed_out", "closing", "active"])
 def test_stalled_writer_cannot_stop_replacement(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, timeout: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    state: Literal["timed_out", "closing", "active"],
+    denied: bool,
 ) -> None:
     db = tmp_path / "db"
     initialize_database(db)
@@ -223,12 +233,18 @@ def test_stalled_writer_cannot_stop_replacement(
         blocked.set()
         assert resume.wait(5)
 
-    with closing(ReceiverDiagnostics(db)) as first:
-        with monkeypatch.context() as patch:
+    with ExitStack() as stack:
+        access = (
+            database.database_access_lock(db, exclusive=True, create=False)
+            if denied
+            else nullcontext()
+        )
+        with access, monkeypatch.context() as patch:
             patch.setattr(DiagnosticLog, "event", stall)
+            first = stack.enter_context(closing(ReceiverDiagnostics(db)))
             first.record(REJECTED)
             assert blocked.wait(3)
-            if timeout:
+            if state == "timed_out":
                 first.close()
         flushed = _observe_flush(monkeypatch)
         with closing(ReceiverDiagnostics(db)) as successor:
@@ -238,12 +254,17 @@ def test_stalled_writer_cannot_stop_replacement(
                 assert read_report(db).service == "recent_heartbeat"
             finally:
                 resume.set()
-                first.close()
+                if state == "closing":
+                    first.close()
                 workers[0].join(timeout=3)
             assert not workers[0].is_alive()
             report = read_report(db)
             assert report.service == "recent_heartbeat"
             assert report.http_24h[0].count == 1
+            flushed.clear()
+            successor.record(REJECTED)
+            assert flushed.wait(3)
+            assert read_report(db).http_24h[0].count == 2
 
 
 def test_live_writer_cannot_replace_newer_generation(

@@ -139,6 +139,25 @@ _FLUSH_SECONDS: Final = 0.05
 _DRAIN_SECONDS: Final = 0.5
 
 
+@final
+class _GenerationClock:
+    """Order starts before scheduling worker I/O, including same-clock-tick starts."""
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._last = 0
+
+    def start(self) -> int:
+        with self._lock:
+            self._last = max(time.time_ns(), self._last + 1)
+            # Original 017 generations were nonnegative random integers.
+            # Ordered generations sort before them, newest first.
+            return -self._last
+
+
+_GENERATIONS: Final = _GenerationClock()
+
+
 @dataclass(slots=True)
 class _Bucket:
     count: int = 0
@@ -158,7 +177,7 @@ class ReceiverDiagnostics:
 
     def __init__(self, db: Path) -> None:
         self.db_path = db
-        self._generation = secrets.randbits(63)
+        self._generation = _GENERATIONS.start()
         self._started = int(time.time())
         self._pulse = self._started
         self._next_heartbeat = 0.0
@@ -269,16 +288,18 @@ class ReceiverDiagnostics:
         self._log.event(fields, accepted=batch is not None)
 
     def _run(self) -> None:
+        starting = True
         while not self._cancelled.is_set():
-            stopped = self._stop.wait(_FLUSH_SECONDS)
+            stopped = not starting and self._stop.wait(_FLUSH_SECONDS)
             try:
-                # Claim the generation before entering a potentially stalled
-                # log sink. If storage is busy, the ordinary flush still logs
-                # the events and accounts for any failed save.
-                if not self._saved_pulse:
+                if starting:
+                    # Claim before the first log event. A busy database can
+                    # be retried by a later flush while still serving.
+                    starting = False
                     with suppress(sqlite3.Error, OSError):
                         self._save({}, stopped=False)
-                self._flush(stopped=stopped)
+                else:
+                    self._flush(stopped=stopped)
             except Exception:  # noqa: BLE001 - never disclose worker tracebacks.
                 with suppress(Exception):
                     self._log.warning("diagnostics_unavailable")
@@ -335,7 +356,19 @@ class ReceiverDiagnostics:
             _ = connection.execute("begin immediate")
             if self._cancelled.is_set():
                 return
-            if not self._write_service(connection, pulse, stopped=stopped):
+            draining_unclaimed = not self._saved_pulse and self._stop.is_set()
+            if draining_unclaimed:
+                # Drain counters without acquiring the service row. Discard
+                # even those counters if a successor already took over.
+                if (
+                    connection.execute(
+                        "select 1 from receiver_service where generation < ?",
+                        (self._generation,),
+                    ).fetchone()
+                    is not None
+                ):
+                    return
+            elif not self._write_service(connection, pulse, stopped=stopped):
                 self._cancelled.set()
                 return
             _ = connection.executemany(
@@ -357,22 +390,25 @@ class ReceiverDiagnostics:
             if self._cancelled.is_set():
                 connection.rollback()
                 return
-        self._saved_pulse = pulse
+        if not draining_unclaimed:
+            self._saved_pulse = pulse
 
     def _write_service(
         self, connection: sqlite3.Connection, pulse: int, *, stopped: bool
     ) -> bool:
-        # Only the initial save can claim the singleton. Fence subsequent
-        # writes in the same transaction as the counters, even for restarts
-        # within the same second or in another process.
         if not self._saved_pulse:
-            _ = connection.execute(
-                """insert or replace into receiver_service
+            claim = connection.execute(
+                """insert into receiver_service
                 (singleton, started_at, heartbeat, stopped, dropped_events, generation)
-                values (1, ?, ?, ?, ?, ?)""",
+                values (1, ?, ?, ?, ?, ?)
+                on conflict(singleton) do update set
+                    started_at=excluded.started_at, heartbeat=excluded.heartbeat,
+                    stopped=excluded.stopped, dropped_events=excluded.dropped_events,
+                    generation=excluded.generation
+                where receiver_service.generation > excluded.generation""",
                 (self._started, pulse, stopped, self._dropped, self._generation),
             )
-            return True
+            return claim.rowcount == 1
         return (
             connection.execute(
                 """update receiver_service set heartbeat=?, stopped=?, dropped_events=?

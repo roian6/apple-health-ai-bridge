@@ -113,7 +113,9 @@ def open_database_lock_fd(
         ):
             _ = db_path.stat(follow_symlinks=False)
         validate_database_lock_stat(db_path, entry)
-        register_database_descriptor(fd, writable=create)
+        register_database_descriptor(
+            fd, writable=create, sidecar=db_path if optional_sidecar else None
+        )
     except OSError:
         retire_database_descriptor(fd)
         raise
