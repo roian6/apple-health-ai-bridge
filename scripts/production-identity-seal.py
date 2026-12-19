@@ -181,6 +181,48 @@ def _validate_lane(scheme_name: str, target_name: str) -> None:
         raise ProductionSealError
 
 
+def _source_definitions(text: str) -> dict[str, str]:
+    """Index the project's one-line source objects without shadowing duplicate IDs."""
+    definitions: dict[str, str] = {}
+    for line in text.splitlines():
+        if "isa = PBXBuildFile;" not in line and "isa = PBXFileReference;" not in line:
+            continue
+        identifier, _, definition = line.strip().partition(" ")
+        if not re.fullmatch(r"[A-F0-9]{24}", identifier) or identifier in definitions:
+            raise ProductionSealError
+        definitions[identifier] = definition
+    return definitions
+
+
+def _qa_source(entry: str, definitions: dict[str, str]) -> str:
+    member = re.fullmatch(
+        r"\s*([A-F0-9]{24})\s+/\* ([A-Za-z0-9]+\.swift) in Sources \*/\s*",
+        entry,
+    )
+    if member is None:
+        raise ProductionSealError
+    name = member[2]
+    header = r"/\* ([A-Za-z0-9]+\.swift) in Sources \*/ = \{isa = PBXBuildFile;"
+    build = re.fullmatch(
+        rf"{header} fileRef = ([A-F0-9]{{24}})(?: /\* \1 \*/)?; \}};",
+        definitions.get(member[1], ""),
+    )
+    if build is None or build[1] != name:
+        raise ProductionSealError
+
+    # Some Core references omit comments. In either spelling the actual path
+    # must agree with the source phase, including the source tree it uses.
+    reference = definitions.get(build[2], "").removeprefix(f"/* {name} */ ")
+    prefix = "= {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "
+    core_path = f"Sources/HealthBridgeCompanionCore/{name}"
+    if reference not in {
+        f'{prefix}{name}; sourceTree = "<group>"; }};',
+        f"{prefix}{core_path}; sourceTree = SOURCE_ROOT; }};",
+    }:
+        raise ProductionSealError
+    return name
+
+
 def _assert_target(project: Path, scheme_name: str, target_name: str) -> None:
     _validate_lane(scheme_name, target_name)
     text = project.read_text(encoding="utf-8")
@@ -214,15 +256,9 @@ def _assert_target(project: Path, scheme_name: str, target_name: str) -> None:
     )
     if phase is None:
         raise ProductionSealError
-    members: list[str] = []
-    for entry in phase.group("body").strip().removesuffix(",").split(","):
-        member = re.fullmatch(
-            r"\s*[A-F0-9]{24}\s+/\* ([A-Za-z0-9]+\.swift) in Sources \*/\s*",
-            entry,
-        )
-        if member is None:
-            raise ProductionSealError
-        members.append(member.group(1))
+    definitions = _source_definitions(text)
+    entries = phase.group("body").strip().removesuffix(",").split(",")
+    members = [_qa_source(entry, definitions) for entry in entries]
     scheme = (
         project.parent / f"xcshareddata/xcschemes/{scheme_name}.xcscheme"
     ).read_text(encoding="utf-8")

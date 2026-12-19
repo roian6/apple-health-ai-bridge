@@ -337,18 +337,69 @@ def test_production_seal_rejects_extra_source_entries(
 ) -> None:
     # Given: a temporary project with real schemes and an extra production source.
     target_name, phase_id = lane
-    project = tmp_path / "HealthBridgeCompanion.xcodeproj/project.pbxproj"
-    project.parent.mkdir()
-    _ = shutil.copytree(
-        PROJECT.parent / "xcshareddata", project.parent / "xcshareddata"
-    )
     text = PROJECT.read_text(encoding="utf-8")
     marker = (
         f"{phase_id} /* Sources */ = {{isa = PBXSourcesBuildPhase; "
         "buildActionMask = 2147483647; files = ("
     )
     assert text.count(marker) == 1
-    _ = project.write_text(text.replace(marker, marker + extra_entry), encoding="utf-8")
+    _assert_seal_rejects(
+        tmp_path, target_name, text.replace(marker, marker + extra_entry)
+    )
+
+
+@pytest.mark.parametrize("target", [HIDDEN_TARGET, PUBLIC_TARGET])
+@pytest.mark.parametrize("source", [path.name for path in vm_paths().values()])
+def test_seal_rejects_view_model_build_id_under_qa_comment(
+    tmp_path: Path, target: str, source: str
+) -> None:
+    text = PROJECT.read_text(encoding="utf-8")
+    builds = _view_model_builds(text, _view_model_references(text))
+    (foreign_id,) = [key for key, name in builds.items() if name == source]
+    build, name = _source_entries(text, target)[0]
+    entry = f"{build} /* {name} in Sources */,"
+    assert text.count(entry) == 1
+    mutant = text.replace(entry, entry.replace(build, foreign_id))
+    # Every phase comment and the member count still match the approved lane.
+    assert [n for _, n in _source_entries(mutant, target)] == [
+        n for _, n in _source_entries(text, target)
+    ]
+    _assert_seal_rejects(tmp_path, target, mutant)
+
+
+@pytest.mark.parametrize("target", [HIDDEN_TARGET, PUBLIC_TARGET])
+@pytest.mark.parametrize("change", ["file-ref", "path", "duplicate", "missing"])
+def test_seal_rejects_invalid_qa_source_definition(
+    tmp_path: Path, target: str, change: str
+) -> None:
+    text = PROJECT.read_text(encoding="utf-8")
+    (build,) = [
+        key for key, name in _source_entries(text, target) if name == "FileOutbox.swift"
+    ]
+    (definition,) = [
+        line for line in text.splitlines() if line.lstrip().startswith(f"{build} ")
+    ]
+    if change == "file-ref":
+        ref = definition.split("fileRef = ")[1].split()[0]
+        replacement = definition.replace(ref, next(iter(_view_model_references(text))))
+    elif change == "path":
+        definition = "path = FileOutbox.swift;"
+        replacement = f"path = {STEM}.swift;"
+    elif change == "duplicate":
+        replacement = f"{definition}\n{definition}"
+    else:
+        replacement = ""
+    assert text.count(definition) == 1
+    _assert_seal_rejects(tmp_path, target, text.replace(definition, replacement))
+
+
+def _assert_seal_rejects(tmp_path: Path, target_name: str, text: str) -> None:
+    project = tmp_path / "HealthBridgeCompanion.xcodeproj/project.pbxproj"
+    project.parent.mkdir()
+    _ = shutil.copytree(
+        PROJECT.parent / "xcshareddata", project.parent / "xcshareddata"
+    )
+    _ = project.write_text(text, encoding="utf-8")
 
     # When: the real seal CLI validates the mutated target and matching scheme.
     result = subprocess.run(

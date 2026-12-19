@@ -737,31 +737,71 @@ def test_view_model_keeps_module_and_private_access() -> None:
         _assert_view_model_access(exposed)
 
 
+_CROSS_FILE_SETTERS = (
+    "receiverSettingsSaved",
+    "hasPendingSleepTransition",
+    "hasPendingOutboxDeletion",
+    "hasPendingPrivateStorageRecovery",
+    "hasTransientPrivateStorageFailure",
+    "setupLinkReplacementFailure",
+    "hasPendingPairing",
+    "pairingFailurePresentation",
+    "nutritionNotice",
+    "automaticSyncLaneDiagnosticLine",
+)
+
+
+def _assert_read_only_consumer(source: str, path: Path) -> None:
+    consumer = SwiftLexer(source).views().executable
+    names = rf"(?:{'|'.join(_CROSS_FILE_SETTERS)})\b"
+    write = re.compile(rf"\.\s*{names}\s*(?:[-+*/%&|^]?=(?!=))")
+    binding = re.compile(rf"(?:[&$\\]\s*[\w?.]*\s*\.\s*|\.\s*\$){names}")
+    assert not write.search(consumer), path
+    assert not binding.search(consumer), path
+    # A mutating value-type method also writes through the setter. Permit only
+    # reviewed reads in conditions, ternaries, optional bindings and Text.
+    for use in re.finditer(rf"\b{names}", consumer):
+        tail = consumer[use.end() :].lstrip()
+        if use[0] == "nutritionNotice":
+            tail = re.sub(r"^\.\s*isEmpty\b\s*", "", tail)
+        if re.match(r"\{|\|\||\?\s", tail):
+            continue
+        prefix = consumer[: use.start()]
+        if tail.startswith(","):
+            # A tuple assignment can also put a comma after the property.
+            assert re.search(r"(?:\bif\s+!?|,\s*!)viewModel\s*\.\s*$", prefix), path
+            continue
+        assert tail.startswith(")"), (path, use[0])
+        assert re.search(r"\bText\s*\(\s*viewModel\s*\.\s*$", prefix), (path, use[0])
+
+
 def test_cross_file_setters_are_not_used_by_other_app_sources() -> None:
-    properties = (
-        "receiverSettingsSaved",
-        "hasPendingSleepTransition",
-        "hasPendingOutboxDeletion",
-        "hasPendingPrivateStorageRecovery",
-        "hasTransientPrivateStorageFailure",
-        "setupLinkReplacementFailure",
-        "hasPendingPairing",
-        "pairingFailurePresentation",
-        "nutritionNotice",
-        "automaticSyncLaneDiagnosticLine",
-    )
     paths = vm_paths()
     base = paths[""]
     code = SwiftLexer(base.read_text()).views().structure
-    for name in properties:
+    for name in _CROSS_FILE_SETTERS:
         assert f"internal var {name}" in code
-    names = rf"(?:{'|'.join(properties)})\b"
-    write = re.compile(rf"\.\s*{names}\s*(?:[-+*/%&|^]?=(?!=))")
-    binding = re.compile(rf"(?:[&$\\]\s*[\w?.]*\s*\.\s*|\.\s*\$){names}")
     for path in set(base.parent.rglob("*.swift")).difference(paths.values()):
-        consumer = SwiftLexer(path.read_text()).views().executable
-        assert not write.search(consumer), path
-        assert not binding.search(consumer), path
+        _assert_read_only_consumer(path.read_text(), path)
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "viewModel.receiverSettingsSaved.toggle()",
+        "viewModel.hasPendingOutboxDeletion.toggle()",
+        'viewModel.nutritionNotice.append("x")',
+        "viewModel.nutritionNotice /* comment */\n.removeAll()",
+        "(viewModel.receiverSettingsSaved).toggle()",
+        "(viewModel.receiverSettingsSaved, local) = (false, true)",
+        "viewModel.receiverSettingsSaved = false",
+        "edit(&viewModel.nutritionNotice)",
+        "Toggle(label, isOn: $viewModel.hasPendingPairing)",
+    ],
+)
+def test_cross_file_setter_guard_rejects_mutations(mutation: str) -> None:
+    with pytest.raises(AssertionError, match="ContentView"):
+        _assert_read_only_consumer(mutation, Path("ContentView.swift"))
 
 
 @pytest.mark.parametrize("owner", vm_paths())
