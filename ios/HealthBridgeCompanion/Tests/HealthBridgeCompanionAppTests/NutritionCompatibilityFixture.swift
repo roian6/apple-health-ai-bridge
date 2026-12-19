@@ -296,7 +296,6 @@ final class NutritionFixture {
             },
             requestProjectionReadAuthorization: requestReadAuthorization
         )
-        vm.directExecutionContext = { _, _ in .activeForeground }
         await vm.bootstrap()
         return vm
     }

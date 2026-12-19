@@ -2927,7 +2927,6 @@ private final class MailboxLaunchFixture {
             },
             healthDataAvailable: { true }, backgroundDeliveryCoordinator: coordinator
         )
-        viewModel.directExecutionContext = { _, _ in .activeForeground }
         return HealthBridgeCompanionApplicationRuntime(viewModel: viewModel, automaticSyncPlatform: platform)
     }
 

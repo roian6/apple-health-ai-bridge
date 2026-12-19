@@ -741,7 +741,7 @@ public final class FileOutbox {
         let uncertain: Bool
     }
 
-    private struct RawStepsTurn: Codable, Equatable {
+    private struct RawProjectionTurn: Codable, Equatable {
         let binding: String
         let connection: String
         let generation: Int
@@ -792,8 +792,9 @@ public final class FileOutbox {
         var mailboxDailyProjectionTurns: [MailboxDailyProjectionTurn]? = nil
         var nutritionSplits: [NutritionSplit]? = nil
         var directRetries: [String: DirectRetry]?
-        var rawStepsTurn: RawStepsTurn?
-        var offeredDailyTurn: RawStepsTurn?
+        var rawStepsTurn: RawProjectionTurn?
+        var offeredDailyTurn: RawProjectionTurn?
+        var dailyQuantityTurns: [String: RawProjectionTurn]?
         var probeDeferrals: [String: Int]?
 
         var isMailbox: Bool {
@@ -1455,6 +1456,7 @@ public final class FileOutbox {
         // A missing slot could be an earlier observation reservation.
         guard manifest.nextSequence == UInt64(manifest.entries.count) + 1,
               manifest.rawStepsTurn == nil, manifest.offeredDailyTurn == nil,
+              manifest.dailyQuantityTurns?.isEmpty != false,
               manifest.mailboxDailyProjectionTurns?.isEmpty != false,
               manifest.entries.allSatisfy({ $0.receiverIdentity == owner.binding }) else {
             throw SequenceError.invalidManifest
@@ -2777,8 +2779,20 @@ public final class FileOutbox {
         return true
     }
 
+    // Only the raw ACK earns a statistics read. Offer it once, even when
+    // another observer has arrived. A failed read still leaves dirty work
+    // and the next accepted raw sequence can earn another turn.
+    func takeDailyQuantityTurn(type: String, binding: String, connection: String, pending: Int) throws -> Int? {
+        var manifest = try reconciledManifest()
+        guard let turn = manifest.dailyQuantityTurns?[type], turn.binding == binding,
+              turn.connection == connection, turn.generation <= pending else { return nil }
+        manifest.dailyQuantityTurns?[type] = nil
+        try persistManifest(manifest)
+        return turn.generation
+    }
+
     func hasRawStepsTurn(binding: String, connection: String, generation: Int) throws -> Bool {
-        try reconciledManifest().rawStepsTurn == RawStepsTurn(
+        try reconciledManifest().rawStepsTurn == RawProjectionTurn(
             binding: binding, connection: connection, generation: generation
         )
     }
@@ -2787,7 +2801,7 @@ public final class FileOutbox {
     // before the raw callback, so remember the offer across that callback.
     func offerDailyStepsTurn(binding: String, connection: String, generation: Int) throws {
         var manifest = try reconciledManifest()
-        let turn = RawStepsTurn(binding: binding, connection: connection, generation: generation)
+        let turn = RawProjectionTurn(binding: binding, connection: connection, generation: generation)
         if manifest.rawStepsTurn == turn { manifest.rawStepsTurn = nil }
         manifest.offeredDailyTurn = turn
         try persistManifest(manifest)
@@ -4856,11 +4870,23 @@ public final class FileOutbox {
                             let bytes = try verifiedDirectBytes(finalURL, entry: entry, transaction: transaction)
                             let batch = try JSONDecoder().decode(HealthBridgeBatchV1.self, from: bytes)
                             try applyCoverage(batch, receiverBindingID: binding, to: &manifest)
+                            if entry.id == transaction.entries.last?.id, let ledger = transaction.direct {
+                                for member in ledger.members where member.type != "steps" && member.coverage == nil {
+                                    guard let generation = member.generation,
+                                          batch.sync.cursors.contains(where: {
+                                              $0.cursorKind == DailyProjectionObservation.cursorPrefix + member.type
+                                          }) else { continue }
+                                    let turn = RawProjectionTurn(binding: binding, connection: ledger.connection, generation: generation)
+                                    manifest.dailyQuantityTurns = (manifest.dailyQuantityTurns ?? [:]).merging(
+                                        [member.type: turn], uniquingKeysWith: { _, next in next }
+                                    )
+                                }
+                            }
                             // Intermediate raw pages have no anchor and must not
                             // consume the pending daily turn as a statistics ACK.
                             if entry.id == transaction.entries.last?.id, let ledger = transaction.direct,
                                let generation = ledger.members.first(where: { $0.type == "steps" })?.generation {
-                                let turn = RawStepsTurn(binding: binding, connection: ledger.connection, generation: generation)
+                                let turn = RawProjectionTurn(binding: binding, connection: ledger.connection, generation: generation)
                                 if batch.sync.cursors.contains(where: { $0.cursorKind == StepCountSyncBatchFactory.anchoredCursorKind }) {
                                     if manifest.offeredDailyTurn != turn { manifest.rawStepsTurn = turn }
                                 } else {
@@ -7433,6 +7459,14 @@ public final class ReceiverSettingsStore {
     // One credential read determines the route, binding and generation.
     // A protected-data error must never look like an unpaired connection.
     func directProcessingConnection(matchingLegacyIdentity identity: String? = nil) throws -> (binding: String, generation: String)? {
+        guard let scope = try directUploadSnapshot() else { return nil }
+        if let identity, identity != FileOutbox.legacyReceiverIdentity(
+            receiverURLString: scope.direct.receiverURLString, bearerToken: scope.direct.bearerToken
+        ) { return nil }
+        return (scope.binding, scope.generation)
+    }
+
+    func directUploadSnapshot() throws -> (binding: String, generation: String, direct: DirectHTTPConnectionConfigurationV1)? {
         guard let stored = try loadStoredConnectionRecord() else { return nil }
         let record: ReceiverConnectionRecordV2
         switch stored {
@@ -7443,10 +7477,7 @@ public final class ReceiverSettingsStore {
               !record.localScope.bindingID.isEmpty,
               !Self.isImportedBinding(record.localScope.bindingID),
               let direct = directHTTPConfiguration(in: record), !direct.bearerToken.isEmpty else { return nil }
-        if let identity, identity != FileOutbox.legacyReceiverIdentity(
-            receiverURLString: direct.receiverURLString, bearerToken: direct.bearerToken
-        ) { return nil }
-        return (record.localScope.bindingID, "g\(record.localScope.generation)")
+        return (record.localScope.bindingID, "g\(record.localScope.generation)", direct)
     }
 
     public var receiverSettingsGeneration: UInt64 {
