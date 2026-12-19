@@ -22,6 +22,8 @@ from health_bridge.receiver.service_generation import (
     register_receiver_start,
 )
 from health_bridge.storage._database_descriptors import (
+    DiagnosticDeferredError,
+    background_diagnostic_admission,
     background_diagnostic_headroom_available,
 )
 from health_bridge.storage.database import connect_database
@@ -377,13 +379,19 @@ class ReceiverDiagnostics:
     def _save(self, rows: _Buckets, *, stopped: bool) -> None:
         if self._cancelled.is_set():
             return
-        if not background_diagnostic_headroom_available(min_free_slots=_MIN_FREE_SLOTS):
-            # Keep the bounded rollups for the next interval, including when
-            # the heartbeat is due. Never force a database open on shutdown.
-            if stopped:
-                self._dropped += sum(row.count for row in rows.values())
-                rows.clear()
-            return
+        if background_diagnostic_headroom_available(min_free_slots=_MIN_FREE_SLOTS):
+            # The preflight avoids opening even the lifecycle lock while busy.
+            # Storage makes the final decision when registering descriptors.
+            with suppress(DiagnosticDeferredError), background_diagnostic_admission():
+                self._persist(rows, stopped=stopped)
+                return
+        # Keep the bounded rollups for the next interval, including when
+        # the heartbeat is due. Never force a database open on shutdown.
+        if stopped:
+            self._dropped += sum(row.count for row in rows.values())
+            rows.clear()
+
+    def _persist(self, rows: _Buckets, *, stopped: bool) -> None:
         if self._generation is None or self._ticket is None:
             message = "receiver generation unavailable"
             raise OSError(message)

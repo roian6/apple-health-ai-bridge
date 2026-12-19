@@ -5,10 +5,11 @@ import time
 from contextlib import closing, contextmanager
 from http import HTTPStatus
 from subprocess import run
-from threading import Event
+from threading import Condition, Event
 from typing import TYPE_CHECKING
 
 import pytest
+from typing_extensions import override
 
 from health_bridge.receiver import diagnostics
 from health_bridge.receiver.diagnostics import Observation, ReceiverDiagnostics, Route
@@ -117,6 +118,10 @@ def _check_wal_uploads(
             assert fetch_one_int(reader, "select count(*) from sync_runs") == 0
             assert not saved.is_set()
 
+    _check_commits(db, requests, unauthorized=unauthorized)
+
+
+def _check_commits(db: Path, requests: int, *, unauthorized: bool) -> None:
     with connect_database(db) as check:
         assert fetch_one_int(check, "select count(*) from sync_runs") == 6
         assert fetch_one_int(
@@ -136,6 +141,92 @@ def _check_wal_uploads(
         )
         assert fetch_one_int(check, "select dropped_events from receiver_service") == 0
         assert check.execute("pragma integrity_check").fetchone() == ("ok",)
+
+
+@pytest.mark.parametrize("startup", [True, False], ids=["startup", "flush"])
+def test_reader_enters_before_diagnostic_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, startup: bool
+) -> None:
+    db = tmp_path / "db"
+    _ = create_receiver_token(db, label="synthetic", token=TOKEN)
+    with connect_database(db) as setup:
+        assert setup.execute("pragma journal_mode=wal").fetchone() == ("wal",)
+
+    ready, paused, resume, finished, opened = (Event() for _ in range(5))
+    _ = observe_flush(monkeypatch, ready=ready)
+
+    @contextmanager
+    def pause_open(
+        path: Path, *, nonblocking: bool
+    ) -> Generator[sqlite3.Connection, None, None]:
+        # Stop after the worker's headroom check, before storage admission.
+        if startup or ready.is_set():
+            paused.set()
+            assert resume.wait(5)
+        try:
+            with connect_database(path, nonblocking=nonblocking) as connection:
+                if paused.is_set():
+                    opened.set()
+                yield connection
+        finally:
+            if paused.is_set():
+                finished.set()
+
+    monkeypatch.setattr(diagnostics, "connect_database", pause_open)
+    with running_receiver(db) as port:
+        if not startup:
+            assert ready.wait(3)
+            assert diagnostic_request(port, b"", path="/unknown") == 404
+        assert paused.wait(3)
+        with connect_database(db) as reader:
+            _ = reader.execute("begin")
+            assert fetch_one_int(reader, "select count(*) from sync_runs") == 0
+            resume.set()
+            assert finished.wait(3)
+            for _ in range(35 if startup else 34):
+                assert diagnostic_request(port, b"", path="/unknown") == 404
+            body = FIXTURE_PATH.read_bytes()
+            assert post_raw_batch(port, "invalid", body).status == 401
+            replies = [post_raw_batch(port, TOKEN, body) for _ in range(6)]
+            assert [reply.status for reply in replies] == [202] * 6
+            assert all(reply.body == SUCCESS_BODY for reply in replies)
+            assert not opened.is_set()
+            assert fetch_one_int(reader, "select count(*) from sync_runs") == 0
+    _check_commits(db, 35, unauthorized=True)
+
+
+def test_reader_waits_for_admitted_save_to_retire(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = tmp_path / "db"
+    initialize_database(db)
+    opened, waiting = Event(), Event()
+
+    class Admission(Condition):
+        @override
+        def wait(self, timeout: float | None = None) -> bool:
+            waiting.set()
+            return super().wait(timeout)
+
+    @contextmanager
+    def pause_save(
+        path: Path, *, nonblocking: bool
+    ) -> Generator[sqlite3.Connection, None, None]:
+        with connect_database(path, nonblocking=nonblocking) as connection:
+            opened.set()
+            assert waiting.wait(3)
+            yield connection
+
+    monkeypatch.setattr(
+        "health_bridge.storage._database_descriptors._MUTEX", Admission()
+    )
+    monkeypatch.setattr(diagnostics, "connect_database", pause_save)
+    with closing(ReceiverDiagnostics(db)):
+        assert opened.wait(3)
+        with connect_database(db) as reader:
+            assert waiting.is_set()
+            assert background_diagnostic_headroom_available(min_free_slots=253)
+            assert fetch_one_int(reader, "select count(*) from receiver_service") == 1
 
 
 @pytest.mark.parametrize("drain_on_close", [False, True])
