@@ -2391,14 +2391,21 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         let generation: String
         let binding: String
 
-        init(_ base: AutomaticStepsFaultFixture, ownerFiles: FileManager = .default) throws {
+        init(_ base: AutomaticStepsFaultFixture, ownerFiles: FileManager = .default,
+             waitForExpiry: (@MainActor @Sendable (Duration) async throws -> Void)? = nil) throws {
             self.base = base
             settings = base.makeSettingsStore(defaults: try XCTUnwrap(UserDefaults(suiteName: base.suiteName)))
             generation = settings.receiverSettingsGenerationToken
             binding = base.receiverBindingID
             queue = try FileOutbox(directory: base.root.appendingPathComponent("outbox"))
             owners = try FileBackgroundUploadTaskOwnershipStore(fileURL: base.root.appendingPathComponent("tasks"), fileManager: ownerFiles)
-            uploader = BackgroundURLSessionOutboxUploader(receiverSettingsStore: settings, taskOwnershipStore: owners)
+            if let waitForExpiry {
+                uploader = BackgroundURLSessionOutboxUploader(
+                    receiverSettingsStore: settings, taskOwnershipStore: owners, waitForRefillExpiry: waitForExpiry
+                )
+            } else {
+                uploader = BackgroundURLSessionOutboxUploader(receiverSettingsStore: settings, taskOwnershipStore: owners)
+            }
             uploader.testConfiguration = .ephemeral
             uploader.testConfiguration?.protocolClasses = [PayloadFenceURLProtocol.self]
             PayloadFenceURLProtocol.networkRecorder = base.recorder
@@ -2572,6 +2579,127 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         }
         XCTAssertTrue(message.contains("Recovery"))
         XCTAssertFalse(message.contains("tap Sync Now"))
+    }
+
+    func testManualObserverPreservesHeldTypeAndDrainsLaterWeight() async throws {
+        let fixture = try Issue63StreamFixture()
+        let base = fixture.base
+        defer { base.cleanUp() }
+        let runtime = try await makeIssue63StreamRuntime(fixture, eligible: ["heart_rate"], foreground: false)
+        let live = try LiveUploads(base)
+        let held = try live.enqueue("heart_rate")
+        try journalLegacyAcceptance(held, owners: live.owners, binding: live.binding, generation: live.generation)
+        await live.recover()
+        let vm = runtime.viewModel
+        vm.observeBackgroundUploads(live.uploader)
+        live.uploader.flightChanged?()
+        vm.directApplicationState = { (true, 30) }
+        XCTAssertTrue(vm.automaticSyncRuntimeIsReady)
+        let pending = try base.admit(["heart_rate"])
+        await runtime.automaticSyncRuntime.runManualSync()
+        XCTAssertTrue(fixture.readOrder.isEmpty)
+        XCTAssertEqual(try live.queue.pendingItems(), [held])
+        let weight = try live.enqueue("weight")
+        let bytes = try Data(contentsOf: weight.fileURL)
+        live.uploader.flightChanged?()
+        await runtime.automaticSyncRuntime.runManualSync()
+        await vm.waitForBootstrapAndForegroundWork()
+        XCTAssertTrue(fixture.readOrder.isEmpty)
+        XCTAssertEqual(try base.pending(), pending)
+        XCTAssertEqual(base.recorder.payloads, [bytes])
+        XCTAssertEqual(try live.queue.pendingItems(), [held])
+        XCTAssertEqual(try live.owners.records().map(\.itemID), [held.id])
+    }
+
+    func testHeldNutritionReceiptAllowsIndependentManualRetry() async throws {
+        let fixture = try Issue63StreamFixture()
+        let base = fixture.base
+        defer { base.cleanUp() }
+        let live = try LiveUploads(base)
+        fixture.preparedOutbox = live.queue
+        let runtime = try await makeIssue63StreamRuntime(fixture, eligible: [], foreground: false)
+        let nutrition = try live.enqueue("dietary_protein")
+        try journalLegacyAcceptance(nutrition, owners: live.owners, binding: live.binding, generation: live.generation)
+        let heart = try live.enqueue("heart_rate")
+        let bytes = try Data(contentsOf: heart.fileURL)
+        base.recorder.setCapabilitySupport(false)
+        let vm = runtime.viewModel
+        vm.observeBackgroundUploads(live.uploader)
+        live.uploader.flightChanged?()
+        vm.directApplicationState = { (true, 30) }
+        XCTAssertEqual(vm.directProcessingWork, .pending)
+        try await live.queue.prepareNutritionCompatibility()
+        XCTAssertEqual(vm.directProcessingWork, .pending)
+        vm.requestBackgroundSyncEnabled(false)
+        await vm.waitForAutomaticSyncDisableCleanup()
+        XCTAssertFalse(vm.backgroundSyncEnabled)
+        for _ in 0..<2 {
+            await runtime.automaticSyncRuntime.runManualSync()
+            XCTAssertEqual(base.recorder.payloads, [bytes])
+            XCTAssertEqual(try live.queue.pendingItems(), [nutrition])
+            XCTAssertEqual(try live.owners.records().map(\.itemID), [nutrition.id])
+        }
+        XCTAssertGreaterThan(base.recorder.capabilityRequestCount, 0)
+    }
+
+    func testDisconnectCompletesWakeWithoutDeferredRefill() async throws {
+        let fixture = try Issue63StreamFixture()
+        let base = fixture.base
+        defer { base.cleanUp() }
+        let runtime = try await makeIssue63StreamRuntime(fixture, eligible: [], foreground: false, realUploads: true)
+        let deferred = expectation(description: "First acceptance waits for finish events")
+        let expiry = BackgroundURLSessionOutboxUploader.CollectionBarrier()
+        defer { expiry.release() }
+        let live = try LiveUploads(base) { _ in
+            deferred.fulfill()
+            await expiry.wait()
+        }
+        let vm = runtime.viewModel
+        vm.observeBackgroundUploads(live.uploader)
+        live.uploader.setAutomaticContinuationAdmissionOpen(true)
+        _ = try live.enqueue("heart_rate")
+        _ = try live.enqueue("weight")
+        let responses = ResponseBarrier()
+        defer { responses.release() }
+        let started = expectation(description: "Both requests started")
+        started.expectedFulfillmentCount = 2
+        base.recorder.setHeldResponseHandler { resume in
+            guard responses.hold(resume) else { return false }
+            started.fulfill()
+            return true
+        }
+        let barrier = BackgroundURLSessionOutboxUploader.CollectionBarrier()
+        defer { barrier.release() }
+        let scheduled = try await live.schedule(barrier)
+        XCTAssertEqual(scheduled.resumed.count, 2)
+        await fulfillment(of: [started], timeout: 8)
+        let finished = expectation(description: "iOS receives one completion")
+        finished.assertForOverFulfill = true
+        live.uploader.setBackgroundCompletionHandler(forSessionIdentifier: BackgroundURLSessionOutboxUploader.sessionIdentifier) {
+            finished.fulfill()
+        }
+        barrier.release()
+        XCTAssertTrue(responses.resumeOne())
+        await fulfillment(of: [deferred], timeout: 8)
+        XCTAssertTrue(live.uploader.refillAfterEvents)
+        base.tokenStore.locked = true
+        responses.release()
+        await waitForJournal(live, settled: true)
+        XCTAssertEqual(try live.owners.records().first?.completion?.isAcceptedResponse, true)
+        live.uploader.urlSessionDidFinishEvents(forBackgroundURLSession: URLSession.shared)
+        base.tokenStore.locked = false
+        let other = try live.enqueue("respiratory_rate")
+        guard case .rejected(_, 1, true) = await vm.disconnectReceiver() else {
+            return XCTFail("The independent file must block disconnect")
+        }
+        await fulfillment(of: [finished], timeout: 8)
+        await waitForJournal(live, settled: true)
+        XCTAssertFalse(live.uploader.refillAfterEvents)
+        XCTAssertNil(live.uploader.refillExpiry)
+        XCTAssertTrue(live.uploader.automaticContinuationAdmissionIsOpen)
+        XCTAssertTrue(try live.owners.records().isEmpty)
+        XCTAssertEqual(try live.queue.pendingItems(), [other])
+        XCTAssertEqual(base.recorder.payloads.count, 2)
     }
 
     func testRoundFiveDisconnectReadFailureCannotRefillOnRejectionRefresh() async throws {

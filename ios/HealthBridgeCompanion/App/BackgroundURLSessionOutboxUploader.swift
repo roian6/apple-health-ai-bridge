@@ -64,6 +64,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
     // on the delegate queue cannot register progress across either boundary.
     private var pendingRefills: [UUID: (binding: String, generation: String)]?
     private var disconnectSettlements = 0
+    @MainActor private var disconnectGeneration = UUID()
     @MainActor private var deferredRefill: (id: UUID, arm: UUID, expiry: Task<Void, Never>)? {
         didSet { oldValue?.expiry.cancel() }
     }
@@ -211,6 +212,11 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
     @MainActor
     func beginDisconnectSettlement() -> () -> Void {
         stateLock.withLock { disconnectSettlements += 1 }
+        // Settling a receipt can release the system completion after this
+        // request returns. Invalidate the wake's refill before that happens.
+        disconnectGeneration = UUID()
+        refillAfterEvents = false
+        resetRefillPresentation()
         return { [self] in stateLock.withLock { disconnectSettlements -= 1 } }
     }
 
@@ -549,6 +555,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
             heldSleep = nil
         }
         func currentEventsAllowScheduling() -> Bool {
+            guard !refilling || isUploadAllowed() else { return false }
             let state = eventFinalizationCoordinator.stateSnapshot()
             if state.pendingIDs.isEmpty {
                 if refilling, !state.isIdle { refillAfterEvents = true }
@@ -649,20 +656,9 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
                 guard try outbox.acceptedFinalizationHold(matching: (first.itemID, receiverBindingID))?.reason == .proofMissing else { return DirectUploadPublication() }
             }
         }
-        // The capability selector already carried forward the withheld
-        // dietary cursors. Protect every remaining leased position, including
-        // completed items whose finalization is still behind this barrier.
-        let selectedIDs = Set(pendingItems.map(\.id))
-        let leased = scheduledItemIDs.union(heldIDs)
-        for item in allPending where leased.contains(item.id) && !selectedIDs.contains(item.id) {
-            guard try outbox.preparedNutritionPayload(for: item)?.containsNutrition == true else {
-                return DirectUploadPublication()
-            }
-        }
-        guard leased.isSubset(of: Set(allPending.map(\.id))) else { return DirectUploadPublication() }
         let independent = try outbox.directUploadWindow(
-            pendingItems, generation: receiverGeneration, owned: leased.intersection(selectedIDs),
-            limit: BackgroundOutboxUploadPlanner.defaultMaxTaskCount - live.count
+            pendingItems, generation: receiverGeneration, owned: scheduledItemIDs.union(heldIDs),
+            limit: BackgroundOutboxUploadPlanner.defaultMaxTaskCount - live.count, beforeNutritionSelection: allPending
         )
         let holdsSleep = try !completed.isEmpty || outbox.acceptedFinalizationHold()?.reason == .proofMissing
         let admitted = try independent.filter { item in
@@ -766,9 +762,11 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
     @MainActor
     private func scheduleNextDirectUploadIfPossible() async {
         guard automaticContinuationAdmissionIsOpen, !exclusiveTransfer,
+              stateLock.withLock({ disconnectSettlements == 0 }),
               let outboxDirectory = currentOutboxDirectory() else {
             return
         }
+        let generation = disconnectGeneration
         let settingsStore = receiverSettingsStore
         do {
             guard let scope = try settingsStore.directUploadSnapshot(),
@@ -783,8 +781,8 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
                 receiverBindingID: scope.binding,
                 refilling: true,
                 isUploadAllowed: { [weak self] in
-                    self?.automaticContinuationAdmissionIsOpen == true && self?.exclusiveTransfer == false
-                        && (try? settingsStore.directUploadSnapshot()) == scope
+                    self?.disconnectGeneration == generation && self?.automaticContinuationAdmissionIsOpen == true
+                        && self?.exclusiveTransfer == false && (try? settingsStore.directUploadSnapshot()) == scope
                 }
             )
         } catch {
@@ -1385,7 +1383,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
                 binding: descriptor.receiverBindingID, generation: descriptor.receiverGeneration
             ) {
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self, self.stateLock.withLock({ self.pendingRefills?[id] != nil }) else { return }
                     defer { self.endRefillPresentation(id) }
                     await self.scheduleNextDirectUploadIfPossible()
                 }

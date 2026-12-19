@@ -245,6 +245,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                     // The preflight, dirty reads and manual FIFO share this
                     // lease. Steps must flush in place instead of reacquiring.
                     if vm.automaticSyncRuntimeIsReady {
+                        vm.hasHeldDirectReceipt = try !vm.heldReceiptIDs(binding: original.binding).isEmpty
                         vm.manualDirectPrepass = true
                         defer { vm.manualDirectPrepass = false }
                         _ = try await processPendingTypes()
@@ -1263,15 +1264,9 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 intent != nil || !record.isDirectSleepRecord || unchecked.isEmpty
             }
             if ready != nil { return (.pending, generation) }
-            if let hold = try outbox.directHold(items, generation: scope.generation) {
-                return (.held(hold), generation)
-            }
             let held = try heldReceiptIDs(binding: scope.binding)
-            if !held.isEmpty, try outbox.directUploadWindow(
-                items, generation: scope.generation, owned: held.intersection(items.map(\.id)),
-                limit: 1, now: .distantFuture, accountForProbe: false
-            ).isEmpty {
-                return (.held(.legacyReceipt), generation)
+            if let hold = try outbox.directHold(items, generation: scope.generation, receiptIDs: held) {
+                return (.held(hold), generation)
             }
             return (items.isEmpty ? .empty : .pending, generation)
         } catch {
@@ -5008,6 +5003,11 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             return .noPayload
         }
         let exactGeneration = [typeCode: generation]
+        // Manual reads use the serial FIFO. Until the receipt is resolved,
+        // preserve observer debt and let Sync Now drain independent sealed files.
+        if manualDirectPrepass && hasHeldDirectReceipt {
+            return .deferredCovering(exactGeneration)
+        }
         #if os(iOS)
         if automaticReadWasLocked, !UIApplication.shared.isProtectedDataAvailable {
             outbox?.automaticSyncDiagnosticDraft?.noteLocked()
@@ -8917,7 +8917,8 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             let first = pendingItems[pendingItems.startIndex]
             if try executionMode == .automatic || !receiptIDs.isEmpty || outbox.exceedsDirectLimit(first) {
                 guard let next = try outbox.directUploadWindow(
-                    Array(pendingItems), generation: expectedGeneration, owned: protectedIDs, limit: 1, now: directRetryNow()
+                    Array(pendingItems), generation: expectedGeneration, owned: protectedIDs, limit: 1, now: directRetryNow(),
+                    beforeNutritionSelection: allPending
                 ).first else {
                     if executionMode == .foreground && receiptIDs.isEmpty { throw BatchSizeError.oversizedPendingUpload }
                     break

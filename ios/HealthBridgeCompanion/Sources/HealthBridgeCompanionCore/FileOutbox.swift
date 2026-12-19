@@ -2988,8 +2988,11 @@ public final class FileOutbox {
 
     // Inspect eventual eligibility without consuming a probe turn. Temporary
     // cooldowns still need a wake. Permanent holds require corrective action.
-    func directHold(_ items: [FileOutboxItem], generation: String) throws -> DirectHold? {
-        if items.isEmpty { return oversizedEnqueue.isEmpty ? nil : .oversized }
+    func directHold(_ items: [FileOutboxItem], generation: String, receiptIDs: Set<String> = []) throws -> DirectHold? {
+        if items.isEmpty {
+            if !oversizedEnqueue.isEmpty { return .oversized }
+            return receiptIDs.isEmpty ? nil : .legacyReceipt
+        }
         guard let manifest = try loadManifest() else { return nil }
         let transactions = try loadEnqueueTransactions()
         if let head = items.first, transactions.contains(where: { transaction in
@@ -2998,11 +3001,12 @@ public final class FileOutbox {
         let held = (manifest.directRetries ?? [:]).filter { $0.value.connection == generation && $0.value.eligibleAfter == nil }
         if held.values.contains(where: \.auth) { return .credentials }
         let oversized = try !oversizedEnqueue.isEmpty || items.contains(where: exceedsDirectLimit)
-        guard oversized || !held.isEmpty else { return nil }
-        let reason: DirectHold = oversized ? .oversized : .rejected
+        guard oversized || !held.isEmpty || !receiptIDs.isEmpty else { return nil }
+        let reason: DirectHold = oversized ? .oversized : (held.isEmpty ? .legacyReceipt : .rejected)
+        let owned = receiptIDs.intersection(items.map(\.id))
         func hasWindow(_ candidates: [FileOutboxItem]) throws -> Bool {
-            try !directUploadWindow(candidates, generation: generation, owned: [], limit: 1,
-                                    now: .distantFuture, accountForProbe: false).isEmpty
+            try !directUploadWindow(candidates, generation: generation, owned: owned, limit: 1,
+                                    now: .distantFuture, accountForProbe: false, beforeNutritionSelection: items).isEmpty
         }
 
         // A cold, unsplit legacy prefix may hide an independent workout.
@@ -3033,7 +3037,8 @@ public final class FileOutbox {
             support = .unknown
         }
         func eligible(_ support: NutritionSupport) throws -> Bool {
-            try hasWindow(preparedNutritionItems(for: binding, support: support, admittedItemIDs: ids, mailbox: false))
+            try hasWindow(preparedNutritionItems(for: binding, support: support, admittedItemIDs: ids,
+                                                 protectedItemIDs: owned, mailbox: false))
         }
         do {
             if try eligible(support) { return nil }
@@ -3051,9 +3056,21 @@ public final class FileOutbox {
     /// dependency the live owner doesn't itself carry.
     func directUploadWindow(
         _ items: [FileOutboxItem], generation: String, owned: Set<String>, limit: Int, now: Date = Date(),
-        accountForProbe: Bool = true
+        accountForProbe: Bool = true, beforeNutritionSelection: [FileOutboxItem]? = nil
     ) throws -> [FileOutboxItem] {
-        guard limit > 0, owned.isSubset(of: items.map(\.id)) else { return [] }
+        guard limit > 0 else { return [] }
+        // Nutrition selection already fenced withheld cursors. Drop an owner
+        // only when the original queue proves it was a dietary payload.
+        let selectedIDs = Set(items.map(\.id))
+        if let original = beforeNutritionSelection, !owned.isEmpty {
+            guard owned.isSubset(of: original.map(\.id)) else { return [] }
+            for item in original where owned.contains(item.id) && !selectedIDs.contains(item.id) {
+                guard try preparedNutritionPayload(for: item)?.containsNutrition == true else { return [] }
+            }
+        } else if !owned.isSubset(of: selectedIDs) {
+            return []
+        }
+        let owned = owned.intersection(selectedIDs)
         var manifest = try reconciledManifest()
         let retries = (manifest.directRetries ?? [:]).filter { $0.value.connection == generation }
         guard !retries.values.contains(where: \.auth) else { return [] }
