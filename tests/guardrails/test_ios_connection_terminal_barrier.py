@@ -2,6 +2,7 @@ from pathlib import Path
 
 from tests.guardrails.mailbox_publication_effect_contract import swift_tokens
 from tests.guardrails.mailbox_publication_guard import SwiftLexer
+from tests.guardrails.viewmodel_sources import VMSource
 
 ROOT = Path(__file__).resolve().parents[2]
 VIEW_MODEL = (
@@ -26,14 +27,14 @@ HEALTHKIT_CATALOG = RECEIVER_CLIENT.with_name("HealthKitReadTypeCatalog.swift")
 BACKGROUND_UPLOADER = VIEW_MODEL.with_name("BackgroundURLSessionOutboxUploader.swift")
 BACKGROUND_SCHEDULER = VIEW_MODEL.with_name("BackgroundRefreshScheduler.swift")
 TERMINAL_TRANSITION_HELPER = (
-    "private func performTerminalConnectionTransitionWhileHoldingRequestGate<Result>("
+    "internal func performTerminalConnectionTransitionWhileHoldingRequestGate<Result>("
 )
 
 
 def test_disconnect_is_async_and_uses_the_terminal_connection_barrier() -> None:
-    source = VIEW_MODEL.read_text()
+    source = VMSource(VIEW_MODEL).read_text()
     start = source.index("func disconnectReceiver() async")
-    end = source.index("private func checkReceiverHealth(", start)
+    end = source.index("internal func checkReceiverHealth(", start)
     body = source[start:end]
 
     assert "performTerminalConnectionTransitionWhileHoldingRequestGate(" in body
@@ -46,7 +47,7 @@ def test_disconnect_is_async_and_uses_the_terminal_connection_barrier() -> None:
 
 
 def test_history_picker_and_setter_share_terminal_user_admission() -> None:
-    source = VIEW_MODEL.read_text()
+    source = VMSource(VIEW_MODEL).read_text()
     start = source.index("var canChangeHealthHistoryDepth: Bool")
     end = source.index("func saveReceiverSettings() async", start)
     admission, setter = source[start:end].split("func setHealthHistoryDepthOption(")
@@ -63,13 +64,13 @@ def test_history_picker_and_setter_share_terminal_user_admission() -> None:
 
 
 def test_foreground_uploads_capture_and_recheck_connection_generation() -> None:
-    source = VIEW_MODEL.read_text()
-    capture_start = source.index("private func capturePayloadDeliveryTarget()")
+    source = VMSource(VIEW_MODEL).read_text()
+    capture_start = source.index("internal func capturePayloadDeliveryTarget()")
     target_check_start = source.index(
-        "private func requireCurrentPayloadDeliveryTarget(", capture_start
+        "internal func requireCurrentPayloadDeliveryTarget(", capture_start
     )
     target_check_end = source.index(
-        "private struct PayloadDelivery", target_check_start
+        "internal struct PayloadDelivery", target_check_start
     )
     capture = source[capture_start:target_check_start]
     target_check = source[target_check_start:target_check_end]
@@ -78,9 +79,9 @@ def test_foreground_uploads_capture_and_recheck_connection_generation() -> None:
     assert "generation: generation" in capture
     assert "try requireCurrentConnectionGeneration(target.generation)" in target_check
     assert "guard try capturePayloadDeliveryTarget() == target" in target_check
-    generation_start = source.index("private func requireCurrentConnectionGeneration(")
+    generation_start = source.index("internal func requireCurrentConnectionGeneration(")
     generation_end = source.index(
-        "private func captureReceiverSyncProgressScope(", generation_start
+        "internal func captureReceiverSyncProgressScope(", generation_start
     )
     generation_check = source[generation_start:generation_end]
     assert "try Task.checkCancellation()" in generation_check
@@ -91,8 +92,8 @@ def test_foreground_uploads_capture_and_recheck_connection_generation() -> None:
         in generation_check
     )
 
-    start = source.index("private func uploadPayloadsWithOutbox(")
-    end = source.index("private func refreshPendingOutboxCount()", start)
+    start = source.index("internal func uploadPayloadsWithOutbox(")
+    end = source.index("internal func refreshPendingOutboxCount()", start)
     body = source[start:end]
     enqueue_call = body.index("enqueuePayloads(")
 
@@ -100,9 +101,9 @@ def test_foreground_uploads_capture_and_recheck_connection_generation() -> None:
     assert body.count("requireCurrentPayloadDeliveryTarget(target)") >= 4
     assert body.index("try requireCurrentPayloadDeliveryTarget(target)") < enqueue_call
 
-    pending_start = source.index("private func uploadPendingOutbox(")
+    pending_start = source.index("internal func uploadPendingOutbox(")
     pending_end = source.index(
-        "private func makeProductionMailboxDelivery()", pending_start
+        "internal func makeProductionMailboxDelivery()", pending_start
     )
     pending = SwiftLexer(source[pending_start:pending_end]).views().structure
     inline_start = source.index("private func uploadInline(")
@@ -114,10 +115,10 @@ def test_foreground_uploads_capture_and_recheck_connection_generation() -> None:
     assert "onCancel: { transfer.cancel() }" in inline
     response = pending.index("lastDirectUploadResult = try await uploadInline(")
     direct_accept_guard = source.index(
-        "private func requireCurrentAcceptedDirectTarget("
+        "internal func requireCurrentAcceptedDirectTarget("
     )
     direct_accept_end = source.index(
-        "private struct PayloadDelivery", direct_accept_guard
+        "internal struct PayloadDelivery", direct_accept_guard
     )
     direct_accept = swift_tokens(
         SwiftLexer(source[direct_accept_guard:direct_accept_end]).views().structure
@@ -172,8 +173,10 @@ def test_foreground_uploads_capture_and_recheck_connection_generation() -> None:
 
 
 def test_terminal_request_reservation_precancels_pairing() -> None:
-    source = VIEW_MODEL.read_text()
-    gate_start = source.index("private func withTerminalTransitionRequestGate<Result>(")
+    source = VMSource(VIEW_MODEL).read_text()
+    gate_start = source.index(
+        "internal func withTerminalTransitionRequestGate<Result>("
+    )
     transition_start = source.index(
         TERMINAL_TRANSITION_HELPER,
         gate_start,
@@ -264,7 +267,7 @@ def test_terminal_request_reservation_precancels_pairing() -> None:
 
 
 def test_lifecycle_and_pairing_waiters_respect_terminal_requests() -> None:
-    source = VIEW_MODEL.read_text()
+    source = VMSource(VIEW_MODEL).read_text()
 
     for action_entry in (
         "func schedulePendingBackgroundOutboxUploadsIfAllowed()",
@@ -289,7 +292,7 @@ def test_lifecycle_and_pairing_waiters_respect_terminal_requests() -> None:
 
     clear_start = source.index("func clearPendingOutbox() async")
     clear_end = source.index(
-        "private func resetPrivateSyncStateAndOutbox(", clear_start
+        "internal func resetPrivateSyncStateAndOutbox(", clear_start
     )
     clear_body = source[clear_start:clear_end]
     assert clear_body.index("pairingRequestEpoch.invalidate()") < clear_body.index(
@@ -305,7 +308,7 @@ def test_lifecycle_and_pairing_waiters_respect_terminal_requests() -> None:
 
 
 def test_clear_and_disconnect_reactivate_automatic_sync_after_request_release() -> None:
-    source = VIEW_MODEL.read_text()
+    source = VMSource(VIEW_MODEL).read_text()
 
     clear_start = source.index("func clearPendingOutbox() async")
     clear_end = source.index(
@@ -322,7 +325,7 @@ def test_clear_and_disconnect_reactivate_automatic_sync_after_request_release() 
 
     clear_worker_start = clear_end
     clear_worker_end = source.index(
-        "private func resetPrivateSyncStateAndOutbox(", clear_worker_start
+        "internal func resetPrivateSyncStateAndOutbox(", clear_worker_start
     )
     clear_worker = source[clear_worker_start:clear_worker_end]
     assert "activateAutomaticSyncIfReady()" not in clear_worker
@@ -334,7 +337,7 @@ def test_clear_and_disconnect_reactivate_automatic_sync_after_request_release() 
 
     disconnect_start = source.index("func disconnectReceiver() async")
     disconnect_worker_start = source.index(
-        "private func performDisconnectReceiverWhileHoldingRequestGate(",
+        "internal func performDisconnectReceiverWhileHoldingRequestGate(",
         disconnect_start,
     )
     disconnect_body = source[disconnect_start:disconnect_worker_start]
@@ -346,7 +349,7 @@ def test_clear_and_disconnect_reactivate_automatic_sync_after_request_release() 
     assert "enteredTransition: &enteredTransition" in disconnect_body
 
     disconnect_worker_end = source.index(
-        "private func checkReceiverHealth(", disconnect_worker_start
+        "internal func checkReceiverHealth(", disconnect_worker_start
     )
     disconnect_worker = source[disconnect_worker_start:disconnect_worker_end]
     assert "activateAutomaticSyncIfReady()" not in disconnect_worker
@@ -376,9 +379,9 @@ def test_stale_cancellation_is_rejected_before_durable_marker_write() -> None:
 
 
 def test_disconnect_failure_preserves_the_committed_connection_ui() -> None:
-    source = VIEW_MODEL.read_text()
+    source = VMSource(VIEW_MODEL).read_text()
     start = source.index("func disconnectReceiver() async")
-    end = source.index("private func checkReceiverHealth(", start)
+    end = source.index("internal func checkReceiverHealth(", start)
     body = source[start:end]
 
     preflight = body.index("try requireTrustedEmptyOutboxForConnectionTransition(")
@@ -417,7 +420,7 @@ def test_disconnect_failure_preserves_the_committed_connection_ui() -> None:
     )
     assert "activateAutomaticSyncIfReady()" not in catch_body
     disconnect_entry = body[
-        : body.index("private func performDisconnectReceiverWhileHoldingRequestGate(")
+        : body.index("internal func performDisconnectReceiverWhileHoldingRequestGate(")
     ]
     assert (
         "defer { if enteredTransition { activateAutomaticSyncIfReady() } }"
@@ -441,8 +444,10 @@ def test_disconnect_failure_preserves_the_committed_connection_ui() -> None:
 
 
 def test_terminal_transition_suppresses_transitive_task_ui_until_decision() -> None:  # noqa: PLR0915
-    source = VIEW_MODEL.read_text()
-    gate_start = source.index("private func withTerminalTransitionRequestGate<Result>(")
+    source = VMSource(VIEW_MODEL).read_text()
+    gate_start = source.index(
+        "internal func withTerminalTransitionRequestGate<Result>("
+    )
     transition_start = source.index(
         TERMINAL_TRANSITION_HELPER,
         gate_start,
@@ -495,7 +500,7 @@ def test_terminal_transition_suppresses_transitive_task_ui_until_decision() -> N
 
     clear_start = source.index("func clearPendingOutbox() async")
     clear_end = source.index(
-        "private func resetPrivateSyncStateAndOutbox(", clear_start
+        "internal func resetPrivateSyncStateAndOutbox(", clear_start
     )
     clear_body = source[clear_start:clear_end]
     assert clear_body.index("withTerminalTransitionRequestGate") < clear_body.index(
@@ -577,7 +582,7 @@ def test_terminal_transition_suppresses_transitive_task_ui_until_decision() -> N
 
     pairing_start = source.index("private func runTrackedPairingOperation(")
     pairing_end = source.index(
-        "private func cancelPairingOperationIfNeeded()", pairing_start
+        "internal func cancelPairingOperationIfNeeded()", pairing_start
     )
     pairing_body = source[pairing_start:pairing_end]
     assert pairing_body.count("terminalUserActionAdmissionIsOpen") == 2
@@ -593,8 +598,9 @@ def test_terminal_transition_suppresses_transitive_task_ui_until_decision() -> N
         "let task = Task"
     )
 
+    lifecycle_type = "TerminalRequestLifecycleSnapshot"
     lifecycle_start = source.index(
-        "private var terminalRequestLifecycleSnapshot: TerminalRequestLifecycleSnapshot"
+        f"internal var terminalRequestLifecycleSnapshot: {lifecycle_type}"
     )
     lifecycle_end = source.index(
         "@Published private(set) var backgroundSyncRequestedEnabled", lifecycle_start
@@ -608,7 +614,7 @@ def test_terminal_transition_suppresses_transitive_task_ui_until_decision() -> N
     )
 
     for readiness in (
-        "private var automaticSyncReady: Bool",
+        "internal var automaticSyncReady: Bool",
         "var canSaveReceiverSettings: Bool",
         "var canImportPairingText: Bool",
         "var canRedeemManualPairing: Bool",
@@ -643,14 +649,14 @@ def test_terminal_transition_suppresses_transitive_task_ui_until_decision() -> N
         body = source[start : source.index("\n    }", start) + 6]
         assert "taskUIPublicationIsSuppressed" in body
 
-    end_start = source.index("private func endTerminalTaskUIPublicationSuppression()")
+    end_start = source.index("internal func endTerminalTaskUIPublicationSuppression()")
     end_body = source[end_start : source.index("\n    }", end_start) + 6]
     assert "refreshPendingOutboxCount()" in end_body
     assert "refreshPendingPairingState()" in end_body
     assert "isSyncing = false" in end_body
     assert "isCheckingConnection = false" in end_body
 
-    background_start = source.index("private func performBackgroundRefreshSync(")
+    background_start = source.index("internal func performBackgroundRefreshSync(")
     background_end = source.index(
         "func requestHealthPermissions() async", background_start
     )
@@ -658,9 +664,9 @@ def test_terminal_transition_suppresses_transitive_task_ui_until_decision() -> N
     assert "backgroundSyncStore.recordRun(" not in background_body
     assert "recordBackgroundSyncRunIfAllowed(" in background_body
 
-    record_start = source.index("private func recordBackgroundSyncRunIfAllowed(")
+    record_start = source.index("internal func recordBackgroundSyncRunIfAllowed(")
     record_end = source.index(
-        "private func performBackgroundRefreshSync(", record_start
+        "internal func performBackgroundRefreshSync(", record_start
     )
     record_body = source[record_start:record_end]
     assert "backgroundSyncStore.recordRunLifecycle(" in record_body
@@ -683,8 +689,8 @@ def test_terminal_transition_suppresses_transitive_task_ui_until_decision() -> N
         )
 
     for guarded_refresh in (
-        "private func reloadCommittedReceiverSettings()",
-        "private func refreshPendingOutboxCount()",
+        "internal func reloadCommittedReceiverSettings()",
+        "internal func refreshPendingOutboxCount()",
     ):
         refresh_start = source.index(guarded_refresh)
         refresh_body = source[
@@ -706,10 +712,10 @@ def test_terminal_transition_suppresses_transitive_task_ui_until_decision() -> N
     assert "backgroundSyncStore.recordRegistration(" in registration_body
 
     historical_refresh_start = source.index(
-        "private func refreshHistoricalBackfillPublishedStateIfAllowed()"
+        "internal func refreshHistoricalBackfillPublishedStateIfAllowed()"
     )
     historical_refresh_end = source.index(
-        "private func beginTerminalTaskUIPublicationSuppression()",
+        "internal func beginTerminalTaskUIPublicationSuppression()",
         historical_refresh_start,
     )
     historical_refresh_body = source[historical_refresh_start:historical_refresh_end]
@@ -725,9 +731,9 @@ def test_terminal_transition_suppresses_transitive_task_ui_until_decision() -> N
 
 
 def test_failed_terminal_transition_reopens_trusted_admission() -> None:
-    source = VIEW_MODEL.read_text()
+    source = VMSource(VIEW_MODEL).read_text()
     start = source.index(TERMINAL_TRANSITION_HELPER)
-    end = source.index("private func cancelAndAwaitForegroundPayloadTasks()", start)
+    end = source.index("internal func cancelAndAwaitForegroundPayloadTasks()", start)
     body = source[start:end]
 
     barrier_failure = (
@@ -742,7 +748,7 @@ def test_failed_terminal_transition_reopens_trusted_admission() -> None:
         "private func restorePrivateStorageAdmissionAfterFailedConnectionTransition()"
     )
     restore_end = source.index(
-        "private func cancelAndAwaitForegroundPayloadTasks()", restore_start
+        "internal func cancelAndAwaitForegroundPayloadTasks()", restore_start
     )
     restore = source[restore_start:restore_end]
     assert (
@@ -756,20 +762,20 @@ def test_failed_terminal_transition_reopens_trusted_admission() -> None:
     assert "code=transition_requires_empty_outbox" in source
 
     drain_start = source.index(
-        "private func drainBackgroundPayloadCancellation() async"
+        "internal func drainBackgroundPayloadCancellation() async"
     )
     drain_end = source.index(
-        "private func requireUnchangedConnectionGenerationDuringRecovery", drain_start
+        "internal func requireUnchangedConnectionGenerationDuringRecovery", drain_start
     )
     assert "backgroundSyncStatus =" not in source[drain_start:drain_end]
 
 
 def test_automatic_sync_requires_complete_committed_receiver_settings() -> None:
-    source = VIEW_MODEL.read_text()
+    source = VMSource(VIEW_MODEL).read_text()
     prerequisite_start = source.index(
-        "private var automaticSyncEnablePrerequisitesReady: Bool"
+        "internal var automaticSyncEnablePrerequisitesReady: Bool"
     )
-    ready_start = source.index("private var automaticSyncReady: Bool")
+    ready_start = source.index("internal var automaticSyncReady: Bool")
     ready_end = source.index("var canSaveReceiverSettings", ready_start)
     prerequisite = source[prerequisite_start:ready_start]
     ready = source[ready_start:ready_end]
@@ -782,7 +788,7 @@ def test_automatic_sync_requires_complete_committed_receiver_settings() -> None:
 
 
 def test_automatic_sync_disable_is_durable_before_cancellation() -> None:
-    source = VIEW_MODEL.read_text()
+    source = VMSource(VIEW_MODEL).read_text()
 
     request_start = source.index("func requestBackgroundSyncEnabled(_ enabled: Bool)")
     request_end = source.index("private func receiverIdentityMatches(", request_start)
@@ -812,15 +818,17 @@ def test_automatic_sync_disable_is_durable_before_cancellation() -> None:
 
 
 def test_automatic_sync_controls_publish_terminal_request_lifecycle() -> None:
-    source = VIEW_MODEL.read_text()
+    source = VMSource(VIEW_MODEL).read_text()
 
     assert (
         "@Published private(set) var terminalTransitionRequestIsActive = false"
         in source
     )
-    gate_start = source.index("private func withTerminalTransitionRequestGate<Result>(")
+    gate_start = source.index(
+        "internal func withTerminalTransitionRequestGate<Result>("
+    )
     gate_end = source.index(
-        "private func performTerminalConnectionTransitionWhileHoldingRequestGate<",
+        "internal func performTerminalConnectionTransitionWhileHoldingRequestGate<",
         gate_start,
     )
     gate_body = source[gate_start:gate_end]
@@ -849,11 +857,11 @@ def test_automatic_sync_controls_publish_terminal_request_lifecycle() -> None:
 
 
 def test_terminal_request_prevents_post_opt_out_enqueue() -> None:
-    source = VIEW_MODEL.read_text()
+    source = VMSource(VIEW_MODEL).read_text()
 
     enqueue_start = source.index("private func enqueuePayloads(")
     enqueue_end = source.index(
-        "private func retryPrivateStoreInitialization()", enqueue_start
+        "internal func retryPrivateStoreInitialization()", enqueue_start
     )
     enqueue_body = source[enqueue_start:enqueue_end]
     enqueue_guard = enqueue_body.index(
@@ -904,10 +912,10 @@ def test_terminal_request_prevents_post_opt_out_enqueue() -> None:
         "private func validateSleepOperation(", context_start
     )
     validation_end = source.index(
-        "private static func sleepStorageMayNeedRecovery(", operation_start
+        "internal static func sleepStorageMayNeedRecovery(", operation_start
     )
     context = source[context_start:operation_start]
-    authority_start = context.index("private func validateSleepOperationAuthority(")
+    authority_start = context.index("internal func validateSleepOperationAuthority(")
     assert "backgroundSyncPreferenceGeneration" not in context[authority_start:]
     assert "backgroundSyncEnabled" not in context[authority_start:]
     for guard in (
@@ -935,9 +943,9 @@ def test_background_upload_cancellation_is_bounded() -> None:
     assert "guard let legacyTaskIDs = await currentLegacyTaskIDs() else" in uploader
     assert "func hasPendingUploadTasks() async -> Bool" in uploader
 
-    source = VIEW_MODEL.read_text()
+    source = VMSource(VIEW_MODEL).read_text()
     transfer_start = source.index(
-        "private func runWithExclusiveDirectOutboxTransfer<Result>("
+        "internal func runWithExclusiveDirectOutboxTransfer<Result>("
     )
     transfer_end = source.index(
         "private func finishExclusiveDirectOutboxTransfer(", transfer_start
@@ -954,10 +962,10 @@ def test_disconnect_failure_is_presented_immediately_in_settings() -> None:
     body = CONTENT_VIEW.with_name("ConnectionSettingsView.swift").read_text()
 
     assert "@State private var showDisconnectFailureAlert = false" in body
-    view_model = VIEW_MODEL.read_text()
+    view_model = VMSource(VIEW_MODEL).read_text()
     assert "enum DisconnectReceiverOutcome: Equatable" in view_model
     assert "pendingOutboxCount: Int?" in view_model
-    assert "private func trustedPendingOutboxCount() -> Int?" in view_model
+    assert "internal func trustedPendingOutboxCount() -> Int?" in view_model
     assert (
         "let trustedPendingOutboxCount = self.trustedPendingOutboxCount()" in view_model
     )
@@ -1003,7 +1011,7 @@ def test_healthkit_callbacks_are_invalidated_when_observers_stop() -> None:
 
 def test_outbox_payloads_are_receiver_bound_for_foreground_and_background() -> None:
     outbox = FILE_OUTBOX.read_text()
-    view_model = VIEW_MODEL.read_text()
+    view_model = VMSource(VIEW_MODEL).read_text()
     background = BACKGROUND_UPLOADER.read_text()
 
     assert outbox.count("SHA256.hash(data: material)") == 1
@@ -1047,7 +1055,7 @@ def test_outbox_payloads_are_receiver_bound_for_foreground_and_background() -> N
 
 
 def test_cancelled_pairing_and_mixed_receiver_queue_remain_fail_closed() -> None:
-    source = VIEW_MODEL.read_text()
+    source = VMSource(VIEW_MODEL).read_text()
 
     assert "try Task.checkCancellation()" in source
     assert "guard !Task.isCancelled else" in source
@@ -1073,7 +1081,7 @@ def test_cancelled_pairing_and_mixed_receiver_queue_remain_fail_closed() -> None
 
 
 def test_bootstrap_consumes_terminal_cancellation_before_generation_advance() -> None:
-    source = VIEW_MODEL.read_text()
+    source = VMSource(VIEW_MODEL).read_text()
     start = source.index("private func performResumePendingPairingIfNeeded() async")
     end = source.index("func cancelPendingPairing() async", start)
     body = source[start:end]
@@ -1086,7 +1094,9 @@ def test_bootstrap_consumes_terminal_cancellation_before_generation_advance() ->
     assert "if advanceGeneration" in source
 
     disconnect_start = source.index("func disconnectReceiver() async")
-    disconnect_end = source.index("private func checkReceiverHealth(", disconnect_start)
+    disconnect_end = source.index(
+        "internal func checkReceiverHealth(", disconnect_start
+    )
     disconnect_body = source[disconnect_start:disconnect_end]
     assert (
         disconnect_body.index("backgroundSyncStore.setEnabledDurably(false)")

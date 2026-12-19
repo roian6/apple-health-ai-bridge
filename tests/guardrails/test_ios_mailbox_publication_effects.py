@@ -6,9 +6,9 @@ from tests.guardrails import test_ios_mailbox_ack_diagnostics as guards
 from tests.guardrails.test_ios_mailbox_publication_order import mutated_view_model
 
 _SCHEDULER = "private func schedulePendingBackgroundOutboxUploadsNow("
-_MANUAL = "private func uploadPendingOutbox("
+_MANUAL = "internal func uploadPendingOutbox("
 _FOREGROUND = "private func reconcileForegroundMailboxDelivery("
-_BOUNDED = "private func reconcileMailboxDeliveryIfNeeded("
+_BOUNDED = "internal func reconcileMailboxDeliveryIfNeeded("
 _GENERATION_FENCE = "try requireCurrentConnectionGeneration(expectedGeneration)"
 _TARGET_FENCE = "try requireCurrentPayloadDeliveryTarget(target)"
 _MANUAL_GENERATION = "let expectedGeneration = target.generation"

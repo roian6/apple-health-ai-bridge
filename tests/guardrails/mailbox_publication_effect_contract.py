@@ -46,7 +46,7 @@ _OUTER_PREFIX: Final = {
             do
     """,
     MailboxLane.BOUNDED: """
-        private func reconcileMailboxDeliveryIfNeeded(
+        internal func reconcileMailboxDeliveryIfNeeded(
             at point: AutomaticSyncMailboxReconciliationPoint
         ) async -> AutomaticSyncMailboxReconciliationResult {
             guard let requestedPhase =

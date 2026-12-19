@@ -1,6 +1,7 @@
 from pathlib import Path
 
 from tests.guardrails.mailbox_publication_guard import SwiftLexer, swift_block_end
+from tests.guardrails.viewmodel_sources import VMSource, vm_paths
 
 ROOT = Path(__file__).resolve().parents[2]
 DIRECT_FINALIZERS = (
@@ -101,7 +102,7 @@ def test_healthkit_observer_restart_does_not_race_disable_against_enable() -> No
 
 
 def test_view_model_registers_and_syncs_unified_automatic_coverage() -> None:
-    source = VIEW_MODEL.read_text()
+    source = VMSource(VIEW_MODEL).read_text()
     runtime = AUTOMATIC_SYNC_RUNTIME.read_text()
 
     assert "optionalTypeCodes: []" not in source
@@ -120,7 +121,7 @@ def test_view_model_registers_and_syncs_unified_automatic_coverage() -> None:
 
 
 def test_connection_check_does_not_report_queued_test_payload_as_passed() -> None:
-    source = VIEW_MODEL.read_text()
+    source = VMSource(VIEW_MODEL).read_text()
     check_connection = source.split("func checkConnection() async", 1)[1].split(
         "func performPrimaryAction() async", 1
     )[0]
@@ -160,12 +161,16 @@ def _swift_body(path: Path, function: str) -> str:
 
 
 def test_observer_snapshot_preserves_upload_admission_during_validation() -> None:
-    prepare = _swift_body(VIEW_MODEL, "preparePrivateStorageForUploadAdmission")
+    prepare = _swift_body(
+        vm_paths(VIEW_MODEL)["SleepStorage"], "preparePrivateStorageForUploadAdmission"
+    )
     assert (
         "privateStoragePreparations += 1 defer { privateStoragePreparations -= 1 }"
         in prepare
     )
-    snapshot = _swift_body(VIEW_MODEL, "directProcessingSnapshot")
+    snapshot = _swift_body(
+        vm_paths(VIEW_MODEL)["Connection"], "directProcessingSnapshot"
+    )
     unavailable = snapshot.split("privateStorageAdmissionReady, let outbox else { ")[1]
     guard, action = unavailable.split(" { ", 1)
     assert guard.split(" || ") == [
@@ -197,10 +202,14 @@ def test_missed_observer_recovery_does_not_depend_on_submission_result() -> None
 
 
 def test_seal_measurements_belong_to_durable_enqueue_before_publication() -> None:
-    assert ".seal," not in _swift_body(VIEW_MODEL, "processAutomaticSyncType")
-    enqueue = _swift_body(VIEW_MODEL, "enqueuePayloads")
+    assert ".seal," not in _swift_body(
+        vm_paths(VIEW_MODEL)["AutomaticSync"], "processAutomaticSyncType"
+    )
+    enqueue = _swift_body(vm_paths(VIEW_MODEL)["Quantities"], "enqueuePayloads")
     assert enqueue.index("try outbox.enqueueSequence(") < enqueue.index(".seal,")
-    sleep = _swift_body(VIEW_MODEL, "deliverPendingSleepTransition")
+    sleep = _swift_body(
+        vm_paths(VIEW_MODEL)["SleepStorage"], "deliverPendingSleepTransition"
+    )
     assert (
         sleep.index("try outbox.enqueueIfAbsent(")
         < sleep.index("stage(.seal,")
@@ -209,7 +218,7 @@ def test_seal_measurements_belong_to_durable_enqueue_before_publication() -> Non
 
 
 def test_automatic_core_sync_uses_one_day_fallback_without_authorization() -> None:
-    source = VIEW_MODEL.read_text()
+    source = VMSource(VIEW_MODEL).read_text()
 
     assert source.count("if executionMode.shouldRequestReadAuthorization") >= 4
     assert source.count("executionMode.cursorlessFallbackDays") >= 3
@@ -237,7 +246,7 @@ def test_ios_daily_aggregate_finalization_contract() -> None:
 
 
 def test_anchored_sleep_uses_receiver_bound_manifest_after_durable_delivery() -> None:
-    source = VIEW_MODEL.read_text()
+    source = VMSource(VIEW_MODEL).read_text()
     start = source.index("func syncRecentSleepSessions(")
     end = source.index("func syncSupportedQuantityMetrics(", start)
     body = source[start:end]
@@ -337,7 +346,7 @@ def test_active_background_model_has_no_optional_eligibility_gate() -> None:
 
 def test_observed_quantity_state_is_not_an_eligibility_gate() -> None:
     background = BACKGROUND_SYNC.read_text()
-    view_model = VIEW_MODEL.read_text()
+    view_model = VMSource(VIEW_MODEL).read_text()
 
     assert "QuantityObservationStore" in background
     assert "observedTypeCodes" in background

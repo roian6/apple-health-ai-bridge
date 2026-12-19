@@ -9,11 +9,15 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, cast
 from xml.etree import ElementTree as ET
 
+import pytest
+
+from tests.guardrails.mailbox_publication_guard import SwiftLexer
+from tests.guardrails.viewmodel_sources import VMSource, declaration_bounds, vm_paths
+
 if TYPE_CHECKING:
     from collections.abc import Iterable
     from types import ModuleType
 
-    import pytest
 
 INFO_PLIST = Path("ios/HealthBridgeCompanion/App/Info.plist")
 ENTITLEMENTS_PLIST = Path(
@@ -28,7 +32,7 @@ HEALTHKIT_CATALOG = Path(
 )
 IOS_SWIFT_SOURCES = tuple(Path("ios/HealthBridgeCompanion").rglob("*.swift"))
 TERMINAL_TRANSITION_HELPER = (
-    "private func performTerminalConnectionTransitionWhileHoldingRequestGate<Result>("
+    "internal func performTerminalConnectionTransitionWhileHoldingRequestGate<Result>("
 )
 
 
@@ -700,13 +704,87 @@ def test_ios_healthkit_access_stays_read_only() -> None:
     assert "deleteObject" not in all_swift
 
 
-def test_ios_companion_diagnostics_do_not_render_token_prefixes() -> None:
-    # Given / When
-    view_model = Path(
-        "ios/HealthBridgeCompanion/App/HealthBridgeCompanionViewModel.swift"
-    ).read_text()
+def _assert_view_model_access(source: str) -> None:
+    code = SwiftLexer(source).views().structure
+    assert not re.search(r"\b(public|open|package)\b", code), "unexpected API exposure"
+    assert set(re.findall(r"private\(set\) var (\w+)", code)) == {
+        "automaticSyncOwnerIsActive",
+        "activityLogMessages",
+        "mailboxKeyDiagnosticState",
+        "backgroundSyncRequestedEnabled",
+        "terminalTransitionRequestIsActive",
+        "automaticReadWasLocked",
+    }
+    for declaration in (
+        "private lazy var terminalTransitionRequestCoordinator",
+        "private let terminalTransitionRequestCoordinator",
+        "private enum ManualSyncLane",
+        "private unowned let viewModel",
+        "private var committedMailboxBindingID",
+        "private func sleepStorageMayNeedRecovery()",
+        "internal static func sleepStorageMayNeedRecovery(",
+        "internal let generation:",
+        "@MainActor\n    internal final class ManualSyncProcessor",
+    ):
+        assert declaration in code
 
-    # Then
+
+def test_view_model_keeps_module_and_private_access() -> None:
+    source = VMSource().read_text()
+    _assert_view_model_access(source)
+    exposed = source.replace("internal let generation:", "public let generation:", 1)
+    with pytest.raises(AssertionError, match="unexpected API exposure"):
+        _assert_view_model_access(exposed)
+
+
+def test_cross_file_setters_are_not_used_by_other_app_sources() -> None:
+    properties = (
+        "receiverSettingsSaved",
+        "hasPendingSleepTransition",
+        "hasPendingOutboxDeletion",
+        "hasPendingPrivateStorageRecovery",
+        "hasTransientPrivateStorageFailure",
+        "setupLinkReplacementFailure",
+        "hasPendingPairing",
+        "pairingFailurePresentation",
+        "nutritionNotice",
+        "automaticSyncLaneDiagnosticLine",
+    )
+    paths = vm_paths()
+    base = paths[""]
+    code = SwiftLexer(base.read_text()).views().structure
+    for name in properties:
+        assert f"internal var {name}" in code
+    names = rf"(?:{'|'.join(properties)})\b"
+    write = re.compile(rf"\.\s*{names}\s*(?:[-+*/%&|^]?=(?!=))")
+    binding = re.compile(rf"(?:[&$\\]\s*[\w?.]*\s*\.\s*|\.\s*\$){names}")
+    for path in set(base.parent.rglob("*.swift")).difference(paths.values()):
+        consumer = SwiftLexer(path.read_text()).views().executable
+        assert not write.search(consumer), path
+        assert not binding.search(consumer), path
+
+
+@pytest.mark.parametrize("owner", vm_paths())
+def test_view_model_family_bans_reach_each_file(tmp_path: Path, owner: str) -> None:
+    paths = vm_paths()
+    for suffix, path in paths.items():
+        source = path.read_text()
+        if suffix == owner:
+            assert source.endswith("}\n")
+            source = source[:-2] + "    // trimmedToken.prefix\n}\n"
+        _ = (tmp_path / path.name).write_text(source)
+    mutant = VMSource(tmp_path / paths[""].name)
+    with pytest.raises(AssertionError, match=r"trimmedToken\.prefix"):
+        _assert_no_token_prefixes(mutant.read_text())
+
+
+def test_ios_companion_diagnostics_do_not_render_token_prefixes() -> None:
+    _assert_no_token_prefixes(VMSource().read_text())
+    for path in vm_paths().values():
+        _assert_no_token_prefixes(path.read_text())
+
+
+def _assert_no_token_prefixes(view_model: str) -> None:
     assert "trimmedToken.prefix" not in view_model
     assert "String(trimmedToken" not in view_model
     assert "bundle.tokenPrefix" not in view_model
@@ -719,9 +797,7 @@ def test_ios_authorization_uses_explicit_runtime_scope() -> None:
     policy = Path(
         "ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore/GenericQuantityCoveragePolicy.swift",
     ).read_text()
-    view_model = Path(
-        "ios/HealthBridgeCompanion/App/HealthBridgeCompanionViewModel.swift"
-    ).read_text()
+    view_model = VMSource().read_text()
     content_view = Path("ios/HealthBridgeCompanion/App/ContentView.swift").read_text()
 
     # Then
@@ -749,7 +825,7 @@ def test_ios_authorization_uses_explicit_runtime_scope() -> None:
             "recordCompletedRequest(",
         )
     )
-    assert "private var enabledBroadQuantityTypeCodes" in view_model
+    assert "internal var enabledBroadQuantityTypeCodes" in view_model
     assert "requestReadAuthorization(typeCodes: requestedTypeCodes)" in view_model
     assert "saveSelectedTypeCodes(optionalTypeCodes)" not in view_model
     quantity_sync_call = "typeCodes: supportedForegroundQuantityTypeCodes"
@@ -905,9 +981,7 @@ def test_ios_disconnect_confirms_and_keeps_queued_uploads_visible() -> None:
         ".disabled(!viewModel.canSendConnectionTest || viewModel.isCheckingConnection)"
         in settings
     )
-    view_model = Path(
-        "ios/HealthBridgeCompanion/App/HealthBridgeCompanionViewModel.swift"
-    ).read_text()
+    view_model = VMSource().read_text()
     receiver_client = Path(
         "ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore/ReceiverClient.swift"
     ).read_text()
@@ -961,9 +1035,7 @@ def test_ios_pairing_errors_allow_retry_and_confirmed_cancellation() -> None:
 
 
 def test_different_setup_link_is_rejected_before_bootstrap_retry() -> None:
-    view_model = Path(
-        "ios/HealthBridgeCompanion/App/HealthBridgeCompanionViewModel.swift"
-    ).read_text(encoding="utf-8")
+    view_model = VMSource().read_text(encoding="utf-8")
     import_start = view_model.index("func importPairingURL(_ url: URL) async")
     import_end = view_model.index("private func performImportPairingURL", import_start)
     implementation = view_model[import_start:import_end]
@@ -1028,14 +1100,13 @@ def test_ios_privacy_discloses_read_scope_without_hidden_defaults_or_tracking() 
         "ios/HealthBridgeCompanion/App/ActivityDiagnosticsView.swift"
     ).read_text()
     assert "viewModel.activityLogMessages" in diagnostics
-    view_model = Path(
-        "ios/HealthBridgeCompanion/App/HealthBridgeCompanionViewModel.swift"
-    ).read_text()
+    view_model = VMSource().read_text()
     assert "activityLogMessages" in view_model
-    quantity_sync_body = view_model.split("private func syncQuantityMetrics", 1)[
-        1
-    ].split("private func uploadQuantityBatchesWithOutbox", 1)[0]
-    assert "requestReadAuthorization" not in quantity_sync_body
+    signature = "private func syncQuantityMetrics("
+    quantity_source = vm_paths()["Quantities"].read_text()
+    start, end = declaration_bounds(quantity_source, signature)
+    assert "requestReadAuthorization" not in quantity_source[start:end]
+    assert "requestReadAuthorization" not in view_model[view_model.index(signature) :]
     assert "Some supported metrics were skipped:" in view_model
 
 
@@ -1051,9 +1122,7 @@ def test_ios_privacy_manifest_matches_no_developer_collection_posture() -> None:
 
 
 def test_ios_bootstrap_fails_closed_for_legacy_private_state() -> None:
-    view_model = Path(
-        "ios/HealthBridgeCompanion/App/HealthBridgeCompanionViewModel.swift"
-    ).read_text()
+    view_model = VMSource().read_text()
     presentation = Path(
         "ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore/CompanionSyncPresentation.swift"
     ).read_text()
@@ -1156,9 +1225,7 @@ def test_repository_has_no_password_accepting_keychain_helper() -> None:
 
 
 def test_ios_pairing_v2_stages_before_redeem_and_recovers_pending_state() -> None:
-    view_model = Path(
-        "ios/HealthBridgeCompanion/App/HealthBridgeCompanionViewModel.swift"
-    ).read_text()
+    view_model = VMSource().read_text()
     content_view = Path("ios/HealthBridgeCompanion/App/ContentView.swift").read_text()
     app = Path(
         "ios/HealthBridgeCompanion/App/HealthBridgeCompanionApp.swift"
@@ -1214,10 +1281,10 @@ def test_receiver_error_descriptions_never_embed_response_bodies() -> None:
     assert '"Receiver returned HTTP \\(statusCode)."' in error_body
     assert "bodySnippet" not in error_body
 
-    view_model = Path(
-        "ios/HealthBridgeCompanion/App/HealthBridgeCompanionViewModel.swift"
-    ).read_text()
-    describe_start = view_model.index("private func describe(_ error: Error) -> String")
+    view_model = VMSource().read_text()
+    describe_start = view_model.index(
+        "internal func describe(_ error: Error) -> String"
+    )
     describe_body = view_model[describe_start:]
     assert "case .unsuccessfulStatusCode(let statusCode, _):" in describe_body
     assert "String(data: responseBody" not in describe_body
@@ -1227,9 +1294,7 @@ def test_receiver_error_descriptions_never_embed_response_bodies() -> None:
 
 
 def test_ios_pairing_bootstrap_precedes_all_automatic_sync_entrypoints() -> None:
-    view_model = Path(
-        "ios/HealthBridgeCompanion/App/HealthBridgeCompanionViewModel.swift"
-    ).read_text()
+    view_model = VMSource().read_text()
     automatic_sync_runtime = Path(
         "ios/HealthBridgeCompanion/App/AutomaticSyncRuntime.swift"
     ).read_text()
@@ -1243,7 +1308,7 @@ def test_ios_pairing_bootstrap_precedes_all_automatic_sync_entrypoints() -> None
         1
     ].split("func runAutomaticSync(", 1)[0]
     assert "bootstrapBeforeRun: true" in handler
-    lifecycle = view_model.split("private func performBackgroundRefreshSync(", 1)[1]
+    lifecycle = view_model.split("internal func performBackgroundRefreshSync(", 1)[1]
     assert lifecycle.index("await self.bootstrap()") < lifecycle.index(
         "await self.performBackgroundRefreshWork("
     )
@@ -1277,18 +1342,18 @@ def test_ios_pairing_bootstrap_precedes_all_automatic_sync_entrypoints() -> None
         )
         < invitation.index("try await self.pairingCoordinator.pair(")
     )
-    sync_readiness = view_model.split("private var automaticSyncReady: Bool", 1)[
+    sync_readiness = view_model.split("internal var automaticSyncReady: Bool", 1)[
         1
     ].split("\n    }", 1)[0]
     enable_prerequisites = view_model.split(
-        "private var automaticSyncEnablePrerequisitesReady: Bool", 1
+        "internal var automaticSyncEnablePrerequisitesReady: Bool", 1
     )[1].split("\n    }", 1)[0]
     assert "automaticSyncEnablePrerequisitesReady" in sync_readiness
     assert "&& !hasPendingPairing" in enable_prerequisites
 
     terminal_start = view_model.index(TERMINAL_TRANSITION_HELPER)
     terminal_end = view_model.index(
-        "private func cancelAndAwaitForegroundPayloadTasks()", terminal_start
+        "internal func cancelAndAwaitForegroundPayloadTasks()", terminal_start
     )
     terminal_body = view_model[terminal_start:terminal_end]
     close_admission = terminal_body.split("closeAdmission: {", 1)[1].split(
@@ -1298,9 +1363,7 @@ def test_ios_pairing_bootstrap_precedes_all_automatic_sync_entrypoints() -> None
 
 
 def test_ios_pairing_cancel_and_repair_stops_inflight_sync_before_deletion() -> None:
-    view_model = Path(
-        "ios/HealthBridgeCompanion/App/HealthBridgeCompanionViewModel.swift"
-    ).read_text()
+    view_model = VMSource().read_text()
     content_view = Path("ios/HealthBridgeCompanion/App/ContentView.swift").read_text()
 
     cancel_start = view_model.index("func cancelPendingPairing() async")
@@ -1317,7 +1380,7 @@ def test_ios_pairing_cancel_and_repair_stops_inflight_sync_before_deletion() -> 
 
     terminal_start = view_model.index(TERMINAL_TRANSITION_HELPER)
     terminal_end = view_model.index(
-        "private func requireCurrentConnectionGeneration", terminal_start
+        "internal func requireCurrentConnectionGeneration", terminal_start
     )
     terminal_body = view_model[terminal_start:terminal_end]
     assert (
@@ -1331,8 +1394,8 @@ def test_ios_pairing_cancel_and_repair_stops_inflight_sync_before_deletion() -> 
         < terminal_body.index("try await commit(expectedGeneration)")
     )
 
-    upload_start = view_model.index("private func uploadPayloadsWithOutbox(")
-    upload_end = view_model.index("private func uploadPendingOutbox(", upload_start)
+    upload_start = view_model.index("internal func uploadPayloadsWithOutbox(")
+    upload_end = view_model.index("internal func uploadPendingOutbox(", upload_start)
     upload_body = view_model[upload_start:upload_end]
     assert "guard !hasPendingPairing, !Task.isCancelled" in upload_body
 
@@ -1397,9 +1460,7 @@ def test_ios_pairing_cancellation_marker_precedes_receiver_deletion() -> None:
 
 
 def test_ios_pairing_waits_for_all_foreground_and_background_upload_paths() -> None:
-    view_model = Path(
-        "ios/HealthBridgeCompanion/App/HealthBridgeCompanionViewModel.swift"
-    ).read_text()
+    view_model = VMSource().read_text()
     background_uploader = Path(
         "ios/HealthBridgeCompanion/App/BackgroundURLSessionOutboxUploader.swift"
     ).read_text()
@@ -1427,9 +1488,9 @@ def test_ios_pairing_waits_for_all_foreground_and_background_upload_paths() -> N
         "guard canSendConnectionTest, !Task.isCancelled"
     ) < check_body.index("await checkReceiverHealth()")
 
-    foreground_outbox_start = view_model.index("private func uploadPendingOutbox(")
+    foreground_outbox_start = view_model.index("internal func uploadPendingOutbox(")
     foreground_outbox_end = view_model.index(
-        "private func refreshPendingOutboxCount", foreground_outbox_start
+        "internal func refreshPendingOutboxCount", foreground_outbox_start
     )
     foreground_outbox_body = view_model[foreground_outbox_start:foreground_outbox_end]
     assert (
@@ -1449,12 +1510,12 @@ def test_ios_pairing_waits_for_all_foreground_and_background_upload_paths() -> N
         )
     )
 
-    capture_start = view_model.index("private func capturePayloadDeliveryTarget()")
+    capture_start = view_model.index("internal func capturePayloadDeliveryTarget()")
     authority_start = view_model.index(
-        "private func currentPayloadDeliveryTarget()", capture_start
+        "internal func currentPayloadDeliveryTarget()", capture_start
     )
     validator_start = view_model.index(
-        "private func requireCurrentPayloadDeliveryTarget(", authority_start
+        "internal func requireCurrentPayloadDeliveryTarget(", authority_start
     )
     capture_body = view_model[capture_start:authority_start]
     assert capture_body.index("try Task.checkCancellation()") < capture_body.index(
@@ -1476,7 +1537,7 @@ def test_ios_pairing_waits_for_all_foreground_and_background_upload_paths() -> N
     )
 
     validator_end = view_model.index(
-        "private func requireCurrentAcceptedDirectTarget(", validator_start
+        "internal func requireCurrentAcceptedDirectTarget(", validator_start
     )
     validator_body = view_model[validator_start:validator_end]
     generation_check = validator_body.index(
@@ -1515,13 +1576,11 @@ def test_ios_pairing_waits_for_all_foreground_and_background_upload_paths() -> N
 def test_ios_cold_launch_pairing_url_runs_after_bootstrap_without_losing_new_link() -> (
     None
 ):
-    view_model = Path(
-        "ios/HealthBridgeCompanion/App/HealthBridgeCompanionViewModel.swift"
-    ).read_text()
+    view_model = VMSource().read_text()
 
     tracker_start = view_model.index("private func runTrackedPairingOperation(")
     tracker_end = view_model.index(
-        "private func cancelPairingOperationIfNeeded", tracker_start
+        "internal func cancelPairingOperationIfNeeded", tracker_start
     )
     tracker_body = view_model[tracker_start:tracker_end]
     assert "let existingKind = pairingOperationKind" in tracker_body
