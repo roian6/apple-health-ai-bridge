@@ -75,7 +75,13 @@ final class AutomaticSyncRuntime {
     private var isActivated = false
     private var hasActivatedReadyWork = false
     private var foregroundOpportunityConsumed = false
-    private var foregroundCatchUpTask: Task<Void, Never>?
+    private var sceneEpoch: UInt64 = 0
+    private var launchEpoch: UInt64 = 0
+    private var foregroundCatchUpTask: Task<Void, Never>? {
+        // Capture on this actor before the newly scheduled task can submit.
+        didSet { launchEpoch = sceneEpoch }
+    }
+    var launchIsCurrent: Bool { foregroundCatchUpTask == nil || launchEpoch == sceneEpoch }
     private var unlockGeneration: UInt64 = 0
     #if canImport(HealthKit)
     private var backgroundDeliveryCoordinator: HealthKitBackgroundDeliveryCoordinator {
@@ -154,6 +160,7 @@ final class AutomaticSyncRuntime {
             guard let self else { return false }
             return self.finishAssertion != nil || self.hasIndependentOwner
         },
+        launchIsCurrent: { [weak self] in self?.launchIsCurrent == true },
         canStartAutomaticRead: { [weak self] in
             guard let self, self.viewModel.canStartDirectRead else { return false }
             guard self.observerOwnsEngine else { return true }
@@ -326,8 +333,7 @@ final class AutomaticSyncRuntime {
     func noteSceneLeftActive() {
         foregroundOpportunityConsumed = false
         viewModel.noteSceneLeftActive()
-        // Cancel a launch still awaiting submission, never its shared owner.
-        if !engine.isRunning { foregroundCatchUpTask?.cancel() }
+        sceneEpoch &+= 1
         engine.sceneLeftActive()
     }
 

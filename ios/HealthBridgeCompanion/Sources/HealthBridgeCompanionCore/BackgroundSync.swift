@@ -317,19 +317,21 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
     @MainActor private var activeTask: Task<Result<Void, Error>, Never>?
     // Keep each contribution until dispatch so cancelling a grant removes
     // exactly its bootstrap, delivery requirement and diagnostic reason.
-    @MainActor private var current: [Opportunity] = []
-    @MainActor private var trailing: [Opportunity] = []
+    private typealias Request = (key: UUID, opportunity: Opportunity)
+    @MainActor private var current: [Request] = []
+    @MainActor private var trailing: [Request] = []
     @MainActor private var grantWaiters: [UUID: FollowerResultWaiter] = [:]
     @MainActor private var pass: Task<Void, Error>?
     @MainActor var isRunning: Bool { activeTask != nil }
     @MainActor var activeReason: AutomaticSyncReason? { combined?.reason }
-    @MainActor var includesLaunch: Bool { current.contains { $0.reason == .launchCatchUp } }
-    @MainActor var hasGrant: Bool { current.contains { grantWaiters[$0.diagnosticRunID] != nil } }
+    @MainActor var includesLaunch: Bool { current.contains { $0.opportunity.reason == .launchCatchUp } }
+    @MainActor var hasGrant: Bool { current.contains { grantWaiters[$0.key] != nil } }
     @MainActor private var combined: Opportunity? {
         guard let first = current.first else { return nil }
-        return current.dropFirst().reduce(first) { $0.coalescing($1) }
+        return current.dropFirst().reduce(first.opportunity) { $0.coalescing($1.opportunity) }
     }
     private let ownsExecution: @MainActor @Sendable () -> Bool
+    private let launchIsCurrent: @MainActor @Sendable () -> Bool
 
     @MainActor
     private final class OwnerCompletion {
@@ -405,11 +407,13 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
         selectReads: SelectReads? = nil,
         localBoundary: @escaping LocalBoundary = { _, _ in },
         ownsExecution: @escaping @MainActor @Sendable () -> Bool = { true },
+        launchIsCurrent: @escaping @MainActor @Sendable () -> Bool = { true },
         canStartAutomaticRead: @escaping @MainActor @Sendable () -> Bool = { true }
     ) {
         self.canStartAutomaticRead = canStartAutomaticRead
         self.localBoundary = localBoundary
         self.ownsExecution = ownsExecution
+        self.launchIsCurrent = launchIsCurrent
         self.selectReads = selectReads
         self.pendingStore = pendingStore
         self.processType = processType
@@ -435,18 +439,21 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
     ) async throws {
         let grant = bootstrapBeforeRun || processingRequestID != nil
         if grant || reason == .launchCatchUp { try Task.checkCancellation() }
-        if grant { grantWaiters[diagnosticRunID] = FollowerResultWaiter() }
-        let request = requestRunTask(for: Opportunity(
+        if reason == .launchCatchUp, !launchIsCurrent() { throw CancellationError() }
+        // Diagnostic IDs are caller supplied and may be shared across requests.
+        let key = UUID()
+        if grant { grantWaiters[key] = FollowerResultWaiter() }
+        let request = requestRunTask(key: key, for: Opportunity(
             reason: reason,
             diagnosticRunID: diagnosticRunID,
             bootstrapBeforeRun: bootstrapBeforeRun,
             processingRequestIDs: processingRequestID.map { [$0] } ?? []
         ))
-        if let waiter = grantWaiters[diagnosticRunID] {
+        if let waiter = grantWaiters[key] {
             let result = await withTaskCancellationHandler {
                 await waiter.wait()
             } onCancel: {
-                Task { @MainActor in await self.cancelGrant(diagnosticRunID) }
+                Task { @MainActor in await self.cancelGrant(key) }
             }
             guard let result else { throw CancellationError() }
             try result.get()
@@ -492,8 +499,8 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
     @MainActor
     private func cancelGrant(_ id: UUID) async {
         guard let waiter = grantWaiters.removeValue(forKey: id) else { return }
-        trailing.removeAll { $0.diagnosticRunID == id }
-        if let index = current.firstIndex(where: { $0.diagnosticRunID == id }) {
+        trailing.removeAll { $0.key == id }
+        if let index = current.firstIndex(where: { $0.key == id }) {
             current.remove(at: index)
             if current.isEmpty || !ownsExecution() {
                 pass?.cancel()
@@ -505,15 +512,15 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
 
     @MainActor
     func sceneLeftActive() {
-        trailing.removeAll { $0.reason == .launchCatchUp }
-        current.removeAll { $0.reason == .launchCatchUp }
+        trailing.removeAll { $0.opportunity.reason == .launchCatchUp }
+        current.removeAll { $0.opportunity.reason == .launchCatchUp }
         if !ownsExecution() { pass?.cancel() }
     }
 
     @MainActor
     func expireAssertion() {
         // The assertion's deadline cannot revoke a queued system grant.
-        trailing.removeAll { !$0.reason.observerTypeCodes.isEmpty }
+        trailing.removeAll { !$0.opportunity.reason.observerTypeCodes.isEmpty }
         if !hasGrant { pass?.cancel() }
     }
 
@@ -531,13 +538,13 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
 
     @MainActor
     private func requestRunTask(
-        for opportunity: Opportunity
+        key: UUID = UUID(), for opportunity: Opportunity
     ) -> (task: Task<Result<Void, Error>, Never>, ownsTask: Bool) {
         if let activeTask {
-            trailing.append(opportunity)
+            trailing.append((key, opportunity))
             return (activeTask, false)
         }
-        current = [opportunity]
+        current = [(key, opportunity)]
         let ownerCompletion = OwnerCompletion()
         let task = Task { @MainActor () -> Result<Void, Error> in
             defer { ownerCompletion.finish() }
@@ -558,7 +565,7 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
                 }
                 self.pass = nil
                 for request in self.current {
-                    self.grantWaiters.removeValue(forKey: request.diagnosticRunID)?.complete(result)
+                    self.grantWaiters.removeValue(forKey: request.key)?.complete(result)
                 }
                 self.current = self.trailing
                 self.trailing.removeAll()
@@ -1562,6 +1569,7 @@ public final class BackgroundSyncSettingsStore {
         static let staleInterval: TimeInterval = 60 * 60
         var probes: [String: Int]?
         var deferredTurns: [String: Int]?
+        var missedDailyTurns: [String]?
         var order: [String] = []
         var lastCheck: [String: Date] = [:]
         var lastFailure: [String: Date] = [:]
@@ -1636,6 +1644,19 @@ public final class BackgroundSyncSettingsStore {
         var schedule = loadSchedule()
         guard schedule.deferredTurns?.removeValue(forKey: type) != nil else { return }
         saveSchedule(schedule)
+    }
+
+    // A raw attempt never spends a lane's place in the statistics queue.
+    func noteDailyTurn(_ type: String, pending: Set<String>) {
+        var schedule = loadSchedule()
+        var missed = pending.subtracting([type])
+        let prior = (schedule.missedDailyTurns ?? []).filter { missed.remove($0) != nil }
+        schedule.missedDailyTurns = prior + missed.sorted()
+        saveSchedule(schedule)
+    }
+
+    func nextMissedDailyTurn(eligible: Set<String>) -> String? {
+        loadSchedule().missedDailyTurns?.first { eligible.contains($0) }
     }
 
     func advanceAutomaticSyncContinuation(after typeCode: String, in typeCodes: [String]) throws {

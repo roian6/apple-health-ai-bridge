@@ -728,7 +728,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             )
         }
         var busyScope: String?
-        uploader.flightChanged = { [weak self, weak uploader] in
+        uploader.flightChanged = { [weak self, weak uploader] generation in
             guard let self, let uploader, self.backgroundUploader === uploader else { return }
             let queue = try? self.outbox?.pendingQueueSnapshot()
             if let queue { self.pendingOutboxCount = queue.count }
@@ -737,7 +737,8 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             let scope = self.automaticSyncConnectionGeneration
             let settled = busyScope == scope
             busyScope = self.backgroundActivity.inFlight > 0 || self.backgroundActivity.settling ? scope : nil
-            if settled, busyScope == nil, uploader.automaticContinuationAdmissionIsOpen,
+            if settled, busyScope == nil, let generation, generation == uploader.refillGeneration,
+               uploader.automaticContinuationAdmissionIsOpen,
                self.manualDirectForeground == nil, !self.automaticReadWasLocked {
                 self.automaticSyncRuntime?.continueAfterUploads()
             }
@@ -4274,6 +4275,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     }
 
     func publishAutomaticSyncForegroundCatchUpStarted() {
+        guard !Task.isCancelled, automaticSyncRuntime?.launchIsCurrent != false else { return }
         backgroundSyncStatus = "Catching up after Health Bridge opened..."
     }
 
@@ -5156,7 +5158,14 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             if plan.probes.contains(type) { return 3 }
             return type != "steps" && usesDailyActivityProjection(type) ? 2 : 1
         }
-        return ordered.sorted { priority($0) < priority($1) }
+        ordered.sort { priority($0) < priority($1) }
+        // Rotate only within the positions available to projection lanes.
+        let daily = Set(ordered.filter { usesDailyActivityProjection($0) }).subtracting(automaticDirectPendingTypes ?? [])
+        if daily.count > 1, let next = backgroundSyncStore.nextMissedDailyTurn(eligible: daily),
+           let first = ordered.firstIndex(where: daily.contains), let index = ordered.firstIndex(of: next) {
+            ordered.swapAt(first, index)
+        }
+        return ordered
     }
 
     func processAutomaticSyncType(
@@ -5934,10 +5943,6 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                     collectedNewPayloads = collectedNewPayloads || collection.enqueuedPayloads
                     handedOff = collection.handedOff
                     processedAllPending = try collection.processing.get()
-                    // Rotate the statistics slot separately from raw attempts.
-                    if let lane = limitedDailyLane {
-                        try backgroundSyncStore.advanceAutomaticSyncContinuation(after: lane, in: [lane])
-                    }
                     // An owned background task must never be cancelled by our inline flush.
                     if handedOff || requiresHandoff { break }
                     reentryTypes = collection.deferredTypes
@@ -6608,8 +6613,11 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             if executionMode == .automatic, requiresHandoff {
                 guard canStartDirectRead else { return .heldForProgress }
                 if automaticDirectPendingTypes != nil {
-                    guard limitedDailyLane == nil else { return .heldForProgress }
-                    limitedDailyLane = typeCodes.first
+                    guard limitedDailyLane == nil, let lane = typeCodes.first else { return .heldForProgress }
+                    limitedDailyLane = lane
+                    // Rotate before suspending so expiry cannot give the same lane every turn.
+                    let daily = Set(collectingGenerations.keys.filter { usesDailyActivityProjection($0) })
+                    backgroundSyncStore.noteDailyTurn(lane, pending: daily)
                 }
             }
             let observationOrder = try outbox.reserveDailyProjectionObservation(

@@ -4,6 +4,50 @@ import XCTest
 
 final class AutomaticSyncEngineContractTests: XCTestCase {
     @MainActor
+    func testGrantsWithSharedDiagnosticIDSettleAtSeparateBoundaries() async throws {
+        let fixture = try PendingGenerationFixture()
+        defer { fixture.remove() }
+        let diagnostic = UUID(), first = UUID(), second = UUID()
+        let started = BoundedAsyncValueLatch<Void>(), release = BoundedAsyncValueLatch<Void>()
+        let joined = BoundedAsyncValueLatch<Void>(), finish = BoundedAsyncValueLatch<Void>()
+        var passes: [Set<UUID>] = []
+        let engine = AutomaticSyncEngine(pendingStore: fixture.store, processType: { _, _ in .blocked },
+            performOpportunity: { opportunity, _ in
+                XCTAssertEqual(opportunity.diagnosticRunID, diagnostic)
+                passes.append(opportunity.processingRequestIDs)
+                if passes.count == 1 {
+                    started.resolve(())
+                    _ = await release.wait(timeout: 8)
+                } else {
+                    _ = await finish.wait(timeout: 8)
+                }
+            })
+        let firstDone = expectation(description: "First grant returned before successor finished")
+        let secondDone = expectation(description: "Second grant returned")
+        var returned: [UUID] = []
+        func submit(_ id: UUID, done: XCTestExpectation) async {
+            if id == second { joined.resolve(()) }
+            do {
+                try await engine.requestRun(reason: .directProcessing, diagnosticRunID: diagnostic, processingRequestID: id)
+                returned.append(id)
+            } catch { XCTFail("Unexpected grant cancellation") }
+            done.fulfill()
+        }
+        Task { @MainActor in await submit(first, done: firstDone) }
+        _ = await started.wait(timeout: 4)
+        Task { @MainActor in await submit(second, done: secondDone) }
+        _ = await joined.wait(timeout: 4)
+        release.resolve(())
+        await fulfillment(of: [firstDone], timeout: 2)
+        XCTAssertEqual(returned, [first])
+        finish.resolve(())
+        await fulfillment(of: [secondDone], timeout: 2)
+        XCTAssertEqual(returned, [first, second])
+        XCTAssertEqual(passes, [[first], [second]])
+        await engine.cancelAndWait()
+    }
+
+    @MainActor
     func testOverdueReadGetsFirstTurnEvenAfterRotation() throws {
         let fixture = try PendingGenerationFixture()
         defer { fixture.remove() }
