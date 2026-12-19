@@ -64,11 +64,12 @@ MIGRATION_IDS: Final = (
     "013_mailbox_enrollment",
     "014_uv_raw_aggregation",
     "015_receiver_diagnostics",
+    "016_receiver_run_origin",
 )
 
 
-def _protect_database_files(db_path: Path) -> tuple[int, int]:
-    identity = _protect_database_file(db_path, create=True)
+def _protect_database_files(db_path: Path, *, create: bool) -> tuple[int, int]:
+    identity = _protect_database_file(db_path, create=create)
     for suffix in SQLITE_PRIVATE_SIDECAR_SUFFIXES:
         sidecar = Path(f"{db_path}{suffix}")
         if not sidecar.exists() and not sidecar.is_symlink():
@@ -94,10 +95,16 @@ def _protect_database_file(
 
 
 @contextmanager
-def connect_database(db_path: Path) -> Generator[sqlite3.Connection, None, None]:
+def connect_database(
+    db_path: Path, *, nonblocking: bool = False
+) -> Generator[sqlite3.Connection, None, None]:
     with (
-        database_lifecycle_lock(db_path, exclusive=False, create=True),
-        _connect_database_under_lifecycle(db_path) as connection,
+        database_lifecycle_lock(
+            db_path, exclusive=False, create=not nonblocking, nonblocking=nonblocking
+        ),
+        _connect_database_under_lifecycle(
+            db_path, nonblocking=nonblocking
+        ) as connection,
     ):
         yield connection
 
@@ -105,14 +112,28 @@ def connect_database(db_path: Path) -> Generator[sqlite3.Connection, None, None]
 @contextmanager
 def _connect_database_under_lifecycle(
     db_path: Path,
+    *,
+    nonblocking: bool = False,
 ) -> Generator[sqlite3.Connection, None, None]:
-    with database_access_lock(db_path, exclusive=False, create=True):
-        protected_identity = _protect_database_files(db_path)
+    with database_access_lock(
+        db_path, exclusive=False, create=not nonblocking, nonblocking=nonblocking
+    ):
+        protected_identity = _protect_database_files(db_path, create=not nonblocking)
         try:
-            connection = sqlite3.connect(db_path)
+            connection = (
+                sqlite3.connect(
+                    f"{db_path.resolve(strict=True).as_uri()}?mode=rw",
+                    uri=True,
+                    timeout=0.05,
+                )
+                if nonblocking
+                else sqlite3.connect(db_path)
+            )
             try:
                 with connection:
-                    opened_identity = _protect_database_files(db_path)
+                    opened_identity = _protect_database_files(
+                        db_path, create=not nonblocking
+                    )
                     if opened_identity != protected_identity:
                         message = f"database path changed before SQLite open: {db_path}"
                         raise OSError(message)
@@ -121,7 +142,7 @@ def _connect_database_under_lifecycle(
             finally:
                 connection.close()
         finally:
-            _ = _protect_database_files(db_path)
+            _ = _protect_database_files(db_path, create=not nonblocking)
 
 
 @contextmanager

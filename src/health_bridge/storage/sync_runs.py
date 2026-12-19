@@ -1,8 +1,12 @@
 import sqlite3
 from datetime import UTC, datetime
+from typing import Literal, TypeAlias
 
 from health_bridge.contract import HealthBridgeBatchV1
+from health_bridge.storage._database_migrations import migration_was_applied
 from health_bridge.storage.models import IngestResult
+
+RunOrigin: TypeAlias = Literal["fixture", "direct", "mailbox"]
 
 INSERT_SYNC_RUN_SQL = (
     "insert into sync_runs (started_at, finished_at, status, schema_id, "
@@ -18,6 +22,8 @@ def insert_sync_run(
     fixture_name: str,
     result: IngestResult,
     batch: HealthBridgeBatchV1 | None,
+    *,
+    origin: RunOrigin,
 ) -> int:
     timestamp = _utc_now()
     schema_id = None if batch is None else batch.schema_id
@@ -32,7 +38,7 @@ def insert_sync_run(
             result.status,
             schema_id,
             schema_version,
-            fixture_name,
+            f"fixture:{fixture_name}" if origin == "fixture" else fixture_name,
             result.source_count,
             result.health_type_count,
             result.sample_count,
@@ -48,6 +54,11 @@ def insert_sync_run(
     sync_run_id = cursor.lastrowid
     if sync_run_id is None:
         raise sqlite3.DatabaseError
+    if migration_was_applied(connection, "016_receiver_run_origin"):
+        _ = connection.execute(
+            "update sync_runs set origin = ? where sync_run_id = ?",
+            (origin, sync_run_id),
+        )
     return sync_run_id
 
 

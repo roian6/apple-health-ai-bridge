@@ -163,9 +163,18 @@ class ReceiverHTTPServer(ThreadingHTTPServer):
         """Bind counters and replay state to the active store, including QA servers."""
         recorder = self._diagnostics
         if recorder is None or recorder.db_path != self.db_path:
+            if recorder is not None:
+                recorder.heartbeat(stopped=True)
             recorder = ReceiverDiagnostics(self.db_path)
             self._diagnostics = recorder
         return recorder
+
+    @override
+    def server_close(self) -> None:
+        super().server_close()
+        if self._diagnostics is not None:
+            self._diagnostics.close()
+            self._diagnostics = None
 
     @override
     def serve_forever(self, poll_interval: float = 0.5) -> None:
@@ -173,7 +182,8 @@ class ReceiverHTTPServer(ThreadingHTTPServer):
         try:
             super().serve_forever(poll_interval)
         finally:
-            self.diagnostics.heartbeat(stopped=True)
+            if self._diagnostics is not None:
+                self._diagnostics.heartbeat(stopped=True)
 
     @override
     def service_actions(self) -> None:
@@ -201,6 +211,16 @@ class ReceiverRequestHandler(BaseHTTPRequestHandler):
         self._reason = None
         self._batch = None
         super().handle_one_request()
+
+    @override
+    def send_error(
+        self, code: int, message: str | None = None, explain: str | None = None
+    ) -> None:
+        """Discard parser text that can contain the request line or headers."""
+        self.close_connection: bool = True
+        self._send_json(
+            HTTPStatus(code), {"error": "protocol_error"}, {"Connection": "close"}
+        )
 
     @override
     def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
@@ -519,7 +539,8 @@ class ReceiverRequestHandler(BaseHTTPRequestHandler):
                 for header_name, header_value in extra_headers.items():
                     self.send_header(header_name, header_value)
             self.end_headers()
-            _ = self.wfile.write(response_body)
+            if getattr(self, "command", None) != "HEAD":
+                _ = self.wfile.write(response_body)
         except (BrokenPipeError, ConnectionResetError):
             return
 

@@ -1026,7 +1026,15 @@ def _preflight_mailbox() -> None:
         typer.echo(exc.code.value, err=True)
         raise typer.Exit(code=1) from None
     except NativeAckPublicationError as exc:
-        typer.echo(str(exc), err=True)
+        safe_messages = (
+            "native ACK helper is not ready",
+            "native pairing helper capability unavailable",
+        )
+        message = next(
+            (label for label in safe_messages if str(exc) == label),
+            NativePairingPublicationErrorCode.PUBLICATION_FAILED.value,
+        )
+        typer.echo(message, err=True)
         raise typer.Exit(code=1) from None
     except OSError:
         typer.echo(NativePairingPublicationErrorCode.PUBLICATION_FAILED.value, err=True)

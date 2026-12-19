@@ -18,14 +18,15 @@ from health_bridge.receiver.diagnostics import (
     Route,
     client_version,
 )
+from health_bridge.storage._database_migrations import migration_was_applied
 from health_bridge.storage._query_database import connect_query_database
 from health_bridge.storage.sqlite_rows import fetch_one_int
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-_SERVICE: TypeAdapter[tuple[int, int, int] | None] = TypeAdapter(
-    tuple[int, int, int] | None
+_SERVICE: TypeAdapter[tuple[int, int, int, int] | None] = TypeAdapter(
+    tuple[int, int, int, int] | None
 )
 _HTTP = TypeAdapter(list[tuple[str, int, str, int, int, int, int, int]])
 _VERSION: TypeAdapter[tuple[str | None] | None] = TypeAdapter(tuple[str | None] | None)
@@ -56,6 +57,8 @@ class Report:
     service: str = "unknown"
     uptime_seconds: int | None = None
     heartbeat_age_seconds: int | None = None
+    dropped_events: int = 0
+    unattributed_runs_24h: int = 0
     direct_runs_24h: int = 0
     mailbox_runs_24h: int = 0
     failed_runs_24h: int = 0
@@ -67,20 +70,38 @@ class Report:
 
 
 def _read_runs(connection: sqlite3.Connection, now: int, report: Report) -> None:
+    # Older stores reused fixture basenames as transport labels.
+    if not migration_was_applied(connection, "016_receiver_run_origin"):
+        report.last_accepted_age_seconds = dict.fromkeys(_LANES)
+        report.unattributed_runs_24h = fetch_one_int(
+            connection,
+            """select count(*) from sync_runs
+            where fixture_name in ('receiver','delivery')
+            and datetime(finished_at) > datetime('now','-1 day')
+            and datetime(finished_at) <= datetime('now')""",
+        )
+        return
+    report.unattributed_runs_24h = fetch_one_int(
+        connection,
+        """select count(*) from sync_runs where origin is null
+        and fixture_name in ('receiver','delivery')
+        and datetime(finished_at) > datetime('now','-1 day')
+        and datetime(finished_at) <= datetime('now')""",
+    )
     # Use server-side commit timestamps, never the batch's client sync window.
     row = _ACTIVITY.validate_python(
         connection.execute(
             """with runs as (
             select cast(strftime('%s', finished_at) as integer) as ts,
-                fixture_name, status, sample_count, deleted_record_count,
+                origin, status, sample_count, deleted_record_count,
                 sleep_session_count, workout_count
-            from sync_runs where fixture_name in ('receiver', 'delivery')
+            from sync_runs where origin in ('direct', 'mailbox')
         ), activity as (
             select *, status = 'succeeded' as ok, ts > ? as recent
             from runs where ts <= ?
         )
-        select count(*) filter (where recent and ok and fixture_name = 'receiver'),
-               count(*) filter (where recent and ok and fixture_name = 'delivery'),
+        select count(*) filter (where recent and ok and origin = 'direct'),
+               count(*) filter (where recent and ok and origin = 'mailbox'),
                count(*) filter (where recent and not ok),
                count(*) filter (where recent and ok and sample_count = 0 and
                    deleted_record_count = 0 and sleep_session_count = 0 and
@@ -105,12 +126,15 @@ def _read_runs(connection: sqlite3.Connection, now: int, report: Report) -> None
 def _read_service(connection: sqlite3.Connection, now: int, report: Report) -> None:
     row = _SERVICE.validate_python(
         connection.execute(
-            "select started_at, heartbeat, stopped from receiver_service"
+            """select started_at, heartbeat, stopped, dropped_events
+            from receiver_service"""
+            if migration_was_applied(connection, "016_receiver_run_origin")
+            else "select started_at, heartbeat, stopped, 0 from receiver_service"
         ).fetchone()
     )
     if row is None:
         return
-    start, last, stopped = row
+    start, last, stopped, report.dropped_events = row
     if not 0 <= start <= last <= now:
         return
     report.heartbeat_age_seconds = now - last
@@ -216,6 +240,10 @@ def read_report(db: Path) -> Report:
             guidance=["Check the database path, permissions and locks, then retry."],
         )
     report.guidance.extend(_guide(report))
+    if report.unattributed_runs_24h:
+        report.guidance.append("Unattributed legacy runs may include fixture imports.")
+    if report.dropped_events:
+        report.guidance.append("HTTP counts are incomplete. Check storage contention.")
     return report
 
 
@@ -234,6 +262,7 @@ def render_report(report: Report) -> str:
                         f"Mailbox {report.mailbox_runs_24h}",
                         f"Empty {report.empty_runs_24h}",
                         f"Failed {report.failed_runs_24h}",
+                        f"Unattributed {report.unattributed_runs_24h}",
                     )
                 ),
                 "Last accepted | "
@@ -243,6 +272,7 @@ def render_report(report: Report) -> str:
                 ),
                 f"Latest client in 24h | {report.last_client_version or 'unknown'}",
                 "HTTP in 24h | Accepted batches and errors",
+                f"Dropped observations this service run | {report.dropped_events}",
             ]
         )
         if not report.http_24h:

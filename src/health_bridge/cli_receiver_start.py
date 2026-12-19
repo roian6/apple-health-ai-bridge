@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import sqlite3
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, Protocol
 
 import typer
 
 from health_bridge.launchd import LaunchdServiceError
+from health_bridge.launchd.service_log import bounded_service_stderr
+from health_bridge.mailbox.connections import MailboxConnectionError
+from health_bridge.receiver.mailbox_keys import MailboxKeyStoreError
 from health_bridge.receiver.transports import ReceiverTransport
 
 if TYPE_CHECKING:
@@ -68,6 +72,33 @@ def run_receiver_start(
     options: ReceiverStartOptions,
     dependencies: ReceiverStartDependencies,
 ) -> None:
+    try:
+        with bounded_service_stderr(managed=options.service_config is not None):
+            try:
+                _run_receiver(options, dependencies)
+            except typer.Exit:
+                raise
+            except (
+                OSError,
+                sqlite3.Error,
+                RuntimeError,
+                ValueError,
+                OverflowError,
+                MailboxConnectionError,
+                MailboxKeyStoreError,
+            ):
+                # The CLI is the disclosure boundary for storage, bind and
+                # service errors. Even exception messages can contain paths.
+                typer.echo("receiver_start_failed", err=True)
+                raise typer.Exit(code=1) from None
+    except OSError:
+        raise typer.Exit(code=1) from None
+
+
+def _run_receiver(
+    options: ReceiverStartOptions,
+    dependencies: ReceiverStartDependencies,
+) -> None:
     db = options.db
     host = options.host
     port = options.port
@@ -117,7 +148,9 @@ def run_receiver_start(
         else None
     )
     typer.echo(
-        f"health-bridge receiver listening on http://{host}:{port}",
+        "health-bridge receiver listening on http://127.0.0.1:8765"
+        if host == DEFAULT_RECEIVER_HOST and port == DEFAULT_RECEIVER_PORT
+        else "health-bridge receiver listening",
         err=True,
     )
     try:

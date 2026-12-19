@@ -168,19 +168,32 @@ reported recovery instructions before restarting the receiver.
 
 ### Diagnosing unattended sync
 
-Run `health-bridge receiver doctor --db "$db"` on the receiver host. A heartbeat
+Run `health-bridge receiver doctor --db "$db"` on the receiver host. Reads
+require a rollback journal database and the existing lifecycle lock file.
+WAL databases and unavailable stores return exit 1. A heartbeat
 older than 90 seconds is stale. Check the service and private `/health` route.
 Run counts cover 24 hours. Ages measure the last successful Direct or Mailbox
-ingest containing each record family. A run can be empty or repeat old records.
+ingest containing each record family. Migration `016_receiver_run_origin`
+separates new fixture imports from syncs. Unattributed legacy runs may be
+fixtures and are excluded from transport totals and ages.
+A run can be empty or repeat old records.
 Check the phone separately for source freshness and delivery confirmation.
 
 Migration `015_receiver_diagnostics` adds local HTTP counts for the current
-and previous 1,439 UTC minutes. The receiver writes JSON lines to stderr for
-accepted batches and HTTP errors. Durations cover request handling through
-response selection. Counters are best effort if storage is busy or unavailable.
-Replays count byte-identical accepted batches among the last 512 distinct
-requests in this receiver process. The optional `User-Agent` must match a
-version such as `iOS/1.2.4-b60` exactly. Treat it as a client claim.
+and previous 1,439 UTC minutes. Duration buckets (JSON only) count request
+handling through response selection below 100 ms (`under_100_ms`) or above
+one second (`over_1s`). The remaining requests took 100–1,000 ms.
+Counters update asynchronously. The service reports dropped observations
+when its queue fills or a write fails. Stderr includes rate-limited JSON
+examples and interval totals. The LaunchAgent rotates its private stderr
+file in place at 1 MiB, retaining up to half of the file.
+
+Replays count byte-identical accepted batches among 512 recent distinct
+entries per server and store. Each paired installation has its own identity.
+Unbound credentials share a scope, so identical bytes sent with two unbound
+credentials count as a repeat. A restart or store change resets the cache.
+Replays never suppress ingestion. The optional `User-Agent` must match a
+known build such as `iOS/1.2.4-b60` exactly. Treat it as a client claim.
 Keep reports and service logs private because they reveal activity timing.
 
 ## Mailbox

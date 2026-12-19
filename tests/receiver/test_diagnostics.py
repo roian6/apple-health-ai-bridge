@@ -7,12 +7,16 @@ from contextlib import closing
 from http import HTTPStatus
 from http.client import HTTPConnection
 from subprocess import run
+from threading import Event
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
 from pydantic import BaseModel, TypeAdapter
 
+from health_bridge.receiver import diagnostic_log
 from health_bridge.receiver.batch_acceptance import BatchAcceptanceCore
+from health_bridge.receiver.diagnostic_log import DiagnosticLog
 from health_bridge.receiver.diagnostics import (
     Observation,
     ReceiverDiagnostics,
@@ -64,6 +68,7 @@ class Report(BaseModel):
     service: str
     uptime_seconds: int | None
     direct_runs_24h: int
+    unattributed_runs_24h: int
     mailbox_runs_24h: int
     last_accepted_age_seconds: dict[str, int | None]
     http_24h: list[Outcome]
@@ -251,14 +256,16 @@ def test_doctor_is_read_only_on_legacy_store_and_upgrade_preserves_runs(
     report = _doctor(db)
     assert db.read_bytes() == before
     assert report.service == "unknown"
-    assert report.direct_runs_24h == 1
+    assert report.direct_runs_24h == 0
+    assert report.unattributed_runs_24h == 1
     assert report.http_24h == []
     with running_receiver(db) as port:
         assert (
             post_raw_batch(port, TOKEN, FIXTURE_PATH.read_bytes()).body == SUCCESS_BODY
         )
     upgraded = _doctor(db)
-    assert upgraded.direct_runs_24h == 2
+    assert upgraded.direct_runs_24h == 1
+    assert upgraded.unattributed_runs_24h == 1
     assert upgraded.http_24h[0].count == 1
 
 
@@ -318,10 +325,12 @@ def test_readout_filters_stale_and_untrusted_metadata(tmp_path: Path) -> None:
                 error_summary = 'INJECTED'"""
         )
         _ = connection.execute(
-            """insert into sync_runs (started_at, finished_at, status, fixture_name)
-               values ('INJECTED', datetime('now'), 'succeeded', 'delivery'),
-                      ('INJECTED', datetime('now'), 'failed', 'receiver'),
-                      ('INJECTED', datetime('now'), 'succeeded', 'INJECTED')"""
+            """insert into sync_runs
+               (started_at, finished_at, status, fixture_name, origin)
+               values ('INJECTED', datetime('now'), 'succeeded', 'delivery','mailbox'),
+                      ('INJECTED', datetime('now'), 'failed', 'receiver','direct'),
+                      ('INJECTED', datetime('now'), 'succeeded', 'INJECTED','fixture')
+            """
         )
     report = read_report(db)
     assert report.service == "stale_heartbeat"
@@ -338,7 +347,7 @@ def test_readout_filters_stale_and_untrusted_metadata(tmp_path: Path) -> None:
     assert "Sync Now" in text
     assert "202 accepted" in text
     assert _doctor(db).last_client_version is None
-    ReceiverDiagnostics(db).heartbeat()
+    ReceiverDiagnostics(db).close()
     with database.connect_readonly_database(db) as connection:
         assert fetch_one_int(connection, "select count(*) from receiver_http") == 1
 
@@ -351,7 +360,7 @@ def test_concurrent_counts_and_latency_buckets(tmp_path: Path) -> None:
         Observation(Route.CAPABILITIES, HTTPStatus.UNAUTHORIZED, ms)
         for ms in [1, 100, 1000, 1001] * 3
     ]
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with closing(diagnostics), ThreadPoolExecutor(max_workers=3) as pool:
         _ = list(pool.map(diagnostics.record, events))
     (outcome,) = read_report(db).http_24h
     assert outcome.count == len(events)
@@ -416,3 +425,57 @@ def test_protocol_failure_and_health_check_do_not_log_request(
     (event,) = _events(caplog)
     assert event["route"] == "other"
     assert event["reason"] == "protocol_error"
+
+
+def test_blocked_sink_drops_excess_without_waiting_and_accounts_for_loss(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = tmp_path / "db"
+    database.initialize_database(db)
+    blocked, resume = Event(), Event()
+
+    def stall(*_args: object, **_kwargs: object) -> None:
+        blocked.set()
+        _ = resume.wait(5)
+
+    monkeypatch.setattr(DiagnosticLog, "event", stall)
+    event = Observation(Route.OTHER, HTTPStatus.NOT_FOUND, 1)
+    with closing(ReceiverDiagnostics(db)) as recorder:
+        recorder.record(event)
+        assert blocked.wait(3)
+
+        def flood() -> None:
+            for _ in range(1000):
+                recorder.record(event)
+            recorder.heartbeat()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                pool.submit(flood).result(timeout=0.5)
+            finally:
+                resume.set()
+    report = read_report(db)
+    assert report.dropped_events == 744
+    assert report.http_24h[0].count == 257
+    assert "incomplete" in render_report(report)
+
+
+def test_warning_budget_and_periodic_summary(
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 0.0
+    monkeypatch.setattr(diagnostic_log, "time", SimpleNamespace(monotonic=lambda: now))
+    sink = DiagnosticLog()
+    for _ in range(500):
+        sink.warning("counters_unavailable")
+    assert len(caplog.records) == 5
+    now = 60.0
+    sink.summarize(7, stopped=False)
+    summary = EVENT.validate_json(caplog.records[-1].getMessage())
+    assert summary["warnings"] == 500
+    assert summary["suppressed"] == 495
+    assert summary["dropped_events"] == 7
+    sink.warning("counters_unavailable")
+    assert len(caplog.records) == 7

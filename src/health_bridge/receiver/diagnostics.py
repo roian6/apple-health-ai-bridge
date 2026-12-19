@@ -3,20 +3,20 @@
 from __future__ import annotations
 
 import hashlib
-import json
-import logging
-import re
 import secrets
 import sqlite3
 import time
 from collections import OrderedDict
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from http import HTTPStatus
-from threading import Lock
+from itertools import count
+from queue import Empty, Full, Queue
+from threading import Event, Thread
 from typing import TYPE_CHECKING, Final, final
 
+from health_bridge.receiver.diagnostic_log import DiagnosticLog
 from health_bridge.storage.database import connect_database
 
 if TYPE_CHECKING:
@@ -24,13 +24,13 @@ if TYPE_CHECKING:
 
     from health_bridge.storage.models import IngestResult
 
-_LOGGER = logging.getLogger(__name__)
-_LOGGER.setLevel(logging.INFO)
-if not _LOGGER.hasHandlers():
-    _LOGGER.addHandler(logging.StreamHandler())
-
 _MAX_REPLAYS: Final = 512
-_MAX_VERSION: Final = 22
+_KNOWN_BUILDS: Final = (
+    "iOS/1.2.2-b57",
+    "iOS/1.2.3-b58",
+    "iOS/1.2.4-b59",
+    "iOS/1.2.4-b60",
+)
 _FAST_MS: Final = 100
 _SLOW_MS: Final = 1000
 WINDOW_MINUTES: Final = 1440
@@ -78,11 +78,7 @@ _REASONS: Final = {
 
 
 def client_version(value: str | None) -> str | None:
-    if value is None or len(value) > _MAX_VERSION:
-        return None
-    if re.fullmatch(r"iOS/[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}-b[0-9]{1,5}", value):
-        return value
-    return None
+    return next((label for label in _KNOWN_BUILDS if value == label), None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,7 +87,7 @@ class BatchSummary:
     deleted_record_count: int
     sleep_session_count: int
     workout_count: int
-    replay_count: int
+    fingerprint: bytes = field(repr=False)
     client_version: str | None
 
 
@@ -116,9 +112,9 @@ _UPSERT: Final = """
 insert into receiver_http (
     minute, route, status, reason, count, replays, under_100_ms, over_1s,
     last_at, client_version
-) values (?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
+) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 on conflict (minute, route, status, reason) do update set
-    count = count + 1, replays = replays + excluded.replays,
+    count = count + excluded.count, replays = replays + excluded.replays,
     under_100_ms = under_100_ms + excluded.under_100_ms,
     over_1s = over_1s + excluded.over_1s,
     client_version = case when excluded.last_at >= last_at
@@ -138,16 +134,44 @@ def _prune_http(connection: sqlite3.Connection) -> None:
     )
 
 
+_CAPACITY: Final = 256
+_FLUSH_SECONDS: Final = 0.05
+
+
+@dataclass(slots=True)
+class _Bucket:
+    count: int = 0
+    replays: int = 0
+    fast: int = 0
+    slow: int = 0
+    last_at: int = 0
+    version: str | None = None
+
+
+_Buckets = dict[tuple[int, Route, HTTPStatus, Reason], _Bucket]
+
+
 @final
 class ReceiverDiagnostics:
+    """A bounded producer queue with one owner for I/O, replay state and rollups."""
+
     def __init__(self, db: Path) -> None:
         self.db_path = db
         self._started = int(time.time())
+        self._pulse = self._started
         self._next_heartbeat = 0.0
+        self._saved_pulse = 0
         self._key = secrets.token_bytes(32)
         self._recent: OrderedDict[bytes, None] = OrderedDict()
-        self._lock = Lock()
-        self._writer = Lock()
+        self._queue: Queue[tuple[int, Observation]] = Queue(_CAPACITY)
+        self._overflows = count()
+        self._snapshots = 0
+        self._dropped = 0
+        self._storage_losses = 0
+        self._stop = Event()
+        self._log = DiagnosticLog()
+        self._thread = Thread(target=self._run, daemon=True)
+        self._thread.start()
 
     def accepted(
         self,
@@ -156,83 +180,147 @@ class ReceiverDiagnostics:
         installation_hash: str | None,
         user_agent: str | None,
     ) -> BatchSummary:
-        # Only ephemeral keyed digests of successful bodies enter this process-local
-        # cache. Never log or persist a fingerprint, or use it to skip an ingest.
+        # Only the process-local key and digest participate in replay detection.
         digest = hashlib.blake2b(key=self._key)
         digest.update((installation_hash or "").encode())
         digest.update(body)
-        key = digest.digest()
-        with self._lock:
-            replay = key in self._recent
-            self._recent[key] = None
-            self._recent.move_to_end(key)
-            if len(self._recent) > _MAX_REPLAYS:
-                _ = self._recent.popitem(last=False)
         return BatchSummary(
             result.sample_count,
             result.deleted_record_count,
             result.sleep_session_count,
             result.workout_count,
-            int(replay),
+            digest.digest(),
             client_version(user_agent),
         )
 
     def heartbeat(self, *, stopped: bool = False) -> None:
         now = time.monotonic()
-        if not stopped and now < self._next_heartbeat:
-            return
-        self._next_heartbeat = now + HEARTBEAT_SECONDS
-        try:
-            if not self.db_path.is_file():
-                return
-            with self._writer, connect_database(self.db_path) as connection:
-                _ = connection.execute("pragma busy_timeout = 100")
-                _ = connection.execute(
-                    """insert or replace into receiver_service
-                    (singleton, started_at, heartbeat, stopped) values (1, ?, ?, ?)""",
-                    (self._started, int(time.time()), stopped),
-                )
-                _prune_http(connection)
-        except (sqlite3.Error, OSError):
-            _LOGGER.warning('{"reason":"heartbeat_unavailable"}')
+        if stopped or now >= self._next_heartbeat:
+            self._next_heartbeat = now + HEARTBEAT_SECONDS
+            self._pulse = int(time.time())
+        if stopped:
+            self._stop.set()
+
+    def close(self) -> None:
+        self.heartbeat(stopped=True)
+        self._thread.join(timeout=0.5)
 
     def record(self, event: Observation) -> None:
-        now = int(time.time())
-        batch = event.batch
-        line = json.dumps(
-            {
-                "timestamp": datetime.fromtimestamp(now, UTC).strftime(
-                    "%Y-%m-%dT%H:%M:%SZ"
-                ),
-                "route": event.route,
-                "status": event.status,
-                "reason": event.reason,
-                "duration_ms": event.duration_ms,
-                **(asdict(batch) if batch is not None else {}),
-            },
-            separators=(",", ":"),
-        )
-        _LOGGER.log(logging.INFO if batch else logging.WARNING, "%s", line)
-        # Diagnostics must never reverse a successful ingest or mask a rejection.
         try:
-            if not self.db_path.is_file():
-                return
-            with self._writer, connect_database(self.db_path) as connection:
-                _ = connection.execute("pragma busy_timeout = 100")
-                _ = connection.execute(
-                    _UPSERT,
-                    (
-                        now // 60,
-                        event.route,
-                        event.status,
-                        event.reason,
-                        batch.replay_count if batch else 0,
-                        event.duration_ms < _FAST_MS,
-                        event.duration_ms > _SLOW_MS,
-                        now,
-                        batch.client_version if batch else None,
-                    ),
+            self._queue.put_nowait((int(time.time()), event))
+        except Full:
+            _ = next(self._overflows)
+
+    def _replay(self, batch: BatchSummary) -> int:
+        key = batch.fingerprint
+        repeat = key in self._recent
+        self._recent[key] = None
+        self._recent.move_to_end(key)
+        if len(self._recent) > _MAX_REPLAYS:
+            _ = self._recent.popitem(last=False)
+        return int(repeat)
+
+    def _aggregate(self, rows: _Buckets, now: int, event: Observation) -> None:
+        key = (now // 60, event.route, event.status, event.reason)
+        row = rows.setdefault(key, _Bucket())
+        batch = event.batch
+        replay = self._replay(batch) if batch else 0
+        row.count += 1
+        row.replays += replay
+        row.fast += int(event.duration_ms < _FAST_MS)
+        row.slow += int(event.duration_ms > _SLOW_MS)
+        row.last_at = now
+        row.version = client_version(batch.client_version) if batch else None
+        if not self._log.admit(
+            f"{event.route}/{event.status}/{event.reason}", event.status
+        ):
+            return
+        fields: dict[str, str | int | None] = {
+            "timestamp": datetime.fromtimestamp(now, UTC).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            ),
+            "route": event.route,
+            "status": event.status,
+            "reason": event.reason,
+            "duration_ms": event.duration_ms,
+        }
+        if batch:
+            fields.update(
+                sample_count=batch.sample_count,
+                deleted_record_count=batch.deleted_record_count,
+                sleep_session_count=batch.sleep_session_count,
+                workout_count=batch.workout_count,
+                replay_count=replay,
+                client_version=row.version,
+            )
+        self._log.event(fields, accepted=batch is not None)
+
+    def _run(self) -> None:
+        while not self._stop.wait(_FLUSH_SECONDS):
+            self._flush(stopped=False)
+        self._flush(stopped=True)
+
+    def _flush(self, *, stopped: bool) -> None:
+        rows: _Buckets = {}
+        for _ in range(_CAPACITY):
+            try:
+                now, event = self._queue.get_nowait()
+            except Empty:
+                break
+            self._aggregate(rows, now, event)
+        # Each nonblocking producer increments the counter on overflow. Subtract
+        # this single consumer's reads so increments during a flush aren't lost.
+        overflows = next(self._overflows) - self._snapshots
+        self._snapshots += 1
+        previous = self._dropped
+        self._dropped = overflows + self._storage_losses
+        if (
+            rows
+            or stopped
+            or self._pulse != self._saved_pulse
+            or previous != self._dropped
+        ):
+            try:
+                self._save(rows, stopped=stopped)
+            except (sqlite3.Error, OSError):
+                self._log.warning(
+                    "counters_unavailable" if rows else "heartbeat_unavailable"
                 )
-                _prune_http(connection)
+                self._storage_losses += sum(row.count for row in rows.values())
+                self._dropped = overflows + self._storage_losses
+                if stopped and rows:
+                    self._save_final_pulse()
+        self._log.summarize(self._dropped - previous, stopped=stopped)
+
+    def _save_final_pulse(self) -> None:
+        try:
+            self._save({}, stopped=True)
         except (sqlite3.Error, OSError):
-            _LOGGER.warning('{"reason":"counters_unavailable"}')
+            self._log.warning("heartbeat_unavailable")
+
+    def _save(self, rows: _Buckets, *, stopped: bool) -> None:
+        pulse = self._pulse
+        with connect_database(self.db_path, nonblocking=True) as connection:
+            _ = connection.execute(
+                """insert or replace into receiver_service
+                (singleton, started_at, heartbeat, stopped, dropped_events)
+                values (1, ?, ?, ?, ?)""",
+                (self._started, pulse, stopped, self._dropped),
+            )
+            _ = connection.executemany(
+                _UPSERT,
+                [
+                    (
+                        *key,
+                        row.count,
+                        row.replays,
+                        row.fast,
+                        row.slow,
+                        row.last_at,
+                        row.version,
+                    )
+                    for key, row in rows.items()
+                ],
+            )
+            _prune_http(connection)
+        self._saved_pulse = pulse
