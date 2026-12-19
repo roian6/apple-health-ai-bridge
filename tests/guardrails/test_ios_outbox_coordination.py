@@ -95,8 +95,10 @@ def test_background_completion_requires_exact_atomic_receiver_binding() -> None:
 
     for fragment in (
         "DirectUploadFinalizer.finishForSync(",
-        "currentReceiverGeneration: settingsStore.receiverSettingsGenerationToken",
-        "currentReceiverBindingID: settingsStore.receiverBindingID",
+        "guard let authority = try settingsStore.directUploadSnapshot()",
+        "guard try settingsStore.directUploadSnapshot() == authority",
+        "currentReceiverGeneration: authority.generation",
+        "currentReceiverBindingID: authority.binding",
     ):
         assert fragment in finish
 

@@ -1325,6 +1325,9 @@ public final class FileOutbox {
             manifest.projectionRepairs = nil
             manifest.projectionHistory = nil
             manifest.projectionCompleted = nil
+            manifest.rawStepsTurn = nil
+            manifest.offeredDailyTurn = nil
+            manifest.dailyQuantityTurns = nil
             #if !HEALTH_BRIDGE_MAILBOX_QA
             manifest.projectionProbes = nil
             #endif
@@ -1563,6 +1566,11 @@ public final class FileOutbox {
     }
 
     #if !HEALTH_BRIDGE_MAILBOX_QA
+    static func projectsDailyActivity(_ type: String) -> Bool {
+        guard let entry = HealthKitTypeCatalog.entry(for: type) else { return false }
+        return entry.aggregation == .sum && HealthKitTypeCatalog.healthType(from: entry).category == .activity
+    }
+
     public func prepareProjectionRawBatches(
         _ batches: [HealthBridgeBatchV1], order: DailyProjectionObservationOrder,
         receiverBindingID: String, typeCode: String, fallbackStart: Date, end: Date,
@@ -1573,9 +1581,7 @@ public final class FileOutbox {
               order.sequence < manifest.nextSequence else { throw SequenceError.invalidManifest }
         let source = batches.first?.sources.first?.sourceKey ?? HealthBridgeAppleHealthSource.phone.sourceKey
         let key = receiverBindingID + "\n" + source + "\n" + typeCode
-        let entry = HealthKitTypeCatalog.entry(for: typeCode)
-        let tracksDaily = typeCode == "steps" || (entry?.aggregation == .sum
-            && entry.map { HealthKitTypeCatalog.healthType(from: $0).category == .activity } == true)
+        let tracksDaily = typeCode == "steps" || Self.projectsDailyActivity(typeCode)
         var index = manifest.projectionIntervals ?? [:]
         var repairs = manifest.projectionRepairs ?? [:]
         var evidence: [String: DailyProjectionObservation.RawInterval] = [:]
@@ -2844,6 +2850,15 @@ public final class FileOutbox {
         )
         manifest.directRetries = retries
         try persistManifest(manifest)
+    }
+
+    // Rejected files still participate in every dependency scan. Only the
+    // collection budget can set them aside, never an auth or uncertain hold.
+    func rejectedDirectIDs(generation: String) throws -> Set<String> {
+        let retries = try loadManifest()?.directRetries ?? [:]
+        return Set(retries.compactMap { id, retry in
+            retry.connection == generation && retry.eligibleAfter == nil && !retry.auth && !retry.uncertain ? id : nil
+        })
     }
 
     func uncertainDirectParents() throws -> Set<String> {
@@ -4871,7 +4886,8 @@ public final class FileOutbox {
                             let batch = try JSONDecoder().decode(HealthBridgeBatchV1.self, from: bytes)
                             try applyCoverage(batch, receiverBindingID: binding, to: &manifest)
                             if entry.id == transaction.entries.last?.id, let ledger = transaction.direct {
-                                for member in ledger.members where member.type != "steps" && member.coverage == nil {
+                                for member in ledger.members where member.type != "steps" && member.coverage == nil
+                                    && Self.projectsDailyActivity(member.type) {
                                     guard let generation = member.generation,
                                           batch.sync.cursors.contains(where: {
                                               $0.cursorKind == DailyProjectionObservation.cursorPrefix + member.type
@@ -7466,7 +7482,13 @@ public final class ReceiverSettingsStore {
         return (scope.binding, scope.generation)
     }
 
-    func directUploadSnapshot() throws -> (binding: String, generation: String, direct: DirectHTTPConnectionConfigurationV1)? {
+    struct DirectUploadSnapshot: Equatable {
+        let binding: String
+        let generation: String
+        let direct: DirectHTTPConnectionConfigurationV1
+    }
+
+    func directUploadSnapshot() throws -> DirectUploadSnapshot? {
         guard let stored = try loadStoredConnectionRecord() else { return nil }
         let record: ReceiverConnectionRecordV2
         switch stored {
@@ -7477,7 +7499,7 @@ public final class ReceiverSettingsStore {
               !record.localScope.bindingID.isEmpty,
               !Self.isImportedBinding(record.localScope.bindingID),
               let direct = directHTTPConfiguration(in: record), !direct.bearerToken.isEmpty else { return nil }
-        return (record.localScope.bindingID, "g\(record.localScope.generation)", direct)
+        return DirectUploadSnapshot(binding: record.localScope.bindingID, generation: "g\(record.localScope.generation)", direct: direct)
     }
 
     public var receiverSettingsGeneration: UInt64 {

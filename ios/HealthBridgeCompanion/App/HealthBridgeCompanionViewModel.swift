@@ -1944,15 +1944,12 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         through barrier: BackgroundURLSessionOutboxUploader.CollectionBarrier
     ) async throws -> Set<String> {
         guard backgroundSyncEnabled else { return [] }
-        guard let scope = try settingsStore.directUploadSnapshot() else {
-            if try backgroundUploader.hasStoredOwners() { throw CancellationError() }
-            return []
-        }
+        let scope = try settingsStore.directUploadSnapshot()
         guard let outbox else { throw CompanionPrivateStorageError.outboxUnavailable }
         let preference = backgroundSyncPreferenceGeneration
         return try await backgroundUploader.retainCollectingUploads(
-            outbox: outbox, receiverGeneration: scope.generation,
-            receiverBindingID: scope.binding, barrier: barrier,
+            outbox: outbox, receiverGeneration: scope?.generation,
+            receiverBindingID: scope?.binding, barrier: barrier,
             isCurrent: {
                 self.outbox === outbox && self.backgroundSyncEnabled && self.terminalPayloadActionAdmissionIsOpen
                     && self.backgroundSyncPreferenceGeneration == preference
@@ -2065,14 +2062,22 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 self.transitionHandoff = nil
             }
             let preference = self.backgroundSyncPreferenceGeneration
+            var sealFailure: Error?
             self.drainForegroundPack = { [weak self] in
+                if let sealFailure { throw sealFailure }
                 guard let self, let owner = self.automaticDirectOwner,
                       self.trackedSyncTasks[owner]?.isCancelled == false, self.backgroundSyncEnabled,
                       self.backgroundSyncPreferenceGeneration == preference,
                       self.outbox === outbox, self.terminalPayloadActionAdmissionIsOpen else { throw CancellationError() }
                 try self.requireCurrentPayloadDeliveryTarget(target)
-                try self.sealStagedQuantities(into: outbox, target: target)
-                self.directPacker = DirectBatchPacker(generation: target.generation)
+                do {
+                    try self.sealStagedQuantities(into: outbox, target: target)
+                } catch {
+                    // A rename may have committed any prefix. Never replay
+                    // the pack in memory, even if the engine returns blocked.
+                    sealFailure = error
+                    throw error
+                }
             }
             var lastAttempt: Int?
             self.automaticDirectHandoff = { [weak self] in
@@ -2106,7 +2111,6 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 try self.drainForegroundPack?()
                 #else
                 try self.sealStagedQuantities(into: outbox, target: target)
-                self.directPacker = DirectBatchPacker(generation: target.generation)
                 #endif
                 self.refreshPendingOutboxCount()
                 #if os(iOS)
@@ -4859,11 +4863,24 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         guard let outbox else { throw CompanionPrivateStorageError.outboxUnavailable }
         let items = try outbox.pendingItems()
         let staged = directPacker?.files ?? []
-        let count = items.count + staged.count
+        guard let scope = try settingsStore.directUploadSnapshot() else { throw CancellationError() }
+        let rejected = try outbox.rejectedDirectIDs(generation: scope.generation)
+        var count = staged.count
         var bytes = staged.reduce(0) { $0 + $1.payload.count }
+        var heldCount = 0
+        var heldBytes = 0
         if AutomaticReadPlan.highWater(files: count, bytes: bytes) { return true }
         for item in items {
             guard let size = try item.fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize else { return true }
+            // Give permanent rejections one separate four-file / 8 MB
+            // allowance. Any excess counts against normal admission again.
+            if item.receiverIdentity == scope.binding, rejected.contains(item.id),
+               heldCount < 4, size <= 8_000_000 - heldBytes {
+                heldCount += 1
+                heldBytes += size
+                continue
+            }
+            count += 1
             bytes += size
             if AutomaticReadPlan.highWater(files: count, bytes: bytes) { return true }
         }
@@ -4908,15 +4925,11 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             ordered = [reservedDirectTurn] + ordered.filter { $0 != reservedDirectTurn }
         }
         guard requiresHandoff else { return ordered }
-        // Do not spend a limited wake discovering capabilities ahead of
-        // independent work. A repeatedly deferred dependency gets the last
-        // slot, behind independent reads, including on a busy wake.
-        var independent = ordered.filter { !NutritionCompatibility.isNutrition($0) }
-        var nutrition = ordered.filter(NutritionCompatibility.isNutrition)
-        if let reservedDirectTurn, nutrition.first == reservedDirectTurn {
-            independent.insert(nutrition.removeFirst(), at: min(3, independent.count))
-        }
-        return independent + nutrition
+        // A single read may consume all remaining files. Give an aged
+        // dependency the first available slot before any such read starts.
+        // Fresh discovery still yields to independent work.
+        let independent = ordered.filter { !NutritionCompatibility.isNutrition($0) || $0 == reservedDirectTurn }
+        return independent + ordered.filter { NutritionCompatibility.isNutrition($0) && $0 != reservedDirectTurn }
     }
 
     func processAutomaticSyncType(
@@ -5309,6 +5322,9 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             }
             try requireCurrentConnectionGeneration(expectedGeneration)
 
+            if requiresHandoff, !canStartDirectRead {
+                return .deferredCovering(pendingGenerationRetirements)
+            }
             if !mailbox, let binding = settingsStore.receiverBindingID, automaticDirectPendingTypes != nil {
                 try outbox?.offerDailyStepsTurn(
                     binding: binding, connection: expectedGeneration, generation: dailyGeneration
@@ -6293,6 +6309,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 receiverBindingID: receiverBindingID, sourceKey: sourceKey, typeCodes: typeCodes
             )
             let start = min(replayStart, repairStart ?? replayStart)
+            if executionMode == .automatic, requiresHandoff, !canStartDirectRead { return .heldForProgress }
             let observationOrder = try outbox.reserveDailyProjectionObservation(
                 for: observationOwner(receiverBindingID), directTypes: target.route == .mailbox ? [] : typeCodes
             )
@@ -7372,8 +7389,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     }
 
     private func usesDailyActivityProjection(_ typeCode: String) -> Bool {
-        guard let entry = HealthKitTypeCatalog.entry(for: typeCode) else { return false }
-        return entry.aggregation == .sum && HealthKitTypeCatalog.healthType(from: entry).category == .activity
+        FileOutbox.projectsDailyActivity(typeCode)
     }
 
     @discardableResult
@@ -8216,6 +8232,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
 
     private func sealStagedQuantities(into outbox: FileOutbox, target: PayloadDeliveryTarget) throws {
         guard let files = directPacker?.files, !files.isEmpty else { return }
+        directPacker = DirectBatchPacker(generation: target.generation)
         do {
             for file in files {
                 try enqueuePayloads(
@@ -8781,6 +8798,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         }
         let allPending = try outbox.uploadablePendingItems(for: receiverIdentity)
         let hasNutrition = try outbox.containsPreparedNutrition(in: allPending)
+        if hasNutrition, executionMode == .automatic, !hasCapabilityBudget { throw CancellationError() }
         let support = hasNutrition ? try await refreshNutritionSupport() : NutritionSupport.unknown
         try requireCurrentConnectionGeneration(expectedGeneration)
         guard self.outbox === outbox, terminalPayloadActionAdmissionIsOpen,

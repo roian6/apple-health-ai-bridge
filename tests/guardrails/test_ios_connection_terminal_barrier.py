@@ -912,7 +912,8 @@ def test_terminal_request_prevents_post_opt_out_enqueue() -> None:
 def test_background_upload_cancellation_is_bounded() -> None:
     uploader = BACKGROUND_UPLOADER.read_text()
     assert "static let cancellationCompletionTimeout: TimeInterval" in uploader
-    assert uploader.count("timeout: Self.cancellationCompletionTimeout") == 8
+    assert uploader.count("timeout: Self.cancellationCompletionTimeout") == 9
+    assert "await waiter.wait(timeout: Self.cancellationCompletionTimeout)" in uploader
     assert uploader.count("let latch = BoundedAsyncValueLatch<[URLSessionTask]>()") == 3
     assert uploader.count("let latch = BoundedAsyncValueLatch<Void>()") == 1
     assert "guard let currentItemIDs = await currentScheduledItemIDs() else" in uploader
