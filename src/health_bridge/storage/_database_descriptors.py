@@ -16,20 +16,19 @@ class DescriptorLifetime:
     retired: list[int] = field(default_factory=list)
     validated: dict[int, tuple[int, int, bool]] = field(default_factory=dict)
     transitions: RLock = field(default_factory=RLock)
-    sidecars: set[int] = field(default_factory=set)
+    reclaimable: set[int] = field(default_factory=set)
 
     def reclaim_unlinked_sidecars(self) -> None:
         # Called under transitions after SQLite close or a failed open.
-        # SQLite unlinks WAL sidecars on last detach, which may precede
-        # connection close after a journal mode change. Only retire those
-        # specific inodes. Linked files and the database retain their locks.
+        # Only the journal and WAL data file are safe to close early. An
+        # external unlink of shared memory says nothing about SQLite's locks.
         with _MUTEX:
-            for fd in self.sidecars.intersection(self.retired):
+            for fd in self.reclaimable.intersection(self.retired):
                 entry = os.fstat(fd)
                 if entry.st_nlink:
                     continue
                 self.retired.remove(fd)
-                self.sidecars.remove(fd)
+                self.reclaimable.remove(fd)
                 _ = self.validated.pop(fd, None)
                 _ = _OWNERS.pop((entry.st_dev, entry.st_ino), None)
                 os.close(fd)
@@ -123,9 +122,7 @@ def borrow_database_descriptor(path: Path, *, writable: bool) -> int | None:
     return None
 
 
-def register_database_descriptor(
-    fd: int, *, writable: bool, sidecar: Path | None
-) -> None:
+def register_database_descriptor(fd: int, *, writable: bool, reclaimable: bool) -> None:
     owner = _CURRENT.get()
     if owner is None:
         return
@@ -137,8 +134,8 @@ def register_database_descriptor(
             message = "database identity changed during descriptor acquisition"
             raise OSError(message)
         owner.validated[fd] = (*identity, writable)
-        if sidecar is not None:
-            owner.sidecars.add(fd)
+        if reclaimable:
+            owner.reclaimable.add(fd)
 
 
 def retire_database_descriptor(
@@ -155,7 +152,7 @@ def retire_database_descriptor(
             # A sidecar unlinked between open and validation is eligible for
             # cleanup, never reuse. Preserve any existing inode owner's locks.
             if owner is not None and vanished_sidecar and not entry.st_nlink:
-                owner.sidecars.add(fd)
+                owner.reclaimable.add(fd)
         if owner is None:
             os.close(fd)
         else:

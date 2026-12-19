@@ -1,11 +1,13 @@
 import os
 import sqlite3
+import stat
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Final
 
 from health_bridge.private_files import (
+    PRIVATE_FILE_MODE,
     apply_private_file_mode,
 )
 from health_bridge.storage._database_descriptors import (
@@ -18,6 +20,7 @@ from health_bridge.storage._database_lock_files import (
     open_database_lock_fd,
     require_path_identity,
     require_quiescent_database,
+    validate_database_lock_stat,
 )
 from health_bridge.storage._database_locks import (
     database_access_lock,
@@ -77,9 +80,14 @@ def _protect_database_files(db_path: Path, *, create: bool) -> tuple[int, int]:
     identity = _protect_database_file(db_path, create=create)
     for suffix in SQLITE_PRIVATE_SIDECAR_SUFFIXES:
         sidecar = Path(f"{db_path}{suffix}")
-        if not sidecar.exists() and not sidecar.is_symlink():
-            continue
         try:
+            entry = sidecar.stat(follow_symlinks=False)
+            # Avoid pinning a descriptor across every WAL turnover. Only
+            # permission repairs need an open shared-memory descriptor.
+            if suffix == "-shm" and stat.S_IMODE(entry.st_mode) == PRIVATE_FILE_MODE:
+                validate_database_lock_stat(sidecar, entry)
+                require_path_identity(sidecar, entry)
+                continue
             _ = _protect_database_file(sidecar, create=False, optional_sidecar=True)
         except FileNotFoundError:
             continue

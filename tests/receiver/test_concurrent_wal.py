@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier, Event, current_thread
@@ -17,6 +18,7 @@ from health_bridge.storage import database
 from health_bridge.storage.database import connect_database, database_access_lock
 from health_bridge.storage.sqlite_rows import fetch_one_int
 from health_bridge.storage.sync_runs import insert_sync_run
+from tests.mcp.committed_read_support import line_process, receive, send
 from tests.receiver.test_diagnostic_lifecycle import observe_flush
 from tests.receiver.test_diagnostic_safety import diagnostic_request
 from tests.receiver.test_diagnostics import TOKEN
@@ -105,6 +107,41 @@ def test_detached_wal_connection_preserves_upload_capacity(tmp_path: Path) -> No
                 reply = post_raw_batch(port, TOKEN, body)
                 assert (reply.status, reply.body) == (202, SUCCESS_BODY)
         assert _committed(db) == 40
+
+
+@pytest.mark.parametrize("mode", [0o600, 0o644])
+def test_unlinked_shm_preserves_active_writer_exclusion(
+    tmp_path: Path, mode: int
+) -> None:
+    db = _wal_store(tmp_path)
+    shm = Path(f"{db}-shm")
+    contender = """
+import sqlite3, sys
+connection = sqlite3.connect(sys.argv[1], timeout=0)
+connection.execute("pragma schema_version").fetchone()
+print("attached")
+for line in sys.stdin:
+    try:
+        connection.execute("begin immediate")
+    except sqlite3.OperationalError as error:
+        print(error.sqlite_errorname)
+    else:
+        connection.execute("delete from sync_runs")
+        connection.rollback()
+        print("wrote")
+"""
+    with connect_database(db) as writer:
+        _ = writer.execute("begin immediate")
+        _ = writer.execute("delete from sync_runs")
+        with line_process([sys.executable, "-u", "-c", contender, str(db)]) as other:
+            assert receive(other) == "attached"
+            shm.chmod(mode)
+            with connect_database(db):
+                assert send(other, "try") == "SQLITE_BUSY"
+                shm.unlink()
+            assert send(other, "try") == "SQLITE_BUSY"
+            writer.rollback()
+            assert send(other, "try") == "wrote"
 
 
 def test_replaced_journals_preserve_upload_capacity(

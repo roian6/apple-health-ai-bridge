@@ -103,6 +103,7 @@ def open_database_lock_fd(
     )
     if fd is None:
         fd = _open_database_fd(db_path, create=create)
+    reclaimable = optional_sidecar and db_path.name.endswith(("-journal", "-wal"))
     vanished = False
     try:
         entry = os.fstat(fd)
@@ -114,12 +115,10 @@ def open_database_lock_fd(
         ):
             # Both a missing path and a replacement leave the old inode
             # unlinked. Only absence is an optional-sidecar success.
-            vanished = True
+            vanished = reclaimable
             _ = db_path.stat(follow_symlinks=False)
         validate_database_lock_stat(db_path, entry)
-        register_database_descriptor(
-            fd, writable=create, sidecar=db_path if optional_sidecar else None
-        )
+        register_database_descriptor(fd, writable=create, reclaimable=reclaimable)
     except OSError:
         retire_database_descriptor(fd, vanished_sidecar=vanished)
         raise

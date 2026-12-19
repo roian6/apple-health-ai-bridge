@@ -28,6 +28,7 @@ _SEQUENCE_PREFIX: Final = b"HB-receiver-v1:"
 _SEQUENCE_BYTES: Final = 8
 _SEQUENCE_SIZE: Final = len(_SEQUENCE_PREFIX) + _SEQUENCE_BYTES
 _TICKET_BYTES: Final = 16
+_RECEIVER_SIZE: Final = _SEQUENCE_SIZE + _TICKET_BYTES
 _RECEIVER_LOCK: Final = DatabaseLockPlan(
     suffix=".receiver.lock",
     exclusive=True,
@@ -39,14 +40,17 @@ _RECEIVER_LOCK: Final = DatabaseLockPlan(
 
 
 def _receiver_sequence(fd: int) -> tuple[int, bytes]:
-    size = _SEQUENCE_SIZE + _TICKET_BYTES
-    data = os.pread(fd, size + 1, 0)
+    data = os.pread(fd, _RECEIVER_SIZE + 1, 0)
     header, ticket = data[:_SEQUENCE_SIZE], data[_SEQUENCE_SIZE:]
-    # The first ticket leaves a zero-filled slot for the initial sequence.
-    # Existing stores have a sequence and no ticket until their next start.
-    if not data or (len(data) == size and header == bytes(_SEQUENCE_SIZE)):
+    # A short first write leaves a zero-filled header. An interrupted
+    # upgrade leaves the complete legacy sequence followed by a short ticket.
+    if not data or (
+        0 < len(ticket) <= _TICKET_BYTES and header == bytes(_SEQUENCE_SIZE)
+    ):
         return secrets.randbits(62), ticket
-    if len(data) in {_SEQUENCE_SIZE, size} and header.startswith(_SEQUENCE_PREFIX):
+    if _SEQUENCE_SIZE <= len(data) <= _RECEIVER_SIZE and header.startswith(
+        _SEQUENCE_PREFIX
+    ):
         generation = int.from_bytes(header[-_SEQUENCE_BYTES:], "big")
         if generation < 1 << 63:
             return generation, ticket
@@ -63,9 +67,12 @@ def register_receiver_start(db_path: Path) -> bytes:
         raise FileNotFoundError
     try:
         require_path_identity(path, os.fstat(fd))
-        _ = _receiver_sequence(fd)
-        # A single positional write orders contenders even while another
-        # process holds flock. It never overlaps the locked sequence field.
+        _, previous = _receiver_sequence(fd)
+        # Grow the slot atomically before publishing. A file-size limit
+        # leaves the original sequence intact. Never replace the flock inode
+        # or retry a short write over a newer contender's ticket.
+        if len(previous) < _TICKET_BYTES:
+            os.ftruncate(fd, _RECEIVER_SIZE)
         ticket = secrets.token_bytes(_TICKET_BYTES)
         if os.pwrite(fd, ticket, _SEQUENCE_SIZE) != len(ticket):
             message = "incomplete receiver ticket write"
@@ -83,7 +90,7 @@ def receiver_generation(db_path: Path, ticket: bytes, *, advance: bool) -> int |
         if fd is None:
             raise FileNotFoundError
         generation, latest = _receiver_sequence(fd)
-        if ticket != latest:
+        if len(ticket) != _TICKET_BYTES or ticket != latest:
             return None
         if not advance:
             return generation

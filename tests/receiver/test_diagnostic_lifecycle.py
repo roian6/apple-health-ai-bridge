@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import multiprocessing
 import os
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -25,7 +26,12 @@ from health_bridge.receiver.doctor import read_report
 from health_bridge.receiver.tokens import create_receiver_token
 from health_bridge.storage import _database_lock_files as lock_files
 from health_bridge.storage import database
+from health_bridge.storage._database_locks import (
+    receiver_generation,
+    register_receiver_start,
+)
 from health_bridge.storage.database import connect_database, initialize_database
+from health_bridge.storage.sqlite_rows import fetch_one_int
 from tests.receiver.test_diagnostic_safety import diagnostic_request
 from tests.receiver.test_diagnostics import TOKEN
 from tests.receiver.test_legacy_http_contract import (
@@ -351,6 +357,79 @@ def test_overlapping_start_recovers_after_sequence_lock_contention(
             assert report.service == "recent_heartbeat"
             assert report.http_24h[0].count == count
     assert read_report(db).service == "stopped"
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_short_ticket_write_recovers_on_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, legacy: bool
+) -> None:
+    db = tmp_path / "db"
+    _ = create_receiver_token(db, label="synthetic", token=TOKEN)
+    lock = tmp_path / "db.receiver.lock"
+    header = b"HB-receiver-v1:" + (501).to_bytes(8, "big") if legacy else b""
+    if legacy:
+        _ = lock.write_bytes(header)
+        lock.chmod(0o600)
+    # A 30-byte limit leaves room for only seven bytes after the sequence.
+    fault = """
+import resource, signal, sys
+from pathlib import Path
+from health_bridge.storage._database_locks import register_receiver_start
+signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+limits = resource.getrlimit(resource.RLIMIT_FSIZE)
+resource.setrlimit(resource.RLIMIT_FSIZE, (30, limits[1]))
+try:
+    register_receiver_start(Path(sys.argv[1]))
+except OSError:
+    pass
+else:
+    raise AssertionError("unexpected complete ticket")
+finally:
+    resource.setrlimit(resource.RLIMIT_FSIZE, limits)
+"""
+    _ = run([sys.executable, "-c", fault, str(db)], check=True, timeout=10)
+    after_fault = lock.read_bytes()
+    flushed = observe_flush(monkeypatch)
+    generation = 501 if legacy else None
+    for count in (1, 2):
+        flushed.clear()
+        with running_receiver(db) as port:
+            assert diagnostic_request(port, b"", path="/other") == 404
+            assert flushed.wait(3)
+            assert post_raw_batch(port, TOKEN, FIXTURE_PATH.read_bytes()).status == 202
+        report = read_report(db)
+        assert report.direct_runs_24h == count
+        assert report.service == "stopped"
+        assert sum(row.count for row in report.http_24h if row.status == 202) == count
+        with connect_database(db) as connection:
+            current = fetch_one_int(
+                connection, "select generation from receiver_service"
+            )
+        if generation is not None:
+            assert current == generation + 1
+        generation = current
+    assert after_fault == header
+
+
+@pytest.mark.parametrize(
+    "header", [bytes(23), b"HB-receiver-v1:" + (501).to_bytes(8, "big")]
+)
+def test_incomplete_ticket_cannot_claim_generation(
+    tmp_path: Path, header: bytes
+) -> None:
+    db = tmp_path / "db"
+    lock = tmp_path / "db.receiver.lock"
+    partial = b"partial"
+    _ = lock.write_bytes(header + partial)
+    lock.chmod(0o600)
+    assert receiver_generation(db, partial, advance=True) is None
+    stale = register_receiver_start(db)
+    latest = register_receiver_start(db)
+    assert receiver_generation(db, stale, advance=True) is None
+    generation = receiver_generation(db, latest, advance=True)
+    assert generation is not None
+    if header.startswith(b"HB-receiver-v1:"):
+        assert generation == 502
 
 
 def test_live_writer_cannot_replace_newer_generation(
