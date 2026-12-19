@@ -334,6 +334,10 @@ public struct BackgroundUploadTaskCompletion: Codable, Equatable, Sendable {
     // request to its owner without persisting a URL or an Authorization header.
     private let requestProof: Data?
 
+    // Version-one journals can prove the receiver's counts matched without
+    // proving where the POST went. Neither credit nor retry is safe.
+    var isUnboundAcceptance: Bool { isAcceptedResponse && requestProof == nil }
+
     private static func proof(_ request: URLRequest?, taskDescription: String?) -> Data? {
         guard let taskDescription, let url = request?.url, request?.httpMethod == "POST",
               let authorization = request?.value(forHTTPHeaderField: "Authorization"),

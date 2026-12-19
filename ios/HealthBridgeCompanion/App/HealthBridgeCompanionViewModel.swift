@@ -1601,10 +1601,13 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 connectionPreserved: receiverSettingsSaved
             )
         }
-        defer { activateAutomaticSyncIfReady() }
+        // Preflight can reject a queued file without ever stopping automatic
+        // sync. Activating it here would start a new catch-up on that file.
+        var enteredTransition = false
+        defer { if enteredTransition { activateAutomaticSyncIfReady() } }
         do {
             return try await withTerminalTransitionRequestGate { [self] in
-                await self.performDisconnectReceiverWhileHoldingRequestGate()
+                await self.performDisconnectReceiverWhileHoldingRequestGate(enteredTransition: &enteredTransition)
             }
         } catch {
             return .rejected(
@@ -1615,7 +1618,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         }
     }
 
-    private func performDisconnectReceiverWhileHoldingRequestGate() async -> DisconnectReceiverOutcome {
+    private func performDisconnectReceiverWhileHoldingRequestGate(enteredTransition: inout Bool) async -> DisconnectReceiverOutcome {
         do {
             #if os(iOS)
             if let outbox, try settingsStore.directUploadSnapshot() != nil {
@@ -1625,6 +1628,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             try requireTrustedEmptyOutboxForConnectionTransition(
                 outboxIdentityAdmissionWasReady: outboxIdentityMigrationReady
             )
+            enteredTransition = true
             pairingRequestEpoch.invalidate()
             let transition = try await performTerminalConnectionTransitionWhileHoldingRequestGate(
                 cancelPairingOperation: true,
@@ -6032,6 +6036,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             statusIsError = false
             statusMessage = "Reading anchored Step Count changes from HealthKit..."
             if executionMode.shouldRequestReadAuthorization {
+                guard canContinueManualDirect else { throw CancellationError() }
                 if let requestProjectionReadAuthorization {
                     try await requestProjectionReadAuthorization(["steps"])
                 } else {
@@ -6274,6 +6279,26 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         return outcome.hasRecords
     }
 
+    #if canImport(HealthKit)
+    private func readDailyStatistics(
+        typeCodes: [String], start: Date, end: Date, calendar: Calendar
+    ) async throws -> [HealthKitDailyActivityAggregate] {
+        if let readDailyActivityAggregates, manualDirectForeground == nil {
+            return try await readDailyActivityAggregates(typeCodes, start, end, calendar)
+        }
+        let reader = HealthKitGenericQuantityReader()
+        return try await HealthKitGenericQuantityReader.collectDailyActivityAggregates(
+            typeCodes: typeCodes, start: start, end: end
+        ) { entry in
+            guard self.canContinueManualDirect else { throw CancellationError() }
+            if let read = self.readDailyActivityAggregates {
+                return try await read([entry.typeCode], start, end, calendar)
+            }
+            return try await reader.readDailyActivityAggregates(entry: entry, start: start, end: end, calendar: calendar)
+        }
+    }
+    #endif
+
     private func performDailyActivityAggregates(
         typeCodes: [String],
         executionMode: HealthBridgeSyncExecutionMode,
@@ -6295,6 +6320,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             statusIsError = false
             statusMessage = "Reading HealthKit daily activity totals..."
             if executionMode.shouldRequestReadAuthorization {
+                guard canContinueManualDirect else { throw CancellationError() }
                 if let requestProjectionReadAuthorization {
                     try await requestProjectionReadAuthorization(typeCodes)
                 } else {
@@ -6345,17 +6371,10 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             )
             failureStage = .read
             try noteAutomaticSyncQueryStarted(executionMode: executionMode)
-            let aggregates: [HealthKitDailyActivityAggregate]
-            if let readDailyActivityAggregates {
-                aggregates = try await readDailyActivityAggregates(typeCodes, start, end, calendar)
-            } else {
-                aggregates = try await HealthKitGenericQuantityReader().readDailyActivityAggregates(
-                    typeCodes: typeCodes,
-                    start: start,
-                    end: end,
-                    calendar: calendar
-                )
-            }
+            let aggregates: [HealthKitDailyActivityAggregate] = try await readDailyStatistics(
+                typeCodes: typeCodes, start: start, end: end, calendar: calendar
+            )
+            guard canContinueManualDirect else { throw CancellationError() }
             noteAutomaticSyncQueryResult(
                 checkedTypes: typeCodes,
                 hasRecords: !aggregates.isEmpty,
@@ -6606,6 +6625,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             statusIsError = false
             statusMessage = "Reading anchored workout changes from HealthKit..."
             if executionMode.shouldRequestReadAuthorization {
+                guard canContinueManualDirect else { throw CancellationError() }
                 if let requestProjectionReadAuthorization {
                     try await requestProjectionReadAuthorization([HealthBridgeHealthType.workouts.typeCode])
                 } else {
@@ -7031,6 +7051,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             statusIsError = false
             statusMessage = "Reading anchored Sleep Analysis changes from HealthKit..."
             if executionMode.shouldRequestReadAuthorization {
+                guard canContinueManualDirect else { throw CancellationError() }
                 if let requestProjectionReadAuthorization {
                     try await requestProjectionReadAuthorization([HealthBridgeHealthType.sleepAnalysis.typeCode])
                 } else {

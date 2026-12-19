@@ -63,6 +63,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
     // nil while admission is closed or cancellation is draining. A callback
     // on the delegate queue cannot register progress across either boundary.
     private var pendingRefills: [UUID: (binding: String, generation: String)]?
+    private var disconnectSettlements = 0
     @MainActor private var deferredRefill: (id: UUID, arm: UUID, expiry: Task<Void, Never>)? {
         didSet { oldValue?.expiry.cancel() }
     }
@@ -84,10 +85,13 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
         }
     }
 
-    private func beginRefillPresentation(binding: String, generation: String) -> UUID {
-        let id = UUID()
-        stateLock.withLock { pendingRefills?[id] = (binding, generation) }
-        return id
+    private func beginRefillPresentation(binding: String, generation: String) -> UUID? {
+        stateLock.withLock {
+            guard disconnectSettlements == 0, pendingRefills != nil else { return nil }
+            let id = UUID()
+            pendingRefills?[id] = (binding, generation)
+            return id
+        }
     }
 
     @MainActor
@@ -206,8 +210,12 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
     @MainActor
     func settleReceiptsBeforeDisconnect(in outbox: FileOutbox) async throws {
         guard currentOutboxDirectory()?.standardizedFileURL.path == outbox.directoryURL.standardizedFileURL.path,
-              let store = taskOwnershipStore,
-              try store.records().contains(where: { $0.completion?.isAcceptedResponse == true }) else { return }
+              let store = taskOwnershipStore else { return }
+        // Even the first ledger read can confirm an earlier removal. Cover
+        // that read and any live callback joined during settlement.
+        stateLock.withLock { disconnectSettlements += 1 }
+        defer { stateLock.withLock { disconnectSettlements -= 1 } }
+        guard try store.records().contains(where: { $0.completion?.isAcceptedResponse == true }) else { return }
         try await joinCompletions()
         await recoverPersistedTaskCompletions()
     }
@@ -1323,11 +1331,14 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
     private func removalConfirmation(
         taskID: Int, descriptor: DirectUploadCompletionDescriptor, refill: Bool
     ) -> @Sendable () -> Void {
-        { [weak self, eventFinalizationCoordinator] in
+        // A delayed confirmation must retain the original no-refill decision
+        // even if disconnect has already rejected a nonempty queue.
+        let allowRefill = refill && stateLock.withLock { disconnectSettlements == 0 && pendingRefills != nil }
+        return { [weak self, eventFinalizationCoordinator] in
             Self.dispatchCompletionHandler(eventFinalizationCoordinator.complete(taskID))
             // Bridge the gap before the refill task starts, including a
             // removal confirmed by a later read on the delegate queue.
-            if refill, let id = self?.beginRefillPresentation(
+            if allowRefill, let id = self?.beginRefillPresentation(
                 binding: descriptor.receiverBindingID, generation: descriptor.receiverGeneration
             ) {
                 Task { @MainActor [weak self] in
@@ -1579,8 +1590,18 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
             }
             // Only a successfully read connection can prove an owner stale.
             // A locked credential store leaves the journal intact for replay.
-            guard let authority = try settingsStore.directUploadSnapshot(),
-                  completion.matches(descriptor, authority: authority) else { return .stale }
+            let authority = try settingsStore.directUploadSnapshot()
+            if completion.isUnboundAcceptance, let item = try outbox.pendingItem(id: descriptor.itemID) {
+                // An old Sleep generation is already quarantined by its sealed
+                // ledger. Other files can be retried after a generation change,
+                // so retain their receipts until verified recovery or reset.
+                if let authority, descriptor.receiverGeneration != authority.generation,
+                   try outbox.directHold([item], generation: authority.generation) == .sleepGeneration {
+                    return .stale
+                }
+                return nil
+            }
+            guard let authority, completion.matches(descriptor, authority: authority) else { return .stale }
             let validate = { @MainActor in
                 try Task.checkCancellation()
                 try outbox.requireUploadAdmission()

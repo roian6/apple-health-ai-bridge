@@ -2391,13 +2391,13 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         let generation: String
         let binding: String
 
-        init(_ base: AutomaticStepsFaultFixture) throws {
+        init(_ base: AutomaticStepsFaultFixture, ownerFiles: FileManager = .default) throws {
             self.base = base
             settings = base.makeSettingsStore(defaults: try XCTUnwrap(UserDefaults(suiteName: base.suiteName)))
             generation = settings.receiverSettingsGenerationToken
             binding = base.receiverBindingID
             queue = try FileOutbox(directory: base.root.appendingPathComponent("outbox"))
-            owners = try FileBackgroundUploadTaskOwnershipStore(fileURL: base.root.appendingPathComponent("tasks"))
+            owners = try FileBackgroundUploadTaskOwnershipStore(fileURL: base.root.appendingPathComponent("tasks"), fileManager: ownerFiles)
             uploader = BackgroundURLSessionOutboxUploader(receiverSettingsStore: settings, taskOwnershipStore: owners)
             uploader.testConfiguration = .ephemeral
             uploader.testConfiguration?.protocolClasses = [PayloadFenceURLProtocol.self]
@@ -2463,6 +2463,125 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         observe()
         await fulfillment(of: [ready], timeout: 8)
         live.uploader.flightChanged = prior
+    }
+
+    func testRoundFourLegacyAcceptedReceiptSurvivesColdRecoveryAndSecondWake() async throws {
+        let base = try AutomaticStepsFaultFixture()
+        defer { base.cleanUp() }
+        let live = try LiveUploads(base)
+        let checkpoint = FileOutboxCursorCheckpoint(
+            receiverIdentity: live.binding, sourceKey: HealthBridgeAppleHealthSource.phone.sourceKey,
+            cursorKind: "synthetic_checkpoint", cursorValue: base.currentAnchor
+        )
+        let payload = try HealthBridgeBatchEncoder().encode(ConnectionTestBatchFactory.make())
+        let item = try XCTUnwrap(live.queue.enqueueSequence(
+            [payload], receiverIdentity: live.binding, cursorCheckpoint: checkpoint
+        ).first)
+        // Version one recorded a validated count match but no request proof.
+        let record: [String: Any] = [
+            "taskID": 42, "itemID": item.id, "receiverGeneration": live.generation, "receiverBindingID": live.binding,
+            "completion": ["statusCode": 202, "hadTransportError": false, "countsMatched": true],
+        ]
+        try JSONSerialization.data(withJSONObject: ["version": 1, "records": [record]])
+            .write(to: base.root.appendingPathComponent("tasks"))
+        let owners = try live.owners.records()
+        XCTAssertTrue(try XCTUnwrap(owners.first?.completion).isAcceptedResponse)
+        for _ in 0..<2 {
+            let cold = try LiveUploads(base)
+            let barrier = BackgroundURLSessionOutboxUploader.CollectionBarrier()
+            let result = try await cold.schedule(barrier)
+            barrier.release()
+            XCTAssertTrue(result.resumed.isEmpty)
+            await waitForJournal(cold, settled: true)
+            XCTAssertEqual(try cold.owners.records(), owners)
+            XCTAssertEqual(try cold.queue.pendingItems(), [item])
+            XCTAssertEqual(try cold.queue.pendingCursorCheckpoints(), [checkpoint])
+            XCTAssertTrue(base.recorder.payloads.isEmpty)
+        }
+        let cursors = try FileSyncCursorStore(fileURL: base.root.appendingPathComponent("sync-cursors.json"))
+        XCTAssertNil(try cursors.cursorValue(receiverBindingID: live.binding, sourceKey: checkpoint.sourceKey,
+                                            cursorKind: checkpoint.cursorKind))
+    }
+
+    func testRoundFourDisconnectSettlementNeverRefillsIndependentFile() async throws {
+        try await AppTestRow.run([false, true]) { deferred, row in
+            let fixture = try Issue63StreamFixture()
+            let base = fixture.base
+            row.onCleanup { base.cleanUp() }
+            let runtime = try await makeIssue63StreamRuntime(fixture, eligible: [], foreground: false, realUploads: true)
+            row.joinOnCleanup(runtime)
+            let files = OwnerRemovalFault()
+            let live = try LiveUploads(base, ownerFiles: files)
+            runtime.viewModel.observeBackgroundUploads(live.uploader)
+            let item = try live.enqueue("heart_rate")
+            let barrier = BackgroundURLSessionOutboxUploader.CollectionBarrier()
+            let result = try await live.schedule(barrier)
+            XCTAssertEqual(result.resumed, [item.id])
+            base.tokenStore.locked = true
+            barrier.release()
+            await waitForJournal(live, settled: true)
+            base.tokenStore.locked = false
+            XCTAssertTrue(try XCTUnwrap(live.owners.records().first?.completion).isAcceptedResponse)
+            let other = try live.enqueue("weight")
+            live.uploader.setAutomaticContinuationAdmissionOpen(true)
+            files.deferUnlink = deferred
+            let outcome = await runtime.viewModel.disconnectReceiver()
+            guard case .rejected(_, 1, true) = outcome else { return XCTFail("Independent upload must block disconnect") }
+            XCTAssertEqual(files.unlinkDeferred, deferred)
+            files.deferUnlink = false
+            _ = try live.owners.records() // Confirm a delayed removal after the request gate has reopened.
+            await runtime.automaticSyncRuntime.waitForForegroundCatchUp()
+            await runtime.viewModel.waitForBootstrapAndForegroundWork()
+            await waitForJournal(live, settled: true)
+            XCTAssertTrue(try live.owners.records().isEmpty)
+            XCTAssertEqual(try live.queue.pendingItems(), [other])
+            XCTAssertNotNil(try live.settings.directUploadSnapshot())
+            XCTAssertEqual(base.recorder.payloads.count, 1)
+        }
+    }
+
+    func testRoundFourManualExitAtFirstDailyStatisticsCallbackStopsFurtherQueries() async throws {
+        let fixture = try Issue63StreamFixture()
+        defer { fixture.base.cleanUp() }
+        fixture.authorize = { _ in }
+        let runtime = try await makeIssue63StreamRuntime(fixture, eligible: [], foreground: false)
+        let vm = runtime.viewModel
+        vm.directApplicationState = { (true, 30) }
+        var queried: [String] = []
+        fixture.dailyStatistics = { [weak vm] type in
+            queried.append(type)
+            if queried.count == 1 { vm?.noteSceneLeftActive() }
+        }
+        await runtime.automaticSyncRuntime.runManualSync()
+        XCTAssertEqual(queried.count, 1, vm.statusMessage)
+        XCTAssertTrue(try fixture.base.acceptedSamples(kind: "daily_aggregate").isEmpty)
+    }
+
+    func testRoundFourManualExitDuringPendingSleepLoadPreventsAuthorization() async throws {
+        let fixture = try Issue63StreamFixture()
+        defer { fixture.base.cleanUp() }
+        let store = FaultingSleepManifestStore(
+            base: try FileSleepSyncManifestStore(fileURL: fixture.base.root.appendingPathComponent("sleep.json")),
+            point: .manifestSave
+        )
+        fixture.sleepStore = store
+        fixture.dailyStatistics = { _ in }
+        var authorized: [String] = []
+        fixture.authorize = { authorized.append(contentsOf: $0) }
+        let runtime = try await makeIssue63StreamRuntime(fixture, eligible: [], foreground: false)
+        let vm = runtime.viewModel
+        vm.directApplicationState = { (true, 30) }
+        var exited = false
+        fixture.beforeWorkout = { [weak vm, weak store] in
+            store?.onPendingLoad = {
+                exited = true
+                vm?.noteSceneLeftActive()
+            }
+        }
+        fixture.beforeSleep = { XCTFail("Sleep query after scene exit") }
+        await runtime.automaticSyncRuntime.runManualSync()
+        XCTAssertTrue(exited, vm.statusMessage)
+        XCTAssertFalse(authorized.contains(HealthBridgeHealthType.sleepAnalysis.typeCode))
     }
 
     func testRoundThreeEarlyWrongEndpointNeverRetiresLiveOrReplayedUpload() async throws {
@@ -8956,6 +9075,7 @@ private final class DirectSleepPreparationBarrier: @unchecked Sendable {
 }
 
 private final class FaultingSleepManifestStore: SleepSyncManifestStoring, @unchecked Sendable {
+    @MainActor var onPendingLoad: (() -> Void)?
     let base: FileSleepSyncManifestStore
     let point: SleepStoreFaultFixture.Point
     var faultEnabled = false
@@ -8992,7 +9112,9 @@ private final class FaultingSleepManifestStore: SleepSyncManifestStoring, @unche
 
     @MainActor
     func loadPendingForSync(validate: @MainActor () throws -> Void) async throws -> SleepSyncPendingTransition? {
-        try await base.loadPendingForSync(validate: validate)
+        let pending = try await base.loadPendingForSync(validate: validate)
+        onPendingLoad?()
+        return pending
     }
 
     @MainActor
@@ -9898,6 +10020,17 @@ private final class RejectingStartMarkerDefaults: UserDefaults, @unchecked Senda
 }
 
 private final class OwnerRemovalFault: FileManager, @unchecked Sendable {
+    var deferUnlink = false
+    private(set) var unlinkDeferred = false
+
+    override func removeItem(at url: URL) throws {
+        if deferUnlink {
+            unlinkDeferred = true
+            throw CocoaError(.fileWriteUnknown)
+        }
+        try super.removeItem(at: url)
+    }
+
     private var survivors: Int?
     private(set) var verificationFailed = false
 
@@ -9949,6 +10082,9 @@ private struct Issue63ProducerStream: Codable {
 @MainActor
 private final class Issue63StreamFixture {
     let base: AutomaticStepsFaultFixture
+    var authorize: (([String]) -> Void)?
+    var dailyStatistics: ((String) -> Void)?
+    var sleepStore: FaultingSleepManifestStore?
     var deleted = false
     var quantityReads = 0
     var deleteQuantities = false
@@ -11564,7 +11700,7 @@ extension HealthBridgeCompanionResetAdmissionTests {
             outboxDirectoryURL: base.root.appendingPathComponent("outbox"),
             cursorStore: try FileSyncCursorStore(fileURL: base.root.appendingPathComponent("cursors.json")),
             cursorStoreFileURL: base.root.appendingPathComponent("cursors.json"),
-            sleepManifestStore: try FileSleepSyncManifestStore(fileURL: base.root.appendingPathComponent("sleep.json")),
+            sleepManifestStore: try fixture.sleepStore ?? FileSleepSyncManifestStore(fileURL: base.root.appendingPathComponent("sleep.json")),
             sleepManifestFileURL: base.root.appendingPathComponent("sleep.json"),
             sleepResetEpochStore: SleepResetEpochStore(tokenStore: MemoryReceiverTokenStore(), epochFloorProvider: { 1 }),
             mailboxKeyStore: MailboxKeyStore(service: "synthetic.issue63-stream", keychain: MemoryMailboxKeychain()),
@@ -11586,6 +11722,10 @@ extension HealthBridgeCompanionResetAdmissionTests {
             readWorkoutHistory: { _, _ in [] },
             automaticSyncEligibleTypeCodesForTesting: eligible,
             readDailyActivityAggregates: { types, start, end, calendar in
+                if let dailyStatistics = fixture.dailyStatistics {
+                    types.forEach(dailyStatistics)
+                    return []
+                }
                 if Set(types).isSubset(of: fixture.inactiveTypes) {
                     fixture.inactiveReads.append(contentsOf: types)
                     return []
@@ -11599,7 +11739,10 @@ extension HealthBridgeCompanionResetAdmissionTests {
                 try await fixture.beforeQuantity?(type)
                 return try fixture.quantity(type: type, anchor: anchor, start: start, now: now)
             },
-            requestProjectionReadAuthorization: { _ in throw AutomaticStepsFaultFixture.ReadFailure.injected }
+            requestProjectionReadAuthorization: { types in
+                guard let authorize = fixture.authorize else { throw AutomaticStepsFaultFixture.ReadFailure.injected }
+                authorize(types)
+            }
         )
         if foreground {
             viewModel.directExecutionContext = { _, _ in .activeForeground }

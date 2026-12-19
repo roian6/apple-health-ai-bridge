@@ -334,11 +334,16 @@ def test_clear_and_disconnect_reactivate_automatic_sync_after_request_release() 
 
     disconnect_start = source.index("func disconnectReceiver() async")
     disconnect_worker_start = source.index(
-        "private func performDisconnectReceiverWhileHoldingRequestGate()",
+        "private func performDisconnectReceiverWhileHoldingRequestGate(",
         disconnect_start,
     )
     disconnect_body = source[disconnect_start:disconnect_worker_start]
-    assert "defer { activateAutomaticSyncIfReady() }" in disconnect_body
+    assert "var enteredTransition = false" in disconnect_body
+    assert (
+        "defer { if enteredTransition { activateAutomaticSyncIfReady() } }"
+        in disconnect_body
+    )
+    assert "enteredTransition: &enteredTransition" in disconnect_body
 
     disconnect_worker_end = source.index(
         "private func checkReceiverHealth(", disconnect_worker_start
@@ -381,7 +386,12 @@ def test_disconnect_failure_preserves_the_committed_connection_ui() -> None:
     durable_disable = body.index("backgroundSyncStore.setEnabledDurably(false)")
     pairing_cancel = body.index("pairingCoordinator.cancelPendingPairing(")
     automatic_sync_commit = body.index("backgroundSyncPreferenceGeneration &+= 1")
-    assert preflight < body.index("pairingRequestEpoch.invalidate()") < barrier
+    assert (
+        preflight
+        < body.index("enteredTransition = true")
+        < body.index("pairingRequestEpoch.invalidate()")
+        < barrier
+    )
     assert barrier < durable_disable < pairing_cancel < automatic_sync_commit
     assert "hasPendingPairing = true" not in body[:barrier]
     assert "backgroundSyncRequestedEnabled = false" not in body[:barrier]
@@ -407,9 +417,12 @@ def test_disconnect_failure_preserves_the_committed_connection_ui() -> None:
     )
     assert "activateAutomaticSyncIfReady()" not in catch_body
     disconnect_entry = body[
-        : body.index("private func performDisconnectReceiverWhileHoldingRequestGate()")
+        : body.index("private func performDisconnectReceiverWhileHoldingRequestGate(")
     ]
-    assert "defer { activateAutomaticSyncIfReady() }" in disconnect_entry
+    assert (
+        "defer { if enteredTransition { activateAutomaticSyncIfReady() } }"
+        in disconnect_entry
+    )
     assert "receiverSettingsSaved = false" not in catch_body
     assert (
         "requireCurrentConnectionGeneration(transition.committedGeneration)" not in body
