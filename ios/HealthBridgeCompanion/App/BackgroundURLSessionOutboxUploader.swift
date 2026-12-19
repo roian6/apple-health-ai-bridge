@@ -372,6 +372,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
 
     @MainActor var exclusiveTransfer = false
     @MainActor var flightChanged: (() -> Void)?
+    @MainActor var acceptedWorkChanged: ((DirectUploadCompletionDescriptor) -> Void)?
     private let callbackGate = AsyncExclusiveAccessGate()
     @MainActor private var leasedTaskIDs = Set<Int>()
     @MainActor private var reconciling = Set<Int>()
@@ -1686,6 +1687,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
                         return nil
                     }
                     // The outbox owns any remaining ACK and observer debt.
+                    if finalized && automaticContinuationAdmissionIsOpen { acceptedWorkChanged?(descriptor) }
                     return .retired
                 }
             }
@@ -1738,6 +1740,10 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
                     outbox.noteDiagnosticDelivery(itemID: itemID, outcome: .accepted)
                 }
             )
+            if outcome == .retired, completion.isAcceptedResponse, automaticContinuationAdmissionIsOpen,
+               try settingsStore.directUploadSnapshot() == authority {
+                acceptedWorkChanged?(descriptor)
+            }
             if outcome == .retained {
                 if !outbox.terminalResetRequestIsActive, !completion.isAcceptedResponse, completion.sleepMinimumResetEpoch == nil,
                    try settingsStore.directUploadSnapshot() == authority {

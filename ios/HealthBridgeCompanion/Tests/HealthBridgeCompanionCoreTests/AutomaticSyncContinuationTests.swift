@@ -4,6 +4,138 @@ import XCTest
 
 final class AutomaticSyncContinuationTests: XCTestCase {
     @MainActor
+    func testJournalUpgradeCorruptSidecarAndUncertainReplacement() throws {
+        let name = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+        let url = root.appendingPathComponent("pending")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer {
+            defaults.removePersistentDomain(forName: name)
+            try? FileManager.default.removeItem(at: root)
+        }
+        func open() -> BackgroundSyncSettingsStore {
+            BackgroundSyncSettingsStore(userDefaults: defaults,
+                observerDirtinessStore: FileBackgroundObserverDirtinessStore(fileURL: url))
+        }
+        try Data(#"{"version":1,"generations":{"active_energy":7}}"#.utf8).write(to: url)
+        try Data("{".utf8).write(to: url.appendingPathExtension("schedule"))
+        let original = try open().loadPendingObserverTypeCodeGenerations()
+        XCTAssertEqual(original, ["energy": 7])
+        let store = open()
+        let next = try store.admitObserver("energy")
+        XCTAssertEqual(next, 8)
+        try open().clearPendingObserverTypeCodes(matching: original, typeCodes: ["energy"])
+        XCTAssertEqual(try open().loadPendingObserverTypeCodeGenerations(), ["energy": 8])
+        try open().clearPendingObserverTypeCodes(matching: ["energy": 8], typeCodes: ["energy"])
+        defaults.set(["energy": 7], forKey: "healthBridge.backgroundSync.pendingObserverTypeCodeGenerations")
+        XCTAssertEqual(try open().admitObserver("energy"), 9)
+        try Data("{".utf8).write(to: url, options: .atomic)
+        XCTAssertThrowsError(try open().loadPendingObserverTypeCodeGenerations())
+        XCTAssertThrowsError(try open().admitObserver("energy"))
+        store.recordMissedObserver(scope: "a")
+        XCTAssertFalse(open().needsObserverRecovery(scope: "b"))
+        XCTAssertThrowsError(try open().recoverMissedObserver(scope: "a", eligible: ["steps"]))
+        XCTAssertTrue(open().needsObserverRecovery(scope: "a"))
+        try Data(#"{"version":1,"generations":{"energy":9}}"#.utf8).write(to: url, options: .atomic)
+        try open().recoverMissedObserver(scope: "a", eligible: ["steps"])
+        XCTAssertFalse(open().needsObserverRecovery(scope: "a"))
+        XCTAssertEqual(try open().loadPendingObserverTypeCodeGenerations(), ["energy": 9, "steps": 1])
+    }
+
+    @MainActor
+    func testOneReadBudgetsRotateEvenAfterRepeatedDeferralAndNewSteps() async throws {
+        let name = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let lanes = ["steps", "heart_rate", "weight", "energy", "hydration", "workouts"]
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let initial = BackgroundSyncSettingsStore(userDefaults: defaults)
+        try initial.markPendingObserverTypeCodes(Array(lanes.prefix(4)))
+        try initial.admitStaleTypes(for: .scheduledRefresh, eligible: Array(lanes.suffix(2)),
+                                   pending: initial.pendingObserverTypeCodeGenerations, now: now)
+        var reads: [String] = []
+        for minute in [0, 5, 15, 60, 360, 361, 362, 363, 364] {
+            let store = BackgroundSyncSettingsStore(userDefaults: defaults)
+            let tick = now.addingTimeInterval(Double(minute * 60))
+            let stale = store.pendingObserverTypeCodeGenerations
+            store.noteReadFailure(for: ["steps"], now: tick)
+            store.noteReadFailure(for: ["steps"], now: tick)
+            try store.markPendingObserverTypeCodes(["steps"])
+            try store.clearPendingObserverTypeCodes(matching: stale, typeCodes: ["steps"])
+            XCTAssertNotNil(store.readyGenerations(store.pendingObserverTypeCodeGenerations, now: tick)["steps"])
+            var budget = minute == 0 ? 0 : 1
+            let engine = AutomaticSyncEngine(pendingStore: store, processType: { lane, pending in
+                reads.append(lane)
+                budget -= 1
+                store.finishDeferredTurn(lane)
+                return .deferredCovering(pending.filter { $0.key == lane })
+            }, selectReads: { order, pending in
+                let plan = AutomaticReadPlan(continuation: order, priorities: try store.speculativeReads(pending),
+                    highWater: AutomaticReadPlan.highWater(files: minute == 0 ? 4 : 0, bytes: 0))
+                let reserved = store.reserveDeferredTurn(plan.ordered, eligible: Set(plan.ordered))
+                return reserved.map { first in [first] + plan.ordered.filter { $0 != first } } ?? plan.ordered
+            }, canStartAutomaticRead: { budget > 0 })
+            try await engine.requestRun(reason: .directProcessing)
+            XCTAssertEqual(budget, 0)
+        }
+        XCTAssertEqual(Set(reads), Set(lanes))
+    }
+
+    @MainActor
+    func testAdmissionFailureBeforeAndAfterAtomicReplacementPreservesRecoveryIntent() throws {
+        final class Faults: FileManager, @unchecked Sendable {
+            var before = false
+            override func createDirectory(at url: URL, withIntermediateDirectories createIntermediates: Bool,
+                                          attributes: [FileAttributeKey: Any]? = nil) throws {
+                if before { throw CocoaError(.fileWriteUnknown) }
+                try super.createDirectory(at: url, withIntermediateDirectories: createIntermediates, attributes: attributes)
+            }
+            override func setAttributes(_ attributes: [FileAttributeKey: Any], ofItemAtPath path: String) throws {
+                throw CocoaError(.fileWriteUnknown)
+            }
+        }
+        let name = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+        let url = root.appendingPathComponent("pending")
+        defer {
+            defaults.removePersistentDomain(forName: name)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let disk = FileBackgroundObserverDirtinessStore(fileURL: url)
+        try disk.saveGenerations(["heart_rate": 1])
+        let faults = Faults()
+        let store = BackgroundSyncSettingsStore(userDefaults: defaults,
+            observerDirtinessStore: FileBackgroundObserverDirtinessStore(fileURL: url, fileManager: faults))
+        for before in [true, false] {
+            faults.before = before
+            XCTAssertThrowsError(try store.admitObserver("heart_rate"))
+            store.recordMissedObserver(scope: "scope")
+            XCTAssertEqual(try disk.loadGenerations()["heart_rate"], before ? 1 : 2)
+        }
+        let recovered = BackgroundSyncSettingsStore(userDefaults: defaults, observerDirtinessStore: disk)
+        try recovered.recoverMissedObserver(scope: "scope", eligible: ["heart_rate"])
+        XCTAssertEqual(try disk.loadGenerations()["heart_rate"], 3)
+        XCTAssertFalse(recovered.needsObserverRecovery(scope: "scope"))
+        try recovered.ensureSleepRead(afterFullPage: true)
+        XCTAssertTrue(try recovered.hasSleepSuccessor())
+        try recovered.markPendingObserverTypeCodes(["sleep_analysis"])
+        try recovered.clearPendingObserverTypeCodes(matching: ["sleep_analysis": 1], typeCodes: ["sleep_analysis"])
+        XCTAssertTrue(try recovered.hasSleepSuccessor())
+        try recovered.clearPendingObserverTypeCodes(matching: ["sleep_analysis": 2], typeCodes: ["sleep_analysis"])
+        XCTAssertFalse(try recovered.hasSleepSuccessor())
+    }
+
+    @MainActor
+    func testInvalidPrimaryGenerationIsUnavailable() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data(#"{"version":1,"generations":{"heart_rate":0}}"#.utf8).write(to: url)
+        XCTAssertThrowsError(try FileBackgroundObserverDirtinessStore(fileURL: url).loadGenerations())
+    }
+
+    @MainActor
     func testHighWaterSuppressesReservedProbesAndChangedGenerationOvertakesDebt() async throws {
         let name = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: name))

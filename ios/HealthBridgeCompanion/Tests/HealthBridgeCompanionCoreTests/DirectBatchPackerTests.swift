@@ -486,6 +486,32 @@ final class DirectBatchPackerTests: XCTestCase {
         }
     }
 
+    func testRetrySnapshotKeepsDeferredLeasesAndPermanentHoldsSeparate() throws {
+        for status in [nil, 500, 401, 403, 422] as [Int?] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let batch = try fragment("heart_rate", index: 0)
+            let ledger = try DirectUploadLedger(batches: [batch], generation: generation, generations: [:], checkpoints: [])
+            let queue = try FileOutbox(directory: root)
+            let items = try queue.enqueueSequence([encoder.encode(batch)], receiverIdentity: binding, direct: ledger)
+            let id = try XCTUnwrap(items.first?.id)
+            try queue.recordDirectFailure(itemID: id, generation: generation, status: status, now: start)
+            let reopened = try FileOutbox(directory: root)
+            let evidence = try reopened.directScheduleEvidence(items, generation: generation, now: start)
+            XCTAssertEqual(evidence.leased, ["heart_rate"])
+            XCTAssertTrue(try reopened.directUploadWindow(items, generation: generation, owned: [], limit: 1, now: start).isEmpty)
+            let hold = try reopened.directHold(items, generation: generation)
+            if status == nil || status == 500 {
+                XCTAssertNil(hold)
+                XCTAssertEqual(evidence.due, start.addingTimeInterval(30))
+            } else {
+                XCTAssertNil(evidence.due)
+                XCTAssertEqual(hold, status == 422 ? .rejected : .credentials)
+            }
+            XCTAssertEqual(try reopened.pendingItems(), items)
+        }
+    }
+
     func testRetryEligibilityPreservesPredecessorsAndReservesAnOverdueProbe() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

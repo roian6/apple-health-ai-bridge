@@ -140,7 +140,7 @@ public final class HealthKitBackgroundDeliveryCoordinator {
         registrationHandler: @escaping @MainActor (_ typeCode: String, _ succeeded: Bool) -> Void = { _, _ in },
         observerEntryHandler: @escaping @Sendable (_ typeCode: String, _ runID: UUID) -> Void = { _, _ in },
         isCurrent: @escaping @MainActor () -> Bool,
-        observerAdmissionHandler: @escaping @MainActor (_ typeCode: String, _ runID: UUID) async -> AutomaticSyncObserverEventAdmission,
+        observerAdmissionHandler: @escaping @MainActor (_ typeCode: String, _ runID: UUID, _ enteredAt: TimeInterval) async -> AutomaticSyncObserverEventAdmission,
         observerCompletionHandler: @escaping @MainActor (AutomaticSyncDiagnosticDraft, TimeInterval) -> Void = { _, _ in },
         eventHandler: @escaping @MainActor (_ typeCode: String, _ runID: UUID) async -> AutomaticSyncDiagnosticDraft?
     ) {
@@ -158,61 +158,41 @@ public final class HealthKitBackgroundDeliveryCoordinator {
             }
             registrationTypes[healthType.typeCode] = sampleType
             let observer = HKObserverQuery(sampleType: sampleType, predicate: nil) { [weak self] _, completionHandler, error in
+                let enteredAt = ProcessInfo.processInfo.systemUptime
+                let startedAt = Date()
                 let runID = UUID()
-                observerEntryHandler(healthType.typeCode, runID)
+                let failed = error != nil
                 let completion = BackgroundObserverAcknowledgement(completionHandler)
-                let observerStartedAt = Date()
-                guard error == nil else {
-                    let completionLatency = Date().timeIntervalSince(observerStartedAt)
-                    Task { @MainActor [weak self] in
-                        guard let self, self.callbackGeneration == expectedCallbackGeneration,
-                              self.isCurrent() else {
-                            completion.call()
-                            return
-                        }
-                        await AutomaticSyncObserverEventLifecycle.process(
-                            startedAt: observerStartedAt,
-                            admissionHandler: {
-                                await observerAdmissionHandler(
-                                    healthType.typeCode,
-                                    runID
-                                )
-                            },
-                            eventHandler: {
-                                let diagnostic = AutomaticSyncDiagnosticDraft(
-                                    observerFailureLane: BackgroundRecoveryLane(
-                                        typeCode: healthType.typeCode
-                                    ),
-                                    runID: runID,
-                                    completionLatency: completionLatency,
-                                    durableState: .available
-                                )
-                                diagnostic.noteCompletion(.deferred)
-                                _ = await eventHandler(healthType.typeCode, runID)
-                                return diagnostic
-                            },
-                            acknowledge: completion.call,
-                            persistDiagnostic: observerCompletionHandler
-                        )
-                    }
-                    return
-                }
                 Task { @MainActor [weak self] in
                     guard let self, self.callbackGeneration == expectedCallbackGeneration,
                           self.isCurrent() else {
                         completion.call()
                         return
                     }
+                    observerEntryHandler(healthType.typeCode, runID)
                     await AutomaticSyncObserverEventLifecycle.process(
-                        startedAt: observerStartedAt,
+                        startedAt: startedAt,
                         admissionHandler: {
-                            await observerAdmissionHandler(healthType.typeCode, runID)
+                            await observerAdmissionHandler(healthType.typeCode, runID, enteredAt)
                         },
                         eventHandler: {
-                            await eventHandler(healthType.typeCode, runID)
+                            guard self.callbackGeneration == expectedCallbackGeneration, self.isCurrent() else { return nil }
+                            let result = await eventHandler(healthType.typeCode, runID)
+                            guard failed else { return result }
+                            let diagnostic = AutomaticSyncDiagnosticDraft(
+                                observerFailureLane: BackgroundRecoveryLane(typeCode: healthType.typeCode),
+                                runID: runID,
+                                completionLatency: Date().timeIntervalSince(startedAt),
+                                durableState: .available
+                            )
+                            diagnostic.noteCompletion(.deferred)
+                            return diagnostic
                         },
                         acknowledge: completion.call,
-                        persistDiagnostic: observerCompletionHandler
+                        persistDiagnostic: { draft, latency in
+                            guard self.callbackGeneration == expectedCallbackGeneration, self.isCurrent() else { return }
+                            observerCompletionHandler(draft, latency)
+                        }
                     )
                 }
             }

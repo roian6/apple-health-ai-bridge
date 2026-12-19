@@ -127,11 +127,15 @@ def test_background_entry_points_pass_explicit_sync_reasons() -> None:
     runtime = AUTOMATIC_SYNC_RUNTIME.read_text()
     app = APP.read_text()
 
-    observer_entry = runtime.split("self?.engine.requestRunWithoutWaiting(", 1)[
-        1
-    ].split("return nil", 1)[0]
-    assert "reason: .observer(typeCode: typeCode)" in observer_entry
-    assert "diagnosticRunID: diagnosticRunID" in observer_entry
+    observer_entry = runtime.split("func observe(", 1)[1].split(
+        "private func reconcileRegistrations(", 1
+    )[0]
+    assert (
+        observer_entry.index("viewModel.admitAutomaticSyncObserver(")
+        < observer_entry.index("observers[id] = Observer(")
+        < observer_entry.index("engine.requestRunWithoutWaiting(")
+    )
+    assert "reason: .observer(typeCode: type), diagnosticRunID: id" in observer_entry
     assert "engine.requestRun(reason: .launchCatchUp)" in runtime
     assert "await applicationRuntime.handleBackgroundRefresh()" in app
     handler = runtime.split("func handleBackgroundRefresh() async", 1)[1].split(

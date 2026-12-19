@@ -1752,7 +1752,8 @@ public final class FileOutbox {
 
     func projectionProbePriorities(
         receiverBindingID: String, sourceKey: String, pending: [String: Int],
-        history: HealthHistoryDepth, now: Date, calendar: Calendar, unlockedAt: Date?
+        history: HealthHistoryDepth, now: Date, calendar: Calendar, unlockedAt: Date?,
+        onWaiting: (String, Date) -> Void = { _, _ in }
     ) throws -> [String: AutomaticReadPriority] {
         let manifest = try loadManifest()
         var result: [String: AutomaticReadPriority] = [:]
@@ -1769,6 +1770,7 @@ public final class FileOutbox {
                 result[type] = .changed
                 continue
             }
+            if due > now { onWaiting(type, due) }
             result[type] = due <= now ? .probe : .waitingForCoverage
         }
         return result
@@ -3183,6 +3185,27 @@ public final class FileOutbox {
             $0.sequence < barrier ? $0.id : nil
         } ?? [])
         return Array(items.prefix { earlierIDs.contains($0.id) })
+    }
+
+    func directScheduleEvidence(_ items: [FileOutboxItem], generation: String, now: Date) throws
+        -> (leased: Set<String>, due: Date?) {
+        let ids = Set(items.map(\.id))
+        var leased = Set<String>()
+        for transaction in try loadEnqueueTransactions() where transaction.entries.contains(where: { ids.contains($0.id) }) {
+            leased.formUnion(transaction.direct?.types ?? [])
+            leased.formUnion(transaction.pendingGenerationRetirements?.keys.map { $0 } ?? [])
+        }
+        let retries = try loadManifest()?.directRetries ?? [:]
+        let dates = ids.compactMap { id -> Date? in
+            guard let retry = retries[id], retry.connection == generation,
+                  let after = retry.eligibleAfter, after > now, after.timeIntervalSince(now) <= 1_920 else { return nil }
+            return after
+        }
+        let waiting = !dates.isEmpty && ids.allSatisfy {
+            guard let retry = retries[$0], retry.connection == generation else { return false }
+            return retry.eligibleAfter.map { $0 > now && $0.timeIntervalSince(now) <= 1_920 } ?? true
+        }
+        return (leased, waiting ? dates.min() : nil)
     }
 
     func directSealedItemIDs() throws -> Set<String> {
@@ -5897,6 +5920,10 @@ fileprivate struct SleepSyncFileRevision: Equatable, Sendable {
 
 public struct SleepSyncStorageRevision: Equatable, Sendable {
     fileprivate let files: [SleepSyncFileRevision]
+
+    // Metadata only. The asynchronous read validates scope and decodes the
+    // journal before the engine can enqueue anything from it.
+    var hasPendingJournal: Bool { files.last.map { $0 != .missing } ?? false }
 }
 
 public protocol SleepSyncManifestStoring: AnyObject {

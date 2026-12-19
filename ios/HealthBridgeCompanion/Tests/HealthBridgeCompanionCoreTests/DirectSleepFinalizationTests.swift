@@ -731,6 +731,38 @@ final class DirectSleepFinalizationTests: XCTestCase {
         }
     }
 
+    func testFullPageACKPersistsSuccessorAndCannotRetireNewObservation() async throws {
+        for newer in [false, true] {
+            let fixture = try DirectSleepFinalizationFixture(fullPage: true)
+            defer { fixture.remove() }
+            let type = "sleep_analysis"
+            if newer {
+                try fixture.background.markPendingObserverTypeCodes([type])
+            } else {
+                try fixture.background.clearPendingObserverTypeCodes(matching: fixture.generations, typeCodes: [type])
+            }
+            XCTAssertEqual(try fixture.sleep.loadManifest(), fixture.initial)
+            _ = try await fixture.finalizer.recordDirectReceiverAcceptanceForSync(
+                descriptor: fixture.descriptor, sleepStore: fixture.sleep, validate: {}
+            )
+            XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty)
+            XCTAssertNil(try fixture.sleep.loadPendingTransition())
+            XCTAssertEqual(try fixture.sleep.loadManifest(), fixture.pending.manifest)
+            let reopened = BackgroundSyncSettingsStore(userDefaults: fixture.defaults)
+            XCTAssertTrue(try reopened.hasSleepSuccessor())
+            XCTAssertEqual(try reopened.loadPendingObserverTypeCodeGenerations(), [type: 2])
+            try reopened.clearPendingObserverTypeCodes(matching: fixture.generations, typeCodes: [type])
+            XCTAssertEqual(try reopened.loadPendingObserverTypeCodeGenerations(), [type: 2])
+            let confirmation = AutomaticSyncEngine(pendingStore: reopened, processType: { lane, _ in
+                XCTAssertEqual(lane, type)
+                return .noPayload
+            })
+            try await confirmation.requestRun(reason: .directProcessing)
+            XCTAssertTrue(try reopened.loadPendingObserverTypeCodeGenerations().isEmpty)
+            XCTAssertFalse(try reopened.hasSleepSuccessor())
+        }
+    }
+
     func testAcceptedSleepCommitsManifestBeforeRetiringItsGeneration() async throws {
         let fixture = try DirectSleepFinalizationFixture()
         defer { fixture.remove() }
@@ -1146,7 +1178,7 @@ private final class DirectSleepFinalizationFixture {
 
     init(
         checkpoint: FileOutboxCursorCheckpoint? = nil, nextPayload: Data? = nil, leadingPayload: Data? = nil,
-        leadingTransactions: [(Data, FileOutboxCursorCheckpoint)] = []
+        leadingTransactions: [(Data, FileOutboxCursorCheckpoint)] = [], fullPage: Bool = false
     ) throws {
         defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         background = BackgroundSyncSettingsStore(userDefaults: defaults)
@@ -1182,14 +1214,15 @@ private final class DirectSleepFinalizationFixture {
         let items = try outbox.enqueueSequence(
             (leadingPayload.map { [$0] } ?? []) + [payload] + (nextPayload.map { [$0] } ?? []),
             receiverIdentity: "receiver-a",
-            cursorCheckpoint: checkpoint, pendingGenerationRetirements: generations
+            cursorCheckpoint: checkpoint, pendingGenerationRetirements: fullPage ? [:] : generations
         )
         let item = try XCTUnwrap(items.dropFirst(leadingPayload == nil ? 0 : 1).first)
         previousItem = leadingPayload == nil ? nil : items.first
         nextItem = nextPayload == nil ? nil : items.last
         pending = SleepSyncPendingTransition(
             payload: payload, manifest: transition.manifest, receiverBindingID: "receiver-a",
-            connectionGeneration: "generation-a", outboxItemID: item.id
+            connectionGeneration: "generation-a", outboxItemID: item.id,
+            mayHaveMoreChanges: fullPage ? true : nil
         )
         try sleep.savePendingTransition(pending)
         descriptor = DirectUploadCompletionDescriptor(

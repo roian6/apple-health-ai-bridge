@@ -3,7 +3,7 @@ import XCTest
 
 final class AutomaticSyncDiagnosticsTests: XCTestCase {
     @MainActor
-    func testObserverAcknowledgesBeforeContinuationAndDiagnosticPersistence() async {
+    func testObserverAcknowledgesAtLocalBoundaryBeforeDiagnosticPersistence() async {
         let fileURL = temporaryFileURL()
         defer { try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent()) }
         let store = AutomaticSyncDiagnosticStore(fileURL: fileURL)
@@ -48,13 +48,13 @@ final class AutomaticSyncDiagnosticsTests: XCTestCase {
         }
 
         while resumeContinuation == nil { await Task.yield() }
-        XCTAssertEqual(events, ["admission", "acknowledge", "continuation started"])
+        XCTAssertEqual(events, ["admission", "continuation started"])
         XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
         resumeContinuation?.resume()
         await processing.value
 
         XCTAssertEqual(events, [
-            "admission", "acknowledge", "continuation started", "continuation finished", "persist",
+            "admission", "continuation started", "continuation finished", "acknowledge", "persist",
         ])
         XCTAssertEqual(store.latestRecord?.observerCompletionLatencyBucket, .underOneSecond)
     }
@@ -82,7 +82,7 @@ final class AutomaticSyncDiagnosticsTests: XCTestCase {
     }
 
     @MainActor
-    func testObserverContinuationAcknowledgesBeforeAcquisition() async {
+    func testObserverContinuationAcknowledgesAfterAcquisition() async {
         let draft = AutomaticSyncDiagnosticDraft(
             reason: .observer(typeCode: HealthBridgeHealthType.steps.typeCode)
         )
@@ -103,8 +103,39 @@ final class AutomaticSyncDiagnosticsTests: XCTestCase {
 
         XCTAssertEqual(
             events,
-            ["admission", "acknowledge", "acquisition", "persist"]
+            ["admission", "acquisition", "acknowledge", "persist"]
         )
+    }
+
+    func testStageMeasurementsRequireOptInAndOnlyRecordCatalogLanes() throws {
+        let name = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        let url = temporaryFileURL()
+        defer {
+            defaults.removePersistentDomain(forName: name)
+            try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+        }
+        let store = AutomaticSyncDiagnosticStore(fileURL: url, preferences: defaults)
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let types: Set<String> = ["heart_rate", "not-a-type", name]
+        store.measure(.observer, types: types, now: now)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        defaults.set(true, forKey: AutomaticSyncDiagnosticStore.timingPreference)
+        for tick in [0.0, 1.0] {
+            store.measure(.pending, types: types, now: now.addingTimeInterval(tick),
+                          ages: ["heart_rate": .oneToSixHours])
+        }
+        let saved = try XCTUnwrap(store.measurement(.pending, type: "heart_rate"))
+        XCTAssertEqual(saved.count, 2)
+        XCTAssertEqual(saved.latest, now.addingTimeInterval(1))
+        XCTAssertEqual(saved.pendingAge, .oneToSixHours)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let stages = try XCTUnwrap(object["stages"] as? [String: Any])
+        XCTAssertEqual(Array(stages.keys), ["heart_rate"])
+        let fields = try XCTUnwrap(stages["heart_rate"] as? [Any])
+        XCTAssertEqual(fields.count, 2)
+        let measurement = try XCTUnwrap(fields.last as? [String: Any])
+        XCTAssertEqual(Set(measurement.keys), ["count", "latest", "pendingAge"])
     }
 
     func testLocalEventCountersPersistOnlyOperationBuckets() throws {

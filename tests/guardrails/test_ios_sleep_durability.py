@@ -782,9 +782,10 @@ def test_bg_task_cancellation_propagates_to_bootstrap_and_sync_children() -> Non
     handler = runtime[handler_start:handler_end]
     assert "engine.requestRun(" in handler
     assert "bootstrapBeforeRun: true" in handler
-    assert handler.index("engine.requestRun(") < handler.index(
-        "platform.scheduleRefresh(viewModel)"
+    assert handler.index("platform.scheduleRefresh(viewModel)") < handler.index(
+        "engine.requestRun("
     )
+    assert "defer { scheduleRetry(scope: scope) }" in handler
     assert handler.count("platform.scheduleRefresh(viewModel)") == 1
     assert re.search(
         str.join(
@@ -792,7 +793,6 @@ def test_bg_task_cancellation_propagates_to_bootstrap_and_sync_children() -> Non
             (
                 r"try\? await engine\.requestRun\(\s*",
                 r"reason: \.scheduledRefresh,\s*bootstrapBeforeRun: true\s*\)\s*",
-                r"platform\.scheduleRefresh\(viewModel\)",
             ),
         ),
         handler,

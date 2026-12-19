@@ -202,6 +202,7 @@ final class ReceiverClientTests: XCTestCase {
         let conflict = Data(#"{"error":"sleep_baseline_reset_epoch_conflict","minimum_reset_epoch":2}"#.utf8)
         let cases: [(URL, Int, String?, Data)] = [
             (batch, 200, "text/html", BatchResponseFixture.portal), (batch, 200, json, receipt),
+            (batch, 401, json, receipt), (batch, 403, json, receipt), (batch, 503, json, receipt),
             (batch, 204, json, receipt), (health, 202, json, receipt), (other, 202, json, receipt),
             (batch, 202, "text/html", receipt), (batch, 202, nil, receipt),
             (batch, 409, "text/html", conflict), (health, 409, json, conflict),

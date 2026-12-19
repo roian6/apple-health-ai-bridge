@@ -88,10 +88,40 @@ public final class BackgroundRefreshFinalizationOwner {
 public final class BackgroundRefreshRequestCoalescer {
     private enum Submission: Equatable { case revalidation, connection(String) }
     private var submission: Submission?
+    private var scheduled: Date?
+    private var network = false
+    private(set) var epoch: UInt64 = 0
+    private(set) var reconciled = false
+
+    func reconcile(generation: String?, proposed: Date, requiresNetwork: Bool,
+                   existing: Date?, existingNetwork: Bool, submit: (Date) throws -> Void) throws {
+        let next = generation.map(Submission.connection) ?? .revalidation
+        reconciled = true
+        if let existing, scheduled == nil || existing < (scheduled ?? .distantFuture) {
+            scheduled = existing
+            network = existingNetwork
+            submission = next
+        }
+        if let scheduled, scheduled <= proposed, !network || requiresNetwork { return }
+        let date = min(scheduled ?? proposed, proposed)
+        try submit(date)
+        submission = next
+        scheduled = date
+        network = requiresNetwork
+    }
 
     public init() {}
-    public func requestWasConsumed() { submission = nil }
-    public func invalidate() { submission = nil }
+    public func requestWasConsumed() {
+        invalidate()
+        reconciled = true
+    }
+    public func invalidate() {
+        submission = nil
+        reconciled = false
+        scheduled = nil
+        network = false
+        epoch &+= 1
+    }
 
     public func submitIfNeeded(generation: String?, submit: () throws -> Void) throws {
         let next = generation.map(Submission.connection) ?? .revalidation

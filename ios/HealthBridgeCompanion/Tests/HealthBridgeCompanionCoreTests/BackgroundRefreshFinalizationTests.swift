@@ -34,6 +34,23 @@ final class BackgroundRefreshFinalizationTests: XCTestCase {
         XCTAssertEqual(finalizations, 1)
     }
 
+    func testColdPendingDateWinsAndFailedEarlierSubmissionCanRetry() throws {
+        let requests = BackgroundRefreshRequestCoalescer()
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        var recorded: [Date] = []
+        try requests.reconcile(generation: "a", proposed: now.addingTimeInterval(900),
+                               requiresNetwork: true, existing: now, existingNetwork: true) { recorded.append($0) }
+        XCTAssertTrue(recorded.isEmpty)
+        XCTAssertThrowsError(try requests.reconcile(generation: "a", proposed: now.addingTimeInterval(300),
+            requiresNetwork: false, existing: now, existingNetwork: true) { _ in throw CocoaError(.fileWriteUnknown) })
+        try requests.reconcile(generation: "a", proposed: now.addingTimeInterval(300),
+                               requiresNetwork: false, existing: now, existingNetwork: true) { recorded.append($0) }
+        XCTAssertEqual(recorded, [now])
+        try requests.reconcile(generation: "a", proposed: now.addingTimeInterval(1),
+                               requiresNetwork: false, existing: nil, existingNetwork: false) { recorded.append($0) }
+        XCTAssertEqual(recorded, [now])
+    }
+
     func testRequestCoalescingConsumptionGenerationAndSubmissionFailure() throws {
         let requests = BackgroundRefreshRequestCoalescer()
         var submissions = 0
