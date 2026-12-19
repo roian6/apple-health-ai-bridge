@@ -1,23 +1,15 @@
-"""Workflow configuration guards, not a live GitHub scheduler experiment."""
+"""Pin which CI events can replace running and pending release checks."""
 
 from pathlib import Path
 from typing import Final, Protocol
 
-import pytest
 from pydantic import JsonValue, TypeAdapter
 from ruamel.yaml import YAML
 
 from health_bridge.mcp.types import JsonObject, required_object
 
-RELEASE_SELECTOR: Final = (
-    "${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}"
-)
-CANCEL_SELECTOR: Final = "${{ github.ref != 'refs/heads/main' }}"
-WORKFLOWS: Final = (
-    ("python.yml", "python-"),
-    ("ios.yml", "ios-"),
-    ("codeql.yml", ""),
-)
+PR: Final = "github.event_name == 'pull_request'"
+MAIN_PUSH: Final = "github.event_name == 'push' && github.ref == 'refs/heads/main'"
 
 
 class YamlLoader(Protocol):
@@ -31,27 +23,37 @@ def _concurrency(filename: str, loader: YamlLoader) -> JsonObject:
     return required_object(workflow["concurrency"])
 
 
-@pytest.mark.parametrize(("filename", "prefix"), WORKFLOWS)
-def test_release_check_groups_are_pinned_to_sha_not_a_shared_pending_queue(
-    filename: str, prefix: str
-) -> None:
-    # GitHub replaces a pending run even when cancel-in-progress is false.
-    # Distinct main SHAs therefore need distinct groups; other refs keep
-    # their existing per-ref key so obsolete PR checks can be cancelled.
-    selector = RELEASE_SELECTOR
-    if filename != "codeql.yml":
-        selector = selector.replace(
-            "github.ref ==",
-            "github.event_name == 'schedule' && github.run_id || github.ref ==",
-        )
-    assert _concurrency(filename, YAML(typ="safe"))["group"] == (
-        f"{prefix}${{{{ github.workflow }}}}-{selector}"
-    )
+def test_ios_only_supersedes_same_pr_or_initial_main_push_by_ref() -> None:
+    # A rerun of an older push must never displace the latest main push.
+    replaceable = f"{PR} || ({MAIN_PUSH} && github.run_attempt == '1')"
+    # Even with cancellation disabled, a shared group can lose pending tags,
+    # dispatches or schedules. Each of these needs its own run ID.
+    assert _concurrency("ios.yml", YAML(typ="safe")) == {
+        "group": (
+            "ios-${{ github.workflow }}-${{ ("
+            + replaceable
+            + ") && github.ref || github.run_id }}"
+        ),
+        "cancel-in-progress": "${{ " + replaceable + " }}",
+    }
 
 
-@pytest.mark.parametrize("filename", [name for name, _ in WORKFLOWS])
-def test_only_main_refs_disable_in_progress_cancellation(filename: str) -> None:
-    assert (
-        _concurrency(filename, YAML(typ="safe"))["cancel-in-progress"]
-        == CANCEL_SELECTOR
-    )
+def test_python_preserves_main_by_sha_and_isolates_tag_verification_by_run() -> None:
+    assert _concurrency("python.yml", YAML(typ="safe")) == {
+        "group": (
+            "python-${{ github.workflow }}-${{ "
+            f"{PR} && github.ref || {MAIN_PUSH} && github.sha || github.run_id "
+            "}}"
+        ),
+        "cancel-in-progress": "${{ " + PR + " }}",
+    }
+
+
+def test_codeql_preserves_main_by_sha_and_supersedes_prs_by_ref() -> None:
+    assert _concurrency("codeql.yml", YAML(typ="safe")) == {
+        "group": (
+            "${{ github.workflow }}-"
+            "${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}"
+        ),
+        "cancel-in-progress": "${{ github.ref != 'refs/heads/main' }}",
+    }
