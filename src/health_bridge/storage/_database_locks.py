@@ -3,6 +3,7 @@ import secrets
 import sys
 from collections.abc import Generator
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Final
 
@@ -25,42 +26,76 @@ DATABASE_LIFECYCLE_LOCK_SUFFIX: Final = ".lifecycle.lock"
 DATABASE_ACCESS_LOCK_SUFFIX: Final = ".access.lock"
 _SEQUENCE_PREFIX: Final = b"HB-receiver-v1:"
 _SEQUENCE_BYTES: Final = 8
+_SEQUENCE_SIZE: Final = len(_SEQUENCE_PREFIX) + _SEQUENCE_BYTES
+_TICKET_BYTES: Final = 16
+_RECEIVER_LOCK: Final = DatabaseLockPlan(
+    suffix=".receiver.lock",
+    exclusive=True,
+    create=True,
+    nonblocking=True,
+    lock_database=False,
+    optional_lock_file=False,
+)
 
 
-def receiver_generation(db_path: Path, *, advance: bool) -> int:
-    """Order receiver starts independently of the clock and SQLite contention."""
+def _receiver_sequence(fd: int) -> tuple[int, bytes]:
+    size = _SEQUENCE_SIZE + _TICKET_BYTES
+    data = os.pread(fd, size + 1, 0)
+    header, ticket = data[:_SEQUENCE_SIZE], data[_SEQUENCE_SIZE:]
+    # The first ticket leaves a zero-filled slot for the initial sequence.
+    # Existing stores have a sequence and no ticket until their next start.
+    if not data or (len(data) == size and header == bytes(_SEQUENCE_SIZE)):
+        return secrets.randbits(62), ticket
+    if len(data) in {_SEQUENCE_SIZE, size} and header.startswith(_SEQUENCE_PREFIX):
+        generation = int.from_bytes(header[-_SEQUENCE_BYTES:], "big")
+        if generation < 1 << 63:
+            return generation, ticket
+    message = "invalid receiver generation file"
+    raise OSError(message)
+
+
+def register_receiver_start(db_path: Path) -> bytes:
+    """Publish the latest start before scheduling any retryable worker I/O."""
     require_private_parent(db_path.parent)
-    plan = DatabaseLockPlan(
-        suffix=".receiver.lock",
-        exclusive=advance,
-        create=advance,
-        nonblocking=True,
-        lock_database=False,
-        optional_lock_file=False,
-    )
+    path = Path(f"{db_path}{_RECEIVER_LOCK.suffix}")
+    fd = open_lock_file_fd(path, _RECEIVER_LOCK)
+    if fd is None:
+        raise FileNotFoundError
+    try:
+        require_path_identity(path, os.fstat(fd))
+        _ = _receiver_sequence(fd)
+        # A single positional write orders contenders even while another
+        # process holds flock. It never overlaps the locked sequence field.
+        ticket = secrets.token_bytes(_TICKET_BYTES)
+        if os.pwrite(fd, ticket, _SEQUENCE_SIZE) != len(ticket):
+            message = "incomplete receiver ticket write"
+            raise OSError(message)
+        return ticket
+    finally:
+        retire_database_descriptor(fd, database_file=False)
+
+
+def receiver_generation(db_path: Path, ticket: bytes, *, advance: bool) -> int | None:
+    """Only the most recently registered start may reserve or claim."""
+    require_private_parent(db_path.parent)
+    plan = replace(_RECEIVER_LOCK, create=False, exclusive=advance)
     with _database_file_lock(db_path, plan) as fd:
         if fd is None:
             raise FileNotFoundError
-        size = len(_SEQUENCE_PREFIX) + _SEQUENCE_BYTES
-        data = os.pread(fd, size + 1, 0)
-        if not data and advance:
-            # Start a distinct sequence if a store was restored without its locks.
-            generation = secrets.randbits(62)
-        elif len(data) == size and data.startswith(_SEQUENCE_PREFIX):
-            generation = int.from_bytes(data[-_SEQUENCE_BYTES:], "big")
-        else:
-            message = "invalid receiver generation file"
-            raise OSError(message)
-        if generation >= (1 << 63) - int(advance):
+        generation, latest = _receiver_sequence(fd)
+        if ticket != latest:
+            return None
+        if not advance:
+            return generation
+        generation += 1
+        if generation >= 1 << 63:
             message = "receiver generation out of range"
             raise OSError(message)
-        if advance:
-            generation += 1
-            data = _SEQUENCE_PREFIX + generation.to_bytes(_SEQUENCE_BYTES, "big")
-            if os.pwrite(fd, data, 0) != size:
-                message = "incomplete receiver generation write"
-                raise OSError(message)
-            os.fsync(fd)
+        data = _SEQUENCE_PREFIX + generation.to_bytes(_SEQUENCE_BYTES, "big")
+        if os.pwrite(fd, data, 0) != len(data):
+            message = "incomplete receiver generation write"
+            raise OSError(message)
+        os.fsync(fd)
         return generation
 
 

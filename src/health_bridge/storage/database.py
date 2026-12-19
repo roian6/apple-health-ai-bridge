@@ -160,37 +160,31 @@ def _open_database(
     owner = current_descriptor_lifetime()
     # SQLite deletes WAL sidecars at last close. Serialize that transition
     # with validation and reopen, without serializing caller transactions.
-    with owner.transitions:
-        identity = _protect_database_files(db_path, create=not nonblocking)
-        connection = (
-            sqlite3.connect(
-                f"{resolve_database_path(db_path, strict=True).as_uri()}?mode=rw",
-                uri=True,
-                timeout=0.05,
-            )
-            if nonblocking
-            else sqlite3.connect(db_path)
-        )
-    wal_attached = False
+    connection = None
     try:
         with owner.transitions:
+            identity = _protect_database_files(db_path, create=not nonblocking)
+            connection = (
+                sqlite3.connect(
+                    f"{resolve_database_path(db_path, strict=True).as_uri()}?mode=rw",
+                    uri=True,
+                    timeout=0.05,
+                )
+                if nonblocking
+                else sqlite3.connect(db_path)
+            )
             _verify_database_files(db_path, identity, create=not nonblocking)
         _ = connection.execute("pragma foreign_keys = on")
         # A bare connection cannot pin WAL sidecars. Read outside transitions
         # so a writer can validate and commit while this read is blocked.
         # SQLite itself pins the linked sidecars once the read succeeds.
         _ = fetch_one_int(connection, "pragma schema_version")
-        # An idle rollback-mode connection does not participate if another
-        # connection subsequently enables WAL.
-        if connection.execute("pragma journal_mode").fetchone() == ("wal",):
-            with owner.transitions:
-                owner.wal_connections += 1
-                wal_attached = True
         yield connection, identity
     finally:
         with owner.transitions:
-            connection.close()
-            owner.connection_closed(wal_attached=wal_attached)
+            if connection is not None:
+                connection.close()
+            owner.reclaim_unlinked_sidecars()
 
 
 def _verify_database_files(

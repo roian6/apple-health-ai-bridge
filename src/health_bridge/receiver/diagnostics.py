@@ -17,7 +17,10 @@ from threading import Event, Lock, Thread
 from typing import TYPE_CHECKING, Final, final
 
 from health_bridge.receiver.diagnostic_log import DiagnosticLog
-from health_bridge.storage._database_locks import receiver_generation
+from health_bridge.storage._database_locks import (
+    receiver_generation,
+    register_receiver_start,
+)
 from health_bridge.storage.database import connect_database
 
 if TYPE_CHECKING:
@@ -140,22 +143,6 @@ _FLUSH_SECONDS: Final = 0.05
 _DRAIN_SECONDS: Final = 0.5
 
 
-def _reserve_generation(db: Path) -> int | None:
-    # Serialize simultaneous starts before scheduling either writer. A stuck
-    # lock must not block service startup. Never retry an unordered start
-    # after the worker has been scheduled and a successor could have claimed.
-    deadline = time.monotonic() + _FLUSH_SECONDS
-    while True:
-        try:
-            return receiver_generation(db, advance=True)
-        except BlockingIOError:
-            if time.monotonic() >= deadline:
-                return None
-            time.sleep(0.005)
-        except OSError:
-            return None
-
-
 @dataclass(slots=True)
 class _Bucket:
     count: int = 0
@@ -175,7 +162,10 @@ class ReceiverDiagnostics:
 
     def __init__(self, db: Path) -> None:
         self.db_path = db
-        self._generation = _reserve_generation(db)
+        self._ticket: bytes | None = None
+        self._generation: int | None = None
+        with suppress(OSError):
+            self._ticket = register_receiver_start(db)
         self._started = int(time.time())
         self._pulse = self._started
         self._next_heartbeat = 0.0
@@ -285,6 +275,27 @@ class ReceiverDiagnostics:
             )
         self._log.event(fields, accepted=batch is not None)
 
+    def _reserve_generation(self) -> None:
+        # Leave events in the bounded queue during contention. Reuse the
+        # original ticket so a delayed retry cannot supersede a later start.
+        if self._ticket is None:
+            return
+        while not self._cancelled.is_set():
+            try:
+                self._generation = receiver_generation(
+                    self.db_path, self._ticket, advance=True
+                )
+            except BlockingIOError:
+                if self._stop.is_set():
+                    return
+                _ = self._stop.wait(_FLUSH_SECONDS)
+            except OSError:
+                return
+            else:
+                if self._generation is None:
+                    self._cancelled.set()
+                return
+
     def _run(self) -> None:
         starting = True
         while not self._cancelled.is_set():
@@ -295,6 +306,7 @@ class ReceiverDiagnostics:
                     # be retried by a later flush while still serving.
                     starting = False
                     with suppress(sqlite3.Error, OSError):
+                        self._reserve_generation()
                         self._save({}, stopped=False)
                 else:
                     self._flush(stopped=stopped)
@@ -346,7 +358,7 @@ class ReceiverDiagnostics:
     def _save(self, rows: _Buckets, *, stopped: bool) -> None:
         if self._cancelled.is_set():
             return
-        if self._generation is None:
+        if self._generation is None or self._ticket is None:
             message = "receiver generation unavailable"
             raise OSError(message)
         with self._state:
@@ -360,7 +372,7 @@ class ReceiverDiagnostics:
             # Check first claims and unclaimed drains under SQLite's write
             # lock. Older stores used random or clock-based generations.
             if not self._saved_pulse and self._generation != receiver_generation(
-                self.db_path, advance=False
+                self.db_path, self._ticket, advance=False
             ):
                 self._cancelled.set()
                 return

@@ -17,6 +17,8 @@ from health_bridge.storage import database
 from health_bridge.storage.database import connect_database, database_access_lock
 from health_bridge.storage.sqlite_rows import fetch_one_int
 from health_bridge.storage.sync_runs import insert_sync_run
+from tests.receiver.test_diagnostic_lifecycle import observe_flush
+from tests.receiver.test_diagnostic_safety import diagnostic_request
 from tests.receiver.test_diagnostics import TOKEN
 from tests.receiver.test_legacy_http_contract import (
     FIXTURE_PATH,
@@ -89,6 +91,71 @@ def test_idle_rollback_connection_does_not_pin_later_wal_sidecars(
             with connect_database(db) as other:
                 assert fetch_one_int(other, "select count(*) from sync_runs") == 0
         assert idle.execute("pragma integrity_check").fetchone() == ("ok",)
+
+
+def test_detached_wal_connection_preserves_upload_capacity(tmp_path: Path) -> None:
+    db = _wal_store(tmp_path)
+    with connect_database(db) as idle:
+        assert idle.execute("pragma journal_mode=delete").fetchone() == ("delete",)
+        with connect_database(db) as setup:
+            assert setup.execute("pragma journal_mode=wal").fetchone() == ("wal",)
+        with running_receiver(db) as port:
+            body = FIXTURE_PATH.read_bytes()
+            for _ in range(40):
+                reply = post_raw_batch(port, TOKEN, body)
+                assert (reply.status, reply.body) == (202, SUCCESS_BODY)
+        assert _committed(db) == 40
+
+
+def test_replaced_journals_preserve_upload_capacity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = tmp_path / "receiver.sqlite"
+    _ = create_receiver_token(db, label="synthetic", token=TOKEN)
+    journal = Path(f"{db}-journal")
+    real_open = os.open
+    owner = current_thread()
+    flushed = observe_flush(monkeypatch)
+    with running_receiver(db) as port, connect_database(db) as writer:
+        assert diagnostic_request(port, b"", path="/other") == 404
+        assert flushed.wait(3)
+        _ = writer.execute("create table synthetic_race (value integer)")
+        insert = "insert into synthetic_race values (1)"
+        _ = writer.execute(insert)
+
+        def replace_after_open(
+            path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+            flags: int,
+            mode: int = 0o777,
+            *,
+            dir_fd: int | None = None,
+        ) -> int:
+            fd = real_open(path, flags, mode, dir_fd=dir_fd)
+            if path == journal and current_thread() is owner:
+                writer.commit()
+                _ = writer.execute(insert)
+                assert os.fstat(fd).st_nlink == 0
+                assert journal.exists()
+            return fd
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "open", replace_after_open)
+            for _ in range(300):
+                with (
+                    pytest.raises(
+                        OSError,
+                        match=r"invalid database file|descriptor lifetime is busy",
+                    ) as error,
+                    connect_database(db),
+                ):
+                    pytest.fail("A replacement journal was admitted")
+                if isinstance(error.value, BlockingIOError):
+                    break
+        writer.commit()
+        reply = post_raw_batch(port, TOKEN, FIXTURE_PATH.read_bytes())
+        assert (reply.status, reply.body) == (202, SUCCESS_BODY)
+        assert fetch_one_int(writer, "select count(*) from synthetic_race") == 301
+        assert _committed(db) == 1
 
 
 def test_paused_wal_opener_preserves_upload_capacity(

@@ -16,33 +16,20 @@ class DescriptorLifetime:
     retired: list[int] = field(default_factory=list)
     validated: dict[int, tuple[int, int, bool]] = field(default_factory=dict)
     transitions: RLock = field(default_factory=RLock)
-    wal_connections: int = 0
     sidecars: set[int] = field(default_factory=set)
-    journals: set[int] = field(default_factory=set)
 
-    def track_sidecar(self, fd: int, path: Path) -> None:
-        self.sidecars.add(fd)
-        if path.name.endswith("-journal"):
-            self.journals.add(fd)
-
-    def connection_closed(self, *, wal_attached: bool) -> None:
-        # Called under transitions, after SQLite close. Access scopes can
-        # overlap indefinitely even when no SQLite connection remains.
-        if wal_attached:
-            self.wal_connections -= 1
-        # SQLite locks the database and WAL shared memory, never the rollback
-        # journal. A completed transaction can unlink a journal even while
-        # another connection remains open. Keep all WAL descriptors pinned
-        # until last close, and always retain linked files.
-        candidates = self.journals if self.wal_connections else self.sidecars
+    def reclaim_unlinked_sidecars(self) -> None:
+        # Called under transitions after SQLite close or a failed open.
+        # SQLite unlinks WAL sidecars on last detach, which may precede
+        # connection close after a journal mode change. Only retire those
+        # specific inodes. Linked files and the database retain their locks.
         with _MUTEX:
-            for fd in candidates.intersection(self.retired):
+            for fd in self.sidecars.intersection(self.retired):
                 entry = os.fstat(fd)
                 if entry.st_nlink:
                     continue
                 self.retired.remove(fd)
                 self.sidecars.remove(fd)
-                self.journals.discard(fd)
                 _ = self.validated.pop(fd, None)
                 _ = _OWNERS.pop((entry.st_dev, entry.st_ino), None)
                 os.close(fd)
@@ -151,11 +138,11 @@ def register_database_descriptor(
             raise OSError(message)
         owner.validated[fd] = (*identity, writable)
         if sidecar is not None:
-            owner.track_sidecar(fd, sidecar)
+            owner.sidecars.add(fd)
 
 
 def retire_database_descriptor(
-    fd: int, *, database_file: bool = True, vanished_sidecar: Path | None = None
+    fd: int, *, database_file: bool = True, vanished_sidecar: bool = False
 ) -> None:
     # POSIX closes release *all* process record locks on this inode, including
     # SQLite's locks. Keep validation/flock descriptors until the last connection
@@ -167,12 +154,8 @@ def retire_database_descriptor(
             owner = _CURRENT.get()
             # A sidecar unlinked between open and validation is eligible for
             # cleanup, never reuse. Preserve any existing inode owner's locks.
-            if (
-                owner is not None
-                and vanished_sidecar is not None
-                and not entry.st_nlink
-            ):
-                owner.track_sidecar(fd, vanished_sidecar)
+            if owner is not None and vanished_sidecar and not entry.st_nlink:
+                owner.sidecars.add(fd)
         if owner is None:
             os.close(fd)
         else:

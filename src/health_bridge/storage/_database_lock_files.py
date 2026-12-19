@@ -103,6 +103,7 @@ def open_database_lock_fd(
     )
     if fd is None:
         fd = _open_database_fd(db_path, create=create)
+    vanished = False
     try:
         entry = os.fstat(fd)
         if (
@@ -111,18 +112,16 @@ def open_database_lock_fd(
             and stat.S_ISREG(entry.st_mode)
             and (not hasattr(os, "getuid") or entry.st_uid == os.getuid())
         ):
+            # Both a missing path and a replacement leave the old inode
+            # unlinked. Only absence is an optional-sidecar success.
+            vanished = True
             _ = db_path.stat(follow_symlinks=False)
         validate_database_lock_stat(db_path, entry)
         register_database_descriptor(
             fd, writable=create, sidecar=db_path if optional_sidecar else None
         )
-    except FileNotFoundError:
-        retire_database_descriptor(
-            fd, vanished_sidecar=db_path if optional_sidecar else None
-        )
-        raise
     except OSError:
-        retire_database_descriptor(fd)
+        retire_database_descriptor(fd, vanished_sidecar=vanished)
         raise
     return fd
 

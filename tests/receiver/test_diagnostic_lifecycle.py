@@ -23,6 +23,7 @@ from health_bridge.receiver.diagnostics import Observation, ReceiverDiagnostics,
 from health_bridge.receiver.direct_http_acceptance import DirectHTTPAcceptance
 from health_bridge.receiver.doctor import read_report
 from health_bridge.receiver.tokens import create_receiver_token
+from health_bridge.storage import _database_lock_files as lock_files
 from health_bridge.storage import database
 from health_bridge.storage.database import connect_database, initialize_database
 from tests.receiver.test_diagnostic_safety import diagnostic_request
@@ -43,7 +44,7 @@ if TYPE_CHECKING:
 REJECTED = Observation(Route.OTHER, HTTPStatus.NOT_FOUND, 1)
 
 
-def _observe_flush(monkeypatch: pytest.MonkeyPatch) -> Event:
+def observe_flush(monkeypatch: pytest.MonkeyPatch) -> Event:
     # Wait for the worker to finish a flush containing the submitted event.
     seen: set[DiagnosticLog] = set()
     flushed = Event()
@@ -71,7 +72,7 @@ def test_writer_survives_cyclic_database_path(
 ) -> None:
     db = tmp_path / "PRIVATE_PATH.sqlite"
     initialize_database(db)
-    flushed = _observe_flush(monkeypatch)
+    flushed = observe_flush(monkeypatch)
     errors: list[str] = []
 
     def capture(args: threading.ExceptHookArgs) -> None:
@@ -125,7 +126,7 @@ def test_wal_reader_and_diagnostic_flushes_leave_upload_capacity(
 ) -> None:
     db = tmp_path / "db"
     _ = create_receiver_token(db, label="synthetic", token=TOKEN)
-    flushed = _observe_flush(monkeypatch)
+    flushed = observe_flush(monkeypatch)
     with connect_database(db) as setup:
         assert setup.execute("pragma journal_mode=wal").fetchone() == ("wal",)
     with running_receiver(db) as port:
@@ -248,7 +249,7 @@ def test_stalled_writer_cannot_stop_replacement(
             assert blocked.wait(3)
             if state == "timed_out":
                 first.close()
-        flushed = _observe_flush(monkeypatch)
+        flushed = observe_flush(monkeypatch)
         with closing(ReceiverDiagnostics(db)) as successor:
             try:
                 successor.record(REJECTED)
@@ -274,7 +275,7 @@ def _stop_writer_ahead_of_clock(db: Path) -> None:
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(time, "time", lambda: now() + 30)
         patch.setattr(time, "time_ns", lambda: now_ns() + 30_000_000_000)
-        flushed = _observe_flush(patch)
+        flushed = observe_flush(patch)
         with closing(ReceiverDiagnostics(db)) as writer:
             writer.record(REJECTED)
             assert flushed.wait(5)
@@ -292,7 +293,7 @@ def test_clock_rollback_between_processes_preserves_replacement_writer(
     previous.start()
     previous.join(timeout=15)
     assert previous.exitcode == 0
-    flushed = _observe_flush(monkeypatch)
+    flushed = observe_flush(monkeypatch)
     with closing(ReceiverDiagnostics(db)) as replacement:
         for count in (1, 2):
             flushed.clear()
@@ -305,12 +306,59 @@ def test_clock_rollback_between_processes_preserves_replacement_writer(
     assert read_report(db).service == "stopped"
 
 
+def test_overlapping_start_recovers_after_sequence_lock_contention(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = tmp_path / "db"
+    initialize_database(db)
+    syncing, release, waiting, retried = (Event() for _ in range(4))
+    fsync = os.fsync
+    flock = lock_files.flock
+
+    def delay_first_sync(fd: int) -> None:
+        if not syncing.is_set():
+            syncing.set()
+            assert release.wait(5)
+        fsync(fd)
+
+    def observe_retry(fd: int, *, exclusive: bool, nonblocking: bool) -> None:
+        try:
+            flock(fd, exclusive=exclusive, nonblocking=nonblocking)
+        except BlockingIOError:
+            if waiting.is_set():
+                retried.set()
+            waiting.set()
+            raise
+
+    flushed = observe_flush(monkeypatch)
+    monkeypatch.setattr(os, "fsync", delay_first_sync)
+    monkeypatch.setattr(lock_files, "flock", observe_retry)
+    with ThreadPoolExecutor(max_workers=1) as pool, ExitStack() as stack:
+        first = pool.submit(ReceiverDiagnostics, db)
+        try:
+            assert syncing.wait(3)
+            # The first sequence write is still locked when startup returns.
+            replacement = stack.enter_context(closing(ReceiverDiagnostics(db)))
+            assert retried.wait(3)
+        finally:
+            release.set()
+        first.result(timeout=3).close()
+        for count in (1, 2):
+            flushed.clear()
+            replacement.record(REJECTED)
+            assert flushed.wait(3)
+            report = read_report(db)
+            assert report.service == "recent_heartbeat"
+            assert report.http_24h[0].count == count
+    assert read_report(db).service == "stopped"
+
+
 def test_live_writer_cannot_replace_newer_generation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     db = tmp_path / "db"
     initialize_database(db)
-    flushed = _observe_flush(monkeypatch)
+    flushed = observe_flush(monkeypatch)
     with closing(ReceiverDiagnostics(db)) as first:
         first.record(REJECTED)
         assert flushed.wait(3)
