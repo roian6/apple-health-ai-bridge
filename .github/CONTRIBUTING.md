@@ -221,7 +221,9 @@ use [`scripts/run-checks.sh`](../scripts/run-checks.sh). Draft PRs get a separat
 
 For pull requests, the native workflow checks the merge diff separately. Documentation, review configuration and Python-only changes can pass the required Ubuntu verdict without a macOS runner. Changes to shared contracts, Swift, Xcode, native workflows or the check runner require macOS. All native profiles run the entire app test target serially with an isolated host. The real Keychain integration test requires an unlocked login Keychain on a provisioned Mac.
 
-Every push to `main`, component tag push, manual run and weekly run uses the full profile. Keep the exact push checks for each SHA available for release qualification. The full native profile exercises the 128-record FIFO replay. To run that case directly from the Swift package:
+Every push to `main`, component tag push, manual run and weekly run uses the full profile. A new push to `main` can cancel the previous iOS CI run to free macOS runners. If a release needs a superseded commit, rerun **all jobs** of its original iOS CI push and wait for every required check on that exact SHA to pass. A manual dispatch cannot qualify the push.
+
+The full native profile exercises the 128-record FIFO replay. To run that case directly from the Swift package:
 
 ```bash
 HEALTH_BRIDGE_FIFO_STRESS=1 swift test --filter testAcknowledgedFIFOHeadFinalizesBeforeLargeLaterBacklogIsPublished

@@ -19,8 +19,10 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: python-${{ github.workflow }}-${{ github.event_name == 'schedule' && github.run_id || github.ref == 'refs/heads/main' && github.sha || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: >-
+    python-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref ||
+    github.event_name == 'push' && github.ref == 'refs/heads/main' && github.sha || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   scope:
