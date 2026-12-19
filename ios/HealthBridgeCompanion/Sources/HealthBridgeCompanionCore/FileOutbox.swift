@@ -741,7 +741,7 @@ public final class FileOutbox {
         let uncertain: Bool
     }
 
-    private struct RawStepsTurn: Codable, Equatable {
+    private struct RawProjectionTurn: Codable, Equatable {
         let binding: String
         let connection: String
         let generation: Int
@@ -792,8 +792,9 @@ public final class FileOutbox {
         var mailboxDailyProjectionTurns: [MailboxDailyProjectionTurn]? = nil
         var nutritionSplits: [NutritionSplit]? = nil
         var directRetries: [String: DirectRetry]?
-        var rawStepsTurn: RawStepsTurn?
-        var offeredDailyTurn: RawStepsTurn?
+        var rawStepsTurn: RawProjectionTurn?
+        var offeredDailyTurn: RawProjectionTurn?
+        var dailyQuantityTurns: [String: RawProjectionTurn]?
         var probeDeferrals: [String: Int]?
 
         var isMailbox: Bool {
@@ -1324,6 +1325,9 @@ public final class FileOutbox {
             manifest.projectionRepairs = nil
             manifest.projectionHistory = nil
             manifest.projectionCompleted = nil
+            manifest.rawStepsTurn = nil
+            manifest.offeredDailyTurn = nil
+            manifest.dailyQuantityTurns = nil
             #if !HEALTH_BRIDGE_MAILBOX_QA
             manifest.projectionProbes = nil
             #endif
@@ -1455,6 +1459,7 @@ public final class FileOutbox {
         // A missing slot could be an earlier observation reservation.
         guard manifest.nextSequence == UInt64(manifest.entries.count) + 1,
               manifest.rawStepsTurn == nil, manifest.offeredDailyTurn == nil,
+              manifest.dailyQuantityTurns?.isEmpty != false,
               manifest.mailboxDailyProjectionTurns?.isEmpty != false,
               manifest.entries.allSatisfy({ $0.receiverIdentity == owner.binding }) else {
             throw SequenceError.invalidManifest
@@ -1561,6 +1566,11 @@ public final class FileOutbox {
     }
 
     #if !HEALTH_BRIDGE_MAILBOX_QA
+    static func projectsDailyActivity(_ type: String) -> Bool {
+        guard let entry = HealthKitTypeCatalog.entry(for: type) else { return false }
+        return entry.aggregation == .sum && HealthKitTypeCatalog.healthType(from: entry).category == .activity
+    }
+
     public func prepareProjectionRawBatches(
         _ batches: [HealthBridgeBatchV1], order: DailyProjectionObservationOrder,
         receiverBindingID: String, typeCode: String, fallbackStart: Date, end: Date,
@@ -1571,9 +1581,7 @@ public final class FileOutbox {
               order.sequence < manifest.nextSequence else { throw SequenceError.invalidManifest }
         let source = batches.first?.sources.first?.sourceKey ?? HealthBridgeAppleHealthSource.phone.sourceKey
         let key = receiverBindingID + "\n" + source + "\n" + typeCode
-        let entry = HealthKitTypeCatalog.entry(for: typeCode)
-        let tracksDaily = typeCode == "steps" || (entry?.aggregation == .sum
-            && entry.map { HealthKitTypeCatalog.healthType(from: $0).category == .activity } == true)
+        let tracksDaily = typeCode == "steps" || Self.projectsDailyActivity(typeCode)
         var index = manifest.projectionIntervals ?? [:]
         var repairs = manifest.projectionRepairs ?? [:]
         var evidence: [String: DailyProjectionObservation.RawInterval] = [:]
@@ -2777,8 +2785,20 @@ public final class FileOutbox {
         return true
     }
 
+    // Only the raw ACK earns a statistics read. Offer it once, even when
+    // another observer has arrived. A failed read still leaves dirty work
+    // and the next accepted raw sequence can earn another turn.
+    func takeDailyQuantityTurn(type: String, binding: String, connection: String, pending: Int) throws -> Int? {
+        var manifest = try reconciledManifest()
+        guard let turn = manifest.dailyQuantityTurns?[type], turn.binding == binding,
+              turn.connection == connection, turn.generation <= pending else { return nil }
+        manifest.dailyQuantityTurns?[type] = nil
+        try persistManifest(manifest)
+        return turn.generation
+    }
+
     func hasRawStepsTurn(binding: String, connection: String, generation: Int) throws -> Bool {
-        try reconciledManifest().rawStepsTurn == RawStepsTurn(
+        try reconciledManifest().rawStepsTurn == RawProjectionTurn(
             binding: binding, connection: connection, generation: generation
         )
     }
@@ -2787,7 +2807,7 @@ public final class FileOutbox {
     // before the raw callback, so remember the offer across that callback.
     func offerDailyStepsTurn(binding: String, connection: String, generation: Int) throws {
         var manifest = try reconciledManifest()
-        let turn = RawStepsTurn(binding: binding, connection: connection, generation: generation)
+        let turn = RawProjectionTurn(binding: binding, connection: connection, generation: generation)
         if manifest.rawStepsTurn == turn { manifest.rawStepsTurn = nil }
         manifest.offeredDailyTurn = turn
         try persistManifest(manifest)
@@ -2832,11 +2852,33 @@ public final class FileOutbox {
         try persistManifest(manifest)
     }
 
+    // Rejected files still participate in every dependency scan. Only the
+    // collection budget can set them aside, never an auth or uncertain hold.
+    func rejectedDirectPredecessors(generation: String) throws -> [String: String] {
+        let retries = try loadManifest()?.directRetries ?? [:]
+        var rejected: [String: String] = [:]
+        for (id, retry) in retries where retry.connection == generation && retry.eligibleAfter == nil
+            && !retry.auth && !retry.uncertain {
+            rejected[id] = id
+        }
+        guard !rejected.isEmpty else { return [:] }
+        // The Direct window fences every later piece with the same ledger
+        // keys. Never extend the allowance to earlier pieces or other groups.
+        for transaction in try loadEnqueueTransactions() {
+            guard let ledger = transaction.direct, ledger.connection == generation, !ledger.keys.isEmpty,
+                  let first = transaction.entries.firstIndex(where: { rejected[$0.id] != nil }) else { continue }
+            for entry in transaction.entries.dropFirst(first + 1) where retries[entry.id] == nil {
+                rejected[entry.id] = transaction.entries[first].id
+            }
+        }
+        return rejected
+    }
+
     func uncertainDirectParents() throws -> Set<String> {
         Set(try loadManifest()?.directRetries?.compactMap { $0.value.uncertain || $0.value.auth ? $0.key : nil } ?? [])
     }
 
-    enum DirectHold: Equatable, CaseIterable { case credentials, rejected, oversized, legacyLedger, sleepGeneration }
+    enum DirectHold: Equatable, CaseIterable { case credentials, rejected, oversized, legacyLedger, sleepGeneration, legacyReceipt }
 
     // The unpublished group owns every sequence number, including a prefix
     // already renamed by an older writer. Never install it just to skip it.
@@ -2946,8 +2988,11 @@ public final class FileOutbox {
 
     // Inspect eventual eligibility without consuming a probe turn. Temporary
     // cooldowns still need a wake. Permanent holds require corrective action.
-    func directHold(_ items: [FileOutboxItem], generation: String) throws -> DirectHold? {
-        if items.isEmpty { return oversizedEnqueue.isEmpty ? nil : .oversized }
+    func directHold(_ items: [FileOutboxItem], generation: String, receiptIDs: Set<String> = []) throws -> DirectHold? {
+        if items.isEmpty {
+            if !oversizedEnqueue.isEmpty { return .oversized }
+            return receiptIDs.isEmpty ? nil : .legacyReceipt
+        }
         guard let manifest = try loadManifest() else { return nil }
         let transactions = try loadEnqueueTransactions()
         if let head = items.first, transactions.contains(where: { transaction in
@@ -2956,11 +3001,12 @@ public final class FileOutbox {
         let held = (manifest.directRetries ?? [:]).filter { $0.value.connection == generation && $0.value.eligibleAfter == nil }
         if held.values.contains(where: \.auth) { return .credentials }
         let oversized = try !oversizedEnqueue.isEmpty || items.contains(where: exceedsDirectLimit)
-        guard oversized || !held.isEmpty else { return nil }
-        let reason: DirectHold = oversized ? .oversized : .rejected
+        guard oversized || !held.isEmpty || !receiptIDs.isEmpty else { return nil }
+        let reason: DirectHold = oversized ? .oversized : (held.isEmpty ? .legacyReceipt : .rejected)
+        let owned = receiptIDs.intersection(items.map(\.id))
         func hasWindow(_ candidates: [FileOutboxItem]) throws -> Bool {
-            try !directUploadWindow(candidates, generation: generation, owned: [], limit: 1,
-                                    now: .distantFuture, accountForProbe: false).isEmpty
+            try !directUploadWindow(candidates, generation: generation, owned: owned, limit: 1,
+                                    now: .distantFuture, accountForProbe: false, beforeNutritionSelection: items).isEmpty
         }
 
         // A cold, unsplit legacy prefix may hide an independent workout.
@@ -2991,7 +3037,8 @@ public final class FileOutbox {
             support = .unknown
         }
         func eligible(_ support: NutritionSupport) throws -> Bool {
-            try hasWindow(preparedNutritionItems(for: binding, support: support, admittedItemIDs: ids, mailbox: false))
+            try hasWindow(preparedNutritionItems(for: binding, support: support, admittedItemIDs: ids,
+                                                 protectedItemIDs: owned, mailbox: false))
         }
         do {
             if try eligible(support) { return nil }
@@ -3009,9 +3056,21 @@ public final class FileOutbox {
     /// dependency the live owner doesn't itself carry.
     func directUploadWindow(
         _ items: [FileOutboxItem], generation: String, owned: Set<String>, limit: Int, now: Date = Date(),
-        accountForProbe: Bool = true
+        accountForProbe: Bool = true, beforeNutritionSelection: [FileOutboxItem]? = nil
     ) throws -> [FileOutboxItem] {
-        guard limit > 0, owned.isSubset(of: items.map(\.id)) else { return [] }
+        guard limit > 0 else { return [] }
+        // Nutrition selection already fenced withheld cursors. Drop an owner
+        // only when the original queue proves it was a dietary payload.
+        let selectedIDs = Set(items.map(\.id))
+        if let original = beforeNutritionSelection, !owned.isEmpty {
+            guard owned.isSubset(of: original.map(\.id)) else { return [] }
+            for item in original where owned.contains(item.id) && !selectedIDs.contains(item.id) {
+                guard try preparedNutritionPayload(for: item)?.containsNutrition == true else { return [] }
+            }
+        } else if !owned.isSubset(of: selectedIDs) {
+            return []
+        }
+        let owned = owned.intersection(selectedIDs)
         var manifest = try reconciledManifest()
         let retries = (manifest.directRetries ?? [:]).filter { $0.value.connection == generation }
         guard !retries.values.contains(where: \.auth) else { return [] }
@@ -4856,11 +4915,24 @@ public final class FileOutbox {
                             let bytes = try verifiedDirectBytes(finalURL, entry: entry, transaction: transaction)
                             let batch = try JSONDecoder().decode(HealthBridgeBatchV1.self, from: bytes)
                             try applyCoverage(batch, receiverBindingID: binding, to: &manifest)
+                            if entry.id == transaction.entries.last?.id, let ledger = transaction.direct {
+                                for member in ledger.members where member.type != "steps" && member.coverage == nil
+                                    && Self.projectsDailyActivity(member.type) {
+                                    guard let generation = member.generation,
+                                          batch.sync.cursors.contains(where: {
+                                              $0.cursorKind == DailyProjectionObservation.cursorPrefix + member.type
+                                          }) else { continue }
+                                    let turn = RawProjectionTurn(binding: binding, connection: ledger.connection, generation: generation)
+                                    manifest.dailyQuantityTurns = (manifest.dailyQuantityTurns ?? [:]).merging(
+                                        [member.type: turn], uniquingKeysWith: { _, next in next }
+                                    )
+                                }
+                            }
                             // Intermediate raw pages have no anchor and must not
                             // consume the pending daily turn as a statistics ACK.
                             if entry.id == transaction.entries.last?.id, let ledger = transaction.direct,
                                let generation = ledger.members.first(where: { $0.type == "steps" })?.generation {
-                                let turn = RawStepsTurn(binding: binding, connection: ledger.connection, generation: generation)
+                                let turn = RawProjectionTurn(binding: binding, connection: ledger.connection, generation: generation)
                                 if batch.sync.cursors.contains(where: { $0.cursorKind == StepCountSyncBatchFactory.anchoredCursorKind }) {
                                     if manifest.offeredDailyTurn != turn { manifest.rawStepsTurn = turn }
                                 } else {
@@ -7433,6 +7505,20 @@ public final class ReceiverSettingsStore {
     // One credential read determines the route, binding and generation.
     // A protected-data error must never look like an unpaired connection.
     func directProcessingConnection(matchingLegacyIdentity identity: String? = nil) throws -> (binding: String, generation: String)? {
+        guard let scope = try directUploadSnapshot() else { return nil }
+        if let identity, identity != FileOutbox.legacyReceiverIdentity(
+            receiverURLString: scope.direct.receiverURLString, bearerToken: scope.direct.bearerToken
+        ) { return nil }
+        return (scope.binding, scope.generation)
+    }
+
+    struct DirectUploadSnapshot: Equatable {
+        let binding: String
+        let generation: String
+        let direct: DirectHTTPConnectionConfigurationV1
+    }
+
+    func directUploadSnapshot() throws -> DirectUploadSnapshot? {
         guard let stored = try loadStoredConnectionRecord() else { return nil }
         let record: ReceiverConnectionRecordV2
         switch stored {
@@ -7443,10 +7529,7 @@ public final class ReceiverSettingsStore {
               !record.localScope.bindingID.isEmpty,
               !Self.isImportedBinding(record.localScope.bindingID),
               let direct = directHTTPConfiguration(in: record), !direct.bearerToken.isEmpty else { return nil }
-        if let identity, identity != FileOutbox.legacyReceiverIdentity(
-            receiverURLString: direct.receiverURLString, bearerToken: direct.bearerToken
-        ) { return nil }
-        return (record.localScope.bindingID, "g\(record.localScope.generation)")
+        return DirectUploadSnapshot(binding: record.localScope.bindingID, generation: "g\(record.localScope.generation)", direct: direct)
     }
 
     public var receiverSettingsGeneration: UInt64 {

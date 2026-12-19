@@ -115,6 +115,7 @@ extension FileOutbox.DirectHold {
         case .rejected: "The receiver rejected queued uploads. Correct the receiver issue, then tap Sync Now."
         case .oversized: BatchSizeError.oversizedPendingUpload.localizedDescription
         case .legacyLedger: FileOutboxCompatibilityError.unverifiedDirectLedger.localizedDescription
+        case .legacyReceipt: "An earlier upload may already be on the server. To avoid sending it twice, this iPhone has paused that upload and related changes. Check the server before using Reset Private Sync State in Settings. Reset deletes all unsent uploads."
         case .sleepGeneration: "A queued Sleep upload belongs to an earlier connection. Sync is paused to protect its saved progress."
         }
     }

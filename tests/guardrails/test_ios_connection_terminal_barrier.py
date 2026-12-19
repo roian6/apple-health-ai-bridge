@@ -105,9 +105,14 @@ def test_foreground_uploads_capture_and_recheck_connection_generation() -> None:
         "private func makeProductionMailboxDelivery()", pending_start
     )
     pending = SwiftLexer(source[pending_start:pending_end]).views().structure
-    response = pending.index(
-        "lastDirectUploadResult = try await receiverClient.upload("
-    )
+    inline_start = source.index("private func uploadInline(")
+    inline = SwiftLexer(source[inline_start:pending_start]).views().structure
+    assert "try self.settingsStore.directUploadSnapshot() == authority" in inline
+    assert "try await self.receiverClient.upload(" in inline
+    assert "bearerToken: authority.direct.bearerToken" in inline
+    assert "try await transfer.value" in inline
+    assert "onCancel: { transfer.cancel() }" in inline
+    response = pending.index("lastDirectUploadResult = try await uploadInline(")
     direct_accept_guard = source.index(
         "private func requireCurrentAcceptedDirectTarget("
     )
@@ -125,9 +130,9 @@ def test_foreground_uploads_capture_and_recheck_connection_generation() -> None:
         ) else { throw CancellationError() }
         guard !terminalRecoveryRequestIsActive, !taskUIPublicationIsSuppressed,
               case .directHTTP(let url) = target.route,
-              settingsStore.activeTransport == .directHTTP,
-              settingsStore.receiverBindingID == target.bindingID,
-              settingsStore.receiverURLString == url.absoluteString else {
+              let scope = try settingsStore.directUploadSnapshot(),
+              scope.generation == target.generation, scope.binding == target.bindingID,
+              scope.direct.receiverURLString == url.absoluteString else {
             throw CancellationError()
         }
     """)
@@ -329,11 +334,16 @@ def test_clear_and_disconnect_reactivate_automatic_sync_after_request_release() 
 
     disconnect_start = source.index("func disconnectReceiver() async")
     disconnect_worker_start = source.index(
-        "private func performDisconnectReceiverWhileHoldingRequestGate()",
+        "private func performDisconnectReceiverWhileHoldingRequestGate(",
         disconnect_start,
     )
     disconnect_body = source[disconnect_start:disconnect_worker_start]
-    assert "defer { activateAutomaticSyncIfReady() }" in disconnect_body
+    assert "var enteredTransition = false" in disconnect_body
+    assert (
+        "defer { if enteredTransition { activateAutomaticSyncIfReady() } }"
+        in disconnect_body
+    )
+    assert "enteredTransition: &enteredTransition" in disconnect_body
 
     disconnect_worker_end = source.index(
         "private func checkReceiverHealth(", disconnect_worker_start
@@ -376,7 +386,12 @@ def test_disconnect_failure_preserves_the_committed_connection_ui() -> None:
     durable_disable = body.index("backgroundSyncStore.setEnabledDurably(false)")
     pairing_cancel = body.index("pairingCoordinator.cancelPendingPairing(")
     automatic_sync_commit = body.index("backgroundSyncPreferenceGeneration &+= 1")
-    assert preflight < body.index("pairingRequestEpoch.invalidate()") < barrier
+    assert (
+        preflight
+        < body.index("enteredTransition = true")
+        < body.index("pairingRequestEpoch.invalidate()")
+        < barrier
+    )
     assert barrier < durable_disable < pairing_cancel < automatic_sync_commit
     assert "hasPendingPairing = true" not in body[:barrier]
     assert "backgroundSyncRequestedEnabled = false" not in body[:barrier]
@@ -402,9 +417,12 @@ def test_disconnect_failure_preserves_the_committed_connection_ui() -> None:
     )
     assert "activateAutomaticSyncIfReady()" not in catch_body
     disconnect_entry = body[
-        : body.index("private func performDisconnectReceiverWhileHoldingRequestGate()")
+        : body.index("private func performDisconnectReceiverWhileHoldingRequestGate(")
     ]
-    assert "defer { activateAutomaticSyncIfReady() }" in disconnect_entry
+    assert (
+        "defer { if enteredTransition { activateAutomaticSyncIfReady() } }"
+        in disconnect_entry
+    )
     assert "receiverSettingsSaved = false" not in catch_body
     assert (
         "requireCurrentConnectionGeneration(transition.committedGeneration)" not in body
@@ -909,7 +927,8 @@ def test_terminal_request_prevents_post_opt_out_enqueue() -> None:
 def test_background_upload_cancellation_is_bounded() -> None:
     uploader = BACKGROUND_UPLOADER.read_text()
     assert "static let cancellationCompletionTimeout: TimeInterval" in uploader
-    assert uploader.count("timeout: Self.cancellationCompletionTimeout") == 8
+    assert uploader.count("timeout: Self.cancellationCompletionTimeout") == 9
+    assert "await waiter.wait(timeout: Self.cancellationCompletionTimeout)" in uploader
     assert uploader.count("let latch = BoundedAsyncValueLatch<[URLSessionTask]>()") == 3
     assert uploader.count("let latch = BoundedAsyncValueLatch<Void>()") == 1
     assert "guard let currentItemIDs = await currentScheduledItemIDs() else" in uploader

@@ -1347,7 +1347,10 @@ def test_ios_pairing_cancel_and_repair_stops_inflight_sync_before_deletion() -> 
     for requirement in (
         "self.automaticSyncReady",
         "self.backgroundSyncEnabled",
-        "self.settingsStore.receiverSettingsGenerationToken == expectedGeneration",
+        "scope.generation == expectedGeneration",
+        "(try? self.settingsStore.directUploadSnapshot()) == scope",
+        "bearerToken: scope.direct.bearerToken",
+        "receiverBindingID: scope.binding",
         "!Task.isCancelled",
     ):
         assert requirement in scheduler_body
@@ -1437,8 +1440,11 @@ def test_ios_pairing_waits_for_all_foreground_and_background_upload_paths() -> N
     assert all(
         marker in foreground_outbox_body
         for marker in (
-            "let uploadBearerToken = try settingsStore.loadBearerToken()",
-            "bearerToken: uploadBearerToken",
+            "let authority = try settingsStore.directUploadSnapshot()",
+            "authority.generation == expectedGeneration",
+            "authority.binding == target.bindingID",
+            "authority.direct.receiverURLString == url.absoluteString",
+            "payload, to: url, authority: authority",
             "cursorFinalizer.recordDirectReceiverAcceptance(",
         )
     )

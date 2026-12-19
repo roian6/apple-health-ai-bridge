@@ -334,6 +334,18 @@ public final class HealthKitGenericQuantityReader: @unchecked Sendable {
         end: Date,
         calendar: Calendar
     ) async throws -> [HealthKitDailyActivityAggregate] {
+        try await Self.collectDailyActivityAggregates(typeCodes: typeCodes, start: start, end: end) { entry in
+            try await self.readDailyActivityAggregates(entry: entry, start: start, end: end, calendar: calendar)
+        }
+    }
+
+    // A statistics collection query runs separately for each type. Return
+    // to the caller's admission check between queries, before issuing another.
+    @MainActor
+    static func collectDailyActivityAggregates(
+        typeCodes: [String], start: Date, end: Date,
+        read: @MainActor (HealthKitTypeCatalogEntry) async throws -> [HealthKitDailyActivityAggregate]
+    ) async throws -> [HealthKitDailyActivityAggregate] {
         guard start < end else {
             throw HealthKitGenericQuantityReaderError.invalidWindow
         }
@@ -348,12 +360,8 @@ public final class HealthKitGenericQuantityReader: @unchecked Sendable {
 
         var aggregates: [HealthKitDailyActivityAggregate] = []
         for entry in entries {
-            aggregates.append(contentsOf: try await readDailyActivityAggregates(
-                entry: entry,
-                start: start,
-                end: end,
-                calendar: calendar
-            ))
+            try Task.checkCancellation()
+            aggregates.append(contentsOf: try await read(entry))
         }
         return aggregates.sorted { lhs, rhs in
             if lhs.dayStart != rhs.dayStart { return lhs.dayStart < rhs.dayStart }
@@ -361,7 +369,7 @@ public final class HealthKitGenericQuantityReader: @unchecked Sendable {
         }
     }
 
-    private func readDailyActivityAggregates(
+    func readDailyActivityAggregates(
         entry: HealthKitTypeCatalogEntry,
         start: Date,
         end: Date,

@@ -3,6 +3,30 @@ import XCTest
 @testable import HealthBridgeCompanionCore
 
 final class BackgroundOutboxUploadTests: XCTestCase {
+    func testJournaledReceiptRequiresTheSameOwnerEndpointAndCredential() throws {
+        let url = "https://receiver.example.test/mount/v1/batches"
+        let token = "synthetic-credential"
+        let owner = DirectUploadCompletionDescriptor(itemID: "file-1", receiverGeneration: "g1", receiverBindingID: "binding")
+        let description = try BackgroundOutboxTaskDescriptor.taskDescription(
+            forItemID: owner.itemID, receiverGeneration: owner.receiverGeneration, receiverBindingID: owner.receiverBindingID
+        )
+        let completion = try BatchResponseFixture.completion(bearerToken: token, taskDescription: description)
+        let data = try JSONEncoder().encode(completion)
+        XCTAssertNil(data.range(of: Data(token.utf8)))
+        XCTAssertNil(data.range(of: Data("receiver.example.test".utf8)))
+        let reopened = try JSONDecoder().decode(BackgroundUploadTaskCompletion.self, from: data)
+        func scope(_ endpoint: String, _ credential: String) -> ReceiverSettingsStore.DirectUploadSnapshot {
+            .init(binding: "binding", generation: "g1", direct: .init(receiverURLString: endpoint, bearerToken: credential))
+        }
+        XCTAssertTrue(reopened.matches(owner, authority: scope(url, token)))
+        XCTAssertFalse(reopened.matches(owner, authority: scope(url, "other")))
+        XCTAssertFalse(reopened.matches(owner, authority: scope("https://receiver.example.test/v1/batches", token)))
+        XCTAssertFalse(reopened.matches(.init(itemID: "file-2", receiverGeneration: "g1", receiverBindingID: "binding"),
+                                        authority: scope(url, token)))
+        let legacy = try BatchResponseFixture.completion()
+        XCTAssertFalse(legacy.matches(owner, authority: scope(url, token)))
+    }
+
     func testReceiverUploadRequestFactoryBuildsTokenBackedJSONPostWithoutBody() throws {
         let url = try XCTUnwrap(URL(string: "https://receiver.example.test/v1/batches"))
 
@@ -157,6 +181,25 @@ final class BackgroundOutboxUploadTests: XCTestCase {
         XCTAssertEqual(try unowned.deliver(DeliveryTransportInput(item: first)), .published)
         XCTAssertEqual(try unowned.deliver(DeliveryTransportInput(item: XCTUnwrap(pending.last))), .collected)
         XCTAssertEqual(leased, [first.id])
+    }
+
+    func testPublicationKeepsResumedOwnersAcrossIndependentFailure() throws {
+        let outbox = try FileOutbox(directory: temporaryDirectory())
+        let items = try ["a", "b", "c"].map { try outbox.enqueueForTesting(Data($0.utf8)) }
+        var resumed = Set<String>()
+        let transport = DirectHTTPTransport(
+            receiverURL: try XCTUnwrap(URL(string: "https://receiver.example.test/v1/batches")),
+            bearerToken: "synthetic", receiverGeneration: "g1", receiverBindingID: "binding-a",
+            alreadyScheduledItemIDs: []
+        ) { plan in
+            if plan.itemID == items[1].id { throw CocoaError(.fileWriteUnknown) }
+            XCTAssertTrue(resumed.insert(plan.itemID).inserted)
+        }
+        let result = try transport.publish(items)
+        XCTAssertEqual(result.resumed, resumed)
+        XCTAssertEqual(Array(result.failures.keys), [items[1].id])
+        XCTAssertEqual(resumed, [items[0].id, items[2].id])
+        XCTAssertEqual(try outbox.pendingItems(), items)
     }
 
     func testPlannerRejectsEmptyTokenBeforeScheduling() throws {
