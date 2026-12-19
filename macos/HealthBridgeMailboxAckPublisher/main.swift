@@ -281,14 +281,12 @@ private func publishAndObserve(
     let exactBytes = finalData == payload
     var isUbiquitous = false
     var uploadErrorAbsent = false
-    var uploadErrorSummary = "none"
     let deadline = Date().addingTimeInterval(60)
     repeat {
         try validatePaths()
         let observation = try io.observe(final)
         isUbiquitous = observation.isUbiquitous
         uploadErrorAbsent = observation.uploadError == nil
-        uploadErrorSummary = observation.uploadError ?? "none"
         if exactBytes && isUbiquitous && uploadErrorAbsent { break }
         io.wait()
     } while Date() < deadline

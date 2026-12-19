@@ -1958,7 +1958,7 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
         var retainedItemID: String?
         var retainedGeneration: String?
         var retainedBindingID: String?
-        var changeFIFO: (() throws -> Void)?
+        let changeFIFO = MainActorBox<(() throws -> Void)?>(nil)
         let vm = try await fixture.makeViewModel(
             readAnchoredSleepChanges: { _, _, now in
                 HealthKitAnchoredSleepChanges(
@@ -1970,7 +1970,7 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
                 retainedItemID = itemID
                 retainedGeneration = generation
                 retainedBindingID = bindingID
-                if let changeFIFO {
+                if let changeFIFO = changeFIFO.value {
                     do {
                         try changeFIFO()
                     } catch {
@@ -2012,7 +2012,7 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
         XCTAssertEqual(try store.loadPendingTransition(), pending)
 
         var tail: FileOutboxItem?
-        changeFIFO = {
+        changeFIFO.value = {
             tail = try fixture.outbox.enqueue(
                 HealthBridgeBatchEncoder().encode(ConnectionTestBatchFactory.make()),
                 receiverIdentity: pending.receiverBindingID
@@ -2775,7 +2775,7 @@ private enum ManualMailboxFullScan: Equatable {
     case verifiedHeadHydrationFailure, verifiedHeadStaleBeforeHydration, unverifiedHeadHydrationFailure
 }
 
-private final class ForegroundSleepCommitDefaults: UserDefaults, @unchecked Sendable {
+private final class ForegroundSleepCommitDefaults: UserDefaults {
     var afterCommit: (() -> Void)?
     private(set) var commitWrites = 0
 
@@ -2903,7 +2903,7 @@ private final class ForegroundSleepCompletionFiles: FileManager, @unchecked Send
 
 // UserDefaults.set has no error/acknowledgment channel. Model an unavailable
 // metadata destination at that existing injected boundary, not in the VM.
-private final class UnavailableObservationDefaults: UserDefaults, @unchecked Sendable {
+private final class UnavailableObservationDefaults: UserDefaults {
     private(set) var rejectedWrites = 0
 
     override func set(_ value: Any?, forKey defaultName: String) {
@@ -2945,7 +2945,7 @@ private final class MailboxEnvelopeRemovalFailure: FileManager, @unchecked Senda
     }
 }
 
-private final class ScanCheckpointRejectingDefaults: UserDefaults, @unchecked Sendable {
+private final class ScanCheckpointRejectingDefaults: UserDefaults {
     static let checkpointKey = "healthBridge.backgroundSync.mailboxAckScanCheckpoint"
     var rejectScanCheckpoint = false
     var storeRejectedCheckpoint = false
