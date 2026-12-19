@@ -11,8 +11,13 @@ from xml.etree import ElementTree as ET
 
 import pytest
 
-from tests.guardrails.mailbox_publication_guard import SwiftLexer
-from tests.guardrails.viewmodel_sources import VMSource, declaration_bounds, vm_paths
+from tests.guardrails.mailbox_publication_guard import SwiftLexer, swift_block_end
+from tests.guardrails.viewmodel_sources import (
+    STEM,
+    VMSource,
+    declaration_bounds,
+    vm_paths,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -752,21 +757,32 @@ _CROSS_FILE_SETTERS = (
 
 
 def _assert_read_only_consumer(source: str, path: Path) -> None:
-    consumer = SwiftLexer(source).views().executable
+    views = SwiftLexer(source).views()
+    consumer = views.executable
     names = rf"(?:{'|'.join(_CROSS_FILE_SETTERS)})\b"
     write = re.compile(rf"\.\s*{names}\s*(?:[-+*/%&|^]?=(?!=))")
     binding = re.compile(rf"(?:[&$\\]\s*[\w?.]*\s*\.\s*|\.\s*\$){names}")
     assert not write.search(consumer), path
     assert not binding.search(consumer), path
+    # Only ViewModel extensions can refer to a setter through implicit self.
+    header = rf"\bextension\s+(?:\w+\s*\.\s*)?`?{STEM}\b`?\s*(?::[^{{}}]*)?\{{"
+    extensions = [
+        range(match.end(), swift_block_end(views.structure, match.end() - 1))
+        for match in re.finditer(header, views.structure)
+    ]
     # A mutating value-type method also writes through the setter. Permit only
     # reviewed reads in conditions, ternaries, optional bindings and Text.
     for use in re.finditer(rf"\b{names}", consumer):
+        prefix = consumer[: use.start()]
+        if not re.search(r"\.\s*`?\Z", prefix) and not any(
+            use.start() in body for body in extensions
+        ):
+            continue
         tail = consumer[use.end() :].lstrip()
         if use[0] == "nutritionNotice":
             tail = re.sub(r"^\.\s*isEmpty\b\s*", "", tail)
         if re.match(r"\{|\|\||\?\s", tail):
             continue
-        prefix = consumer[: use.start()]
         if tail.startswith(","):
             # A tuple assignment can also put a comma after the property.
             assert re.search(r"(?:\bif\s+!?|,\s*!)viewModel\s*\.\s*$", prefix), path
@@ -802,6 +818,48 @@ def test_cross_file_setters_are_not_used_by_other_app_sources() -> None:
 def test_cross_file_setter_guard_rejects_mutations(mutation: str) -> None:
     with pytest.raises(AssertionError, match="ContentView"):
         _assert_read_only_consumer(mutation, Path("ContentView.swift"))
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        """
+        if let pairingFailurePresentation = viewModel.pairingFailurePresentation {
+            InlineNotice(message: pairingFailurePresentation.message)
+        }
+        """,
+        """
+        extension HealthBridgeCompanionViewModel {
+            func check() { if hasPendingPairing { return } }
+        }
+        func render() {
+            let nutritionNotice = "Ready"
+            Text(nutritionNotice)
+        }
+        """,
+    ],
+    ids=["renamed-optional-binding", "local-outside-extension"],
+)
+def test_cross_file_setter_guard_accepts_unrelated_locals(source: str) -> None:
+    _assert_read_only_consumer(source, Path("ContentView.swift"))
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "receiverSettingsSaved = false",
+        "hasPendingPairing.toggle()",
+        'nutritionNotice.append("x")',
+    ],
+)
+def test_cross_file_setter_guard_rejects_implicit_self_mutations(mutation: str) -> None:
+    source = f"""
+    extension HealthBridgeCompanionViewModel {{
+        func update() {{ {mutation} }}
+    }}
+    """
+    with pytest.raises(AssertionError, match="ContentView"):
+        _assert_read_only_consumer(source, Path("ContentView.swift"))
 
 
 @pytest.mark.parametrize("owner", vm_paths())
