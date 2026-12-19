@@ -224,6 +224,28 @@ final class BackgroundSyncTests: XCTestCase {
         XCTAssertFalse(reloaded.shouldRunForegroundCatchUp())
     }
 
+    func testObserverRecoveryMarkerCannotClaimFailedSynchronization() throws {
+        final class Defaults: UserDefaults, @unchecked Sendable {
+            var fail = true
+            override func synchronize() -> Bool { !fail && super.synchronize() }
+        }
+        let name = UUID().uuidString
+        let defaults = try XCTUnwrap(Defaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let store = BackgroundSyncSettingsStore(userDefaults: defaults)
+        XCTAssertFalse(store.recordMissedObserver(scope: "first"))
+        XCTAssertTrue(store.needsObserverRecovery(scope: "first"))
+        XCTAssertThrowsError(try store.recoverMissedObserver(scope: "first", eligible: ["heart_rate"]))
+        XCTAssertTrue(store.needsObserverRecovery(scope: "first"))
+        defaults.fail = false
+        XCTAssertTrue(store.recordMissedObserver(scope: "first"))
+        try store.recoverMissedObserver(scope: "second", eligible: ["weight"])
+        XCTAssertTrue(store.needsObserverRecovery(scope: "first"))
+        try store.recoverMissedObserver(scope: "first", eligible: ["heart_rate"])
+        XCTAssertFalse(store.needsObserverRecovery(scope: "first"))
+        XCTAssertEqual(Array(try store.loadPendingObserverTypeCodeGenerations().keys), ["heart_rate"])
+    }
+
     func testPrimaryObserverGenerationsRespectDurableRetiredFloors() throws {
         let suite = "PrimaryObserverFloors.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

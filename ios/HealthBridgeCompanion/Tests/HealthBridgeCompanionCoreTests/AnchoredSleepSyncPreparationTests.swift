@@ -108,6 +108,30 @@ final class AnchoredSleepSyncPreparationTests: XCTestCase {
         }
     }
 
+    #if canImport(HealthKit)
+    func testSleepPageConfirmationCountsRawRowsAndRequiresProgress() throws {
+        let limit = HealthKitSleepReader.pageLimit(hasAnchor: true)
+        XCTAssertEqual(limit, 500)
+        XCTAssertFalse(HealthKitSleepReader.needsConfirmation(
+            limit: HealthKitSleepReader.pageLimit(hasAnchor: false), added: 1001, deleted: 0
+        ))
+        for (added, deleted, full) in [(499, 0, false), (500, 0, true), (350, 150, true),
+                                      (1, 0, false), (0, 500, true), (0, 0, false)] {
+            let successor = HealthKitSleepReader.needsConfirmation(limit: limit, added: added, deleted: deleted)
+            XCTAssertEqual(successor, full)
+            let page = HealthKitAnchoredSleepChanges(
+                addedSamples: [], deletedSamples: [], anchorCursorValue: "synthetic-page",
+                receivedAt: Date(timeIntervalSince1970: 1_800_000_000), mayHaveMoreChanges: successor
+            )
+            if full {
+                XCTAssertThrowsError(try HealthKitSleepReader.validatePage(page, after: "synthetic-page"))
+            } else {
+                XCTAssertNoThrow(try HealthKitSleepReader.validatePage(page, after: "synthetic-page"))
+            }
+        }
+    }
+    #endif
+
     func testReceiverSizedSleepBaselineAndTwoDeletionPages() async throws {
         let generation = "synthetic-generation"
         let start = Date(timeIntervalSince1970: 1_300_000_000)

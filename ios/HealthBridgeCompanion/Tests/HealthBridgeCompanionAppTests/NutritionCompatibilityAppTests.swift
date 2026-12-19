@@ -255,6 +255,12 @@ final class NutritionCompatibilityAppTests: XCTestCase {
         // The observer admits its generation before it requests an engine run.
         try background.markPendingObserverTypeCodes(["dietary_protein"])
         try await engine.requestRun(reason: .observerBatch(typeCodes: ["dietary_protein"]))
+        XCTAssertTrue(fixture.receiver.batches.isEmpty)
+        XCTAssertNil(tail)
+        XCTAssertNotNil(try background.loadPendingObserverTypeCodeGenerations()["dietary_protein"])
+        // Reselect the retained prefix in an active pass. Only its verified
+        // acceptance can reach the injected post-ACK mutation.
+        try await engine.requestRun(reason: .launchCatchUp)
 
         XCTAssertEqual(fixture.receiver.batches.count, 1)
         XCTAssertFalse(NutritionCompatibility.containsNutrition(
@@ -324,6 +330,14 @@ final class NutritionCompatibilityAppTests: XCTestCase {
             XCTAssertNotNil(try store.loadPendingObserverTypeCodeGenerations()["uv_exposure"])
 
             await runtime.automaticSyncRuntime.runAutomaticSync(reason: .observerBatch(typeCodes: ["uv_exposure"]))
+            XCTAssertTrue(fixture.receiver.records.isEmpty)
+            if value != nil {
+                XCTAssertEqual(try fixture.outbox.pendingItems().count, 1)
+                XCTAssertNotNil(try store.loadPendingObserverTypeCodeGenerations()["uv_exposure"])
+                // The fixture has no file uploader. A later active pass can
+                // deliver the exact queued observation and receive its ACK.
+                await runtime.automaticSyncRuntime.runAutomaticSync(reason: .launchCatchUp)
+            }
             await runtime.automaticSyncRuntime.cancelAndWait()
             await vm.waitForBootstrapAndForegroundWork()
 

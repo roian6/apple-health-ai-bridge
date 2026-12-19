@@ -28,11 +28,12 @@ enum BatchResponseFixture {
     static func completion(
         status: Int = 202, body: Data? = nil, contentType: String = "application/json",
         originalURL: URL? = nil, finalURL: URL? = nil, redirectCount: Int? = 0, error: Error? = nil,
-        posted: Data? = nil
+        posted: Data? = nil, bearerToken: String? = nil, taskDescription: String? = nil
     ) throws -> BackgroundUploadTaskCompletion {
         let url = try XCTUnwrap(originalURL ?? URL(string: "https://receiver.example.test/mount/v1/batches"))
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
+        if let bearerToken { request.setValue("Bearer " + bearerToken, forHTTPHeaderField: "Authorization") }
         let payload = try posted ?? sleepPayload(resets: ["v2:1"])
         return BackgroundUploadTaskCompletion(
             originalRequest: request, currentRequest: request, redirectCount: redirectCount,
@@ -41,7 +42,7 @@ enum BatchResponseFixture {
                 headerFields: ["Content-Type": contentType]
             )), responseBody: try body ?? receipt(for: payload),
             expectation: try ReceiverBatchExpectation(payload: payload),
-            error: error
+            error: error, taskDescription: taskDescription
         )
     }
 

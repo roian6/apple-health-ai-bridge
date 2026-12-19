@@ -213,6 +213,7 @@ public final class OutboxDeliveryCursorFinalizer: OutboxDeliveryCommitFinalizing
                 )
                 // Seal the ACK and the exact cleanup obligation together before unlinking.
                 let record = try outbox.recordDirectSleepAcceptance(intent, onNewAcceptance: { onNewAcceptance() })
+                try retainSleepSuccessor(for: pending)
                 let cleanedRevision = try await sleepStore.clearPendingForSync(id: pending.id, validate: {
                     try Task.checkCancellation()
                     try validateOwner()
@@ -440,6 +441,7 @@ public final class OutboxDeliveryCursorFinalizer: OutboxDeliveryCommitFinalizing
                   pending.rejectedMinimumResetEpoch == nil else {
                 return false
             }
+            try retainSleepSuccessor(for: pending)
             cleanedRevision = try await sleepStore.clearPendingForSync(id: intent.journalID, validate: {
                 try check()
                 guard try self.outbox.directSleepCleanupIntent(for: record) == intent else {
@@ -507,6 +509,12 @@ public final class OutboxDeliveryCursorFinalizer: OutboxDeliveryCommitFinalizing
                 }
             }
         }
+    }
+
+    private func retainSleepSuccessor(for pending: SleepSyncPendingTransition) throws {
+        guard pending.mayHaveMoreChanges == true else { return }
+        guard let pendingGenerationStore else { throw FileOutboxCursorCheckpointError.pendingCommit }
+        try pendingGenerationStore.ensureSleepRead(afterFullPage: true)
     }
 
     private func retireGenerations(_ retirements: [String: Int]) throws {

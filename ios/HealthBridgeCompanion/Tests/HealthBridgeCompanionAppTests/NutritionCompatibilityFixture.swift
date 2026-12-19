@@ -265,7 +265,7 @@ final class NutritionFixture {
             readWorkoutHistory: readWorkoutHistory,
             automaticSyncEligibleTypeCodesForTesting: eligibleTypeCodes,
             readDailyActivityAggregates: readDailyActivityAggregates ?? { _, _, _, _ in [] },
-            scheduleDirectBackgroundUploads: { 0 },
+            scheduleDirectBackgroundUploads: { .init() },
             retainedBackgroundUploadOwnership: retainedBackgroundUploadOwnership,
             cancelInheritedLegacyUploads: {
                 BackgroundUploadCancellationResult(cancelledCount: 0, fullyFinalized: true)

@@ -59,8 +59,12 @@ def test_background_event_completion_waits_for_persistent_finalization() -> None
     # A deferred refill must never hold the system wake open for network work.
     handler = text.split("eventFinalizationCoordinator.setCompletionHandler {", 1)[1]
     handler = handler.split("_ = session", 1)[0]
-    assert handler.index("completionHandler()") < handler.index(
-        "await self.scheduleNextDirectUploadIfPossible()"
+    assert (
+        handler.index("completionHandler()")
+        < handler.index("self.refillGeneration == generation")
+        < handler.index(
+            "await self.scheduleNextDirectUploadIfPossible(generation: generation)"
+        )
     )
 
 
@@ -93,10 +97,24 @@ def test_background_completion_requires_exact_atomic_receiver_binding() -> None:
     end = uploader.index("private func appendResponseData", start)
     finish = uploader[start:end]
 
+    # Legacy receipts may hold a file before the snapshot is unwrapped.
+    # Credit still requires both an atomic snapshot and matching request proof.
+    structure = SwiftLexer(finish).views().structure
+    snapshot = structure.index(
+        "let authority = try settingsStore.directUploadSnapshot()"
+    )
+    hold = structure.index("if completion.isUnboundAcceptance")
+    proof = structure.index(
+        "guard let authority, completion.matches(descriptor, authority: authority)"
+    )
+    assert structure[proof:].splitlines()[0].endswith("else { return .stale }")
+    assert snapshot < hold < structure.index("return nil", hold) < proof
+    assert proof < structure.index("DirectUploadFinalizer.finishForSync(")
+
     for fragment in (
-        "DirectUploadFinalizer.finishForSync(",
-        "currentReceiverGeneration: settingsStore.receiverSettingsGenerationToken",
-        "currentReceiverBindingID: settingsStore.receiverBindingID",
+        "guard try settingsStore.directUploadSnapshot() == authority",
+        "currentReceiverGeneration: authority.generation",
+        "currentReceiverBindingID: authority.binding",
     ):
         assert fragment in finish
 

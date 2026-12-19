@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 #if canImport(FoundationNetworking)
 import FoundationNetworking
@@ -70,6 +71,13 @@ public protocol DeliveryTransport {
     func deliver(_ input: DeliveryTransportInput) throws -> DeliveryTransportResult
 }
 
+/// A file belongs to URLSession only after its ownership record was written
+/// and its task resumed. A sibling failure cannot revoke that lease.
+struct DirectUploadPublication {
+    var resumed = Set<String>()
+    var failures: [String: Error] = [:]
+}
+
 public struct DirectHTTPTransport: DeliveryTransport {
     public typealias Schedule = (BackgroundOutboxUploadPlan) throws -> Void
 
@@ -112,7 +120,8 @@ public struct DirectHTTPTransport: DeliveryTransport {
             return true
         }) else { return .collected }
         do {
-            _ = try publish([input.item])
+            let publication = try publish([input.item])
+            if let failure = publication.failures[input.item.id] { throw failure }
             return .published
         } catch {
             lease.lock.withLock { lease.claimed = false }
@@ -121,19 +130,25 @@ public struct DirectHTTPTransport: DeliveryTransport {
     }
 
     /// Items must already have passed the outbox dependency check.
-    func publish(_ independent: [FileOutboxItem]) throws -> Int {
-        let plans = try BackgroundOutboxUploadPlanner.checkedWindow(
-            pendingItems: independent,
-            receiverURL: receiverURL,
-            bearerToken: bearerToken,
-            receiverGeneration: receiverGeneration,
-            receiverBindingID: receiverBindingID,
-            alreadyScheduledItemIDs: alreadyScheduledItemIDs
-        )
-        for plan in plans {
-            try schedule(plan)
+    func publish(_ independent: [FileOutboxItem]) throws -> DirectUploadPublication {
+        // Validate the shared request before any task can be resumed.
+        let request = try ReceiverUploadRequestFactory.makeJSONPostRequest(url: receiverURL, bearerToken: bearerToken)
+        var result = DirectUploadPublication()
+        var owned = alreadyScheduledItemIDs
+        for item in independent where !owned.contains(item.id) {
+            guard owned.count < BackgroundOutboxUploadPlanner.defaultMaxTaskCount else { break }
+            do {
+                try schedule(BackgroundOutboxUploadPlanner.plan(
+                    item, request: request, receiverGeneration: receiverGeneration, receiverBindingID: receiverBindingID
+                ))
+                owned.insert(item.id)
+                result.resumed.insert(item.id)
+            } catch {
+                result.failures[item.id] = error
+                if error is CancellationError { break }
+            }
         }
-        return plans.count
+        return result
     }
 }
 
@@ -282,44 +297,27 @@ public enum BackgroundOutboxUploadPlanner {
             throw BackgroundOutboxUploadPlannerError.invalidMaxTaskCount
         }
         guard alreadyScheduledItemIDs.isEmpty else { return [] }
-        return try checkedWindow(
-            pendingItems: Array(pendingItems.prefix(1)), receiverURL: receiverURL,
-            bearerToken: bearerToken, receiverGeneration: receiverGeneration,
-            receiverBindingID: receiverBindingID, alreadyScheduledItemIDs: []
-        )
+        let request = try ReceiverUploadRequestFactory.makeJSONPostRequest(url: receiverURL, bearerToken: bearerToken)
+        return try pendingItems.prefix(1).map {
+            try plan($0, request: request, receiverGeneration: receiverGeneration, receiverBindingID: receiverBindingID)
+        }
     }
 
-    static func checkedWindow(
-        pendingItems: [FileOutboxItem], receiverURL: URL, bearerToken: String,
-        receiverGeneration: String, receiverBindingID: String, alreadyScheduledItemIDs: Set<String>
-    ) throws -> [BackgroundOutboxUploadPlan] {
-        let available = defaultMaxTaskCount - alreadyScheduledItemIDs.count
-        guard available > 0 else {
-            return []
-        }
-
-        let request = try ReceiverUploadRequestFactory.makeJSONPostRequest(
-            url: receiverURL,
-            bearerToken: bearerToken
+    static func plan(
+        _ item: FileOutboxItem, request: URLRequest, receiverGeneration: String, receiverBindingID: String
+    ) throws -> BackgroundOutboxUploadPlan {
+        try BackgroundOutboxUploadPlan(
+            itemID: item.id,
+            receiverGeneration: receiverGeneration,
+            receiverBindingID: receiverBindingID,
+            fileURL: item.fileURL,
+            request: request,
+            taskDescription: BackgroundOutboxTaskDescriptor.taskDescription(
+                forItemID: item.id,
+                receiverGeneration: receiverGeneration,
+                receiverBindingID: receiverBindingID
+            )
         )
-
-        return try pendingItems
-            .filter { !alreadyScheduledItemIDs.contains($0.id) }
-            .prefix(available)
-            .map { item in
-                try BackgroundOutboxUploadPlan(
-                    itemID: item.id,
-                    receiverGeneration: receiverGeneration,
-                    receiverBindingID: receiverBindingID,
-                    fileURL: item.fileURL,
-                    request: request,
-                    taskDescription: BackgroundOutboxTaskDescriptor.taskDescription(
-                        forItemID: item.id,
-                        receiverGeneration: receiverGeneration,
-                        receiverBindingID: receiverBindingID
-                    )
-                )
-            }
     }
 }
 
@@ -331,6 +329,35 @@ public struct BackgroundUploadTaskCompletion: Codable, Equatable, Sendable {
     private let countsMatched: Bool?
     private let verifiedSleepFloor: UInt64?
     private let submittedSleepEpoch: UInt64?
+
+    // The delegate can journal while credentials are locked. Bind the exact
+    // request to its owner without persisting a URL or an Authorization header.
+    private let requestProof: Data?
+
+    // Version-one journals can prove the receiver's counts matched without
+    // proving where the POST went. Neither credit nor retry is safe.
+    var isUnboundAcceptance: Bool { isAcceptedResponse && requestProof == nil }
+
+    private static func proof(_ request: URLRequest?, taskDescription: String?) -> Data? {
+        guard let taskDescription, let url = request?.url, request?.httpMethod == "POST",
+              let authorization = request?.value(forHTTPHeaderField: "Authorization"),
+              !authorization.isEmpty else { return nil }
+        let message = Data("health-bridge/direct-callback/v1\0\(taskDescription)\0\(url.absoluteString)".utf8)
+        return Data(HMAC<SHA256>.authenticationCode(for: message, using: SymmetricKey(data: Data(authorization.utf8))))
+    }
+
+    func matches(_ owner: DirectUploadCompletionDescriptor, authority: ReceiverSettingsStore.DirectUploadSnapshot) -> Bool {
+        guard let requestProof, owner.receiverGeneration == authority.generation,
+              owner.receiverBindingID == authority.binding,
+              let url = URL(string: authority.direct.receiverURLString),
+              let request = try? ReceiverUploadRequestFactory.makeJSONPostRequest(
+                  url: url, bearerToken: authority.direct.bearerToken
+              ),
+              let description = try? BackgroundOutboxTaskDescriptor.taskDescription(
+                  forItemID: owner.itemID, receiverGeneration: authority.generation, receiverBindingID: authority.binding
+              ) else { return false }
+        return requestProof == Self.proof(request, taskDescription: description)
+    }
 
     public var sleepMinimumResetEpoch: UInt64? {
         guard !hadTransportError, statusCode == 409, let floor = verifiedSleepFloor,
@@ -350,8 +377,11 @@ public struct BackgroundUploadTaskCompletion: Codable, Equatable, Sendable {
         response: HTTPURLResponse?,
         responseBody: Data?,
         expectation: ReceiverBatchExpectation?,
-        error: Error?
+        error: Error?,
+        taskDescription: String? = nil
     ) {
+        let originalProof = Self.proof(originalRequest, taskDescription: taskDescription)
+        requestProof = originalProof == Self.proof(currentRequest, taskDescription: taskDescription) ? originalProof : nil
         statusCode = response?.statusCode
         hadTransportError = error != nil
         submittedSleepEpoch = statusCode == 409 ? expectation?.sleepResetEpoch : nil

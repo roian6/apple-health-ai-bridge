@@ -410,7 +410,7 @@ private final class RejectRedirects: NSObject, URLSessionTaskDelegate {
 }
 
 public final class ReceiverClient: @unchecked Sendable {
-    private static let healthCheckTimeout: TimeInterval = 5
+    static let healthCheckTimeout: TimeInterval = 5
     private static let pairingRedeemTimeout: TimeInterval = 15
     private static let uploadStallTimeout: TimeInterval = 120
     private static let uploadResourceTimeout: TimeInterval = 3_600

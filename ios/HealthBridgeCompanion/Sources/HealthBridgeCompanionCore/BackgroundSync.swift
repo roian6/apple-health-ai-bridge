@@ -194,6 +194,11 @@ public struct AutomaticSyncTypeResult: Equatable, Sendable {
              coverage: eligible ? .awaitingProof : .unresolved)
     }
 
+    // A foreground pack reserves this lane but cannot claim a durable upload.
+    static func stagedQuantityCovering(_ generations: [String: Int]) -> Self {
+        Self(disposition: .payloadEnqueued, coveredGenerations: generations, upload: Upload.none)
+    }
+
     public static func payloadEnqueuedCovering(_ generations: [String: Int]) -> Self {
         Self(disposition: .payloadEnqueued, coveredGenerations: generations)
     }
@@ -237,13 +242,21 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
         public let diagnosticRunID: UUID
         public let bootstrapBeforeRun: Bool
         public let processingRequestIDs: Set<UUID>
+        let observerIDs: Set<UUID>
+        // Coalescing can select launchCatchUp as the diagnostic reason while
+        // a refresh, observer or processing grant shares the same pass.
+        let requiresBackgroundDelivery: Bool
 
         fileprivate init(
             reason: AutomaticSyncReason,
             diagnosticRunID: UUID,
             bootstrapBeforeRun: Bool,
-            processingRequestIDs: Set<UUID> = []
+            processingRequestIDs: Set<UUID> = [],
+            observerIDs: Set<UUID>? = nil,
+            requiresBackgroundDelivery: Bool = false
         ) {
+            self.requiresBackgroundDelivery = requiresBackgroundDelivery || (reason != .launchCatchUp && reason != .manualSync)
+            self.observerIDs = observerIDs ?? (reason.observerTypeCodes.isEmpty ? [] : [diagnosticRunID])
             self.processingRequestIDs = processingRequestIDs
             self.reason = reason
             self.diagnosticRunID = diagnosticRunID
@@ -271,7 +284,9 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
                 reason: coalescedReason,
                 diagnosticRunID: coalescedRunID,
                 bootstrapBeforeRun: bootstrapBeforeRun || newer.bootstrapBeforeRun,
-                processingRequestIDs: processingRequestIDs.union(newer.processingRequestIDs)
+                processingRequestIDs: processingRequestIDs.union(newer.processingRequestIDs),
+                observerIDs: observerIDs.union(newer.observerIDs),
+                requiresBackgroundDelivery: requiresBackgroundDelivery || newer.requiresBackgroundDelivery
             )
         }
     }
@@ -290,6 +305,8 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
         _ continuation: [String], _ generations: [String: Int]
     ) throws -> [String]
 
+    public typealias LocalBoundary = @MainActor @Sendable ([String: Int], AutomaticSyncTypeResult) -> Void
+    private let localBoundary: LocalBoundary
     private let selectReads: SelectReads?
     private let canStartAutomaticRead: @MainActor @Sendable () -> Bool
     private let pendingStore: BackgroundSyncSettingsStore
@@ -297,6 +314,7 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
     private let performOpportunity: PerformOpportunity
     private let startOwner: StartOwner
     @MainActor private var activeTask: Task<Result<Void, Error>, Never>?
+    @MainActor private(set) var activeReason: AutomaticSyncReason?
     @MainActor private var trailingOpportunity: Opportunity?
 
     @MainActor
@@ -371,9 +389,11 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
         performOpportunity: PerformOpportunity? = nil,
         startOwner: StartOwner? = nil,
         selectReads: SelectReads? = nil,
+        localBoundary: @escaping LocalBoundary = { _, _ in },
         canStartAutomaticRead: @escaping @MainActor @Sendable () -> Bool = { true }
     ) {
         self.canStartAutomaticRead = canStartAutomaticRead
+        self.localBoundary = localBoundary
         self.selectReads = selectReads
         self.pendingStore = pendingStore
         self.processType = processType
@@ -479,10 +499,12 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
                 result = .failure(error)
             }
             self.activeTask = nil
+            self.activeReason = nil
             self.trailingOpportunity = nil
             return result
         }
         activeTask = task
+        activeReason = opportunity.reason
         ownerCompletion.install(startOwner {
             task.cancel()
         })
@@ -491,6 +513,7 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
 
     @MainActor
     private func performSingleOpportunity(_ opportunity: Opportunity) async throws {
+        activeReason = opportunity.reason
         try await performOpportunity(opportunity) { [weak self] in
             guard let self else { return false }
             return try await self.processStableSnapshot(reason: opportunity.reason)
@@ -516,9 +539,9 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
         for typeCode in typeCodes where !handled.contains(typeCode) {
             try Task.checkCancellation()
             guard let generation = snapshot[typeCode] else { continue }
+            // Manual preflight can also lose foreground admission while suspended.
+            guard canStartAutomaticRead() else { return false }
             if reason != .manualSync {
-                // A budget stop must leave the first unattempted lane in place.
-                guard canStartAutomaticRead() else { return false }
                 // Retain this generation, but let the next opportunity reach
                 // other types if processing consumes the remaining lifetime.
                 try pendingStore.advanceAutomaticSyncContinuation(
@@ -551,6 +574,9 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
                     typeCodes: clearedGenerations.keys.sorted()
                 )
             }
+            // Resolve only the observed generations covered by this local result.
+            // Publication has returned and any no-change retirement is durable.
+            localBoundary(coveredGenerations, result)
             if result.coverage == .unresolved && result.upload == .sealed {
                 // A sealed fence still needs a future read. Never clear on ACK.
                 allAvailable = false
@@ -1000,6 +1026,7 @@ public final class FileBackgroundObserverDirtinessStore:
         let retiredGenerations: [String: Int]?
         var probes: [String: Int]?
         var pendingSince: [String: Date]?
+        var sleepSuccessor: Bool?
     }
 
     public let fileURL: URL
@@ -1024,14 +1051,14 @@ public final class FileBackgroundObserverDirtinessStore:
     }
 
     fileprivate func loadSnapshot() throws -> Snapshot {
-        guard fileManager.fileExists(atPath: fileURL.path) else {
+        let data: Data
+        do {
+            data = try Data(contentsOf: fileURL)
+        } catch CocoaError.fileReadNoSuchFile {
             return Snapshot(version: 1, generations: [:], retiredGenerations: nil)
         }
-        let snapshot = try JSONDecoder().decode(
-            Snapshot.self,
-            from: Data(contentsOf: fileURL)
-        )
-        guard snapshot.version == 1,
+        let snapshot = try JSONDecoder().decode(Snapshot.self, from: data)
+        guard snapshot.version == 1, snapshot.generations.values.allSatisfy({ $0 > 0 }),
               snapshot.retiredGenerations?.values.allSatisfy({ $0 > 0 }) != false else {
             throw BackgroundSyncSettingsStoreError.persistenceFailed
         }
@@ -1055,7 +1082,8 @@ public final class FileBackgroundObserverDirtinessStore:
     }
 
     fileprivate func saveGenerations(
-        _ generations: [String: Int], retired: [String: Int], probes: Set<String> = [], now: Date = Date()
+        _ generations: [String: Int], retired: [String: Int], probes: Set<String> = [], now: Date = Date(),
+        fullSleepPage: Bool = false
     ) throws {
         if generations.isEmpty && retired.isEmpty {
             guard fileManager.fileExists(atPath: fileURL.path) else { return }
@@ -1067,12 +1095,16 @@ public final class FileBackgroundObserverDirtinessStore:
         let previous = try loadSnapshot()
         var reserved = (previous.probes ?? [:]).filter { generations[$0.key] == $0.value }
         for type in probes { reserved[type] = generations[type] }
+        let sleep = HealthBridgeHealthType.sleepAnalysis.typeCode
+        let successor = generations[sleep] != nil && (fullSleepPage || previous.sleepSuccessor == true)
+        if successor { reserved[sleep] = nil }
         let since = Dictionary(uniqueKeysWithValues: generations.keys.map {
             ($0, previous.pendingSince?[$0] ?? now)
         })
         let data = try encoder.encode(
             Snapshot(version: 1, generations: generations, retiredGenerations: retired.isEmpty ? nil : retired,
-                     probes: reserved.isEmpty ? nil : reserved, pendingSince: since)
+                     probes: reserved.isEmpty ? nil : reserved, pendingSince: since,
+                     sleepSuccessor: successor ? true : nil)
         )
         try writePrivateData(data, to: fileURL)
     }
@@ -1114,14 +1146,9 @@ private final class UserDefaultsBackgroundObserverDirtinessStore:
     }
 
     func loadGenerations() throws -> [String: Int] {
-        let persisted = userDefaults.dictionary(forKey: key) ?? [:]
-        var generations: [String: Int] = [:]
-        for (typeCode, rawGeneration) in persisted {
-            if let generation = rawGeneration as? Int {
-                generations[typeCode] = generation
-            } else if let generation = rawGeneration as? NSNumber {
-                generations[typeCode] = generation.intValue
-            }
+        guard let value = userDefaults.object(forKey: key) else { return [:] }
+        guard let generations = value as? [String: Int], generations.values.allSatisfy({ $0 > 0 }) else {
+            throw BackgroundSyncSettingsStoreError.persistenceFailed
         }
         return generations
     }
@@ -1190,6 +1217,8 @@ public final class BackgroundSyncSettingsStore {
         static let pendingObserverTypeCodeGenerations =
             "healthBridge.backgroundSync.pendingObserverTypeCodeGenerations"
         static let retiredObserverGenerations = "healthBridge.backgroundSync.retiredObserverGenerations"
+        static let sleepSuccessor = "healthBridge.backgroundSync.sleepSuccessor"
+        static let missedObserver = "healthBridge.backgroundSync.missedObserver"
         static let automaticSchedule = "healthBridge.backgroundSync.schedule"
         static let automaticSyncContinuationTypeCode =
             "healthBridge.backgroundSync.nextScheduledWorkLaneID"
@@ -1400,7 +1429,38 @@ public final class BackgroundSyncSettingsStore {
         try markPending(typeCodes, speculative: false, now: Date())
     }
 
-    private func markPending(_ typeCodes: [String], speculative: Bool, now: Date) throws {
+    // The fallback lives outside the private journal. It records no sample data,
+    // only a request to reconcile the enabled scope after a failed write.
+    @discardableResult
+    func recordMissedObserver(scope: String) -> Bool {
+        userDefaults.set(scope, forKey: Key.missedObserver)
+        return userDefaults.synchronize() && needsObserverRecovery(scope: scope)
+    }
+
+    func needsObserverRecovery(scope: String) -> Bool {
+        userDefaults.string(forKey: Key.missedObserver) == scope
+    }
+
+    func recoverMissedObserver(scope: String, eligible: [String]) throws {
+        guard needsObserverRecovery(scope: scope), !eligible.isEmpty else { return }
+        try markPendingObserverTypeCodes(eligible)
+        userDefaults.removeObject(forKey: Key.missedObserver)
+        guard userDefaults.synchronize() else {
+            userDefaults.set(scope, forKey: Key.missedObserver)
+            throw BackgroundSyncSettingsStoreError.persistenceFailed
+        }
+    }
+
+    func admitObserver(_ type: String) throws -> Int {
+        let code = GenericQuantityCoveragePolicy.canonicalTypeCode(for: type)
+        guard let generation = try markPending([code], speculative: false, now: Date())[code] else {
+            throw BackgroundSyncSettingsStoreError.persistenceFailed
+        }
+        return generation
+    }
+
+    @discardableResult
+    private func markPending(_ typeCodes: [String], speculative: Bool, now: Date) throws -> [String: Int] {
         var state = try observerGenerationState()
         let previous = Set(state.pending.keys)
         for typeCode in GenericQuantityCoveragePolicy.canonicalTypeCodes(for: typeCodes) {
@@ -1420,6 +1480,7 @@ public final class BackgroundSyncSettingsStore {
         }
         schedule.order = schedule.ordered(previous) + Set(state.pending.keys).subtracting(previous).sorted()
         saveSchedule(schedule)
+        return state.pending
     }
 
     public func clearPendingObserverTypeCodes(
@@ -1531,6 +1592,37 @@ public final class BackgroundSyncSettingsStore {
         }
     }
 
+    func readDeadlines(_ pending: [String: Int], now: Date) -> [String: Date] {
+        loadSchedule().retryAfter.filter { type, date in
+            pending[type] != nil && date > now && date.timeIntervalSince(now) <= Schedule.cooldown
+        }
+    }
+
+    // A full page has no retirement token. Keep a generation as its durable
+    // successor, including when a manual or legacy page had none on admission.
+    func ensureSleepRead(afterFullPage: Bool = false) throws {
+        let sleep = HealthBridgeHealthType.sleepAnalysis.typeCode
+        var state = try observerGenerationState()
+        if state.pending[sleep] == nil {
+            let floor = state.retired[sleep] ?? 0
+            guard floor < Int.max else { throw BackgroundSyncSettingsStoreError.persistenceFailed }
+            state.pending[sleep] = floor + 1
+        } else if !afterFullPage { return }
+        try saveObserverGenerationState(state.pending, retired: state.retired, fullSleepPage: afterFullPage)
+        var hints = loadSchedule()
+        hints.retryAfter[sleep] = nil
+        hints.lastFailure[sleep] = nil
+        hints.probes?[sleep] = nil
+        saveSchedule(hints)
+    }
+
+    func hasSleepSuccessor() throws -> Bool {
+        if let file = observerDirtinessStore as? FileBackgroundObserverDirtinessStore {
+            return try file.loadSnapshot().sleepSuccessor == true
+        }
+        return userDefaults.bool(forKey: Key.sleepSuccessor)
+    }
+
     func noteReadFailure(for types: [String], now: Date = Date()) {
         var schedule = loadSchedule()
         for type in types {
@@ -1614,16 +1706,21 @@ public final class BackgroundSyncSettingsStore {
         return pending.filter { probes[$0.key] == $0.value }.mapValues { _ in .probe }
     }
 
+    func pendingReadDates() throws -> [String: Date] {
+        try (observerDirtinessStore as? FileBackgroundObserverDirtinessStore)?.loadSnapshot().pendingSince ?? [:]
+    }
+
     func oldestPendingRead() throws -> Date? {
         try (observerDirtinessStore as? FileBackgroundObserverDirtinessStore)?
             .loadSnapshot().pendingSince?.values.min()
     }
 
     private func saveObserverGenerationState(
-        _ pending: [String: Int], retired: [String: Int], probes: Set<String> = [], now: Date = Date()
+        _ pending: [String: Int], retired: [String: Int], probes: Set<String> = [], now: Date = Date(),
+        fullSleepPage: Bool = false
     ) throws {
         if let file = observerDirtinessStore as? FileBackgroundObserverDirtinessStore {
-            try file.saveGenerations(pending, retired: retired, probes: probes, now: now)
+            try file.saveGenerations(pending, retired: retired, probes: probes, now: now, fullSleepPage: fullSleepPage)
             userDefaults.removeObject(forKey: Key.retiredObserverGenerations)
         } else {
             if !retired.isEmpty {
@@ -1631,6 +1728,12 @@ public final class BackgroundSyncSettingsStore {
                 guard userDefaults.synchronize() else { throw BackgroundSyncSettingsStoreError.persistenceFailed }
             }
             try observerDirtinessStore.saveGenerations(pending)
+            if fullSleepPage {
+                userDefaults.set(true, forKey: Key.sleepSuccessor)
+                guard userDefaults.synchronize() else { throw BackgroundSyncSettingsStoreError.persistenceFailed }
+            } else if pending[HealthBridgeHealthType.sleepAnalysis.typeCode] == nil {
+                userDefaults.removeObject(forKey: Key.sleepSuccessor)
+            }
         }
         guard !observerDirtinessUsesUserDefaults else { return }
         userDefaults.removeObject(forKey: Key.pendingObserverTypeCodeGenerations)
@@ -1643,6 +1746,7 @@ public final class BackgroundSyncSettingsStore {
         if let scheduleURL, FileManager.default.fileExists(atPath: scheduleURL.path) {
             try FileManager.default.removeItem(at: scheduleURL)
         }
+        userDefaults.removeObject(forKey: Key.missedObserver)
         userDefaults.removeObject(forKey: Key.automaticSchedule)
         userDefaults.removeObject(forKey: Key.automaticSyncContinuationTypeCode)
         guard userDefaults.synchronize() else { throw BackgroundSyncSettingsStoreError.persistenceFailed }
