@@ -78,7 +78,16 @@ def test_healthkit_observer_reports_the_triggering_type_code() -> None:
     )
     event_handler_signature = f"eventHandler: @escaping @MainActor {handler_arguments}"
     assert event_handler_signature in source
-    assert "await eventHandler(healthType.typeCode, runID)" in source
+    arguments = "healthType.typeCode, runID, startedAt, enteredAt, failed, completion"
+    assert f"await deliver({arguments})" in source
+    delivery = source.split("let deliver: ObserverDelivery =", 1)[1].split(
+        "for healthType in healthTypes", 1
+    )[0]
+    assert "type, runID, startedAt, enteredAt, failed, completion in" in delivery
+    assert (
+        "await observerAdmissionHandler(type, runID, enteredAt, completion)" in delivery
+    )
+    assert "await eventHandler(type, runID)" in delivery
 
 
 def test_healthkit_observer_restart_does_not_race_disable_against_enable() -> None:

@@ -3187,6 +3187,19 @@ public final class FileOutbox {
         return Array(items.prefix { earlierIDs.contains($0.id) })
     }
 
+    #if !HEALTH_BRIDGE_MAILBOX_QA
+    func noteDirectHandoff(_ ids: Set<String>, generation: String) {
+        guard automaticSyncDiagnosticStore.timingEnabled, !ids.isEmpty,
+              let transactions = try? loadEnqueueTransactions() else { return }
+        for transaction in transactions {
+            guard let ledger = transaction.direct, ledger.connection == generation else { continue }
+            for entry in transaction.entries where ids.contains(entry.id) {
+                automaticSyncDiagnosticStore.measure(.handoff, types: ledger.types, now: Date())
+            }
+        }
+    }
+    #endif
+
     func directScheduleEvidence(_ items: [FileOutboxItem], generation: String, now: Date) throws
         -> (leased: Set<String>, due: Date?) {
         let ids = Set(items.map(\.id))
@@ -5924,6 +5937,7 @@ public struct SleepSyncStorageRevision: Equatable, Sendable {
     // Metadata only. The asynchronous read validates scope and decodes the
     // journal before the engine can enqueue anything from it.
     var hasPendingJournal: Bool { files.last.map { $0 != .missing } ?? false }
+    var hasManifest: Bool { files.first.map { $0 != .missing } ?? false }
 }
 
 public protocol SleepSyncManifestStoring: AnyObject {
@@ -5980,8 +5994,14 @@ public final class FileSleepSyncManifestStore: SleepSyncManifestStoring {
     private var validatedPending: FileRevision?
 
     private func revision(_ url: URL) throws -> FileRevision {
-        guard fileManager.fileExists(atPath: url.path) else { return .missing }
-        let attributes = try fileManager.attributesOfItem(atPath: url.path)
+        let attributes: [FileAttributeKey: Any]
+        do {
+            attributes = try fileManager.attributesOfItem(atPath: url.path)
+        } catch CocoaError.fileReadNoSuchFile {
+            return .missing
+        } catch CocoaError.fileNoSuchFile {
+            return .missing
+        }
         guard let number = attributes[.systemFileNumber] as? NSNumber,
               let size = attributes[.size] as? NSNumber,
               let modified = attributes[.modificationDate] as? Date else {
@@ -6014,7 +6034,7 @@ public final class FileSleepSyncManifestStore: SleepSyncManifestStoring {
     @MainActor
     public func loadManifestForSync(validate: @MainActor () throws -> Void) async throws -> SleepSyncManifest? {
         let snapshot = try revisions()
-        guard fileManager.fileExists(atPath: fileURL.path) else {
+        guard snapshot[0] != .missing else {
             try validateSnapshot(snapshot, validate: validate)
             validatedManifest = .missing
             return nil
@@ -6034,7 +6054,7 @@ public final class FileSleepSyncManifestStore: SleepSyncManifestStoring {
     @MainActor
     public func loadPendingForSync(validate: @MainActor () throws -> Void) async throws -> SleepSyncPendingTransition? {
         let snapshot = try revisions()
-        guard fileManager.fileExists(atPath: pendingTransitionFileURL.path) else {
+        guard snapshot[1] != .missing else {
             try validateSnapshot(snapshot, validate: validate)
             validatedPending = .missing
             return nil
@@ -6108,14 +6128,14 @@ public final class FileSleepSyncManifestStore: SleepSyncManifestStoring {
             permissions: 0o700,
             fileManager: fileManager
         )
-        if fileManager.fileExists(atPath: fileURL.path) {
+        if try revision(fileURL) != .missing {
             try Self.applySensitiveFileAttributes(
                 to: fileURL,
                 permissions: 0o600,
                 fileManager: fileManager
             )
         }
-        if fileManager.fileExists(atPath: pendingTransitionFileURL.path) {
+        if try revision(pendingTransitionFileURL) != .missing {
             try Self.applySensitiveFileAttributes(
                 to: pendingTransitionFileURL,
                 permissions: 0o600,
@@ -6134,7 +6154,7 @@ public final class FileSleepSyncManifestStore: SleepSyncManifestStoring {
     }
 
     public func loadManifest() throws -> SleepSyncManifest? {
-        guard fileManager.fileExists(atPath: fileURL.path) else { return nil }
+        guard try revision(fileURL) != .missing else { return nil }
         let data = try Data(contentsOf: fileURL)
         observeCodec(.decodeManifest)
         return try JSONDecoder().decode(SleepSyncManifest.self, from: data)
@@ -6154,7 +6174,7 @@ public final class FileSleepSyncManifestStore: SleepSyncManifestStoring {
     }
 
     public func loadPendingTransition() throws -> SleepSyncPendingTransition? {
-        guard fileManager.fileExists(atPath: pendingTransitionFileURL.path) else { return nil }
+        guard try revision(pendingTransitionFileURL) != .missing else { return nil }
         let data = try Data(contentsOf: pendingTransitionFileURL)
         observeCodec(.decodePending)
         return try JSONDecoder().decode(SleepSyncPendingTransition.self, from: data)
@@ -6183,12 +6203,9 @@ public final class FileSleepSyncManifestStore: SleepSyncManifestStoring {
 
     public func resetSynchronizationState() throws {
         defer { validatedManifest = nil; validatedPending = nil }
-        if fileManager.fileExists(atPath: fileURL.path) {
-            try fileManager.removeItem(at: fileURL)
-        }
-        if fileManager.fileExists(atPath: pendingTransitionFileURL.path) {
-            try fileManager.removeItem(at: pendingTransitionFileURL)
-        }
+        let snapshot = try revisions()
+        if snapshot[0] != .missing { try fileManager.removeItem(at: fileURL) }
+        if snapshot[1] != .missing { try fileManager.removeItem(at: pendingTransitionFileURL) }
     }
 
     private static func applySensitiveFileAttributes(

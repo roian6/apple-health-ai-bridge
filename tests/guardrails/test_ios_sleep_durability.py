@@ -749,6 +749,28 @@ def test_transient_private_storage_failure_is_retryable_not_destructive() -> Non
     assert "hasTransientPrivateStorageFailure" not in content_view[retry_end:reset_end]
 
 
+def _grant_body(source: str, name: str) -> str:
+    start = source.index(f"private func {name}() async")
+    return source[start : source.index("\n    }", start)]
+
+
+def _assert_exit_retry(body: str) -> None:
+    retry = "defer { scheduleRetry(scope: scope) }"
+    assert body.count(retry) == 1
+    assert body.index(retry) < body.index("engine.requestRun(")
+
+
+@pytest.mark.parametrize("grant", ["refreshGrant", "processingGrant"])
+def test_grant_guard_rejects_missing_exit_retry(grant: str) -> None:
+    runtime = AUTOMATIC_SYNC_RUNTIME.read_text()
+    body = _grant_body(runtime, grant)
+    mutated = runtime.replace(
+        body, body.replace("defer { scheduleRetry(scope: scope) }", "")
+    )
+    with pytest.raises(AssertionError):
+        _assert_exit_retry(_grant_body(mutated, grant))
+
+
 def test_bg_task_cancellation_propagates_to_bootstrap_and_sync_children() -> None:
     source = VIEW_MODEL.read_text(encoding="utf-8")
     app = APP.read_text(encoding="utf-8")
@@ -777,15 +799,19 @@ def test_bg_task_cancellation_propagates_to_bootstrap_and_sync_children() -> Non
     request = background_sync[request_start:request_end]
     assert "withTaskCancellationHandler" in request
     assert "request.task.cancel()" in request
-    handler_start = runtime.index("func handleBackgroundRefresh() async")
-    handler_end = runtime.index("func runAutomaticSync(", handler_start)
-    handler = runtime[handler_start:handler_end]
+    handler = _grant_body(runtime, "refreshGrant")
+    processing = _grant_body(runtime, "processingGrant")
+    _assert_exit_retry(handler)
+    _assert_exit_retry(processing)
+    assert processing.index("noteProcessingRequestConsumed()") < processing.index(
+        "defer {"
+    )
+    assert "reason: .directProcessing" in processing
     assert "engine.requestRun(" in handler
     assert "bootstrapBeforeRun: true" in handler
     assert handler.index("platform.scheduleRefresh(viewModel)") < handler.index(
         "engine.requestRun("
     )
-    assert "defer { scheduleRetry(scope: scope) }" in handler
     assert handler.count("platform.scheduleRefresh(viewModel)") == 1
     assert re.search(
         str.join(

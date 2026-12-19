@@ -55,17 +55,23 @@ final class AutomaticSyncRuntime {
 
     private struct Observer {
         let lane: String
-        let generation: Int
+        let generation: Int?
         let scope: String
-        let finish: @MainActor () -> Void
+        let completion: BackgroundObserverAcknowledgement
+        let resumed: CheckedContinuation<Date, Never>
+        var retryConfirmed: Bool?
+        var deferred = false
     }
 
     private var observers: [UUID: Observer] = [:]
     private var assertionID: UUID?
+    private var deadlineID: UUID?
+    private var takingOver = false
     private var finishAssertion: AutomaticSyncEngine.FinishOwner?
     private var watchdog: Task<Void, Never>?
     private var deadline: TimeInterval?
     private var stopped = false
+    private var observerEpoch: UInt64 = 0
     private var isActivated = false
     private var hasActivatedReadyWork = false
     private var foregroundOpportunityConsumed = false
@@ -146,6 +152,7 @@ final class AutomaticSyncRuntime {
         },
         canStartAutomaticRead: { [weak self] in
             guard let self, self.viewModel.canStartDirectRead else { return false }
+            guard self.observerOwnsEngine else { return true }
             return self.deadline.map { self.platform.monotonic() < $0 } ?? true
         }
     )
@@ -160,7 +167,7 @@ final class AutomaticSyncRuntime {
         stopped = false
         platform.setUploadAdmission(viewModel.automaticSyncRuntimeIsReady)
         isActivated = true
-        startObservers(allowBeforeBootstrap: true)
+        startObservers()
         platform.scheduleRefresh(viewModel)
     }
 
@@ -172,7 +179,7 @@ final class AutomaticSyncRuntime {
         hasActivatedReadyWork = true
         if !isActivated {
             isActivated = true
-            startObservers(allowBeforeBootstrap: false)
+            startObservers()
         }
         if !isPreparingProcessingGrant {
             platform.scheduleRefresh(viewModel)
@@ -190,6 +197,7 @@ final class AutomaticSyncRuntime {
 
     func stopAdmission() {
         stopped = true
+        observerEpoch &+= 1
         platform.setUploadAdmission(false)
         isActivated = false
         hasActivatedReadyWork = false
@@ -355,7 +363,7 @@ final class AutomaticSyncRuntime {
         guard !stopped, viewModel.canRevalidateBackgroundWork else { return false }
         guard !Task.isCancelled else { return false }
         if initial.work == .unavailable && initial.generation == nil { return false }
-        if !viewModel.automaticSyncRuntimeIsReady {
+        if !viewModel.automaticSyncRuntimeIsReady || initial.work == .unavailable {
             // Revalidation can activate the runtime. This grant already owns
             // the upcoming drain, including its final backlog check.
             preparingProcessingGrants += 1
@@ -399,52 +407,90 @@ final class AutomaticSyncRuntime {
     }
 
     func runManualSync() async {
+        takingOver = true
+        defer { takingOver = false }
         deferObservers(Set(observers.keys))
         await engine.cancelAndWait()
         guard !Task.isCancelled else { return }
         try? await engine.requestRun(reason: .manualSync)
     }
 
+    private var observerOwnsEngine: Bool {
+        !takingOver && engine.activeReason?.observerTypeCodes.isEmpty == false
+    }
+
+    // A failed admission or a follower can need a lease solely to confirm a
+    // retry. The engine adopts that same assertion if it starts in the interim.
+    private func acquireAssertion() -> Bool {
+        if assertionID != nil { return finishAssertion != nil }
+        let id = UUID()
+        assertionID = id
+        let expire: @MainActor @Sendable () -> Void = { [weak self] in
+            self?.expire(id, system: true)
+        }
+        let finish = platform.beginBackgroundOwner {
+            if Thread.isMainThread { MainActor.assumeIsolated { expire() } }
+            else { DispatchQueue.main.sync { expire() } }
+        }
+        guard assertionID == id else {
+            finish?()
+            return false
+        }
+        guard let finish else {
+            assertionID = nil
+            return false
+        }
+        finishAssertion = finish
+        return true
+    }
+
     private func beginOwner(
         cancelOwner: @escaping AutomaticSyncEngine.CancelOwner
     ) -> AutomaticSyncEngine.FinishOwner {
         viewModel.setAutomaticSyncOwnerActive(true)
-        let id = UUID()
-        assertionID = id
-        finishAssertion = platform.beginBackgroundOwner { [weak self] in
+        let foreground = viewModel.directApplicationState().active
+            && (engine.activeReason == .manualSync || engine.activeReason == .launchCatchUp)
+        if !acquireAssertion(), !foreground {
             cancelOwner()
-            Task { @MainActor in self?.expire(id) }
-        }
-        if finishAssertion == nil {
-            cancelOwner()
-            expire(id)
+            viewModel.noteAutomaticSyncExpiration()
         }
         return { @MainActor [weak self] in
             guard let self else { return }
             self.viewModel.setAutomaticSyncOwnerActive(false)
-            guard self.assertionID == id else { return }
             self.deferObservers(Set(self.observers.keys))
-            self.endAssertion()
+            self.releaseIdleAssertion()
         }
+    }
+
+    private func releaseIdleAssertion() {
+        if engine.activeReason == nil && observers.isEmpty { endAssertion() }
     }
 
     private func endAssertion() {
         assertionID = nil
-        watchdog?.cancel()
-        watchdog = nil
-        deadline = nil
+        cancelDeadline()
         let finish = finishAssertion
         finishAssertion = nil
         finish?()
     }
 
-    private func expire(_ id: UUID) {
+    private func cancelDeadline() {
+        deadlineID = nil
+        watchdog?.cancel()
+        watchdog = nil
+        deadline = nil
+    }
+
+    private func expire(_ id: UUID, system: Bool) {
         guard assertionID == id else { return }
-        engine.cancelActiveOwner()
+        // An observer deadline never owns foreground delivery or Sync Now.
+        let cancel = system || observerOwnsEngine
+        if cancel { engine.cancelActiveOwner() }
+        let lanes = Set(observers.values.map(\.lane))
+        finishObservers(Set(observers.keys))
+        if cancel || engine.activeReason == nil { endAssertion() }
         viewModel.noteAutomaticSyncExpiration()
-        for record in observers.values { viewModel.stage(.expiry, record.lane) }
-        deferObservers(Set(observers.keys))
-        endAssertion()
+        viewModel.stages(.expiry, lanes)
     }
 
     private func scheduleRetry(scope: String) {
@@ -457,25 +503,41 @@ final class AutomaticSyncRuntime {
     private func finishObservers(_ ids: Set<UUID>) {
         for id in ids {
             guard let observer = observers.removeValue(forKey: id) else { continue }
-            observer.finish()
+            // No suspension or diagnostic I/O between HealthKit and UIKit.
+            observer.completion.call()
+            observer.resumed.resume(returning: Date())
         }
-        if observers.isEmpty {
-            watchdog?.cancel()
-            watchdog = nil
-            deadline = nil
-        }
+        if observers.isEmpty { cancelDeadline() }
     }
 
     private func deferObservers(_ ids: Set<UUID>) {
-        let pending = ids.compactMap { observers[$0] }
-        if let first = pending.first { scheduleRetry(scope: first.scope) }
-        finishObservers(ids)
+        for id in ids {
+            guard let record = observers[id] else { continue }
+            if record.retryConfirmed == nil {
+                observers[id]?.deferred = true
+            } else {
+                finishObservers([id])
+            }
+        }
+        releaseIdleAssertion()
+    }
+
+    private func retrySettled(_ id: UUID, confirmed: Bool) {
+        guard let record = observers[id] else { return }
+        observers[id]?.retryConfirmed = confirmed
+        if !confirmed {
+            // The dirty generation remains the obligation. If admission failed,
+            // retry the independent marker without claiming a successful write.
+            viewModel.retryObserverRecoveryMarker(scope: record.scope)
+        }
+        if record.deferred { deferObservers([id]) }
     }
 
     private func resolveObservers(_ generations: [String: Int], result: AutomaticSyncTypeResult) {
         let ids = Set(observers.compactMap { id, observer -> UUID? in
             guard observer.scope == viewModel.automaticSyncConnectionGeneration,
-                  let covered = generations[observer.lane], observer.generation <= covered else { return nil }
+                  let generation = observer.generation,
+                  let covered = generations[observer.lane], generation <= covered else { return nil }
             return id
         })
         if result.upload == .sealed || result.coverage == .eligible {
@@ -485,49 +547,74 @@ final class AutomaticSyncRuntime {
         }
     }
 
-    // The admission call and attachment happen in one main-actor turn. A
-    // follower joins the assertion even when its trigger is coalesced away.
-    func observe(_ type: String, id: UUID, scope: String, enteredAt: TimeInterval? = nil) async -> AutomaticSyncObserverEventAdmission {
+    private func armDeadline(started: TimeInterval, owner: UUID) {
+        let now = platform.monotonic()
+        let end = min(started + platform.observerLimit, now + viewModel.directApplicationState().remaining)
+            - platform.safetyMargin
+        guard end > now, !Task.isCancelled else {
+            expire(owner, system: false)
+            return
+        }
+        guard end < (deadline ?? .infinity) else { return }
+        let token = UUID()
+        deadlineID = token
+        deadline = end
+        watchdog?.cancel()
+        watchdog = platform.scheduleDeadline(end - now) { [weak self] in
+            guard self?.deadlineID == token else { return }
+            self?.expire(owner, system: false)
+        }
+    }
+
+    func observe(
+        _ type: String, id: UUID, scope: String, enteredAt: TimeInterval? = nil,
+        completion: BackgroundObserverAcknowledgement
+    ) async -> AutomaticSyncObserverEventAdmission {
         guard !stopped, scope == viewModel.automaticSyncConnectionGeneration,
-              viewModel.canRevalidateBackgroundWork else { return .complete(nil) }
+              viewModel.canRevalidateBackgroundWork else {
+            completion.call()
+            return .complete(nil)
+        }
+        let epoch = observerEpoch
         let started = enteredAt ?? platform.monotonic()
-        viewModel.stage(.observer, type)
+        let entry = Date()
         var generation: Int?
         let admission = viewModel.admitAutomaticSyncObserver(typeCode: type, diagnosticRunID: id) { generation = $0 }
-        guard let generation else {
-            let temporary = assertionID == nil ? platform.beginBackgroundOwner({}) : nil
-            scheduleRetry(scope: scope)
-            temporary?()
-            return admission
-        }
-        viewModel.stage(.admitted, type)
-        await withTaskCancellationHandler {
+        let admitted = Date()
+        var acquired = false
+        var assertion = admitted
+        let completedAt = await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 observers[id] = Observer(lane: GenericQuantityCoveragePolicy.canonicalTypeCode(for: type),
-                    generation: generation, scope: scope, finish: { continuation.resume() })
-                engine.requestRunWithoutWaiting(reason: .observer(typeCode: type), diagnosticRunID: id)
-                guard let owner = assertionID, finishAssertion != nil else {
+                    generation: generation, scope: scope, completion: completion, resumed: continuation)
+                acquired = acquireAssertion()
+                assertion = Date()
+                BackgroundRefreshScheduler.armObserverRetry(viewModel: viewModel, scope: scope) { [weak self] confirmed in
+                    self?.retrySettled(id, confirmed: confirmed)
+                }
+                guard acquired, let owner = assertionID else {
+                    finishObservers([id])
+                    return
+                }
+                armDeadline(started: started, owner: owner)
+                guard observers[id] != nil else { return }
+                // Never queue a waiter behind HTTP, manual takeover or a grant
+                // already in progress. A durable read survives independently.
+                guard generation != nil, !takingOver, viewModel.automaticSyncRuntimeIsReady,
+                      engine.activeReason == nil || (observerOwnsEngine && observers.count > 1) else {
                     deferObservers([id])
                     return
                 }
-                viewModel.stage(.assertion, type)
-                let now = platform.monotonic()
-                let end = min(started + platform.observerLimit, now + viewModel.directApplicationState().remaining)
-                    - platform.safetyMargin
-                guard end > now, !Task.isCancelled else {
-                    expire(owner)
-                    return
-                }
-                guard end < (deadline ?? .infinity) else { return }
-                deadline = end
-                watchdog?.cancel()
-                watchdog = platform.scheduleDeadline(end - now) { [weak self] in
-                    guard self?.deadline == end else { return }
-                    self?.expire(owner)
-                }
+                engine.requestRunWithoutWaiting(reason: .observer(typeCode: type), diagnosticRunID: id)
             }
         } onCancel: {
             Task { @MainActor [weak self] in self?.deferObservers([id]) }
+        }
+        if !stopped, epoch == observerEpoch, scope == viewModel.automaticSyncConnectionGeneration {
+            viewModel.stage(.observer, type, at: entry)
+            viewModel.stage(generation == nil ? .admissionFailed : .admitted, type, at: admitted)
+            if acquired { viewModel.stage(.assertion, type, at: assertion) }
+            viewModel.stage(.completion, type, at: completedAt)
         }
         return admission
     }
@@ -547,7 +634,7 @@ final class AutomaticSyncRuntime {
         #endif
     }
 
-    private func startObservers(allowBeforeBootstrap: Bool) {
+    private func startObservers() {
         #if canImport(HealthKit)
         guard platform.healthDataAvailable() else {
             viewModel.publishHealthKitUnavailableForAutomaticSync()
@@ -566,25 +653,18 @@ final class AutomaticSyncRuntime {
             observerEntryHandler: viewModel.automaticSyncObserverEntryHandler(),
             isCurrent: { [weak self, weak viewModel] in
                 guard let self, let viewModel, self.isActivated else { return false }
-                return viewModel.automaticSyncObserverIsCurrent(
-                    expectedConnectionGeneration: expectedConnectionGeneration,
-                    allowBeforeBootstrap: allowBeforeBootstrap
-                )
+                return viewModel.automaticSyncObserverIsCurrent(expectedConnectionGeneration: expectedConnectionGeneration)
             },
-            observerAdmissionHandler: { [weak self] typeCode, diagnosticRunID, enteredAt in
-                guard let self else { return .complete(nil) }
-                return await self.observe(typeCode, id: diagnosticRunID, scope: expectedConnectionGeneration, enteredAt: enteredAt)
+            observerAdmissionHandler: { [weak self] typeCode, diagnosticRunID, enteredAt, completion in
+                guard let self else { completion.call(); return .complete(nil) }
+                return await self.observe(typeCode, id: diagnosticRunID, scope: expectedConnectionGeneration,
+                                          enteredAt: enteredAt, completion: completion)
             },
             observerCompletionHandler: { [weak viewModel] completedDraft, latency in
                 guard viewModel?.automaticSyncConnectionGeneration == expectedConnectionGeneration else { return }
                 viewModel?.persistCompletedObserverAutomaticSyncDiagnostic(completedDraft, latency: latency)
             }
-        ) { [weak viewModel] typeCode, _ in
-            if viewModel?.automaticSyncConnectionGeneration == expectedConnectionGeneration {
-                viewModel?.stage(.completion, typeCode)
-            }
-            return nil
-        }
+        ) { _, _ in nil }
         let observerCount = backgroundDeliveryCoordinator.activeObserverCount
         viewModel.setAutomaticSyncActiveObserverCount(observerCount)
         viewModel.recordAutomaticSyncRegistrationStarted(

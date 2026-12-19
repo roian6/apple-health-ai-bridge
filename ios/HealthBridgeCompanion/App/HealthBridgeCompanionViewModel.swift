@@ -907,8 +907,8 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         automaticReadWasLocked = false
     }
 
-    func stage(_ event: AutomaticSyncDiagnosticStore.Stage, _ lane: String) {
-        stages(event, [lane])
+    func stage(_ event: AutomaticSyncDiagnosticStore.Stage, _ lane: String, at time: Date? = nil) {
+        automaticSyncDiagnosticStore.measure(event, types: [lane], now: time ?? directRetryNow())
     }
 
     func stages(_ event: AutomaticSyncDiagnosticStore.Stage, _ lanes: Set<String>) {
@@ -1266,6 +1266,13 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         case held(FileOutbox.DirectHold)
     }
 
+    // Evidence is a scheduling hint only. The finalizer must still prove the
+    // exact item, binding, generation and committed manifest before cleanup.
+    private enum LegacySleepEvidence { case unreadable, mismatch, candidate(String) }
+    private var legacySleepEvidence: (
+        revision: SleepSyncStorageRevision, binding: String?, generation: String, evidence: LegacySleepEvidence
+    )?
+
     struct ProcessingSnapshot {
         var work: DirectProcessingWork
         var generation: String?
@@ -1277,9 +1284,12 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         var transferHold: FileOutbox.DirectHold?
         var orphanSleep = false
         var sleepSuccessor = false
+        var revalidateSleep = false
         var recovery = false
 
-        var needsNetwork: Bool { sealed && ready.isEmpty && !accepted && !orphanSleep && !recovery }
+        var needsNetwork: Bool {
+            sealed && transferHold == nil && ready.isEmpty && !accepted && !orphanSleep && !recovery && !revalidateSleep
+        }
     }
 
     var canRevalidateBackgroundWork: Bool {
@@ -1340,12 +1350,33 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         var blocked = files.leased
         if let staged = try outbox.stagedDirectTypes(for: scope.binding) { blocked.formUnion(staged) }
         else { blocked.formUnion(pending.keys) }
-        if try sleepFinalizationHold(in: outbox)?.reason == .proofMissing { blocked.insert(sleep) }
-        let journal = try sleepManifestStore?.revisionForSync().hasPendingJournal == true
+        let proofMissing = try sleepFinalizationHold(in: outbox)?.reason == .proofMissing
+        if proofMissing { blocked.insert(sleep) }
+        guard let sleepManifestStore else { throw CompanionPrivateStorageError.sleepManifestUnavailable }
+        let revision = try sleepManifestStore.revisionForSync()
+        let journal = revision.hasPendingJournal
+        var unreadableSleep = false
+        if proofMissing, journal, revision.hasManifest {
+            let checked = legacySleepEvidence.flatMap {
+                $0.revision == revision && $0.binding == scope.binding && $0.generation == scope.generation
+                    ? $0.evidence : nil
+            }
+            if case .unreadable = checked { unreadableSleep = true }
+            snapshot.revalidateSleep = try outbox.directFinalizationRecordReady(receiverIdentity: scope.binding) {
+                record, unchecked, intent in
+                guard record.isDirectSleepRecord, !unchecked.isEmpty, intent == nil else { return false }
+                switch checked {
+                case .mismatch, .unreadable: return false
+                case .candidate(let id): return unchecked.contains(id)
+                case nil: return true
+                }
+            } != nil
+        }
         snapshot.sleepSuccessor = try backgroundSyncStore.hasSleepSuccessor()
         let locked = automaticReadWasLocked
         snapshot.orphanSleep = journal && !blocked.contains(sleep) && !locked
-        snapshot.recovery = backgroundSyncStore.needsObserverRecovery(scope: scope.generation)
+        snapshot.recovery = unconfirmedObserverRecovery == scope.generation
+            || backgroundSyncStore.needsObserverRecovery(scope: scope.generation)
         snapshot.sealed = !items.isEmpty
         snapshot.accepted = try outbox.directFinalizationRecordReady(receiverIdentity: scope.binding) { record, unchecked, intent in
             intent != nil || !record.isDirectSleepRecord || unchecked.isEmpty
@@ -1361,20 +1392,32 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         let independent = snapshot.pending.subtracting(blocked)
         snapshot.pending.formUnion(files.leased)
         if !locked { snapshot.ready = independent.subtracting(deadlines.keys) }
-        let hold = try outbox.directHold(items, generation: scope.generation, receiptIDs: heldReceiptIDs(binding: scope.binding))
+        var hold = try outbox.directHold(items, generation: scope.generation, receiptIDs: heldReceiptIDs(binding: scope.binding))
+        if proofMissing && items.isEmpty && !snapshot.revalidateSleep { hold = hold ?? .legacyReceipt }
         snapshot.transferHold = snapshot.accepted ? nil : hold
-        let canRead = !snapshot.ready.isEmpty || snapshot.recovery || snapshot.orphanSleep
-        if let hold, !snapshot.accepted, !canRead || hold == .credentials || hold == .sleepGeneration {
+        let canRead = !snapshot.ready.isEmpty || snapshot.recovery || snapshot.orphanSleep || snapshot.revalidateSleep
+        // A rejected or oversized file cannot claim the next opportunity
+        // for another lane. Connection-wide barriers still fence the grant.
+        if !snapshot.accepted, let hold, hold == .credentials || hold == .sleepGeneration {
             snapshot.work = .held(hold)
             return
         }
-        if !canRead && !snapshot.accepted && (!snapshot.sealed || files.due != nil) {
+        let transferable = snapshot.sealed && hold == nil
+        if !canRead && !snapshot.accepted && (!transferable || files.due != nil) {
             var future = independent.compactMap { deadlines[$0] }
-            if let due = files.due { future.append(due) }
+            if transferable, let due = files.due { future.append(due) }
             if locked && !independent.isEmpty { future.append(now.addingTimeInterval(HealthBridgeBackgroundSync.defaultMinimumInterval)) }
             snapshot.nextDue = future.min()
         }
-        if canRead || snapshot.accepted || snapshot.sealed || snapshot.nextDue != nil { snapshot.work = .pending }
+        if unreadableSleep && !canRead && !snapshot.accepted && !transferable {
+            snapshot.work = .unavailable
+            snapshot.transferHold = nil
+            snapshot.recovery = true
+        } else if canRead || snapshot.accepted || transferable || snapshot.nextDue != nil {
+            snapshot.work = .pending
+        } else if let hold {
+            snapshot.work = .held(hold)
+        }
     }
 
     func noteDirectHold(_ reason: FileOutbox.DirectHold) {
@@ -2312,7 +2355,9 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         guard allowed() else { return DirectUploadPublication() }
         do {
             if let scheduleDirectBackgroundUploads {
-                return try await scheduleDirectBackgroundUploads()
+                let publication = try await scheduleDirectBackgroundUploads()
+                if allowed() { outbox.noteDirectHandoff(publication.resumed, generation: scope.generation) }
+                return publication
             }
             return try await backgroundUploader.schedulePendingUploads(
                 outbox: outbox, receiverURL: url, bearerToken: scope.direct.bearerToken,
@@ -2595,6 +2640,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         }
         try cursorStore.resetAll()
         try backgroundSyncStore.resetPendingObserverDirtiness()
+        unconfirmedObserverRecovery = nil
         coreLaneUploadProofStore.resetAll()
         historicalBackfillStateStore.reset()
         refreshHistoricalBackfillPublishedStateIfAllowed()
@@ -4223,19 +4269,10 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         backgroundSyncStore.healthKitObserverEntryHandler()
     }
 
-    func automaticSyncObserverIsCurrent(
-        expectedConnectionGeneration: String,
-        allowBeforeBootstrap: Bool
-    ) -> Bool {
-        let lifecycleIsReady = automaticSyncReady
-            || ((allowBeforeBootstrap || hasTransientPrivateStorageFailure)
-                && backgroundSyncStore.isEnabled
-                && healthPermissionsRequested)
-        return backgroundSyncEnabled
-            && lifecycleIsReady
-            && terminalPayloadActionAdmissionIsOpen
-            && settingsStore.receiverSettingsGenerationToken
-                == expectedConnectionGeneration
+    func automaticSyncObserverIsCurrent(expectedConnectionGeneration: String) -> Bool {
+        // Preparing private storage temporarily closes upload admission. An
+        // installed observer remains current throughout that preparation.
+        canRevalidateBackgroundWork && settingsStore.receiverSettingsGenerationToken == expectedConnectionGeneration
     }
 
     func automaticSyncSelectedEligibleTypeCodes() -> [String] {
@@ -4259,6 +4296,16 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     }
     #endif
 
+    private var unconfirmedObserverRecovery: String?
+
+    func retryObserverRecoveryMarker(scope: String) {
+        guard unconfirmedObserverRecovery == scope, canRevalidateBackgroundWork,
+              automaticSyncConnectionGeneration == scope else { return }
+        if backgroundSyncStore.recordMissedObserver(scope: scope) {
+            unconfirmedObserverRecovery = nil
+        }
+    }
+
     func admitAutomaticSyncObserver(
         typeCode: String,
         diagnosticRunID: UUID,
@@ -4268,8 +4315,8 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             admitted(try backgroundSyncStore.admitObserver(typeCode))
             return .continueProcessing
         } catch {
-            stage(.admissionFailed, typeCode)
-            backgroundSyncStore.recordMissedObserver(scope: automaticSyncConnectionGeneration)
+            let recorded = backgroundSyncStore.recordMissedObserver(scope: automaticSyncConnectionGeneration)
+            if !recorded { unconfirmedObserverRecovery = automaticSyncConnectionGeneration }
             hasTransientPrivateStorageFailure = true
             statusIsError = true
             statusMessage =
@@ -4545,6 +4592,9 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             let publication: DirectUploadPublication
             if let scheduleDirectBackgroundUploads {
                 publication = try await scheduleDirectBackgroundUploads()
+                if automaticSyncRuntimeIsReady, automaticSyncConnectionGeneration == expectedGeneration {
+                    outbox.noteDirectHandoff(publication.resumed, generation: scope.generation)
+                }
             } else {
                 publication = try await backgroundUploader.schedulePendingUploads(
                     outbox: outbox,
@@ -5101,7 +5151,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         if result.query == .failed { stage(.queryFailed, typeCode) }
         if automaticReadWasLocked { stage(.locked, typeCode) }
         #if os(iOS)
-        if await automaticDirectHandoff?() == true, sealed { stage(.handoff, typeCode) }
+        _ = await automaticDirectHandoff?()
         #endif
         guard !Task.isCancelled, scope == automaticSyncConnectionGeneration else { return .blocked }
         // An attempted limited-window lane goes to the back even if it is
@@ -5758,6 +5808,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                let outbox, try sleepFinalizationHold(in: outbox) == nil {
                 try backgroundSyncStore.ensureSleepRead()
             }
+            retryObserverRecoveryMarker(scope: expectedGeneration)
             try backgroundSyncStore.recoverMissedObserver(
                 scope: expectedGeneration, eligible: automaticSyncSelectedEligibleTypeCodes()
             )
@@ -8750,15 +8801,30 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             return false
         }
         var loadedTransition: SleepSyncPendingTransition?
+        legacySleepEvidence = nil
         do {
-            _ = try await sleepManifestStore.loadManifestForSync(validate: validate)
+            let manifest = try await sleepManifestStore.loadManifestForSync(validate: validate)
             try validate()
             loadedTransition = try await sleepManifestStore.loadPendingForSync(validate: validate)
+            try validate()
+            if try outbox.acceptedFinalizationHold()?.reason == .proofMissing {
+                var evidence = LegacySleepEvidence.mismatch
+                if let pending = loadedTransition, let id = pending.outboxItemID,
+                   pending.receiverBindingID == snapshot.binding, pending.connectionGeneration == snapshot.generation,
+                   pending.manifest.receiverSettingsGeneration == snapshot.generation,
+                   pending.rejectedMinimumResetEpoch == nil,
+                   try await SleepSyncValueWork.run({ manifest == pending.manifest }) {
+                    evidence = .candidate(id)
+                }
+                try validate()
+                legacySleepEvidence = (snapshot.storage, snapshot.binding, snapshot.generation, evidence)
+            }
         } catch is CancellationError {
             throw CancellationError()
         } catch {
             try validate()
             guard try sleepFinalizationHold(in: outbox)?.reason == .proofMissing else { throw error }
+            legacySleepEvidence = (snapshot.storage, snapshot.binding, snapshot.generation, .unreadable)
             loadedTransition = nil
         }
         try validate()

@@ -1065,6 +1065,30 @@ final class DirectSleepFinalizationTests: XCTestCase {
         }
     }
 
+    func testSleepMetadataFailuresCannotMasqueradeAsMissingFiles() throws {
+        final class Locked: FileManager, @unchecked Sendable {
+            var denied = false
+            override func fileExists(atPath path: String) -> Bool {
+                denied ? false : super.fileExists(atPath: path)
+            }
+            override func attributesOfItem(atPath path: String) throws -> [FileAttributeKey: Any] {
+                if denied { throw CocoaError(.fileReadNoPermission) }
+                return try super.attributesOfItem(atPath: path)
+            }
+        }
+        let fixture = try DirectSleepFinalizationFixture()
+        defer { fixture.remove() }
+        let files = Locked()
+        let store = try FileSleepSyncManifestStore(fileURL: fixture.root.appendingPathComponent("sleep.json"), fileManager: files)
+        files.denied = true
+        XCTAssertThrowsError(try store.revisionForSync())
+        XCTAssertThrowsError(try store.loadPendingTransition())
+        XCTAssertThrowsError(try store.loadManifest())
+        XCTAssertThrowsError(try store.resetSynchronizationState())
+        files.denied = false
+        XCTAssertEqual(try store.loadPendingTransition(), fixture.pending)
+    }
+
     func testLegacySecondPendingReadFailureKeepsProofMissingSleepHeld() async throws {
         let fixture = try DirectSleepFinalizationFixture()
         defer { fixture.remove() }

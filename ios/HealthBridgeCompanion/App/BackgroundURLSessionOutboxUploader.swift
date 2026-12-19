@@ -372,6 +372,25 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
 
     @MainActor var exclusiveTransfer = false
     @MainActor var flightChanged: (() -> Void)?
+    #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+    @MainActor var beforeAcceptedWorkNotification: (() -> Void)?
+    #endif
+
+    // Notification is advisory. A locked or replaced connection must not undo
+    // completed retirement or keep the URLSession completion barrier open.
+    @MainActor
+    private func notifyAcceptedWork(
+        _ descriptor: DirectUploadCompletionDescriptor, authority: ReceiverSettingsStore.DirectUploadSnapshot
+    ) {
+        guard automaticContinuationAdmissionIsOpen else { return }
+        #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+        beforeAcceptedWorkNotification?()
+        #endif
+        guard automaticContinuationAdmissionIsOpen,
+              (try? receiverSettingsStore.directUploadSnapshot()) == authority else { return }
+        acceptedWorkChanged?(descriptor)
+    }
+
     @MainActor var acceptedWorkChanged: ((DirectUploadCompletionDescriptor) -> Void)?
     private let callbackGate = AsyncExclusiveAccessGate()
     @MainActor private var leasedTaskIDs = Set<Int>()
@@ -715,7 +734,9 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
             outbox.automaticSyncDiagnosticStore.noteResume(plan.itemID, file: plan.fileURL)
         }
         defer { flightChanged?() }
-        return try directTransport.publish(admitted)
+        let publication = try directTransport.publish(admitted)
+        outbox.noteDirectHandoff(publication.resumed, generation: receiverGeneration)
+        return publication
     }
 
     @MainActor
@@ -1687,7 +1708,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
                         return nil
                     }
                     // The outbox owns any remaining ACK and observer debt.
-                    if finalized && automaticContinuationAdmissionIsOpen { acceptedWorkChanged?(descriptor) }
+                    if finalized { notifyAcceptedWork(descriptor, authority: authority) }
                     return .retired
                 }
             }
@@ -1740,9 +1761,8 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
                     outbox.noteDiagnosticDelivery(itemID: itemID, outcome: .accepted)
                 }
             )
-            if outcome == .retired, completion.isAcceptedResponse, automaticContinuationAdmissionIsOpen,
-               try settingsStore.directUploadSnapshot() == authority {
-                acceptedWorkChanged?(descriptor)
+            if outcome == .retired, completion.isAcceptedResponse {
+                notifyAcceptedWork(descriptor, authority: authority)
             }
             if outcome == .retained {
                 if !outbox.terminalResetRequestIsActive, !completion.isAcceptedResponse, completion.sleepMinimumResetEpoch == nil,

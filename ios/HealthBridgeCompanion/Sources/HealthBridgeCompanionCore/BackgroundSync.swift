@@ -314,6 +314,7 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
     private let performOpportunity: PerformOpportunity
     private let startOwner: StartOwner
     @MainActor private var activeTask: Task<Result<Void, Error>, Never>?
+    @MainActor private(set) var activeReason: AutomaticSyncReason?
     @MainActor private var trailingOpportunity: Opportunity?
 
     @MainActor
@@ -498,10 +499,12 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
                 result = .failure(error)
             }
             self.activeTask = nil
+            self.activeReason = nil
             self.trailingOpportunity = nil
             return result
         }
         activeTask = task
+        activeReason = opportunity.reason
         ownerCompletion.install(startOwner {
             task.cancel()
         })
@@ -510,6 +513,7 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
 
     @MainActor
     private func performSingleOpportunity(_ opportunity: Opportunity) async throws {
+        activeReason = opportunity.reason
         try await performOpportunity(opportunity) { [weak self] in
             guard let self else { return false }
             return try await self.processStableSnapshot(reason: opportunity.reason)
@@ -1427,9 +1431,10 @@ public final class BackgroundSyncSettingsStore {
 
     // The fallback lives outside the private journal. It records no sample data,
     // only a request to reconcile the enabled scope after a failed write.
-    func recordMissedObserver(scope: String) {
+    @discardableResult
+    func recordMissedObserver(scope: String) -> Bool {
         userDefaults.set(scope, forKey: Key.missedObserver)
-        _ = userDefaults.synchronize()
+        return userDefaults.synchronize() && needsObserverRecovery(scope: scope)
     }
 
     func needsObserverRecovery(scope: String) -> Bool {
@@ -1440,7 +1445,10 @@ public final class BackgroundSyncSettingsStore {
         guard needsObserverRecovery(scope: scope), !eligible.isEmpty else { return }
         try markPendingObserverTypeCodes(eligible)
         userDefaults.removeObject(forKey: Key.missedObserver)
-        _ = userDefaults.synchronize()
+        guard userDefaults.synchronize() else {
+            userDefaults.set(scope, forKey: Key.missedObserver)
+            throw BackgroundSyncSettingsStoreError.persistenceFailed
+        }
     }
 
     func admitObserver(_ type: String) throws -> Int {
