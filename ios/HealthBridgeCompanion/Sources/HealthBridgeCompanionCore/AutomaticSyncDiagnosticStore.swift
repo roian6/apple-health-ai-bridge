@@ -10,6 +10,88 @@ public final class AutomaticSyncDiagnosticStore {
     private var sealedAt: [UUID: ContinuousClock.Instant] = [:]
     @MainActor private static var lastFinalization: (URL, ContinuousClock.Instant)?
 
+    // A durable checkpoint can absorb pending timing edits without waiting for
+    // the utility queue. Only the final rename competes with invalidation.
+    private typealias Edit = @Sendable (inout Snapshot) -> Void
+    private struct Batch {
+        let id = UUID()
+        var edits: [Edit] = []
+        var scheduled = false
+    }
+
+    private static let utility = DispatchQueue(label: "HealthBridge.diagnostics", qos: .utility)
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var pending: [URL: Batch] = [:]
+
+    // Only immutable file configuration crosses queues. The shared manager is
+    // thread-safe. Injected managers must also support concurrent access.
+    private struct Location: @unchecked Sendable {
+        let url: URL
+        let limit: Int
+        let manager: FileManager
+
+        func open() -> AutomaticSyncDiagnosticStore {
+            AutomaticSyncDiagnosticStore(fileURL: url, maximumRecordCount: limit, fileManager: manager)
+        }
+    }
+
+    private var location: Location {
+        Location(url: fileURL, limit: maximumRecordCount, manager: fileManager)
+    }
+
+    private func enqueue(_ edit: @escaping Edit) {
+        let id = Self.lock.withLock { () -> UUID? in
+            guard (Self.pending[fileURL]?.edits.count ?? 0) < 512 else { return nil }
+            Self.pending[fileURL, default: Batch()].edits.append(edit)
+            guard Self.pending[fileURL]?.scheduled == false else { return nil }
+            Self.pending[fileURL]?.scheduled = true
+            return Self.pending[fileURL]?.id
+        }
+        guard let id else { return }
+        Self.utility.async { [location] in location.open().flush(id) }
+    }
+
+    private func flush(_ id: UUID) {
+        let edits = Self.lock.withLock { () -> [Edit] in
+            guard Self.pending[fileURL]?.id == id else { return [] }
+            Self.pending[fileURL]?.scheduled = false
+            return Self.pending[fileURL]?.edits ?? []
+        }
+        guard !edits.isEmpty else { return }
+        var snapshot = readSnapshot()
+        for edit in edits { edit(&snapshot) }
+        // A later enqueue schedules a combined batch. A checkpoint, reset or
+        // disconnect revokes this batch even if protection or encoding stalled.
+        do {
+            try persist(snapshot, batch: id)
+        } catch {
+            Self.lock.withLock {
+                if Self.pending[fileURL]?.id == id, Self.pending[fileURL]?.scheduled == false {
+                    Self.pending[fileURL] = nil
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func invalidateTimings() {
+        Self.lock.withLock { Self.pending[fileURL] = nil }
+        sealedAt.removeAll()
+        if Self.lastFinalization?.0 == fileURL { Self.lastFinalization = nil }
+    }
+
+    @MainActor
+    func loadPresentation(timings: Bool) async -> (lanes: String?, timing: String) {
+        await withCheckedContinuation { continuation in
+            Self.utility.async { [location] in
+                let records = location.open().readSnapshot().records
+                continuation.resume(returning: (
+                    records.last?.latestLaneSummary, timings ? Self.timingSummary(records) : ""
+                ))
+            }
+        }
+    }
+
     func noteSealed(_ ids: [UUID]) {
         guard timingEnabled else { return }
         for id in ids.prefix(AutomaticSyncLaneEvidence.maximumPendingItems) {
@@ -23,21 +105,41 @@ public final class AutomaticSyncDiagnosticStore {
     @discardableResult
     func updateStage(_ itemID: String, _ update: (inout AutomaticSyncStageTiming) -> Void) -> Bool {
         guard timingEnabled, let id = UUID(uuidString: String(itemID.suffix(36))) else { return false }
-        var snapshot = recoveringSnapshot()
+        // Measure at the call site so queue latency never enters the interval.
+        var delta = AutomaticSyncStageTiming(stage: .owned)
+        update(&delta)
+        enqueue { [delta] snapshot in Self.apply(delta, to: id, in: &snapshot) }
+        return true
+    }
+
+    private static func apply(_ delta: AutomaticSyncStageTiming, to id: UUID, in snapshot: inout Snapshot) {
         for index in snapshot.records.indices.reversed() {
             guard var chain = snapshot.records[index].causalChain else { continue }
             var matched = false
             for lane in chain.lanes.indices where chain.lanes[lane].pendingItems.contains(id) {
                 guard var timing = chain.lanes[lane].timing else { continue }
-                update(&timing)
+                timing.stage = delta.stage
+                switch delta.stage {
+                case .resumed:
+                    timing.sealToResumeMS = delta.sealToResumeMS
+                    timing.finalizeToResumeMS = delta.finalizeToResumeMS
+                case .callback:
+                    timing.resumeToNetworkMS = delta.resumeToNetworkMS
+                    timing.networkToResponseMS = delta.networkToResponseMS
+                    timing.responseToCallbackMS = delta.responseToCallbackMS
+                    timing.resumeToCallbackMS = delta.resumeToCallbackMS
+                    timing.response = delta.response
+                case .accepted: timing.callbackToAcceptanceMS = delta.callbackToAcceptanceMS
+                case .finalized: timing.callbackToFinalizeMS = delta.callbackToFinalizeMS
+                default: break
+                }
                 chain.lanes[lane].timing = timing
                 matched = true
             }
             guard matched else { continue }
             snapshot.records[index].causalChain = chain
-            return persistFailOpen(snapshot)
+            return
         }
-        return false
     }
 
     @MainActor
@@ -45,7 +147,7 @@ public final class AutomaticSyncDiagnosticStore {
         guard timingEnabled, let id = UUID(uuidString: String(itemID.suffix(36))) else { return }
         let instant = ContinuousClock.now
         let elapsed = AutomaticSyncStageTiming.elapsed(since: sealedAt[id], until: instant)
-        let creation = try? file.resourceValues(forKeys: [.creationDateKey]).creationDate
+        let creation = elapsed == nil ? (try? file.resourceValues(forKeys: [.creationDateKey]).creationDate) : nil
         let previous = Self.lastFinalization
         updateStage(itemID) {
             $0.stage = .resumed
@@ -68,8 +170,8 @@ public final class AutomaticSyncDiagnosticStore {
         if let id = UUID(uuidString: String(itemID.suffix(36))) { sealedAt[id] = nil }
     }
 
-    var timingSummary: String {
-        guard let record = history.last(where: { $0.causalChain?.opportunity != nil }),
+    private static func timingSummary(_ records: [AutomaticSyncDiagnosticRecord]) -> String {
+        guard let record = records.last(where: { $0.causalChain?.opportunity != nil }),
               let chain = record.causalChain, let counts = chain.opportunity else {
             return "No local stage timings recorded."
         }
@@ -103,14 +205,12 @@ public final class AutomaticSyncDiagnosticStore {
     private static let allowedTypes = Set(HealthBridgeBackgroundSync.allKnownBackgroundDeliveryHealthTypes.map(\.typeCode))
 
     func measurement(_ stage: Stage, type: String) -> Measurement? {
-        recoveringSnapshot().stages?[type]?[stage]
+        Self.lock.withLock { recoveringSnapshot().stages?[type]?[stage] }
     }
 
     func measure(_ stage: Stage, types: Set<String>, now: Date, ages: [String: AutomaticSyncPendingAgeBucket] = [:]) {
         guard timingEnabled, !types.isEmpty else { return }
-        var snapshot = recoveringSnapshot()
-        snapshot.measure(stage, types: types, now: now, ages: ages)
-        _ = persistFailOpen(snapshot)
+        enqueue { $0.measure(stage, types: types, now: now, ages: ages) }
     }
 
     public enum Event: String, Codable, Sendable {
@@ -162,8 +262,10 @@ public final class AutomaticSyncDiagnosticStore {
         case privacyMetadataVerificationFailed
     }
 
-    public static let maximumStorageBytes = 512 * 1024
-    public static let maximumRecordCount = 32
+    // Build 61 allowed 32 records and 512 KiB. Accept those files for migration only.
+    private static let legacyReadLimit = 512 * 1024
+    public static let maximumStorageBytes = 20 * 1024
+    public static let maximumRecordCount = 4
     private static let pendingLaneKeys: Set<String> = [
         AutomaticSyncDiagnosticLane.steps.rawValue,
         AutomaticSyncDiagnosticLane.dailyActivity.rawValue,
@@ -202,10 +304,12 @@ public final class AutomaticSyncDiagnosticStore {
     }
 
     public func counter(for event: Event) -> Counter? {
-        recoveringSnapshot().events?[event]
+        Self.lock.withLock { recoveringSnapshot().events?[event] }
     }
 
     public func noteEvent(_ event: Event, now: Date = Date()) {
+        Self.lock.lock()
+        defer { Self.lock.unlock() }
         var snapshot = recoveringSnapshot()
         snapshot.increment(event, now: now)
         _ = persistFailOpen(snapshot)
@@ -213,6 +317,8 @@ public final class AutomaticSyncDiagnosticStore {
 
     @discardableResult
     public func noteDelivery(itemID: UUID, outcome: AutomaticSyncDeliveryOutcome, now: Date = Date()) -> Bool {
+        Self.lock.lock()
+        defer { Self.lock.unlock() }
         var snapshot = recoveringSnapshot()
         var matched = false
         var lanes = Set<String>()
@@ -235,7 +341,7 @@ public final class AutomaticSyncDiagnosticStore {
     }
 
     public var history: [AutomaticSyncDiagnosticRecord] {
-        recoveringSnapshot().records
+        Self.lock.withLock { recoveringSnapshot().records }
     }
 
     public var latestRecord: AutomaticSyncDiagnosticRecord? {
@@ -244,6 +350,8 @@ public final class AutomaticSyncDiagnosticStore {
 
     @discardableResult
     public func record(_ record: AutomaticSyncDiagnosticRecord) -> Bool {
+        Self.lock.lock()
+        defer { Self.lock.unlock() }
         var snapshot = recoveringSnapshot()
         snapshot.records = boundedRecords(snapshot.records + [record])
         return persistFailOpen(snapshot)
@@ -251,6 +359,8 @@ public final class AutomaticSyncDiagnosticStore {
 
     @discardableResult
     public func recordAccepted(_ record: AutomaticSyncDiagnosticRecord) -> Bool {
+        Self.lock.lock()
+        defer { Self.lock.unlock() }
         var snapshot = recoveringSnapshot()
         snapshot.records = snapshot.records.map {
             $0.runOutcome == .accepted
@@ -265,6 +375,8 @@ public final class AutomaticSyncDiagnosticStore {
 
     @discardableResult
     public func recordFinal(_ record: AutomaticSyncDiagnosticRecord) -> Bool {
+        Self.lock.lock()
+        defer { Self.lock.unlock() }
         var snapshot = recoveringSnapshot()
         if let index = snapshot.records.indices.reversed().first(where: {
             snapshot.records[$0].runID == record.runID
@@ -285,6 +397,8 @@ public final class AutomaticSyncDiagnosticStore {
         _ latency: TimeInterval,
         runID: UUID
     ) -> Bool {
+        Self.lock.lock()
+        defer { Self.lock.unlock() }
         var snapshot = recoveringSnapshot()
         guard let index = snapshot.records.indices.reversed().first(where: {
             snapshot.records[$0].runID == runID
@@ -318,6 +432,8 @@ public final class AutomaticSyncDiagnosticStore {
         }
 
         let currentTimeBucket = Int(now.timeIntervalSince1970 / 900)
+        Self.lock.lock()
+        defer { Self.lock.unlock() }
         var snapshot = recoveringSnapshot()
         snapshot.pendingSinceBucketByLane = snapshot.pendingSinceBucketByLane.filter {
             currentKeys[$0.key] != nil
@@ -369,34 +485,30 @@ public final class AutomaticSyncDiagnosticStore {
     }
 
 
+    // Called with lock held. Keep edits visible across store instances, including
+    // the final checkpoint that removes a delivery's temporary item reference.
     private func recoveringSnapshot() -> Snapshot {
+        var snapshot = readSnapshot()
+        let previousCount = snapshot.pendingSinceBucketByLane.count
+        snapshot.pendingSinceBucketByLane = snapshot.pendingSinceBucketByLane.filter {
+            Self.pendingLaneKeys.contains($0.key)
+        }
+        if snapshot.pendingSinceBucketByLane.count != previousCount { try? persist(snapshot) }
+        for edit in Self.pending[fileURL]?.edits ?? [] { edit(&snapshot) }
+        return snapshot
+    }
+
+    private func readSnapshot() -> Snapshot {
         guard fileManager.fileExists(atPath: fileURL.path) else { return .empty }
         do {
             let handle = try FileHandle(forReadingFrom: fileURL)
             defer { try? handle.close() }
-            let data = try handle.read(upToCount: Self.maximumStorageBytes + 1) ?? Data()
-            guard data.count <= Self.maximumStorageBytes else { return .empty }
+            let data = try handle.read(upToCount: Self.legacyReadLimit + 1) ?? Data()
+            guard data.count <= Self.legacyReadLimit else { return .empty }
             var snapshot = try JSONDecoder().decode(Snapshot.self, from: data)
             snapshot.stages = snapshot.stages?.filter { Self.allowedTypes.contains($0.key) }
-            let allowedPending = snapshot.pendingSinceBucketByLane.filter {
-                Self.pendingLaneKeys.contains($0.key)
-            }
-            if allowedPending.count != snapshot.pendingSinceBucketByLane.count {
-                let scrubbed = Snapshot(
-                    version: 1,
-                    records: snapshot.version == 1
-                        ? boundedRecords(snapshot.records)
-                        : [],
-                    pendingSinceBucketByLane: allowedPending
-                )
-                _ = persistFailOpen(scrubbed)
-                return scrubbed
-            }
-            guard snapshot.version == 1,
-                  snapshot.records.count <= maximumRecordCount,
-                  snapshot.pendingSinceBucketByLane.count <= 256 else {
-                return .empty
-            }
+            guard snapshot.version == 1, snapshot.records.count <= 32 else { return .empty }
+            snapshot.records = boundedRecords(snapshot.records)
             return snapshot
         } catch {
             return .empty
@@ -404,6 +516,7 @@ public final class AutomaticSyncDiagnosticStore {
     }
 
     private func persistFailOpen(_ snapshot: Snapshot) -> Bool {
+        Self.pending[fileURL] = nil
         do {
             try persist(snapshot)
             return true
@@ -413,7 +526,43 @@ public final class AutomaticSyncDiagnosticStore {
         }
     }
 
-    private func persist(_ snapshot: Snapshot) throws {
+    private func compactData(_ snapshot: Snapshot) throws -> Data {
+        var snapshot = snapshot
+        snapshot.pendingSinceBucketByLane = snapshot.pendingSinceBucketByLane.filter {
+            Self.pendingLaneKeys.contains($0.key)
+        }
+        // Retain recent measurements across the catalog, even when a single
+        // stage covered every available type in a large catch-up.
+        if let stages = snapshot.stages, stages.values.reduce(0, { $0 + $1.count }) > 48 {
+            let recent = stages.flatMap { type, values in
+                values.map { (type, $0.key, $0.value) }
+            }.sorted { $0.2.latest > $1.2.latest }
+            snapshot.stages = [:]
+            for (type, stage, value) in recent.prefix(48) {
+                snapshot.stages?[type, default: [:]][stage] = value
+            }
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        // Keep the newest measured lane visible, mark any lost evidence and
+        // fall back to run envelopes for unusually large FIFO reference sets.
+        for limit in [10, 4, 1, 0] {
+            for index in snapshot.records.indices {
+                guard var chain = snapshot.records[index].causalChain, chain.lanes.count > limit else { continue }
+                let measured = chain.lanes.lastIndex { $0.timing != nil && $0.timing?.stage != .waitingForCoverage }
+                var lanes = Array(chain.lanes.prefix(limit))
+                if limit > 0, let measured, measured >= limit { lanes[limit - 1] = chain.lanes[measured] }
+                chain.lanes = lanes
+                chain.truncated = true
+                snapshot.records[index].causalChain = chain
+            }
+            let data = try encoder.encode(snapshot)
+            if data.count <= Self.maximumStorageBytes { return data }
+        }
+        throw StoreError.privacyMetadataVerificationFailed
+    }
+
+    private func persist(_ snapshot: Snapshot, batch: UUID? = nil) throws {
         let directory = fileURL.deletingLastPathComponent()
         try fileManager.createDirectory(
             at: directory,
@@ -427,15 +576,21 @@ public final class AutomaticSyncDiagnosticStore {
         )
         defer { try? fileManager.removeItem(at: temporaryURL) }
 
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        let data = try encoder.encode(snapshot)
-        guard data.count <= Self.maximumStorageBytes else {
-            throw StoreError.privacyMetadataVerificationFailed
-        }
+        let data = try compactData(snapshot)
         try data.write(to: temporaryURL, options: .atomic)
         try applyFilePrivacyMetadata(at: temporaryURL)
         try verifyFilePrivacyMetadata(at: temporaryURL)
+
+        if let batch {
+            // The protected temporary file is on the same volume. Rename keeps
+            // its verified metadata and requires no post-commit repair window.
+            try Self.lock.withLock {
+                guard Self.pending[fileURL]?.id == batch, Self.pending[fileURL]?.scheduled == false else { return }
+                guard rename(temporaryURL.path, fileURL.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
+                Self.pending[fileURL] = nil
+            }
+            return
+        }
 
         #if os(Linux)
         // Foundation's Linux replaceItemAt does not implement Darwin replacement semantics.

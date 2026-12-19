@@ -478,7 +478,49 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     @Published private var backgroundActivity = (inFlight: 0, settling: false)
     var backgroundInFlightCount: Int { backgroundActivity.inFlight }
 
-    var automaticSyncTimingSummary: String { automaticSyncDiagnosticStore.timingSummary }
+    @Published private(set) var automaticSyncTimingSummary = ""
+    @Published private(set) var automaticSyncLaneDetails = ""
+    private var diagnosticsRevision: UInt64 = 0
+    private var showingTimings = false
+
+    @discardableResult
+    func showActivityDiagnostics(advanced: Bool, timings: Bool) -> Task<Void, Never>? {
+        diagnosticsRevision += 1
+        let revision = diagnosticsRevision
+        showingTimings = advanced && timings
+        if !showingTimings, !automaticSyncTimingSummary.isEmpty { automaticSyncTimingSummary = "" }
+        guard advanced, timings || automaticSyncLaneDetails.isEmpty else { return nil }
+        return Task { [weak self, automaticSyncDiagnosticStore] in
+            let presentation = await automaticSyncDiagnosticStore.loadPresentation(timings: timings)
+            guard let self, revision == diagnosticsRevision else { return }
+            if let lanes = presentation.lanes, backgroundSyncStore.lastRun?.outcome != .accepted {
+                publishLanes(lanes)
+            }
+            if automaticSyncTimingSummary != presentation.timing {
+                automaticSyncTimingSummary = presentation.timing
+            }
+        }
+    }
+
+    private func publishLanes(_ summary: String) {
+        let parts = summary.components(separatedBy: "; lanes=")
+        let details = parts.count > 1 ? parts[1] : ""
+        if automaticSyncLaneDetails != details { automaticSyncLaneDetails = details }
+        if automaticSyncLaneDiagnosticLine != parts[0] { automaticSyncLaneDiagnosticLine = parts[0] }
+    }
+
+    private func publishDiagnostic(_ record: AutomaticSyncDiagnosticRecord) {
+        diagnosticsRevision += 1
+        publishLanes(record.latestLaneSummary)
+        if showingTimings, record.runOutcome != .accepted { showActivityDiagnostics(advanced: true, timings: true) }
+    }
+
+    private func invalidateActivityDiagnostics() {
+        diagnosticsRevision += 1
+        automaticSyncDiagnosticStore.invalidateTimings()
+        if !automaticSyncTimingSummary.isEmpty { automaticSyncTimingSummary = "" }
+        publishLanes("No automatic-sync lane diagnostic recorded.")
+    }
 
     private var inFlightCount: Int {
         if usesMailboxTransport { return hasPublishedMailboxItem ? 1 : 0 }
@@ -1157,8 +1199,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             self.automaticSyncLaneDiagnosticLine =
                 "Previous automatic-sync run was interrupted after acceptance; final diagnostic unavailable."
         } else {
-            self.automaticSyncLaneDiagnosticLine = automaticSyncDiagnosticStore.latestRecord?
-                .latestLaneSummary ?? "No automatic-sync lane diagnostic recorded."
+            self.automaticSyncLaneDiagnosticLine = "No automatic-sync lane diagnostic recorded."
         }
         self.publishedPendingOutboxCount = (try? outbox?.pendingQueueSnapshot().count) ?? 0
         self.acceptedFinalizationHold = try? outbox?.acceptedFinalizationHold()
@@ -1658,6 +1699,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     func setHealthHistoryDepthOption(_ optionID: String) {
         guard canChangeHealthHistoryDepth else { return }
         let selected = HealthHistoryDepthPresentation.historyDepth(forOptionID: optionID)
+        if selected != healthHistoryDepth { invalidateActivityDiagnostics() }
         healthHistoryDepthStore.saveHistoryDepth(selected)
         healthHistoryDepth = healthHistoryDepthStore.historyDepth
         statusIsError = false
@@ -2485,7 +2527,9 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             return
         }
         terminalRecoveryRequestIsActive = true
+        invalidateActivityDiagnostics()
         defer {
+            invalidateActivityDiagnostics()
             terminalRecoveryRequestIsActive = false
             activateAutomaticSyncIfReady()
         }
@@ -3422,6 +3466,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             }
             throw error
         }
+        invalidateActivityDiagnostics()
         beginTerminalTaskUIPublicationSuppression()
         if cancelPairingOperation {
             await cancelPairingOperationIfNeeded()
@@ -3496,6 +3541,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                     expectedGeneration = originalGeneration
                 }
                 let result = try await commit(expectedGeneration)
+                self.invalidateActivityDiagnostics()
                 let committedBindingID = self.settingsStore.receiverBindingID
                 if committedBindingID != previousBindingID {
                     self.sleepSourceKey = nil
@@ -4400,8 +4446,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 "Automatic-sync diagnostic completion could not be persisted."
             return
         }
-        automaticSyncLaneDiagnosticLine = automaticSyncDiagnosticStore.latestRecord?
-            .latestLaneSummary ?? "No automatic-sync lane diagnostic recorded."
+        publishDiagnostic(diagnostic.record)
     }
 
     func schedulePendingBackgroundOutboxUploadsIfAllowed() {
@@ -4977,8 +5022,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                     "Automatic-sync diagnostic state is unavailable; sync remains fail-open."
                 return diagnostic
             }
-            automaticSyncLaneDiagnosticLine = automaticSyncDiagnosticStore.latestRecord?
-                .latestLaneSummary ?? "No automatic-sync lane diagnostic recorded."
+            publishDiagnostic(diagnostic.record)
         }
         return diagnostic
     }
@@ -5026,8 +5070,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 "Automatic-sync diagnostic checkpoint is unavailable; sync continued."
             return
         }
-        automaticSyncLaneDiagnosticLine = automaticSyncDiagnosticStore.latestRecord?
-            .latestLaneSummary ?? "No automatic-sync lane diagnostic recorded."
+        publishDiagnostic(diagnostic.record)
     }
 
     @discardableResult
@@ -5695,8 +5738,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         noteAutomaticSyncPending(diagnostic, initial: false)
         if !diagnostic.defersPersistenceUntilObserverAcknowledgement {
             if automaticSyncDiagnosticStore.recordFinal(diagnostic.record) {
-                automaticSyncLaneDiagnosticLine = automaticSyncDiagnosticStore.latestRecord?
-                    .latestLaneSummary ?? "No automatic-sync lane diagnostic recorded."
+                publishDiagnostic(diagnostic.record)
             } else {
                 automaticSyncLaneDiagnosticLine =
                     "Automatic-sync diagnostic finalization is unavailable; sync remained fail-open."
@@ -5990,6 +6032,20 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         let waitingForCoverage = !failed && !usesMailboxTransport && !remaining.isEmpty
             && trustedPendingOutboxCount() == 0
             && (try? projectionPriorities(remaining).values.filter { $0 == .waitingForCoverage }.count) == remaining.count
+        // A retained generation need not be a failed read. Require evidence of
+        // progress so an entirely blocked pass still reports an interruption.
+        let partial = incomplete && !failed && !Task.isCancelled && !diagnostic.wasCancelled && reason != .manualSync && (
+            collectedNewPayloads || pendingOutboxCount < pendingOutbox
+                || observerGenerationSnapshot.keys.contains { remaining[$0] == nil }
+                || diagnostic.record.causalChain?.lanes.contains {
+                    $0.query == .records || $0.query == .noRecords || $0.delivery == .accepted
+                } == true
+        )
+        let outcome: BackgroundSyncRunOutcome
+        if waitingForCoverage { outcome = .waitingForCoverage }
+        else if partial { outcome = .partial }
+        else if failed || incomplete { outcome = .interrupted }
+        else { outcome = .completed }
         let summary: String
         if waitingForCoverage {
             summary = "Daily coverage is incomplete. Automatic sync will check again when eligible."
@@ -6001,9 +6057,9 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         let recorded = recordBackgroundSyncRunIfAllowed(
             startedAt: startedAt,
             finishedAt: Date(),
-            succeeded: !failed && !incomplete,
+            succeeded: outcome == .completed || outcome == .partial,
             summary: summary,
-            outcome: waitingForCoverage ? .waitingForCoverage : incomplete ? .interrupted : .completed
+            outcome: outcome
         )
         if !recorded {
             diagnostic.noteFailure(.classified(stage: .store, isCancellation: false))

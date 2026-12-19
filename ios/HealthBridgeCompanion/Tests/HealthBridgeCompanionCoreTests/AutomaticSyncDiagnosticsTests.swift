@@ -107,7 +107,8 @@ final class AutomaticSyncDiagnosticsTests: XCTestCase {
         )
     }
 
-    func testStageMeasurementsRequireOptInAndOnlyRecordCatalogLanes() throws {
+    @MainActor
+    func testStageMeasurementsRequireOptInAndOnlyRecordCatalogLanes() async throws {
         let name = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
         let url = temporaryFileURL()
@@ -125,6 +126,7 @@ final class AutomaticSyncDiagnosticsTests: XCTestCase {
             store.measure(.pending, types: types, now: now.addingTimeInterval(tick),
                           ages: ["heart_rate": .oneToSixHours])
         }
+        _ = await store.loadPresentation(timings: true)
         let saved = try XCTUnwrap(store.measurement(.pending, type: "heart_rate"))
         XCTAssertEqual(saved.count, 2)
         XCTAssertEqual(saved.latest, now.addingTimeInterval(1))

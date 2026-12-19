@@ -850,6 +850,7 @@ public enum AutomaticSyncDisableCoordinator {
 
 public enum BackgroundSyncRunOutcome: String, Equatable, Sendable {
     case waitingForCoverage
+    case partial
     case accepted
     case skipped
     case interrupted
@@ -881,6 +882,8 @@ public struct BackgroundSyncLastRun: Equatable {
         switch outcome {
         case .waitingForCoverage:
             return "Waiting for a later check of incomplete daily coverage."
+        case .partial:
+            return "Last sync made progress. More data remains to sync."
         case .accepted:
             return "Last background sync started but did not finish."
         case .skipped:
@@ -1821,7 +1824,7 @@ public final class BackgroundSyncSettingsStore {
         }
         userDefaults.set(outcome.rawValue, forKey: Key.lastOutcome)
         userDefaults.set(
-            outcome == .completed && succeeded,
+            (outcome == .completed || outcome == .partial) && succeeded,
             forKey: Key.lastSucceeded
         )
         userDefaults.set(summary, forKey: Key.lastSummary)
