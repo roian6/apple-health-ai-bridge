@@ -527,9 +527,9 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
         for typeCode in typeCodes where !handled.contains(typeCode) {
             try Task.checkCancellation()
             guard let generation = snapshot[typeCode] else { continue }
+            // Manual preflight can also lose foreground admission while suspended.
+            guard canStartAutomaticRead() else { return false }
             if reason != .manualSync {
-                // A budget stop must leave the first unattempted lane in place.
-                guard canStartAutomaticRead() else { return false }
                 // Retain this generation, but let the next opportunity reach
                 // other types if processing consumes the remaining lifetime.
                 try pendingStore.advanceAutomaticSyncContinuation(

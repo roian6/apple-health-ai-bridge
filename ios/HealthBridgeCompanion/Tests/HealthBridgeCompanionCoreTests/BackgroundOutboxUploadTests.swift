@@ -3,6 +3,30 @@ import XCTest
 @testable import HealthBridgeCompanionCore
 
 final class BackgroundOutboxUploadTests: XCTestCase {
+    func testJournaledReceiptRequiresTheSameOwnerEndpointAndCredential() throws {
+        let url = "https://receiver.example.test/mount/v1/batches"
+        let token = "synthetic-credential"
+        let owner = DirectUploadCompletionDescriptor(itemID: "file-1", receiverGeneration: "g1", receiverBindingID: "binding")
+        let description = try BackgroundOutboxTaskDescriptor.taskDescription(
+            forItemID: owner.itemID, receiverGeneration: owner.receiverGeneration, receiverBindingID: owner.receiverBindingID
+        )
+        let completion = try BatchResponseFixture.completion(bearerToken: token, taskDescription: description)
+        let data = try JSONEncoder().encode(completion)
+        XCTAssertNil(data.range(of: Data(token.utf8)))
+        XCTAssertNil(data.range(of: Data("receiver.example.test".utf8)))
+        let reopened = try JSONDecoder().decode(BackgroundUploadTaskCompletion.self, from: data)
+        func scope(_ endpoint: String, _ credential: String) -> ReceiverSettingsStore.DirectUploadSnapshot {
+            .init(binding: "binding", generation: "g1", direct: .init(receiverURLString: endpoint, bearerToken: credential))
+        }
+        XCTAssertTrue(reopened.matches(owner, authority: scope(url, token)))
+        XCTAssertFalse(reopened.matches(owner, authority: scope(url, "other")))
+        XCTAssertFalse(reopened.matches(owner, authority: scope("https://receiver.example.test/v1/batches", token)))
+        XCTAssertFalse(reopened.matches(.init(itemID: "file-2", receiverGeneration: "g1", receiverBindingID: "binding"),
+                                        authority: scope(url, token)))
+        let legacy = try BatchResponseFixture.completion()
+        XCTAssertFalse(legacy.matches(owner, authority: scope(url, token)))
+    }
+
     func testReceiverUploadRequestFactoryBuildsTokenBackedJSONPostWithoutBody() throws {
         let url = try XCTUnwrap(URL(string: "https://receiver.example.test/v1/batches"))
 

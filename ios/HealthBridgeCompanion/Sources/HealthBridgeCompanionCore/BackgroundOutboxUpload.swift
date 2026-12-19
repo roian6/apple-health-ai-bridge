@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 #if canImport(FoundationNetworking)
 import FoundationNetworking
@@ -329,6 +330,31 @@ public struct BackgroundUploadTaskCompletion: Codable, Equatable, Sendable {
     private let verifiedSleepFloor: UInt64?
     private let submittedSleepEpoch: UInt64?
 
+    // The delegate can journal while credentials are locked. Bind the exact
+    // request to its owner without persisting a URL or an Authorization header.
+    private let requestProof: Data?
+
+    private static func proof(_ request: URLRequest?, taskDescription: String?) -> Data? {
+        guard let taskDescription, let url = request?.url, request?.httpMethod == "POST",
+              let authorization = request?.value(forHTTPHeaderField: "Authorization"),
+              !authorization.isEmpty else { return nil }
+        let message = Data("health-bridge/direct-callback/v1\0\(taskDescription)\0\(url.absoluteString)".utf8)
+        return Data(HMAC<SHA256>.authenticationCode(for: message, using: SymmetricKey(data: Data(authorization.utf8))))
+    }
+
+    func matches(_ owner: DirectUploadCompletionDescriptor, authority: ReceiverSettingsStore.DirectUploadSnapshot) -> Bool {
+        guard let requestProof, owner.receiverGeneration == authority.generation,
+              owner.receiverBindingID == authority.binding,
+              let url = URL(string: authority.direct.receiverURLString),
+              let request = try? ReceiverUploadRequestFactory.makeJSONPostRequest(
+                  url: url, bearerToken: authority.direct.bearerToken
+              ),
+              let description = try? BackgroundOutboxTaskDescriptor.taskDescription(
+                  forItemID: owner.itemID, receiverGeneration: authority.generation, receiverBindingID: authority.binding
+              ) else { return false }
+        return requestProof == Self.proof(request, taskDescription: description)
+    }
+
     public var sleepMinimumResetEpoch: UInt64? {
         guard !hadTransportError, statusCode == 409, let floor = verifiedSleepFloor,
               ReceiverBatchExpectation.permitsSleepRecovery(floor: floor, submitted: submittedSleepEpoch)
@@ -347,8 +373,11 @@ public struct BackgroundUploadTaskCompletion: Codable, Equatable, Sendable {
         response: HTTPURLResponse?,
         responseBody: Data?,
         expectation: ReceiverBatchExpectation?,
-        error: Error?
+        error: Error?,
+        taskDescription: String? = nil
     ) {
+        let originalProof = Self.proof(originalRequest, taskDescription: taskDescription)
+        requestProof = originalProof == Self.proof(currentRequest, taskDescription: taskDescription) ? originalProof : nil
         statusCode = response?.statusCode
         hadTransportError = error != nil
         submittedSleepEpoch = statusCode == 409 ? expectation?.sleepResetEpoch : nil

@@ -77,7 +77,7 @@ final class BackgroundAcceptedTransferObservationAppTests: XCTestCase {
     }
 
     func testUnrelatedBackgroundSuccessRetiresWithMalformedSleepJournal() async throws {
-        let fixture = try NutritionFixture()
+        let fixture = try await makeLoopbackFixture()
         defer { fixture.cleanup() }
         let item = try enqueueSteps(fixture)
         let journal = fixture.root.appendingPathComponent("sleep-sync-manifest-v1.json.pending")
@@ -92,7 +92,7 @@ final class BackgroundAcceptedTransferObservationAppTests: XCTestCase {
     }
 
     func testSleepBackgroundSuccessWithMalformedJournalRetainsPayloadAndManifest() async throws {
-        let fixture = try NutritionFixture()
+        let fixture = try await makeLoopbackFixture()
         defer { fixture.cleanup() }
         let vm = try await fixture.makeViewModel()
         let generation = fixture.settings.receiverSettingsGenerationToken
@@ -132,7 +132,7 @@ final class BackgroundAcceptedTransferObservationAppTests: XCTestCase {
     }
 
     func testBackgroundSuccessProjectsConfirmationAfterPlainItemRetires() async throws {
-        let fixture = try NutritionFixture()
+        let fixture = try await makeLoopbackFixture()
         defer { fixture.cleanup() }
         let vm = try await fixture.makeViewModel()
         let item = try enqueueSteps(fixture)
@@ -146,7 +146,7 @@ final class BackgroundAcceptedTransferObservationAppTests: XCTestCase {
     }
 
     func testBackgroundSuccessProjectsConfirmationBeforeCollectionFinalization() async throws {
-        let fixture = try NutritionFixture()
+        let fixture = try await makeLoopbackFixture()
         defer { fixture.cleanup() }
         let vm = try await fixture.makeViewModel()
         let binding = try XCTUnwrap(fixture.settings.receiverBindingID)
@@ -180,7 +180,7 @@ final class BackgroundAcceptedTransferObservationAppTests: XCTestCase {
 
     func testRejectedBackgroundResponseDoesNotProjectConfirmation() async throws {
         for status in [503, 200, 204, 301, 302, 307, 308] {
-            let fixture = try NutritionFixture()
+            let fixture = try await makeLoopbackFixture()
             defer { fixture.cleanup() }
             let vm = try await fixture.makeViewModel()
             let binding = try XCTUnwrap(fixture.settings.receiverBindingID)
@@ -208,7 +208,7 @@ final class BackgroundAcceptedTransferObservationAppTests: XCTestCase {
     }
 
     func testBackgroundSuccessWithFailedOutboxDurabilityDoesNotProjectConfirmation() async throws {
-        let fixture = try NutritionFixture()
+        let fixture = try await makeLoopbackFixture()
         defer { fixture.cleanup() }
         let vm = try await fixture.makeViewModel()
         let item = try enqueueSteps(fixture)
@@ -228,7 +228,7 @@ final class BackgroundAcceptedTransferObservationAppTests: XCTestCase {
     }
 
     func testDurableBackgroundAcceptanceConfirmsEvenWhenCursorWriteFails() async throws {
-        let fixture = try NutritionFixture()
+        let fixture = try await makeLoopbackFixture()
         defer { fixture.cleanup() }
         let vm = try await fixture.makeViewModel()
         let binding = try XCTUnwrap(fixture.settings.receiverBindingID)
@@ -309,7 +309,7 @@ final class BackgroundAcceptedTransferObservationAppTests: XCTestCase {
     }
 
     func testDurableOrdinaryAcceptanceConfirmsWhenPayloadCleanupFails() async throws {
-        let fixture = try NutritionFixture()
+        let fixture = try await makeLoopbackFixture()
         defer { fixture.cleanup() }
         let vm = try await fixture.makeViewModel()
         let binding = try XCTUnwrap(fixture.settings.receiverBindingID)
@@ -347,7 +347,7 @@ final class BackgroundAcceptedTransferObservationAppTests: XCTestCase {
     }
 
     func testDurableNutritionChildAcceptanceConfirmsWhenPayloadCleanupFails() async throws {
-        let fixture = try NutritionFixture()
+        let fixture = try await makeLoopbackFixture()
         defer { fixture.cleanup() }
         let vm = try await fixture.makeViewModel()
         let binding = try XCTUnwrap(fixture.settings.receiverBindingID)
@@ -458,7 +458,7 @@ final class BackgroundAcceptedTransferObservationAppTests: XCTestCase {
         ), onNewAcceptance: {})
         let ownership = try FileBackgroundUploadTaskOwnershipStore(fileURL: fixture.root.appendingPathComponent("tasks.json"))
         try ownership.begin(.init(taskID: 42, itemID: item.id, receiverGeneration: generation,
-                                  receiverBindingID: binding, completion: try BatchResponseFixture.completion()))
+                                  receiverBindingID: binding, completion: try journaledResponse(item, fixture: fixture)))
         let uploader = BackgroundURLSessionOutboxUploader(receiverSettingsStore: fixture.settings,
             acceptedTransferStore: fixture.acceptedTransferStore, taskOwnershipStore: ownership)
         try FileOutbox.beginTerminalResetRequest(directory: fixture.outbox.directoryURL)
@@ -506,7 +506,7 @@ final class BackgroundAcceptedTransferObservationAppTests: XCTestCase {
         let ownership = try FileBackgroundUploadTaskOwnershipStore(fileURL: fixture.root.appendingPathComponent("tasks.json"))
         try ownership.begin(BackgroundUploadTaskOwnership(
             taskID: 42, itemID: item.id, receiverGeneration: generation, receiverBindingID: binding,
-            completion: try BatchResponseFixture.completion()
+            completion: try journaledResponse(item, fixture: fixture)
         ))
         let uploader = BackgroundURLSessionOutboxUploader(
             receiverSettingsStore: fixture.settings, acceptedTransferStore: fixture.acceptedTransferStore,
@@ -582,7 +582,7 @@ final class BackgroundAcceptedTransferObservationAppTests: XCTestCase {
         let completed = BackgroundUploadTaskOwnership(
             taskID: 42, itemID: item.id, receiverGeneration: generation,
             receiverBindingID: binding,
-            completion: try BatchResponseFixture.completion()
+            completion: try journaledResponse(item, fixture: fixture)
         )
         let uploader = BackgroundURLSessionOutboxUploader(
             receiverSettingsStore: fixture.settings,
@@ -662,6 +662,41 @@ final class BackgroundAcceptedTransferObservationAppTests: XCTestCase {
         try fixture.outbox.enqueue(stepsPayload(), receiverIdentity: XCTUnwrap(fixture.settings.receiverBindingID))
     }
 
+    private var loopbackListener: NWListener?
+
+    // Pair the fixture with the actual ephemeral endpoint before creating
+    // checkpoints, tasks or view models bound to this receiver.
+    private func makeLoopbackFixture() async throws -> NutritionFixture {
+        let ready = expectation(description: "Loopback receiver is listening")
+        let parameters = NWParameters.tcp
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        let listener = try NWListener(using: parameters)
+        loopbackListener?.cancel()
+        loopbackListener = listener
+        addTeardownBlock { listener.cancel() }
+        listener.stateUpdateHandler = { state in
+            if case .ready = state { ready.fulfill() }
+        }
+        listener.newConnectionHandler = { $0.cancel() }
+        listener.start(queue: DispatchQueue(label: "background-callback-listener"))
+        await fulfillment(of: [ready], timeout: 5)
+        let port = try XCTUnwrap(listener.port)
+        let fixture = try NutritionFixture(directPairing: false)
+        try fixture.settings.save(receiverURLString: "http://127.0.0.1:\(port.rawValue)/v1/batches",
+                                  bearerToken: "synthetic-nutrition")
+        return fixture
+    }
+
+    private func journaledResponse(_ item: FileOutboxItem, fixture: NutritionFixture) throws -> BackgroundUploadTaskCompletion {
+        let scope = try XCTUnwrap(fixture.settings.directUploadSnapshot())
+        return try BatchResponseFixture.completion(
+            originalURL: URL(string: scope.direct.receiverURLString), bearerToken: scope.direct.bearerToken,
+            taskDescription: BackgroundOutboxTaskDescriptor.taskDescription(
+                forItemID: item.id, receiverGeneration: scope.generation, receiverBindingID: scope.binding
+            )
+        )
+    }
+
     private func receiveBackgroundCallback(
         _ item: FileOutboxItem,
         fixture: NutritionFixture,
@@ -672,24 +707,14 @@ final class BackgroundAcceptedTransferObservationAppTests: XCTestCase {
         beforeResume: () throws -> Void = {}
     ) async throws -> BackgroundUploadTaskCompletion? {
         let payload = try Data(contentsOf: item.fileURL)
-        let ready = expectation(description: "Loopback receiver is listening")
+        let listener = try XCTUnwrap(loopbackListener)
         let received = expectation(description: "Loopback receiver got the exact upload and sent HTTP \(status)")
-        let parameters = NWParameters.tcp
-        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
-        let listener = try NWListener(using: parameters)
         let queue = DispatchQueue(label: "background-callback-loopback")
-        defer { listener.cancel() }
-        listener.stateUpdateHandler = { state in
-            if case .ready = state { ready.fulfill() }
-        }
         listener.newConnectionHandler = { connection in
             connection.start(queue: queue)
             Self.reply(to: connection, payload: payload, status: status, received: received)
         }
-        listener.start(queue: queue)
-        await fulfillment(of: [ready], timeout: 5)
-        let port = try XCTUnwrap(listener.port)
-        let origin = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port.rawValue)/v1/batches"))
+        let origin = try XCTUnwrap(URL(string: fixture.settings.receiverURLString))
         let binding = try XCTUnwrap(fixture.settings.receiverBindingID)
         let generation = fixture.settings.receiverSettingsGenerationToken
         let ownership = try FileBackgroundUploadTaskOwnershipStore(

@@ -107,7 +107,9 @@ def test_foreground_uploads_capture_and_recheck_connection_generation() -> None:
     pending = SwiftLexer(source[pending_start:pending_end]).views().structure
     inline_start = source.index("private func uploadInline(")
     inline = SwiftLexer(source[inline_start:pending_start]).views().structure
+    assert "try self.settingsStore.directUploadSnapshot() == authority" in inline
     assert "try await self.receiverClient.upload(" in inline
+    assert "bearerToken: authority.direct.bearerToken" in inline
     assert "try await transfer.value" in inline
     assert "onCancel: { transfer.cancel() }" in inline
     response = pending.index("lastDirectUploadResult = try await uploadInline(")
@@ -128,9 +130,9 @@ def test_foreground_uploads_capture_and_recheck_connection_generation() -> None:
         ) else { throw CancellationError() }
         guard !terminalRecoveryRequestIsActive, !taskUIPublicationIsSuppressed,
               case .directHTTP(let url) = target.route,
-              settingsStore.activeTransport == .directHTTP,
-              settingsStore.receiverBindingID == target.bindingID,
-              settingsStore.receiverURLString == url.absoluteString else {
+              let scope = try settingsStore.directUploadSnapshot(),
+              scope.generation == target.generation, scope.binding == target.bindingID,
+              scope.direct.receiverURLString == url.absoluteString else {
             throw CancellationError()
         }
     """)

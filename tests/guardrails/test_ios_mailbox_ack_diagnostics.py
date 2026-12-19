@@ -504,7 +504,7 @@ def test_background_mailbox_failure_checks_generation_before_publication() -> No
     helper_end = source.index("#endif", helper_start)
     helper = source[helper_start:helper_end]
     mailbox_start = helper.index("if settingsStore.activeTransport == .mailbox")
-    mailbox_end = helper.index("let committedReceiverURLString", mailbox_start)
+    mailbox_end = helper.index("await scheduleDirectUploads(", mailbox_start)
     mailbox = helper[mailbox_start:mailbox_end]
 
     assert "publishPendingFIFOHeadWithOwnership()" in mailbox

@@ -2854,11 +2854,24 @@ public final class FileOutbox {
 
     // Rejected files still participate in every dependency scan. Only the
     // collection budget can set them aside, never an auth or uncertain hold.
-    func rejectedDirectIDs(generation: String) throws -> Set<String> {
+    func rejectedDirectPredecessors(generation: String) throws -> [String: String] {
         let retries = try loadManifest()?.directRetries ?? [:]
-        return Set(retries.compactMap { id, retry in
-            retry.connection == generation && retry.eligibleAfter == nil && !retry.auth && !retry.uncertain ? id : nil
-        })
+        var rejected: [String: String] = [:]
+        for (id, retry) in retries where retry.connection == generation && retry.eligibleAfter == nil
+            && !retry.auth && !retry.uncertain {
+            rejected[id] = id
+        }
+        guard !rejected.isEmpty else { return [:] }
+        // The Direct window fences every later piece with the same ledger
+        // keys. Never extend the allowance to earlier pieces or other groups.
+        for transaction in try loadEnqueueTransactions() {
+            guard let ledger = transaction.direct, ledger.connection == generation, !ledger.keys.isEmpty,
+                  let first = transaction.entries.firstIndex(where: { rejected[$0.id] != nil }) else { continue }
+            for entry in transaction.entries.dropFirst(first + 1) where retries[entry.id] == nil {
+                rejected[entry.id] = transaction.entries[first].id
+            }
+        }
+        return rejected
     }
 
     func uncertainDirectParents() throws -> Set<String> {
