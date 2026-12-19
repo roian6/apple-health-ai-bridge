@@ -756,7 +756,49 @@ _CROSS_FILE_SETTERS = (
 )
 
 
-def _assert_read_only_consumer(source: str, path: Path) -> None:
+def _unqualified_type_name(spelling: str) -> str:
+    return spelling.strip(" ()\t\r\n").rpartition(".")[2].strip()
+
+
+def _view_model_type_names(sources: Iterable[str]) -> set[str]:
+    # Simple aliases can be forward declared or chained across App files.
+    alias = re.compile(
+        r"\btypealias\s+(\w+)\s*=\s*\(*\s*((?:\w+\s*\.\s*)*\w+)[ \t)]*(?=[;}]|$)",
+        re.MULTILINE,
+    )
+    links = {
+        (match[1], _unqualified_type_name(match[2]))
+        for source in sources
+        if "typealias" in source
+        for match in alias.finditer(
+            SwiftLexer(source).views().structure.replace("`", "")
+        )
+    }
+    names = {STEM}
+    while additions := {name for name, target in links if target in names} - names:
+        names.update(additions)
+    return names
+
+
+def _is_view_model_extension(header: str, names: set[str]) -> bool:
+    normalized = " ".join(header.replace("`", "").split())
+    subject, _, constraints = normalized.partition(" where ")
+    if _unqualified_type_name(subject.partition(":")[0]) in names:
+        return True
+    for requirement in constraints.split(","):
+        left, _, right = requirement.replace("==", ":").partition(":")
+        if left.strip() == "Self" and any(
+            _unqualified_type_name(part) in names for part in right.split("&")
+        ):
+            return True
+        if right.strip() == "Self" and _unqualified_type_name(left) in names:
+            return True
+    return False
+
+
+def _assert_read_only_consumer(
+    source: str, path: Path, *, type_names: set[str] | None = None
+) -> None:
     views = SwiftLexer(source).views()
     consumer = views.executable
     names = rf"(?:{'|'.join(_CROSS_FILE_SETTERS)})\b"
@@ -764,11 +806,12 @@ def _assert_read_only_consumer(source: str, path: Path) -> None:
     binding = re.compile(rf"(?:[&$\\]\s*[\w?.]*\s*\.\s*|\.\s*\$){names}")
     assert not write.search(consumer), path
     assert not binding.search(consumer), path
-    # Only ViewModel extensions can refer to a setter through implicit self.
-    header = rf"\bextension\s+(?:\w+\s*\.\s*)?`?{STEM}\b`?\s*(?::[^{{}}]*)?\{{"
+    if type_names is None:
+        type_names = _view_model_type_names([source])
     extensions = [
         range(match.end(), swift_block_end(views.structure, match.end() - 1))
-        for match in re.finditer(header, views.structure)
+        for match in re.finditer(r"\bextension\s+([^{}]+)\{", views.structure)
+        if _is_view_model_extension(match[1], type_names)
     ]
     # A mutating value-type method also writes through the setter. Permit only
     # reviewed reads in conditions, ternaries, optional bindings and Text.
@@ -797,8 +840,10 @@ def test_cross_file_setters_are_not_used_by_other_app_sources() -> None:
     code = SwiftLexer(base.read_text()).views().structure
     for name in _CROSS_FILE_SETTERS:
         assert f"internal var {name}" in code
-    for path in set(base.parent.rglob("*.swift")).difference(paths.values()):
-        _assert_read_only_consumer(path.read_text(), path)
+    sources = {path: path.read_text() for path in base.parent.rglob("*.swift")}
+    type_names = _view_model_type_names(sources.values())
+    for path in sources.keys() - paths.values():
+        _assert_read_only_consumer(sources[path], path, type_names=type_names)
 
 
 @pytest.mark.parametrize(
@@ -860,6 +905,76 @@ def test_cross_file_setter_guard_rejects_implicit_self_mutations(mutation: str) 
     """
     with pytest.raises(AssertionError, match="ContentView"):
         _assert_read_only_consumer(source, Path("ContentView.swift"))
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "typealias CompanionVM = HealthBridgeCompanionViewModel\nextension CompanionVM",
+        """
+        typealias ScreenModel = CompanionVM
+        typealias CompanionVM = HealthBridgeCompanion.HealthBridgeCompanionViewModel
+        extension ScreenModel: ObservableObject
+        """,
+        "extension ObservableObject where Self == HealthBridgeCompanionViewModel",
+        "extension Foo where Self: HealthBridgeCompanionViewModel",
+        """
+        typealias VM = HealthBridgeCompanionViewModel
+        extension Foo
+        where Element == String,
+              Self /* subject */ : VM & ObservableObject
+        """,
+        """
+        extension Foo where Self // same type
+            == HealthBridgeCompanion /* module */ . `HealthBridgeCompanionViewModel`
+        """,
+        "extension Foo where HealthBridgeCompanionViewModel == Self",
+        "extension HealthBridgeCompanion.\n /* name */ HealthBridgeCompanionViewModel",
+    ],
+    ids=[
+        "alias",
+        "alias-chain",
+        "same-type",
+        "superclass",
+        "alias-composition",
+        "qualified-constraint",
+        "reversed-equality",
+        "qualified-extension",
+    ],
+)
+def test_setter_guard_checks_view_model_extension_headers(header: str) -> None:
+    source = f"{header} {{ func update() {{ hasPendingPairing.toggle() }} }}"
+    with pytest.raises(AssertionError, match="ContentView"):
+        _assert_read_only_consumer(source, Path("ContentView.swift"))
+
+
+def test_setter_guard_resolves_aliases_across_app_files() -> None:
+    names = _view_model_type_names(
+        [
+            "typealias ScreenModel = CompanionVM",
+            "typealias CompanionVM =\n HealthBridgeCompanionViewModel",
+        ]
+    )
+    source = """
+    extension Foo where Self == ScreenModel {
+        func update() { receiverSettingsSaved = false }
+    }
+    """
+    with pytest.raises(AssertionError, match="ContentView"):
+        _assert_read_only_consumer(source, Path("ContentView.swift"), type_names=names)
+
+
+def test_setter_guard_ignores_unrelated_extension_constraints() -> None:
+    source = """
+    // typealias Screen = HealthBridgeCompanionViewModel
+    extension Screen where Self.Model == HealthBridgeCompanionViewModel {
+        func render() {
+            let nutritionNotice = "Ready"
+            Text(nutritionNotice)
+        }
+    }
+    """
+    _assert_read_only_consumer(source, Path("ContentView.swift"))
 
 
 @pytest.mark.parametrize("owner", vm_paths())
