@@ -819,6 +819,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     @Published private(set) var backgroundSyncRequestedEnabled: Bool
     private var outboxIdentityMigrationReady: Bool
     private var privateStorageAdmissionReady = false
+    private var privateStoragePreparations = 0
     private var missingObservationOrder: FileOutbox.MissingObservationOrder?
     private let directOutboxTransferGate = AsyncExclusiveAccessGate()
     #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
@@ -1323,7 +1324,11 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 return snapshot
             }
             guard outboxIdentityMigrationReady, privateStorageAdmissionReady, let outbox else {
-                automaticSyncRuntime?.suspendUploadAdmission()
+                // A scheduler snapshot during normal validation must not discard
+                // the uploader's refill permission or its deferred wake.
+                if privateStoragePreparations == 0 || !outboxIdentityMigrationReady || outbox == nil {
+                    automaticSyncRuntime?.suspendUploadAdmission()
+                }
                 snapshot.work = .unavailable
                 return snapshot
             }
@@ -5144,10 +5149,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         if directPacker != nil { collectingGenerations = pendingGenerations }
         let scope = automaticSyncConnectionGeneration
         stage(.selected, typeCode)
-        let before = sealedSequences
         let result = await collectAutomaticSyncType(typeCode, pendingGenerations: pendingGenerations)
-        let sealed = sealedSequences > before
-        if sealed { stage(.seal, typeCode) }
         if result.query == .failed { stage(.queryFailed, typeCode) }
         if automaticReadWasLocked { stage(.locked, typeCode) }
         #if os(iOS)
@@ -7545,6 +7547,9 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                     generation: target.generation, generations: pendingGenerationRetirements, checkpoints: []
                 )
             )
+            if enqueueResult.wasInserted, directPacker != nil {
+                stage(.seal, HealthBridgeHealthType.sleepAnalysis.typeCode, at: Date())
+            }
             snapshot.fifo = try outbox.pendingItems()
             trackedTransition = trackedTransition.assigningOutboxItemID(enqueueResult.item.id)
             snapshot.storage = try await withSleepStorageOrigin {
@@ -8535,6 +8540,11 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             if directPacker != nil {
                 sealedSequences += 1
                 sealedFiles += successfulEnqueueCount
+                // Record the committed lanes before any publication can suspend
+                // or resume a transfer. Nutrition uses retirements without a ledger.
+                automaticSyncDiagnosticStore.measure(
+                    .seal, types: direct?.types ?? Set(pendingGenerationRetirements.keys), now: Date()
+                )
             }
         } catch {
             let finalItems = try? outbox.pendingItems()
@@ -8741,6 +8751,8 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     }
 
     private func preparePrivateStorageForUploadAdmission() async throws {
+        privateStoragePreparations += 1
+        defer { privateStoragePreparations -= 1 }
         privateStorageAdmissionReady = false
         try retryPrivateStoreInitialization()
         guard let outbox else {

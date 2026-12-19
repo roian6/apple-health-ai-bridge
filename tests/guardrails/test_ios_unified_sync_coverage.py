@@ -153,6 +153,61 @@ def test_background_entry_points_pass_explicit_sync_reasons() -> None:
     assert "reason: .scheduledRefresh" in handler
 
 
+def _swift_body(path: Path, function: str) -> str:
+    code = SwiftLexer(path.read_text()).views().structure
+    opening = code.index("{\n", code.index(f"func {function}("))
+    return " ".join(code[opening + 1 : swift_block_end(code, opening)].split())
+
+
+def test_observer_snapshot_preserves_upload_admission_during_validation() -> None:
+    prepare = _swift_body(VIEW_MODEL, "preparePrivateStorageForUploadAdmission")
+    assert (
+        "privateStoragePreparations += 1 defer { privateStoragePreparations -= 1 }"
+        in prepare
+    )
+    snapshot = _swift_body(VIEW_MODEL, "directProcessingSnapshot")
+    unavailable = snapshot.split("privateStorageAdmissionReady, let outbox else { ")[1]
+    guard, action = unavailable.split(" { ", 1)
+    assert guard.split(" || ") == [
+        "if privateStoragePreparations == 0",
+        "!outboxIdentityMigrationReady",
+        "outbox == nil",
+    ]
+    assert action.startswith("automaticSyncRuntime?.suspendUploadAdmission() }")
+
+
+def test_grants_consume_their_own_queue_without_waiting_for_other_lookups() -> None:
+    runtime = SwiftLexer(AUTOMATIC_SYNC_RUNTIME.read_text()).views().structure
+    assert "finishSubmissions" not in runtime
+    assert _swift_body(AUTOMATIC_SYNC_RUNTIME, "refreshGrant").startswith(
+        "platform.consumeRefresh()"
+    )
+    assert _swift_body(AUTOMATIC_SYNC_RUNTIME, "processingGrant").startswith(
+        "BackgroundRefreshScheduler.noteProcessingRequestConsumed()"
+    )
+
+
+def test_missed_observer_recovery_does_not_depend_on_submission_result() -> None:
+    admission = _swift_body(AUTOMATIC_SYNC_RUNTIME, "observe")
+    assert (
+        admission.index("viewModel.admitAutomaticSyncObserver(")
+        < admission.index("viewModel.retryObserverRecoveryMarker(scope: scope)")
+        < admission.index("BackgroundRefreshScheduler.armObserverRetry(")
+    )
+
+
+def test_seal_measurements_belong_to_durable_enqueue_before_publication() -> None:
+    assert ".seal," not in _swift_body(VIEW_MODEL, "processAutomaticSyncType")
+    enqueue = _swift_body(VIEW_MODEL, "enqueuePayloads")
+    assert enqueue.index("try outbox.enqueueSequence(") < enqueue.index(".seal,")
+    sleep = _swift_body(VIEW_MODEL, "deliverPendingSleepTransition")
+    assert (
+        sleep.index("try outbox.enqueueIfAbsent(")
+        < sleep.index("stage(.seal,")
+        < sleep.index("try await store.savePendingForSync(trackedTransition,")
+    )
+
+
 def test_automatic_core_sync_uses_one_day_fallback_without_authorization() -> None:
     source = VIEW_MODEL.read_text()
 

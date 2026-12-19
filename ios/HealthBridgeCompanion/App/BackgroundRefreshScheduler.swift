@@ -32,13 +32,14 @@ enum BackgroundRefreshScheduler {
         processing.invalidate()
         requests.invalidate()
     }
-    #endif
 
+    // Test teardown can drain injected lookups after releasing their gates.
     private static var submissions: [UUID: Task<Void, Never>] = [:]
 
     static func finishSubmissions() async {
         for task in Array(submissions.values) { await task.value }
     }
+    #endif
 
     private static func arrange(
         _ queue: BackgroundRefreshRequestCoalescer, identifier: String,
@@ -72,20 +73,20 @@ enum BackgroundRefreshScheduler {
             reconcile(nil, false)
             return
         }
-        #endif
         let id = UUID()
         submissions[id] = Task { @MainActor in
             defer { submissions[id] = nil }
-            #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
             let existing = await pendingForTesting(identifier)
             reconcile(existing.0, existing.1)
-            #else
+        }
+        #else
+        Task { @MainActor in
             let pending = await BGTaskScheduler.shared.pendingTaskRequests()
             let existing = pending.first { $0.identifier == identifier }
             reconcile(existing.map { $0.earliestBeginDate ?? .distantPast },
                       (existing as? BGProcessingTaskRequest)?.requiresNetworkConnectivity ?? false)
-            #endif
         }
+        #endif
     }
 
     // Either a matching earlier request or a successful submission is a

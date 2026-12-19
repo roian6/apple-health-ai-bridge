@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.guardrails.mailbox_publication_guard import SwiftLexer
+from tests.guardrails.mailbox_publication_guard import SwiftLexer, swift_block_end
 
 ROOT = Path(__file__).resolve().parents[2]
 VIEW_MODEL = ROOT / "ios/HealthBridgeCompanion/App/HealthBridgeCompanionViewModel.swift"
@@ -750,23 +750,47 @@ def test_transient_private_storage_failure_is_retryable_not_destructive() -> Non
 
 
 def _grant_body(source: str, name: str) -> str:
-    start = source.index(f"private func {name}() async")
-    return source[start : source.index("\n    }", start)]
+    structure = SwiftLexer(source).views().structure
+    start = structure.index(f"private func {name}() async")
+    opening = structure.index("{", start)
+    return source[opening + 1 : swift_block_end(structure, opening)]
 
 
 def _assert_exit_retry(body: str) -> None:
-    retry = "defer { scheduleRetry(scope: scope) }"
-    assert body.count(retry) == 1
-    assert body.index(retry) < body.index("engine.requestRun(")
+    structure = SwiftLexer(body).views().structure
+    retries = list(
+        re.finditer(
+            r"\bdefer\s*\{\s*scheduleRetry\s*\(\s*scope\s*:\s*scope\s*\)\s*\}",
+            structure,
+        )
+    )
+    assert len(retries) == 1
+    prefix = structure[: retries[0].start()]
+    assert prefix.count("{") == prefix.count("}"), "Retry must cover the grant"
+    assert "#if" not in prefix
+    assert retries[0].end() < structure.index("engine.requestRun(")
 
 
 @pytest.mark.parametrize("grant", ["refreshGrant", "processingGrant"])
-def test_grant_guard_rejects_missing_exit_retry(grant: str) -> None:
+@pytest.mark.parametrize(
+    "replacement",
+    [
+        "",
+        "// RETRY",
+        "/* RETRY */",
+        'let text = "RETRY"',
+        "if false { RETRY }",
+        "#if false\nRETRY\n#endif",
+    ],
+)
+def test_grant_guard_rejects_missing_exit_retry(grant: str, replacement: str) -> None:
     runtime = AUTOMATIC_SYNC_RUNTIME.read_text()
     body = _grant_body(runtime, grant)
+    retry = "defer { scheduleRetry(scope: scope) }"
     mutated = runtime.replace(
-        body, body.replace("defer { scheduleRetry(scope: scope) }", "")
+        body, body.replace(retry, replacement.replace("RETRY", retry))
     )
+    assert mutated != runtime
     with pytest.raises(AssertionError):
         _assert_exit_retry(_grant_body(mutated, grant))
 

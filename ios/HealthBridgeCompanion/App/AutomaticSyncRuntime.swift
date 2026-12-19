@@ -318,8 +318,9 @@ final class AutomaticSyncRuntime {
     }
 
     func handleBackgroundRefresh() async {
+        // Consuming a grant reconciles its queue synchronously. A cold
+        // lookup for the other identifier must never delay this grant.
         await refreshGrant()
-        await BackgroundRefreshScheduler.finishSubmissions()
     }
 
     private func refreshGrant() async {
@@ -333,7 +334,6 @@ final class AutomaticSyncRuntime {
         platform.scheduleRefresh(viewModel)
         let initial = viewModel.directProcessingSnapshot()
         viewModel.stages(.grant, initial.pending)
-        await BackgroundRefreshScheduler.finishSubmissions()
         guard !stopped, scope == viewModel.backgroundRefreshConnectionGeneration,
               viewModel.canRevalidateBackgroundWork else { return }
         defer { scheduleRetry(scope: scope) }
@@ -349,9 +349,7 @@ final class AutomaticSyncRuntime {
     }
 
     func handleDirectProcessing() async -> Bool {
-        let result = await processingGrant()
-        await BackgroundRefreshScheduler.finishSubmissions()
-        return result
+        await processingGrant()
     }
 
     private func processingGrant() async -> Bool {
@@ -525,11 +523,6 @@ final class AutomaticSyncRuntime {
     private func retrySettled(_ id: UUID, confirmed: Bool) {
         guard let record = observers[id] else { return }
         observers[id]?.retryConfirmed = confirmed
-        if !confirmed {
-            // The dirty generation remains the obligation. If admission failed,
-            // retry the independent marker without claiming a successful write.
-            viewModel.retryObserverRecoveryMarker(scope: record.scope)
-        }
         if record.deferred { deferObservers([id]) }
     }
 
@@ -589,6 +582,14 @@ final class AutomaticSyncRuntime {
                     generation: generation, scope: scope, completion: completion, resumed: continuation)
                 acquired = acquireAssertion()
                 assertion = Date()
+                // A scheduled wake cannot recover a missing dirty generation.
+                // Retry the fallback once while there is still time, even if
+                // the scheduler confirms immediately or never calls back.
+                if generation == nil, !Task.isCancelled,
+                   platform.monotonic() + platform.safetyMargin < started + platform.observerLimit,
+                   viewModel.directApplicationState().remaining > platform.safetyMargin {
+                    viewModel.retryObserverRecoveryMarker(scope: scope)
+                }
                 BackgroundRefreshScheduler.armObserverRetry(viewModel: viewModel, scope: scope) { [weak self] confirmed in
                     self?.retrySettled(id, confirmed: confirmed)
                 }
