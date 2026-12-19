@@ -1,6 +1,7 @@
 import re
 from pathlib import Path
 
+from tests.guardrails import file_outbox_sources as outbox_sources
 from tests.guardrails.mailbox_diagnostic_visibility_guard import (
     assert_mailbox_failure_message,
     assert_mailbox_failure_projection,
@@ -645,7 +646,8 @@ def test_delivery_phase_wrappers_preserve_ack_processing_order() -> None:
     assert_new_mailbox_finalization_contract(source)
     assert_mailbox_journal_finalization_contract(
         (core / "OutboxDeliveryCoordinatorAck.swift").read_text(encoding="utf-8"),
-        (core / "FileOutbox.swift").read_text(encoding="utf-8"),
+        outbox_sources.MAILBOX.read_text(encoding="utf-8"),
+        outbox_sources.OUTBOX.read_text(encoding="utf-8"),
     )
 
     # A retained verified head can finalize before provider ACK scanning.
@@ -850,7 +852,7 @@ def test_foreground_ack_priority_is_committed_only_and_merges_accounting() -> No
 
 def test_foreground_priority_uses_head_snapshot_without_global_reconciliation() -> None:
     core = Path("ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore")
-    outbox = (core / "FileOutbox.swift").read_text(encoding="utf-8")
+    outbox = outbox_sources.MAILBOX.read_text(encoding="utf-8")
     snapshot_start = outbox.index("func pendingFIFOHeadSnapshot(")
     snapshot_end = outbox.index("public func pendingItems()", snapshot_start)
     snapshot = outbox[snapshot_start:snapshot_end]
@@ -878,8 +880,7 @@ def test_foreground_priority_uses_head_snapshot_without_global_reconciliation() 
 
 
 def test_fifo_head_snapshot_uses_metadata_only_logical_nutrition_head() -> None:
-    core = Path("ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore")
-    outbox = (core / "FileOutbox.swift").read_text(encoding="utf-8")
+    outbox = outbox_sources.MAILBOX.read_text(encoding="utf-8")
     physical_start = outbox.index("private func pendingFIFOHeadIndices(")
     logical_start = outbox.index(
         "private func logicalNutritionPendingFIFOHeadIndices(", physical_start
@@ -928,9 +929,9 @@ def test_fifo_head_snapshot_uses_metadata_only_logical_nutrition_head() -> None:
     finalization = outbox[finalization_start:finalization_end]
     assert "recordNutritionChildAcceptance(" in finalization
     assert "recovery: fifoHeadSnapshot == nil ? .immediate : .deferred" in finalization
-    acceptance_start = outbox.index("private func recordNutritionChildAcceptance(")
+    acceptance_start = outbox.index("\n    func recordNutritionChildAcceptance(")
     acceptance_end = outbox.index(
-        "private func recoverNutritionSplits()", acceptance_start
+        "\n    func recoverNutritionSplits()", acceptance_start
     )
     acceptance = outbox[acceptance_start:acceptance_end]
     assert "recovery: FileOutboxFinalizationRecovery" in acceptance
@@ -1013,9 +1014,7 @@ def test_foreground_priority_advances_published_exact_head() -> None:
 
 
 def test_post_commit_snapshot_uses_logical_membership() -> None:
-    outbox = Path(
-        "ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore/FileOutbox.swift"
-    ).read_text(encoding="utf-8")
+    outbox = outbox_sources.MAILBOX.read_text(encoding="utf-8")
     validation_start = outbox.index("private func validatedFIFOHeadSnapshot(")
     validation_end = outbox.index(
         "private func validateFIFOHeadArtifacts(", validation_start
@@ -1054,7 +1053,7 @@ def test_post_commit_snapshot_uses_logical_membership() -> None:
 
 def test_foreground_priority_defers_split_recovery() -> None:
     core = Path("ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore")
-    outbox = (core / "FileOutbox.swift").read_text(encoding="utf-8")
+    outbox = outbox_sources.OUTBOX.read_text(encoding="utf-8")
     public_start = outbox.index("public func acknowledgeFinalizationRecord(")
     cursor_start = outbox.index(
         "public func acknowledgeCursorCheckpoint(", public_start

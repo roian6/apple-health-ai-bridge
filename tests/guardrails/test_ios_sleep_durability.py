@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.guardrails import file_outbox_sources as outbox_sources
 from tests.guardrails.mailbox_publication_guard import SwiftLexer, swift_block_end
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -12,11 +13,6 @@ CORE = (
     ROOT
     / "ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore"
     / "StepCountSyncBatchFactory.swift"
-)
-FILE_OUTBOX = (
-    ROOT
-    / "ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore"
-    / "FileOutbox.swift"
 )
 FILE_OUTBOX_TESTS = (
     ROOT
@@ -230,7 +226,7 @@ def test_clear_pending_uploads_uses_durable_intent_and_removes_it_last() -> None
     ):
         assert helper.index(required_reset) < destructive_intent
 
-    outbox = FILE_OUTBOX.read_text(encoding="utf-8")
+    outbox = outbox_sources.OUTBOX.read_text(encoding="utf-8")
     completion = outbox.index("public static func completeConfirmedTerminalReset(")
     cleanup = outbox.index("private static func completeDestructiveRecovery(")
     assert "try completeDestructiveRecovery(" in outbox[completion:cleanup]
@@ -266,11 +262,9 @@ def test_private_storage_preflight_precedes_bootstrap_activation_and_fifo_flush(
 
 def test_rejected_sleep_epoch_recovery_is_durable_before_fifo_retirement() -> None:
     source = VIEW_MODEL.read_text(encoding="utf-8")
-    core = FILE_OUTBOX.read_text(encoding="utf-8")
+    core = outbox_sources.PROGRESS.read_text(encoding="utf-8")
     recovery_start = core.index("public enum SleepBaselineRejectionRecovery")
-    recovery_end = core.index(
-        "\npublic enum KeychainReceiverTokenStoreError", recovery_start
-    )
+    recovery_end = core.index("\nstruct SleepStorageOperationFailure", recovery_start)
     recovery = core[recovery_start:recovery_end]
     save = recovery.index(
         "await manifestStore.savePendingForSync(rejected, validate: check)"
@@ -487,7 +481,7 @@ def test_missing_outbox_and_unreadable_sleep_journal_fail_closed_and_stay_visibl
     assert "sleepStorageMayNeedRecovery()" in refresh
     probe_start = source.index("private static func sleepStorageMayNeedRecovery(")
     assert "store?.recoveryMayBeNeeded ?? true" in source[probe_start:refresh_start]
-    core = FILE_OUTBOX.read_text(encoding="utf-8")
+    core = outbox_sources.PROGRESS.read_text(encoding="utf-8")
     hint_start = core.index("public var recoveryMayBeNeeded: Bool")
     hint_end = core.index("@MainActor", hint_start)
     hint = core[hint_start:hint_end]
@@ -603,7 +597,7 @@ def test_sleep_baseline_uses_installation_source_and_ordered_epoch() -> None:
 
 def test_non_sleep_progress_is_receiver_scoped_and_fail_closed() -> None:
     view_model = VIEW_MODEL.read_text(encoding="utf-8")
-    file_outbox = FILE_OUTBOX.read_text(encoding="utf-8")
+    file_outbox = outbox_sources.PROGRESS.read_text(encoding="utf-8")
 
     assert 'versionedKeyPrefix = "receiver_binding_v1#"' in file_outbox
     assert (
@@ -908,7 +902,7 @@ def test_bg_task_cancellation_propagates_to_bootstrap_and_sync_children() -> Non
 def test_healthkit_queries_and_exclusive_gate_are_cancellation_aware() -> None:
     steps = HEALTHKIT_STEPS.read_text(encoding="utf-8")
     quantities = HEALTHKIT_QUANTITIES.read_text(encoding="utf-8")
-    gate = FILE_OUTBOX.read_text(encoding="utf-8")
+    gate = outbox_sources.TYPES.read_text(encoding="utf-8")
 
     assert "executeCancellableHealthKitQuery" in steps
     assert "healthStore.stop(query)" in steps

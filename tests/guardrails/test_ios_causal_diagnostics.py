@@ -2,6 +2,8 @@
 
 from pathlib import Path
 
+from tests.guardrails import file_outbox_sources as outbox_sources
+
 ROOT = Path(__file__).resolve().parents[2]
 IOS = ROOT / "ios/HealthBridgeCompanion"
 CORE = IOS / "Sources/HealthBridgeCompanionCore"
@@ -22,13 +24,14 @@ def test_each_automatic_healthkit_query_has_typed_start_and_result_seams() -> No
 
 
 def test_local_outbox_evidence_is_not_payload_or_receiver_proof() -> None:
-    source = (CORE / "FileOutbox.swift").read_text()
+    source = outbox_sources.JOURNAL.read_text()
     enqueue_start = source.index("public func enqueueSequence(")
     enqueue_end = source.index("func stageEnqueueSequenceForTesting", enqueue_start)
     enqueue = source[enqueue_start:enqueue_end]
     assert enqueue.index("commitEnqueueTransaction(") < enqueue.index(
         "noteDiagnosticEnqueue(items, complete: true, types: direct?.types ?? [])"
     )
+    source = outbox_sources.MAILBOX.read_text()
     assert "case .published, .providerObserved:" in source
     assert "case .ackVerified, .committedFinalized:" in source
     assert "case .terminalFailure:" in source
