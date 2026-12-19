@@ -194,6 +194,11 @@ public struct AutomaticSyncTypeResult: Equatable, Sendable {
              coverage: eligible ? .awaitingProof : .unresolved)
     }
 
+    // A foreground pack reserves this lane but cannot claim a durable upload.
+    static func stagedQuantityCovering(_ generations: [String: Int]) -> Self {
+        Self(disposition: .payloadEnqueued, coveredGenerations: generations, upload: Upload.none)
+    }
+
     public static func payloadEnqueuedCovering(_ generations: [String: Int]) -> Self {
         Self(disposition: .payloadEnqueued, coveredGenerations: generations)
     }
@@ -237,13 +242,18 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
         public let diagnosticRunID: UUID
         public let bootstrapBeforeRun: Bool
         public let processingRequestIDs: Set<UUID>
+        // Coalescing can select launchCatchUp as the diagnostic reason while
+        // a refresh, observer or processing grant shares the same pass.
+        let requiresBackgroundDelivery: Bool
 
         fileprivate init(
             reason: AutomaticSyncReason,
             diagnosticRunID: UUID,
             bootstrapBeforeRun: Bool,
-            processingRequestIDs: Set<UUID> = []
+            processingRequestIDs: Set<UUID> = [],
+            requiresBackgroundDelivery: Bool = false
         ) {
+            self.requiresBackgroundDelivery = requiresBackgroundDelivery || (reason != .launchCatchUp && reason != .manualSync)
             self.processingRequestIDs = processingRequestIDs
             self.reason = reason
             self.diagnosticRunID = diagnosticRunID
@@ -271,7 +281,8 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
                 reason: coalescedReason,
                 diagnosticRunID: coalescedRunID,
                 bootstrapBeforeRun: bootstrapBeforeRun || newer.bootstrapBeforeRun,
-                processingRequestIDs: processingRequestIDs.union(newer.processingRequestIDs)
+                processingRequestIDs: processingRequestIDs.union(newer.processingRequestIDs),
+                requiresBackgroundDelivery: requiresBackgroundDelivery || newer.requiresBackgroundDelivery
             )
         }
     }

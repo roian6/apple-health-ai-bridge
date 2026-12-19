@@ -2423,7 +2423,7 @@ final class MailboxForegroundLaunchCatchUpTests: XCTestCase {
         let eligibleTypeCodes = ["heart_rate", "steps"]
         try fixture.background.markPendingObserverTypeCodes(eligibleTypeCodes)
         let pending = try fixture.pending()
-        runtime.viewModel.prefersBackgroundHandoff = { true }
+        runtime.viewModel.directExecutionContext = { _, _ in .limited }
         let head = try fixture.enqueueWaitingSteps()
         _ = try await fixture.delivery().publishPendingFIFOHead()
         let headPayload = try Data(contentsOf: head.fileURL)
@@ -2899,7 +2899,7 @@ private final class MailboxLaunchFixture {
             },
             scheduleDirectBackgroundUploads: {
                 XCTFail("Mailbox fixtures must not schedule direct uploads")
-                return 0
+                return .init()
             },
             cancelInheritedLegacyUploads: {
                 if let cleanup { return await cleanup.wait() }
@@ -2927,6 +2927,7 @@ private final class MailboxLaunchFixture {
             },
             healthDataAvailable: { true }, backgroundDeliveryCoordinator: coordinator
         )
+        viewModel.directExecutionContext = { _, _ in .activeForeground }
         return HealthBridgeCompanionApplicationRuntime(viewModel: viewModel, automaticSyncPlatform: platform)
     }
 

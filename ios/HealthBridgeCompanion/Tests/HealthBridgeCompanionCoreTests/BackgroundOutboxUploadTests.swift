@@ -159,6 +159,25 @@ final class BackgroundOutboxUploadTests: XCTestCase {
         XCTAssertEqual(leased, [first.id])
     }
 
+    func testPublicationKeepsResumedOwnersAcrossIndependentFailure() throws {
+        let outbox = try FileOutbox(directory: temporaryDirectory())
+        let items = try ["a", "b", "c"].map { try outbox.enqueueForTesting(Data($0.utf8)) }
+        var resumed = Set<String>()
+        let transport = DirectHTTPTransport(
+            receiverURL: try XCTUnwrap(URL(string: "https://receiver.example.test/v1/batches")),
+            bearerToken: "synthetic", receiverGeneration: "g1", receiverBindingID: "binding-a",
+            alreadyScheduledItemIDs: []
+        ) { plan in
+            if plan.itemID == items[1].id { throw CocoaError(.fileWriteUnknown) }
+            XCTAssertTrue(resumed.insert(plan.itemID).inserted)
+        }
+        let result = try transport.publish(items)
+        XCTAssertEqual(result.resumed, resumed)
+        XCTAssertEqual(Array(result.failures.keys), [items[1].id])
+        XCTAssertEqual(resumed, [items[0].id, items[2].id])
+        XCTAssertEqual(try outbox.pendingItems(), items)
+    }
+
     func testPlannerRejectsEmptyTokenBeforeScheduling() throws {
         let receiverURL = try XCTUnwrap(URL(string: "https://receiver.example.test/v1/batches"))
 
