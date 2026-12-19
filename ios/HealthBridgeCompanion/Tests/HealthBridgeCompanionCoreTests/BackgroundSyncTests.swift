@@ -225,7 +225,7 @@ final class BackgroundSyncTests: XCTestCase {
     }
 
     func testObserverRecoveryMarkerCannotClaimFailedSynchronization() throws {
-        final class Defaults: UserDefaults, @unchecked Sendable {
+        final class Defaults: UserDefaults {
             var fail = true
             override func synchronize() -> Bool { !fail && super.synchronize() }
         }

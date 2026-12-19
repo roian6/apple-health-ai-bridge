@@ -7131,11 +7131,11 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 throw KeychainReceiverTokenStoreError.unavailable
             }
             try outbox.requireUploadAdmission()
-            var snapshot = try sleepOperationSnapshot(
+            let snapshot = MainActorBox(try sleepOperationSnapshot(
                 store: sleepManifestStore, outbox: outbox, automatic: executionMode == .automatic
-            )
+            ))
             let validateSnapshot = { @MainActor in
-                try self.validateSleepOperation(snapshot, store: sleepManifestStore, outbox: outbox)
+                try self.validateSleepOperation(snapshot.value, store: sleepManifestStore, outbox: outbox)
             }
             let pending: SleepSyncPendingTransition?
             do {
@@ -7198,8 +7198,8 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                     _ = try sleepResetEpochStore.reserveEpoch(
                         after: pendingTransition.manifest.baselineResetEpoch ?? 0
                     )
-                    snapshot.storage = try sleepManifestStore.revisionForSync()
-                    snapshot.fifo = try outbox.pendingItems()
+                    snapshot.value.storage = try sleepManifestStore.revisionForSync()
+                    snapshot.value.fifo = try outbox.pendingItems()
                     refreshPendingOutboxCount()
                 } else {
                     if matchesCurrentConnection {
@@ -7219,8 +7219,8 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                             return delivered
                         }
                         failureStage = .store
-                        snapshot.storage = try sleepManifestStore.revisionForSync()
-                        snapshot.fifo = try outbox.pendingItems()
+                        snapshot.value.storage = try sleepManifestStore.revisionForSync()
+                        snapshot.value.fifo = try outbox.pendingItems()
                         let remaining = try await sleepManifestStore.loadPendingForSync(validate: validateSnapshot)
                         try validateSnapshot()
                         if remaining != nil {
@@ -7238,7 +7238,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                         }
                         try validateSnapshot()
                         try sleepManifestStore.resetSynchronizationState()
-                        snapshot.storage = try sleepManifestStore.revisionForSync()
+                        snapshot.value.storage = try sleepManifestStore.revisionForSync()
                         refreshPendingOutboxCount()
                     }
                 }
@@ -7393,10 +7393,10 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                     throw SleepResetEpochStoreError.invalidStoredEpoch
                 }
                 try sleepResetEpochStore.reservePlannedEpoch(epoch)
-                snapshot.storage = try await sleepManifestStore.saveManifestForSync(reservation, validate: validate)
+                snapshot.value.storage = try await sleepManifestStore.saveManifestForSync(reservation, validate: validate)
                 try validate()
             }
-            snapshot.storage = try await sleepManifestStore.savePendingForSync(pendingTransition, validate: validate)
+            snapshot.value.storage = try await sleepManifestStore.savePendingForSync(pendingTransition, validate: validate)
             try validate()
             refreshPendingOutboxCount()
             failureStage = .transport
@@ -8796,9 +8796,9 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             }
         }
 
-        var snapshot = try sleepOperationSnapshot(store: sleepManifestStore, outbox: outbox)
+        let snapshot = MainActorBox(try sleepOperationSnapshot(store: sleepManifestStore, outbox: outbox))
         let validate = { @MainActor in
-            try self.validateSleepOperation(snapshot, store: sleepManifestStore, outbox: outbox)
+            try self.validateSleepOperation(snapshot.value, store: sleepManifestStore, outbox: outbox)
         }
         @MainActor func migrationMustWait(for transition: SleepSyncPendingTransition, backgroundOwned: Bool) throws -> Bool {
             try validate()
@@ -8822,21 +8822,21 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             if try outbox.acceptedFinalizationHold()?.reason == .proofMissing {
                 var evidence = LegacySleepEvidence.mismatch
                 if let pending = loadedTransition, let id = pending.outboxItemID,
-                   pending.receiverBindingID == snapshot.binding, pending.connectionGeneration == snapshot.generation,
-                   pending.manifest.receiverSettingsGeneration == snapshot.generation,
+                   pending.receiverBindingID == snapshot.value.binding, pending.connectionGeneration == snapshot.value.generation,
+                   pending.manifest.receiverSettingsGeneration == snapshot.value.generation,
                    pending.rejectedMinimumResetEpoch == nil,
                    try await SleepSyncValueWork.run({ manifest == pending.manifest }) {
                     evidence = .candidate(id)
                 }
                 try validate()
-                legacySleepEvidence = (snapshot.storage, snapshot.binding, snapshot.generation, evidence)
+                legacySleepEvidence = (snapshot.value.storage, snapshot.value.binding, snapshot.value.generation, evidence)
             }
         } catch is CancellationError {
             throw CancellationError()
         } catch {
             try validate()
             guard try sleepFinalizationHold(in: outbox)?.reason == .proofMissing else { throw error }
-            legacySleepEvidence = (snapshot.storage, snapshot.binding, snapshot.generation, .unreadable)
+            legacySleepEvidence = (snapshot.value.storage, snapshot.value.binding, snapshot.value.generation, .unreadable)
             loadedTransition = nil
         }
         try validate()
@@ -8850,7 +8850,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                let item = try await matchingPendingSleepOutboxItems(pendingTransition, in: outbox).first {
                 try validate()
                 pendingTransition = pendingTransition.assigningOutboxItemID(item.id)
-                snapshot.storage = try await withSleepStorageOrigin {
+                snapshot.value.storage = try await withSleepStorageOrigin {
                     try await sleepManifestStore.savePendingForSync(pendingTransition, validate: validate)
                 }
                 try validate()
@@ -8866,7 +8866,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                         minimumResetEpoch: rejectedFloor
                     )
                 )
-                try validateSleepOperationContext(snapshot, store: sleepManifestStore, outbox: outbox)
+                try validateSleepOperationContext(snapshot.value, store: sleepManifestStore, outbox: outbox)
                 privateStorageAdmissionReady = true
                 return
             }
@@ -8894,8 +8894,8 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                     outbox.noteDiagnosticDelivery(itemID: item.id, outcome: .retired)
                 }
                 try sleepManifestStore.resetSynchronizationState()
-                snapshot.storage = try sleepManifestStore.revisionForSync()
-                snapshot.fifo = try outbox.pendingItems()
+                snapshot.value.storage = try sleepManifestStore.revisionForSync()
+                snapshot.value.fifo = try outbox.pendingItems()
             }
         }
 
@@ -8913,7 +8913,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 }
                 _ = try sleepResetEpochStore.reserveEpoch(after: manifest.baselineResetEpoch ?? 0)
                 try sleepManifestStore.resetSynchronizationState()
-                snapshot.storage = try sleepManifestStore.revisionForSync()
+                snapshot.value.storage = try sleepManifestStore.revisionForSync()
             }
         }
         try validate()

@@ -210,7 +210,7 @@ private struct Todo7URLProtocolResponse {
     let body: Data
 }
 
-private final class Todo7URLProtocol: URLProtocol, @unchecked Sendable {
+private final class Todo7URLProtocol: URLProtocol {
     nonisolated(unsafe) static var requestHandler: ((URLRequest) throws -> Todo7URLProtocolResponse)?
 
     override class func canInit(with request: URLRequest) -> Bool { true }
