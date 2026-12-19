@@ -39,12 +39,13 @@ class DescriptorLifetime:
     sidecars: set[_Identity] = field(default_factory=set)
 
     def reclaim_unlinked_sidecars(self) -> None:
-        # Called under transitions after SQLite close or a failed open.
+        # Even the sole user can hand off to a new scope before flock release.
+        # Reclaim under transitions after every SQLite close or failed open.
         # Once unlinked, SQLite cannot reopen an inode by path. It can still
         # hold POSIX locks through an existing descriptor, so only close a
         # group of aliases if every descriptor for that inode is retired.
         with _MUTEX:
-            if self.users == 1 or not self.sidecars:
+            if not self.sidecars:
                 return
             candidates: dict[int, _Identity] = {}
             for fd in self.retired:
@@ -101,7 +102,12 @@ def database_descriptor_lifetime(
             identity = (entry.st_dev, entry.st_ino)
         except FileNotFoundError:
             identity = None
-        owner = _OWNERS.get(identity) if identity is not None else None
+        owner = _inode_owner(identity) if identity is not None else None
+        # SQLite would close its own descriptor on a failed database open,
+        # releasing any process locks on the sidecar before we could intervene.
+        if owner is not None and identity in owner.sidecars:
+            message = "invalid database file: active SQLite sidecar"
+            raise OSError(message)
         owner = owner or _OWNERS.get(path) or DescriptorLifetime()
         limit = _BACKGROUND_LIMIT if background else _MAX_RETIRED
         if owner.users + len(owner.retired) >= limit:
@@ -164,18 +170,30 @@ def register_database_descriptor(fd: int, *, writable: bool, sidecar: bool) -> N
     entry = os.fstat(fd)
     identity = (entry.st_dev, entry.st_ino)
     with _MUTEX:
-        existing = _OWNERS.setdefault(identity, owner)
-        if existing is not owner:
+        existing = _inode_owner(identity)
+        if existing is not None and existing is not owner:
             message = "database identity changed during descriptor acquisition"
             raise OSError(message)
+        _OWNERS[identity] = owner
         owner.validated[fd] = (*identity, writable)
         if sidecar:
             owner.sidecars.add(identity)
 
 
+def _inode_owner(identity: _Identity) -> DescriptorLifetime | None:
+    # Check before claiming an inode for a new scope as well as at retirement.
+    owner = _OWNERS.get(identity)
+    if owner is None:
+        owner = _shared_memory_owner(identity)
+        if owner is not None:
+            _OWNERS[identity] = owner
+    return owner
+
+
 def _shared_memory_owner(identity: _Identity) -> DescriptorLifetime | None:
     # A caller can switch to WAL inside a transaction scope, creating shared
-    # memory after validation. Check active database paths on rejected links.
+    # memory after validation. A rejected alias can disappear before retirement,
+    # so match active shared memory by inode regardless of the current link count.
     for path, owner in _OWNERS.items():
         if not isinstance(path, Path):
             continue
@@ -198,11 +216,7 @@ def retire_database_descriptor(
     with _MUTEX:
         entry = os.fstat(fd)
         identity = (entry.st_dev, entry.st_ino)
-        owner = _OWNERS.get(identity)
-        if owner is None and entry.st_nlink > 1:
-            owner = _shared_memory_owner(identity)
-            if owner is not None:
-                _OWNERS[identity] = owner
+        owner = _inode_owner(identity)
         if owner is None and database_file:
             owner = _CURRENT.get()
             # A sidecar unlinked between open and validation is eligible for

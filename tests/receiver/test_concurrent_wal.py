@@ -5,6 +5,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
+from queue import Queue
 from threading import Barrier, Event, current_thread
 from typing import TYPE_CHECKING
 
@@ -16,6 +17,7 @@ from health_bridge.receiver.diagnostics import ReceiverDiagnostics
 from health_bridge.receiver.tokens import create_receiver_token
 from health_bridge.storage import _database_lock_files as lock_files
 from health_bridge.storage import database
+from health_bridge.storage._database_descriptors import current_descriptor_lifetime
 from health_bridge.storage._database_locks import (
     receiver_generation,
     register_receiver_start,
@@ -38,7 +40,9 @@ from tests.receiver.test_legacy_http_contract import (
 if TYPE_CHECKING:
     import sqlite3
     from collections.abc import Generator
+    from concurrent.futures import Future
     from subprocess import Popen
+    from typing import Literal
 
     from health_bridge.contract import HealthBridgeBatchV1
     from health_bridge.storage.models import IngestResult
@@ -86,6 +90,65 @@ def test_wal_turnover_drains_descriptors_with_overlapping_access(
                     assert fetch_one_int(other, "select count(*) from sync_runs") == 0
         reply = post_raw_batch(port, TOKEN, FIXTURE_PATH.read_bytes())
         assert (reply.status, reply.body) == (202, SUCCESS_BODY)
+    assert _committed(db) == 1
+
+
+@pytest.mark.parametrize("rounds", [7, 127])
+def test_wal_handoffs_reclaim_sidecars_before_unlock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rounds: int
+) -> None:
+    db = _wal_store(tmp_path)
+    _disable_diagnostic_saves(monkeypatch)
+    # Darwin holds a stable lock instead of flocking the database itself.
+    target = Path(f"{db}.access.lock") if sys.platform == "darwin" else db
+    identity = target.stat()
+    unlock = lock_files.flock_unlock
+    paused = Queue[tuple[Event, int]]()
+
+    def pause_before_unlock(fd: int) -> None:
+        if current_thread().name.startswith("handoff") and os.path.samestat(
+            os.fstat(fd), identity
+        ):
+            retired = current_descriptor_lifetime().retired
+            resume = Event()
+            paused.put((resume, sum(os.fstat(item).st_nlink == 0 for item in retired)))
+            assert resume.wait(10)
+        unlock(fd)
+
+    def read(previous: Future[None] | None, resume: Event) -> None:
+        with connect_database(db) as connection:
+            # Admit the next scope after SQLite closes, then let its predecessor
+            # fully exit so each SQLite close sees exactly one user.
+            resume.set()
+            if previous is not None:
+                previous.result(timeout=5)
+            assert fetch_one_int(connection, "select count(*) from sync_runs") == 0
+
+    monkeypatch.setattr(lock_files, "flock_unlock", pause_before_unlock)
+    with (
+        running_receiver(db) as port,
+        ThreadPoolExecutor(max_workers=2, thread_name_prefix="handoff") as pool,
+    ):
+        reader = None
+        resume = Event()
+        peak_deleted = 0
+        try:
+            for _ in range(rounds):
+                reader = pool.submit(read, reader, resume)
+                resume, deleted = paused.get(timeout=5)
+                peak_deleted = max(peak_deleted, deleted)
+            if rounds == 7:
+                with connect_database(db, nonblocking=True) as background:
+                    assert (
+                        fetch_one_int(background, "select count(*) from sync_runs") == 0
+                    )
+            reply = post_raw_batch(port, TOKEN, FIXTURE_PATH.read_bytes())
+            assert (reply.status, reply.body) == (202, SUCCESS_BODY)
+            assert peak_deleted == 0
+        finally:
+            resume.set()
+        assert reader is not None
+        reader.result(timeout=5)
     assert _committed(db) == 1
 
 
@@ -160,6 +223,73 @@ def test_unlinked_shm_preserves_active_writer_exclusion(
             shm.unlink()
 
 
+def _substitute_shm_on_open(
+    patch: pytest.MonkeyPatch,
+    db: Path,
+    alias: Path,
+    *,
+    unlink: Literal["before_stat", "after_stat", "never"],
+) -> None:
+    alias.touch(mode=0o600)
+    real_open = os.open
+    real_fstat = os.fstat
+    alias_fd = None
+
+    def substitute(
+        path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        flags: int,
+        mode: int = 0o777,
+        *,
+        dir_fd: int | None = None,
+    ) -> int:
+        nonlocal alias_fd
+        if path == alias and not flags & os.O_EXCL:
+            alias.unlink()
+            alias.hardlink_to(Path(f"{db}-shm"))
+            alias_fd = real_open(path, flags, mode, dir_fd=dir_fd)
+            if unlink == "before_stat":
+                alias.unlink()
+            return alias_fd
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    def unlink_after_stat(fd: int) -> os.stat_result:
+        entry = real_fstat(fd)
+        if fd == alias_fd and entry.st_nlink == 2:
+            # Validation sees the hard link, retirement sees only the original.
+            alias.unlink()
+            assert real_fstat(fd).st_nlink == 1
+        return entry
+
+    patch.setattr(os, "open", substitute)
+    if unlink == "after_stat":
+        patch.setattr(os, "fstat", unlink_after_stat)
+
+
+@pytest.mark.parametrize("target", ["shm", "alias", "substitution"])
+def test_rejected_database_alias_preserves_writer_exclusion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str
+) -> None:
+    db = tmp_path / "receiver.sqlite"
+    database.initialize_database(db)
+    alias = tmp_path / "other.sqlite"
+    with _competing_writer(db), monkeypatch.context() as patch:
+        # Neither scope admission nor descriptor registration may claim an
+        # active writer's newly created shared memory for another database.
+        if target == "substitution":
+            _substitute_shm_on_open(patch, db, alias, unlink="before_stat")
+        elif target == "alias":
+            alias.hardlink_to(Path(f"{db}-shm"))
+        path = Path(f"{db}-shm") if target == "shm" else alias
+        try:
+            with (
+                pytest.raises(OSError, match=r"invalid database file|identity changed"),
+                connect_database(path),
+            ):
+                pytest.fail("accepted shared memory as a database")
+        finally:
+            alias.unlink(missing_ok=True)
+
+
 @pytest.mark.parametrize(
     "suffix", [".receiver.lock", ".access.lock", ".lifecycle.lock"]
 )
@@ -200,31 +330,24 @@ def test_rejected_shm_alias_preserves_writer_exclusion(
     "suffix", [".receiver.lock", ".pre-008_delivery_receipts.sha256"]
 )
 @pytest.mark.parametrize("switch_to_wal", [False, True])
+@pytest.mark.parametrize("unlink_alias", [False, True])
 def test_shm_alias_substituted_during_open_preserves_writer_exclusion(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str, *, switch_to_wal: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    suffix: str,
+    *,
+    switch_to_wal: bool,
+    unlink_alias: bool,
 ) -> None:
     db = _wal_store(tmp_path)
     if switch_to_wal:
         with connect_database(db) as setup:
             assert setup.execute("pragma journal_mode=delete").fetchone() == ("delete",)
     lock = Path(f"{db}{suffix}")
-    lock.touch(mode=0o600)
-    real_open = os.open
-
-    def substitute(
-        path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
-        flags: int,
-        mode: int = 0o777,
-        *,
-        dir_fd: int | None = None,
-    ) -> int:
-        if path == lock and not flags & os.O_EXCL:
-            lock.unlink()
-            lock.hardlink_to(Path(f"{db}-shm"))
-        return real_open(path, flags, mode, dir_fd=dir_fd)
-
     with _competing_writer(db), monkeypatch.context() as patch:
-        patch.setattr(os, "open", substitute)
+        _substitute_shm_on_open(
+            patch, db, lock, unlink="after_stat" if unlink_alias else "never"
+        )
         try:
             if suffix == ".receiver.lock":
                 with pytest.raises(OSError, match="invalid database lock file"):
@@ -232,8 +355,9 @@ def test_shm_alias_substituted_during_open_preserves_writer_exclusion(
             else:
                 with pytest.raises(OSError, match="private regular file"):
                     _ = read_regular_file(lock)
+            assert lock.exists() is not unlink_alias
         finally:
-            lock.unlink()
+            lock.unlink(missing_ok=True)
 
 
 @pytest.mark.parametrize("background", [False, True])
