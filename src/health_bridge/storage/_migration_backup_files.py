@@ -4,11 +4,9 @@ import re
 import shutil
 import stat
 import tempfile
-from collections.abc import Generator
-from contextlib import contextmanager
 from enum import StrEnum
 from pathlib import Path
-from typing import BinaryIO, Final
+from typing import Final
 
 from health_bridge.private_files import (
     PRIVATE_FILE_MODE,
@@ -16,7 +14,6 @@ from health_bridge.private_files import (
     ensure_private_directory,
     write_private_text_file,
 )
-from health_bridge.storage._database_descriptors import retire_database_descriptor
 
 DELIVERY_RECEIPT_MIGRATION_ID: Final = "008_delivery_receipts"
 HASH_PAIR_PATTERN: Final = re.compile(
@@ -84,6 +81,7 @@ def restore_delivery_receipt_backup_locked(
 
 def atomic_copy_private(source: Path, destination: Path) -> None:
     ensure_private_directory(destination.parent)
+    source_fd = _open_regular_file(source)
     temp_fd = -1
     temp_path: Path | None = None
     try:
@@ -95,9 +93,10 @@ def atomic_copy_private(source: Path, destination: Path) -> None:
         temp_path = Path(temp_name)
         apply_private_file_mode(temp_fd, temp_path)
         with (
-            _open_regular_file(source) as source_file,
+            os.fdopen(source_fd, "rb") as source_file,
             os.fdopen(temp_fd, "wb") as destination_file,
         ):
+            source_fd = -1
             temp_fd = -1
             _ = shutil.copyfileobj(source_file, destination_file)
             destination_file.flush()
@@ -113,6 +112,8 @@ def atomic_copy_private(source: Path, destination: Path) -> None:
         finally:
             os.close(directory_fd)
     finally:
+        if source_fd >= 0:
+            os.close(source_fd)
         if temp_fd >= 0:
             os.close(temp_fd)
         if temp_path is not None:
@@ -121,39 +122,32 @@ def atomic_copy_private(source: Path, destination: Path) -> None:
 
 def file_sha256(path: Path) -> str:
     digest = hashlib.sha256()
-    with _open_regular_file(path) as file:
+    fd = _open_regular_file(path)
+    with os.fdopen(fd, "rb") as file:
         while chunk := file.read(1024 * 1024):
             digest.update(chunk)
     return digest.hexdigest()
 
 
 def read_regular_file(path: Path) -> bytes:
-    with _open_regular_file(path) as file:
+    fd = _open_regular_file(path)
+    with os.fdopen(fd, "rb") as file:
         return file.read()
 
 
-@contextmanager
-def _open_regular_file(path: Path) -> Generator[BinaryIO, None, None]:
-    _validate_regular_file(path, path.stat(follow_symlinks=False))
+def _open_regular_file(path: Path) -> int:
     flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(path, flags)
-    try:
-        _validate_regular_file(path, os.fstat(fd))
-        with os.fdopen(fd, "rb", closefd=False) as file:
-            yield file
-    finally:
-        # The source can be the live database, or a rejected sidecar alias.
-        retire_database_descriptor(fd, database_file=False)
-
-
-def _validate_regular_file(path: Path, opened: os.stat_result) -> None:
+    opened = os.fstat(fd)
     if (
         not stat.S_ISREG(opened.st_mode)
         or opened.st_nlink != 1
         or stat.S_IMODE(opened.st_mode) != PRIVATE_FILE_MODE
     ):
+        os.close(fd)
         message = f"migration backup path is not a private regular file: {path}"
         raise OSError(message)
+    return fd
 
 
 def read_hash_pair(path: Path) -> tuple[str, str] | None:

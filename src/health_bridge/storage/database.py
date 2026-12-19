@@ -1,18 +1,18 @@
 import os
 import sqlite3
 from collections.abc import Generator
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Final
 
-from health_bridge.private_files import apply_private_file_mode
+from health_bridge.private_files import (
+    apply_private_file_mode,
+)
 from health_bridge.storage._database_descriptors import (
-    SQLITE_PRIVATE_SIDECAR_SUFFIXES,
-    current_descriptor_lifetime,
-    resolve_database_path,
     retire_database_descriptor,
 )
 from health_bridge.storage._database_lock_files import (
+    SQLITE_PRIVATE_SIDECAR_SUFFIXES,
     open_database_lock_fd,
     require_path_identity,
     require_quiescent_database,
@@ -38,10 +38,8 @@ from health_bridge.storage._query_database import (
     DatabaseReadError,
     connect_query_database,
 )
-from health_bridge.storage.sqlite_rows import fetch_one_int
 
 __all__ = [
-    "DatabaseCleanupError",
     "connect_database",
     "connect_readonly_database",
     "database_access_lock",
@@ -73,27 +71,21 @@ MIGRATION_IDS: Final = (
 
 def _protect_database_files(db_path: Path, *, create: bool) -> tuple[int, int]:
     identity = _protect_database_file(db_path, create=create)
-    _protect_sidecars(db_path)
-    return identity
-
-
-def _protect_sidecars(db_path: Path) -> None:
     for suffix in SQLITE_PRIVATE_SIDECAR_SUFFIXES:
-        _protect_sidecar(Path(f"{db_path}{suffix}"))
-
-
-def _protect_sidecar(path: Path) -> None:
-    with suppress(FileNotFoundError):
-        _ = path.stat(follow_symlinks=False)
-        _ = _protect_database_file(path, create=False, optional_sidecar=True)
+        sidecar = Path(f"{db_path}{suffix}")
+        if not sidecar.exists() and not sidecar.is_symlink():
+            continue
+        try:
+            _ = _protect_database_file(sidecar, create=False, optional_sidecar=True)
+        except FileNotFoundError:
+            continue
+    return identity
 
 
 def _protect_database_file(
     path: Path, *, create: bool, optional_sidecar: bool = False
 ) -> tuple[int, int]:
-    fd = open_database_lock_fd(
-        path, create=create, optional_sidecar=optional_sidecar, reuse=True
-    )
+    fd = open_database_lock_fd(path, create=create, optional_sidecar=optional_sidecar)
     try:
         entry = os.fstat(fd)
         require_path_identity(path, entry)
@@ -103,103 +95,55 @@ def _protect_database_file(
         retire_database_descriptor(fd)
 
 
-class DatabaseCleanupError(OSError):
-    """The transaction completed before connection or lock cleanup failed."""
-
-
 @contextmanager
 def connect_database(
-    db_path: Path,
-    *,
-    nonblocking: bool = False,
+    db_path: Path, *, nonblocking: bool = False
 ) -> Generator[sqlite3.Connection, None, None]:
-    with _transaction(db_path, exclusive=False, nonblocking=nonblocking) as connection:
+    with (
+        database_lifecycle_lock(
+            db_path, exclusive=False, create=not nonblocking, nonblocking=nonblocking
+        ),
+        _connect_database_under_lifecycle(
+            db_path, nonblocking=nonblocking
+        ) as connection,
+    ):
         yield connection
 
 
 @contextmanager
-def _transaction(
-    db_path: Path, *, exclusive: bool, nonblocking: bool = False
+def _connect_database_under_lifecycle(
+    db_path: Path,
+    *,
+    nonblocking: bool = False,
 ) -> Generator[sqlite3.Connection, None, None]:
-    completed = False
-    try:
-        with (
-            database_lifecycle_lock(
-                db_path,
-                exclusive=exclusive,
-                create=not nonblocking,
-                nonblocking=nonblocking,
-            ),
-            database_access_lock(
-                db_path,
-                exclusive=False,
-                create=not nonblocking,
-                nonblocking=nonblocking,
-                background=nonblocking,
-            ),
-            _open_database(db_path, nonblocking=nonblocking) as (connection, identity),
-        ):
-            with connection:
-                try:
-                    yield connection
-                finally:
-                    # A failed privacy/identity check must abort a pending
-                    # transaction, never report failure after its commit.
-                    with current_descriptor_lifetime().transitions:
-                        _verify_database_files(
-                            db_path, identity, create=not nonblocking
-                        )
-            completed = True
-    except (sqlite3.Error, OSError) as exc:
-        if completed:
-            message = "database cleanup failed after transaction completion"
-            raise DatabaseCleanupError(message) from exc
-        raise
-
-
-@contextmanager
-def _open_database(
-    db_path: Path, *, nonblocking: bool
-) -> Generator[tuple[sqlite3.Connection, tuple[int, int]], None, None]:
-    owner = current_descriptor_lifetime()
-    # SQLite deletes WAL sidecars at last close. Serialize that transition
-    # with validation and reopen, without serializing caller transactions.
-    connection = None
-    try:
-        with owner.transitions:
-            identity = _protect_database_files(db_path, create=not nonblocking)
+    with database_access_lock(
+        db_path, exclusive=False, create=not nonblocking, nonblocking=nonblocking
+    ):
+        protected_identity = _protect_database_files(db_path, create=not nonblocking)
+        try:
             connection = (
                 sqlite3.connect(
-                    f"{resolve_database_path(db_path, strict=True).as_uri()}?mode=rw",
+                    f"{db_path.resolve(strict=True).as_uri()}?mode=rw",
                     uri=True,
                     timeout=0.05,
                 )
                 if nonblocking
                 else sqlite3.connect(db_path)
             )
-            _verify_database_files(db_path, identity, create=not nonblocking)
-        _ = connection.execute("pragma foreign_keys = on")
-        # A bare connection cannot pin WAL sidecars. Read outside transitions
-        # so a writer can validate and commit while this read is blocked.
-        # SQLite itself pins the linked sidecars once the read succeeds.
-        _ = fetch_one_int(connection, "pragma schema_version")
-        # The first read can create both WAL files after initial validation.
-        with owner.transitions:
-            _protect_sidecars(db_path)
-        yield connection, identity
-    finally:
-        with owner.transitions:
-            if connection is not None:
+            try:
+                with connection:
+                    opened_identity = _protect_database_files(
+                        db_path, create=not nonblocking
+                    )
+                    if opened_identity != protected_identity:
+                        message = f"database path changed before SQLite open: {db_path}"
+                        raise OSError(message)
+                    _ = connection.execute("pragma foreign_keys = on")
+                    yield connection
+            finally:
                 connection.close()
-            owner.reclaim_unlinked_sidecars()
-
-
-def _verify_database_files(
-    db_path: Path, expected: tuple[int, int], *, create: bool
-) -> None:
-    if _protect_database_files(db_path, create=create) != expected:
-        message = f"database path changed before SQLite open: {db_path}"
-        raise OSError(message)
+        finally:
+            _ = _protect_database_files(db_path, create=not nonblocking)
 
 
 @contextmanager
@@ -223,7 +167,7 @@ def connect_readonly_database(
         nonblocking=True,
     ):
         require_quiescent_database(db_path)
-        resolved = resolve_database_path(db_path, strict=True)
+        resolved = db_path.resolve(strict=True)
         uri = f"{resolved.as_uri()}?mode=ro&immutable=1"
         connection = sqlite3.connect(uri, uri=True)
         try:
@@ -246,7 +190,10 @@ def initialize_database(db_path: Path) -> None:
         except sqlite3.Error:
             connection.rollback()
             pre_receipt_recheck_required = True
-    with _transaction(db_path, exclusive=True) as connection:
+    with (
+        database_lifecycle_lock(db_path, exclusive=True, create=True),
+        _connect_database_under_lifecycle(db_path) as connection,
+    ):
         if pre_receipt_recheck_required:
             _apply_pre_receipt_migrations(connection, db_path)
         _apply_migration(connection, DELIVERY_RECEIPT_MIGRATION_ID, db_path)

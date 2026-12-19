@@ -183,9 +183,12 @@ Migration `015_receiver_diagnostics` adds local HTTP counts for the current
 and previous 1,439 UTC minutes. Duration buckets (JSON only) count request
 handling through response selection below 100 ms (`under_100_ms`) or above
 one second (`over_1s`). The remaining requests took 100–1,000 ms.
-Counters update asynchronously. The service can drop observations when its
-queue fills or database access is busy. It reports losses on the next
-successful write. Shutdown allows up to half a second to drain the queue.
+The receiver groups observations in memory and writes counters periodically.
+It defers counter and heartbeat writes when open database readers leave
+limited capacity for uploads. It can drop observations when the queue or
+pending counts reach capacity, or when database writes fail. The next
+successful write reports losses. Shutdown allows up to half a second to
+drain the queue. Unsaved counts are lost when the receiver exits.
 Migration `017_receiver_service_generation` prevents an older writer from
 marking a replacement service as stopped. The receiver records startup order
 in a private `<database>.receiver.lock` file so clock changes cannot reverse it.

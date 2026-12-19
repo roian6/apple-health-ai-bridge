@@ -17,9 +17,12 @@ from threading import Event, Lock, Thread
 from typing import TYPE_CHECKING, Final, final
 
 from health_bridge.receiver.diagnostic_log import DiagnosticLog
-from health_bridge.storage._database_locks import (
+from health_bridge.receiver.service_generation import (
     receiver_generation,
     register_receiver_start,
+)
+from health_bridge.storage._database_descriptors import (
+    background_diagnostic_headroom_available,
 )
 from health_bridge.storage.database import connect_database
 
@@ -139,8 +142,12 @@ def _prune_http(connection: sqlite3.Connection) -> None:
 
 
 _CAPACITY: Final = 256
-_FLUSH_SECONDS: Final = 0.05
+_POLL_SECONDS: Final = 0.05
+_FLUSH_SECONDS: Final = 0.2
 _DRAIN_SECONDS: Final = 0.5
+# A pinned WAL reader retains roughly ten descriptors per connection. Allow
+# one background save alongside it and leave room for six four-open uploads.
+_MIN_FREE_SLOTS: Final = 252
 
 
 @dataclass(slots=True)
@@ -173,6 +180,7 @@ class ReceiverDiagnostics:
         self._key = secrets.token_bytes(32)
         self._recent: OrderedDict[bytes, None] = OrderedDict()
         self._queue: Queue[tuple[int, Observation]] = Queue(_CAPACITY)
+        self._pending: _Buckets = {}
         self._state = Lock()
         self._overflows = 0
         self._dropped = 0
@@ -240,9 +248,13 @@ class ReceiverDiagnostics:
             _ = self._recent.popitem(last=False)
         return int(repeat)
 
-    def _aggregate(self, rows: _Buckets, now: int, event: Observation) -> None:
+    def _aggregate(self, now: int, event: Observation) -> None:
         key = (now // 60, event.route, event.status, event.reason)
-        row = rows.setdefault(key, _Bucket())
+        # A prolonged deferral can span arbitrarily many UTC minutes.
+        if key not in self._pending and len(self._pending) >= _CAPACITY:
+            self._storage_losses += 1
+            return
+        row = self._pending.setdefault(key, _Bucket())
         batch = event.batch
         replay = self._replay(batch) if batch else 0
         row.count += 1
@@ -288,7 +300,7 @@ class ReceiverDiagnostics:
             except BlockingIOError:
                 if self._stop.is_set():
                     return
-                _ = self._stop.wait(_FLUSH_SECONDS)
+                _ = self._stop.wait(_POLL_SECONDS)
             except OSError:
                 return
             else:
@@ -298,8 +310,9 @@ class ReceiverDiagnostics:
 
     def _run(self) -> None:
         starting = True
+        next_flush = time.monotonic() + _FLUSH_SECONDS
         while not self._cancelled.is_set():
-            stopped = not starting and self._stop.wait(_FLUSH_SECONDS)
+            stopped = not starting and self._stop.wait(_POLL_SECONDS)
             try:
                 if starting:
                     # Claim before the first log event. A busy database can
@@ -309,15 +322,17 @@ class ReceiverDiagnostics:
                         self._reserve_generation()
                         self._save({}, stopped=False)
                 else:
-                    self._flush(stopped=stopped)
+                    self._collect()
+                    if stopped or time.monotonic() >= next_flush:
+                        self._flush(stopped=stopped)
+                        next_flush = time.monotonic() + _FLUSH_SECONDS
             except Exception:  # noqa: BLE001 - never disclose worker tracebacks.
                 with suppress(Exception):
                     self._log.warning("diagnostics_unavailable")
             if stopped:
                 return
 
-    def _flush(self, *, stopped: bool) -> None:
-        rows: _Buckets = {}
+    def _collect(self) -> None:
         for _ in range(_CAPACITY):
             if self._cancelled.is_set():
                 return
@@ -325,26 +340,30 @@ class ReceiverDiagnostics:
                 now, event = self._queue.get_nowait()
             except Empty:
                 break
-            self._aggregate(rows, now, event)
+            self._aggregate(now, event)
+
+    def _flush(self, *, stopped: bool) -> None:
         with self._state:
             overflows = self._overflows
         previous = self._dropped
         self._dropped = overflows + self._storage_losses
         if (
-            rows
+            self._pending
             or stopped
             or self._pulse != self._saved_pulse
             or previous != self._dropped
         ):
             try:
-                self._save(rows, stopped=stopped)
+                self._save(self._pending, stopped=stopped)
             except (sqlite3.Error, OSError):
-                self._log.warning(
-                    "counters_unavailable" if rows else "heartbeat_unavailable"
-                )
-                self._storage_losses += sum(row.count for row in rows.values())
+                had_rows = bool(self._pending)
+                self._storage_losses += sum(row.count for row in self._pending.values())
+                self._pending.clear()
                 self._dropped = overflows + self._storage_losses
-                if stopped and rows:
+                self._log.warning(
+                    "counters_unavailable" if had_rows else "heartbeat_unavailable"
+                )
+                if stopped and had_rows:
                     self._save_final_pulse()
         if not self._cancelled.is_set():
             self._log.summarize(self._dropped - previous, stopped=stopped)
@@ -357,6 +376,13 @@ class ReceiverDiagnostics:
 
     def _save(self, rows: _Buckets, *, stopped: bool) -> None:
         if self._cancelled.is_set():
+            return
+        if not background_diagnostic_headroom_available(min_free_slots=_MIN_FREE_SLOTS):
+            # Keep the bounded rollups for the next interval, including when
+            # the heartbeat is due. Never force a database open on shutdown.
+            if stopped:
+                self._dropped += sum(row.count for row in rows.values())
+                rows.clear()
             return
         if self._generation is None or self._ticket is None:
             message = "receiver generation unavailable"
@@ -401,6 +427,7 @@ class ReceiverDiagnostics:
             if self._cancelled.is_set():
                 connection.rollback()
                 return
+        rows.clear()
         if not draining_unclaimed:
             self._saved_pulse = pulse
 

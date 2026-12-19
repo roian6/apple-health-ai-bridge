@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import multiprocessing
 import os
+import sqlite3
 import sys
 import threading
 import time
@@ -11,6 +12,7 @@ from contextlib import ExitStack, closing, nullcontext, redirect_stderr
 from http import HTTPStatus
 from subprocess import run
 from threading import Event, Thread
+from traceback import format_exception
 from typing import TYPE_CHECKING
 
 import pytest
@@ -23,13 +25,14 @@ from health_bridge.receiver.diagnostic_log import DiagnosticLog
 from health_bridge.receiver.diagnostics import Observation, ReceiverDiagnostics, Route
 from health_bridge.receiver.direct_http_acceptance import DirectHTTPAcceptance
 from health_bridge.receiver.doctor import read_report
-from health_bridge.receiver.tokens import create_receiver_token
-from health_bridge.storage import _database_lock_files as lock_files
-from health_bridge.storage import database
-from health_bridge.storage._database_locks import (
+from health_bridge.receiver.service_generation import (
     receiver_generation,
     register_receiver_start,
 )
+from health_bridge.receiver.tokens import create_receiver_token
+from health_bridge.storage import _database_lock_files as lock_files
+from health_bridge.storage import database
+from health_bridge.storage._database_descriptors import StorageError
 from health_bridge.storage.database import connect_database, initialize_database
 from health_bridge.storage.sqlite_rows import fetch_one_int
 from tests.receiver.test_diagnostic_safety import diagnostic_request
@@ -74,7 +77,10 @@ def observe_flush(monkeypatch: pytest.MonkeyPatch) -> Event:
 
 
 def test_writer_survives_cyclic_database_path(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     db = tmp_path / "PRIVATE_PATH.sqlite"
     initialize_database(db)
@@ -90,12 +96,19 @@ def test_writer_survives_cyclic_database_path(
         moved = db.rename(tmp_path / "backup")
         db.symlink_to(db)
         try:
+            # Non-strict resolve stopped raising on loops in Python 3.13.
+            if sys.version_info < (3, 13):
+                with pytest.raises(StorageError) as caught, connect_database(db):
+                    pytest.fail("cyclic database path opened")
+                assert "PRIVATE_PATH" not in "".join(format_exception(caught.value))
             writer.record(REJECTED)
             assert flushed.wait(3)
         finally:
             _ = moved.replace(db)
         assert not errors
-        assert "PRIVATE_PATH" not in caplog.text
+        output = caplog.text + capsys.readouterr().err
+        assert "PRIVATE_PATH" not in output
+        assert "Traceback" not in output
         assert "counters_unavailable" in caplog.text
         flushed.clear()
         writer.record(REJECTED)
@@ -136,7 +149,9 @@ def test_wal_reader_and_diagnostic_flushes_leave_upload_capacity(
     with connect_database(db) as setup:
         assert setup.execute("pragma journal_mode=wal").fetchone() == ("wal",)
     with running_receiver(db) as port:
-        with connect_database(db) as reader:
+        # Keep a SQLite snapshot for all 20 uploads. The separate tracked
+        # reader test covers the storage admission limit in test_concurrent_wal.
+        with closing(sqlite3.connect(db)) as reader:
             _ = reader.execute("begin")
             assert reader.execute("select count(*) from receiver_http").fetchone() == (
                 0,
@@ -249,6 +264,8 @@ def test_stalled_writer_cannot_stop_replacement(
             else nullcontext()
         )
         with access, monkeypatch.context() as patch:
+            now = time.time
+            patch.setattr(time, "time", lambda: now() + 30)
             patch.setattr(DiagnosticLog, "event", stall)
             first = stack.enter_context(closing(ReceiverDiagnostics(db)))
             first.record(REJECTED)
@@ -374,7 +391,7 @@ def test_short_ticket_write_recovers_on_restart(
     fault = """
 import resource, signal, sys
 from pathlib import Path
-from health_bridge.storage._database_locks import register_receiver_start
+from health_bridge.receiver.service_generation import register_receiver_start
 signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
 limits = resource.getrlimit(resource.RLIMIT_FSIZE)
 resource.setrlimit(resource.RLIMIT_FSIZE, (30, limits[1]))

@@ -6,11 +6,7 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from health_bridge.contract import HealthBridgeBatchV1
-from health_bridge.storage.database import (
-    DatabaseCleanupError,
-    connect_database,
-    initialize_database,
-)
+from health_bridge.storage.database import connect_database, initialize_database
 from health_bridge.storage.models import (
     IngestResult,
     failed_ingest_result,
@@ -58,7 +54,6 @@ def ingest_batch(
     origin: RunOrigin = "fixture",
 ) -> IngestResult:
     initialize_database(db_path)
-    committed = None
     try:
         with connect_database(db_path) as connection:
             committed = ingest_batch_in_connection(
@@ -67,11 +62,6 @@ def ingest_batch(
                 source_name,
                 origin=origin,
             )
-    except DatabaseCleanupError:
-        # A retry of an already committed Direct batch creates another run.
-        # Acknowledge only when both the result and successful commit are known.
-        if origin != "direct" or committed is None:
-            raise
     except sqlite3.Error:
         failed_result = failed_ingest_result(STORAGE_ERROR_SUMMARY)
         _record_failed_sync_run(
