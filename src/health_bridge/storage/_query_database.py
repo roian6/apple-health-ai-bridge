@@ -52,7 +52,7 @@ def _require_rollback_database(db_path: Path) -> os.stat_result:
         retire_database_descriptor(fd)
     journal = Path(f"{db_path}-journal")
     try:
-        journal_fd = open_database_lock_fd(journal, create=False)
+        journal_fd = open_database_lock_fd(journal, create=False, optional_sidecar=True)
     except FileNotFoundError:
         return entry
     try:

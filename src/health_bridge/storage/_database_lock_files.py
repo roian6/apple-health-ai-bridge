@@ -4,7 +4,6 @@ import sys
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final
 
 from health_bridge.private_files import (
     PRIVATE_DIRECTORY_MODE,
@@ -12,12 +11,12 @@ from health_bridge.private_files import (
     require_private_parent,
 )
 from health_bridge.storage._database_descriptors import (
+    SQLITE_PRIVATE_SIDECAR_SUFFIXES,
     borrow_database_descriptor,
+    register_control_descriptor,
     register_database_descriptor,
     retire_database_descriptor,
 )
-
-SQLITE_PRIVATE_SIDECAR_SUFFIXES: Final = ("-journal", "-wal", "-shm")
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,6 +55,7 @@ def prepare_darwin_stable_lock(
     if database_identity is not None:
         validate_database_lock_stat(db_path, database_identity)
     lock_path, lock_fd = _open_stable_database_lock_fd(db_path)
+    register_control_descriptor(lock_fd)
     return DarwinStableDatabaseLock(
         path=lock_path,
         fd=lock_fd,
@@ -75,11 +75,13 @@ def require_darwin_lock_identities(
 
 def open_lock_file_fd(lock_path: Path, plan: DatabaseLockPlan) -> int | None:
     try:
-        return _open_private_lock(lock_path, create=plan.create)
+        fd = _open_private_lock(lock_path, create=plan.create)
     except FileNotFoundError:
         if plan.optional_lock_file:
             return None
         raise
+    register_control_descriptor(fd)
+    return fd
 
 
 def _open_private_lock(lock_path: Path, *, create: bool) -> int:

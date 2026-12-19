@@ -7,12 +7,12 @@ from typing import Final
 
 from health_bridge.private_files import apply_private_file_mode
 from health_bridge.storage._database_descriptors import (
+    SQLITE_PRIVATE_SIDECAR_SUFFIXES,
     current_descriptor_lifetime,
     resolve_database_path,
     retire_database_descriptor,
 )
 from health_bridge.storage._database_lock_files import (
-    SQLITE_PRIVATE_SIDECAR_SUFFIXES,
     open_database_lock_fd,
     require_path_identity,
     require_quiescent_database,
@@ -73,9 +73,13 @@ MIGRATION_IDS: Final = (
 
 def _protect_database_files(db_path: Path, *, create: bool) -> tuple[int, int]:
     identity = _protect_database_file(db_path, create=create)
+    _protect_sidecars(db_path)
+    return identity
+
+
+def _protect_sidecars(db_path: Path) -> None:
     for suffix in SQLITE_PRIVATE_SIDECAR_SUFFIXES:
         _protect_sidecar(Path(f"{db_path}{suffix}"))
-    return identity
 
 
 def _protect_sidecar(path: Path) -> None:
@@ -179,10 +183,9 @@ def _open_database(
         # so a writer can validate and commit while this read is blocked.
         # SQLite itself pins the linked sidecars once the read succeeds.
         _ = fetch_one_int(connection, "pragma schema_version")
-        # The first read may have created shared memory. Register its inode
-        # before yielding so even rejected lock aliases share its lifetime.
+        # The first read can create both WAL files after initial validation.
         with owner.transitions:
-            _protect_sidecar(Path(f"{db_path}-shm"))
+            _protect_sidecars(db_path)
         yield connection, identity
     finally:
         with owner.transitions:

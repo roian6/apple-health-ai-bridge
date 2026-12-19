@@ -223,12 +223,107 @@ def test_unlinked_shm_preserves_active_writer_exclusion(
             shm.unlink()
 
 
+@pytest.mark.parametrize("switch_to_wal", [False, True])
+def test_renamed_shm_preserves_active_writer_exclusion(
+    tmp_path: Path, *, switch_to_wal: bool
+) -> None:
+    db = _wal_store(tmp_path)
+    if switch_to_wal:
+        with connect_database(db) as setup:
+            assert setup.execute("pragma journal_mode=delete").fetchone() == ("delete",)
+    shm = Path(f"{db}-shm")
+    with _competing_writer(db) as other:
+        moved = shm.rename(tmp_path / "other.sqlite")
+        try:
+            assert send(other, "try") == "SQLITE_BUSY"
+            with (
+                pytest.raises(OSError, match="active SQLite sidecar"),
+                connect_database(moved),
+            ):
+                pytest.fail("accepted renamed shared memory as a database")
+        finally:
+            _ = moved.rename(shm)
+            assert send(other, "try") == "SQLITE_BUSY"
+
+
+def test_restored_shm_and_retired_alias_are_reclaimed_together(tmp_path: Path) -> None:
+    db = tmp_path / "receiver.sqlite"
+    database.initialize_database(db)
+    shm = Path(f"{db}-shm")
+    with database_access_lock(db, exclusive=False, create=False):
+        with _competing_writer(db):
+            moved = shm.rename(tmp_path / "moved")
+            try:
+                _ = read_regular_file(moved)
+            finally:
+                # Closing validation now sees the same inode by its usual name.
+                _ = moved.rename(shm)
+        assert not shm.exists()
+        assert all(
+            os.fstat(fd).st_nlink for fd in current_descriptor_lifetime().retired
+        )
+
+
+def _write_sidecar_as_database(target: Path) -> None:
+    with connect_database(target) as other:
+        _ = other.execute("create table synthetic_lost (value integer)")
+        _ = other.execute("insert into synthetic_lost values (1)")
+    with connect_database(target) as other:
+        assert fetch_one_int(other, "select value from synthetic_lost") == 1
+
+
+@pytest.mark.parametrize("mode", ["wal", "switch", "rollback"])
+@pytest.mark.parametrize("rename", [False, True])
+def test_active_sidecar_cannot_accept_database_writes(
+    tmp_path: Path, mode: str, *, rename: bool
+) -> None:
+    db = tmp_path / "receiver.sqlite"
+    database.initialize_database(db)
+    if mode == "wal":
+        with connect_database(db) as setup:
+            assert setup.execute("pragma journal_mode=wal").fetchone() == ("wal",)
+    suffix = "-journal" if mode == "rollback" else "-wal"
+    sidecar = Path(f"{db}{suffix}")
+    with connect_database(db) as writer:
+        if mode == "switch":
+            assert writer.execute("pragma journal_mode=wal").fetchone() == ("wal",)
+        _ = writer.execute("begin immediate")
+        _ = writer.execute("create table synthetic_writer (value integer)")
+        if mode != "rollback":
+            assert sidecar.stat().st_size == 0
+        target = sidecar.rename(tmp_path / "other.sqlite") if rename else sidecar
+        try:
+            with pytest.raises(OSError, match="active SQLite sidecar"):
+                _write_sidecar_as_database(target)
+        finally:
+            if rename:
+                _ = target.rename(sidecar)
+    assert not sidecar.exists()
+    assert _committed(db) == 0
+
+
+@pytest.mark.parametrize("suffix", ["-shm", "-wal", "-journal"])
+def test_missing_sidecar_name_is_reserved_only_while_active(
+    tmp_path: Path, suffix: str
+) -> None:
+    db = tmp_path / "receiver.sqlite"
+    sidecar = Path(f"{db}{suffix}")
+    with connect_database(db):
+        assert not sidecar.exists()
+        with pytest.raises(OSError, match="active SQLite sidecar"):
+            _write_sidecar_as_database(sidecar)
+        assert not sidecar.exists()
+    _write_sidecar_as_database(sidecar)
+
+
 def _substitute_shm_on_open(
     patch: pytest.MonkeyPatch,
     db: Path,
     alias: Path,
     *,
-    unlink: Literal["before_stat", "after_stat", "never"],
+    unlink: Literal[
+        "before_stat", "original_before_stat", "alias", "original", "both", "never"
+    ],
 ) -> None:
     alias.touch(mode=0o600)
     real_open = os.open
@@ -249,23 +344,28 @@ def _substitute_shm_on_open(
             alias_fd = real_open(path, flags, mode, dir_fd=dir_fd)
             if unlink == "before_stat":
                 alias.unlink()
+            elif unlink == "original_before_stat":
+                Path(f"{db}-shm").unlink()
             return alias_fd
         return real_open(path, flags, mode, dir_fd=dir_fd)
 
     def unlink_after_stat(fd: int) -> os.stat_result:
         entry = real_fstat(fd)
         if fd == alias_fd and entry.st_nlink == 2:
-            # Validation sees the hard link, retirement sees only the original.
-            alias.unlink()
-            assert real_fstat(fd).st_nlink == 1
+            # Validation sees both names. Either can disappear before retirement.
+            if unlink in {"alias", "both"}:
+                alias.unlink()
+            if unlink in {"original", "both"}:
+                Path(f"{db}-shm").unlink()
+            assert real_fstat(fd).st_nlink == int(unlink != "both")
         return entry
 
     patch.setattr(os, "open", substitute)
-    if unlink == "after_stat":
+    if unlink in {"alias", "original", "both"}:
         patch.setattr(os, "fstat", unlink_after_stat)
 
 
-@pytest.mark.parametrize("target", ["shm", "alias", "substitution"])
+@pytest.mark.parametrize("target", ["shm", "alias", "substitution", "renamed"])
 def test_rejected_database_alias_preserves_writer_exclusion(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str
 ) -> None:
@@ -277,14 +377,18 @@ def test_rejected_database_alias_preserves_writer_exclusion(
         # active writer's newly created shared memory for another database.
         if target == "substitution":
             _substitute_shm_on_open(patch, db, alias, unlink="before_stat")
+        elif target == "renamed":
+            _substitute_shm_on_open(patch, db, alias, unlink="original_before_stat")
         elif target == "alias":
             alias.hardlink_to(Path(f"{db}-shm"))
         path = Path(f"{db}-shm") if target == "shm" else alias
+        error = (
+            "changed before SQLite open"
+            if target == "renamed"
+            else r"invalid database file|identity changed"
+        )
         try:
-            with (
-                pytest.raises(OSError, match=r"invalid database file|identity changed"),
-                connect_database(path),
-            ):
+            with pytest.raises(OSError, match=error), connect_database(path):
                 pytest.fail("accepted shared memory as a database")
         finally:
             alias.unlink(missing_ok=True)
@@ -330,14 +434,14 @@ def test_rejected_shm_alias_preserves_writer_exclusion(
     "suffix", [".receiver.lock", ".pre-008_delivery_receipts.sha256"]
 )
 @pytest.mark.parametrize("switch_to_wal", [False, True])
-@pytest.mark.parametrize("unlink_alias", [False, True])
+@pytest.mark.parametrize("unlink", ["never", "alias", "original", "both"])
 def test_shm_alias_substituted_during_open_preserves_writer_exclusion(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     suffix: str,
     *,
     switch_to_wal: bool,
-    unlink_alias: bool,
+    unlink: Literal["never", "alias", "original", "both"],
 ) -> None:
     db = _wal_store(tmp_path)
     if switch_to_wal:
@@ -345,9 +449,7 @@ def test_shm_alias_substituted_during_open_preserves_writer_exclusion(
             assert setup.execute("pragma journal_mode=delete").fetchone() == ("delete",)
     lock = Path(f"{db}{suffix}")
     with _competing_writer(db), monkeypatch.context() as patch:
-        _substitute_shm_on_open(
-            patch, db, lock, unlink="after_stat" if unlink_alias else "never"
-        )
+        _substitute_shm_on_open(patch, db, lock, unlink=unlink)
         try:
             if suffix == ".receiver.lock":
                 with pytest.raises(OSError, match="invalid database lock file"):
@@ -355,7 +457,7 @@ def test_shm_alias_substituted_during_open_preserves_writer_exclusion(
             else:
                 with pytest.raises(OSError, match="private regular file"):
                     _ = read_regular_file(lock)
-            assert lock.exists() is not unlink_alias
+            assert lock.exists() == (unlink in {"never", "original"})
         finally:
             lock.unlink(missing_ok=True)
 
@@ -477,20 +579,13 @@ def test_last_close_cannot_unlink_sidecar_during_validation(
 ) -> None:
     db = _wal_store(tmp_path)
     active, validating, release, closing, closed = (Event() for _ in range(5))
-    real_open = os.open
 
-    def pause(
-        path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
-        flags: int,
-        mode: int = 0o777,
-        *,
-        dir_fd: int | None = None,
-    ) -> int:
-        fd = real_open(path, flags, mode, dir_fd=dir_fd)
+    def pause(path: Path, entry: os.stat_result) -> None:
+        # A previously validated WAL descriptor can now be borrowed.
         if path == Path(f"{db}-wal") and current_thread().name.startswith("validation"):
             validating.set()
             assert release.wait(5)
-        return fd
+        lock_files.require_path_identity(path, entry)
 
     def hold() -> None:
         with connect_database(db) as connection:
@@ -506,7 +601,7 @@ def test_last_close_cannot_unlink_sidecar_during_validation(
     ):
         writer = writers.submit(hold)
         assert active.wait(3)
-        monkeypatch.setattr(os, "open", pause)
+        monkeypatch.setattr(database, "require_path_identity", pause)
         reader = readers.submit(_committed, db)
         try:
             assert closing.wait(3)
