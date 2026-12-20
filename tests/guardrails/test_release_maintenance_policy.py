@@ -414,6 +414,36 @@ def test_checks_bind_successful_main_push_execution(
     assert run_source(graph).returncode == 1
 
 
+@pytest.mark.parametrize("run_id", [10, 11], ids=["python", "ios"])
+@pytest.mark.parametrize(
+    "change", ["maintenance", "catalog", "missing", "duplicate", "skipped", "stale"]
+)
+def test_signed_source_requires_full_main_gate_evidence(
+    graph: ReleaseGraph, run_id: int, change: str
+) -> None:
+    payload = graph.read()
+    route = PREFIX + f"/actions/runs/{run_id}/attempts/1/jobs?per_page=100&page=1"
+    jobs = obj(payload[route])["jobs"]
+    assert isinstance(jobs, list)
+    steps = obj(jobs[0])["steps"]
+    assert isinstance(steps, list)
+    marker = obj(steps[0])
+    if change == "missing":
+        steps.clear()
+    elif change == "duplicate":
+        steps.append(marker.copy())
+    elif change == "skipped":
+        marker["conclusion"] = "skipped"
+    elif change == "stale":
+        marker["name"] = f"CI-v1 refs/heads/main {graph.target} full 2 release"
+    else:
+        marker["name"] = f"CI-v1 refs/heads/main {graph.target} {change} 1 release"
+    graph.write(payload)
+    result = run_source(graph)
+    assert result.returncode == 1
+    assert "release requires full main push evidence" in result.stderr
+
+
 @pytest.mark.parametrize(
     "state", ["draft", "prerelease", "missing-publication", "duplicate"]
 )

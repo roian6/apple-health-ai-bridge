@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Final
 
-from ci.jobs import EvidenceError
+from ci.jobs import EvidenceError, require_full_push
 from ci.reviews import verify_reviews
 from pydantic import JsonValue, TypeAdapter
 from release_authority import (
@@ -189,5 +189,12 @@ def exact_checks(repo: Path, commit: str, policy: ReleasePolicy) -> dict[str, in
         ):
             msg = f"required check must pass on exact source: {name}"
             raise ReleaseError(msg)
+        if workflow in {"python.yml", "ios.yml"}:
+            gate = matches[0]
+            try:
+                require_full_push(gate.get("steps"), "refs/heads/main", commit, attempt)
+            except EvidenceError as exc:
+                msg = f"release requires full main push evidence: {name}"
+                raise ReleaseError(msg) from exc
         result[name] = integer(matches[0].get("id"))
     return result
