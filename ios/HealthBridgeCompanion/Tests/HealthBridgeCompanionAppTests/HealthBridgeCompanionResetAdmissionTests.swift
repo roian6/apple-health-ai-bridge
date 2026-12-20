@@ -5521,6 +5521,58 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         }
     }
 
+    func testReadCheckpointDoesNotWaitForOptionalTimingReplacement() async throws {
+        enum Finish: CaseIterable { case keep, optOut, reset }
+        for finish in Finish.allCases {
+            let fixture = try AutomaticStepsFaultFixture()
+            defer { fixture.cleanUp() }
+            let files = DiagnosticFiles()
+            let (model, store) = try diagnosticModel(fixture, files: files)
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: fixture.suiteName))
+            store.noteEvent(.trigger)
+            let prior = try Data(contentsOf: store.fileURL)
+            files.stallReplacement = true
+            store.measure(.grant, types: ["heart_rate"], now: Date())
+            defer { files.release.signal() }
+            await fulfillment(of: [files.entered], timeout: 5)
+            let replacement = try Data(contentsOf: store.fileURL)
+            XCTAssertNotEqual(replacement, prior)
+            let writes = files.counts.writes
+            let draft = AutomaticSyncDiagnosticDraft(reason: .scheduledRefresh)
+            draft.noteAdmission()
+            draft.noteRunAccepted()
+            store.noteEvent(.read)
+            XCTAssertTrue(store.recordAccepted(draft.record))
+            let pending = store.pendingSnapshot(pendingTypeCodes: ["heart_rate"])
+            XCTAssertEqual(pending.pendingLaneCount, 1)
+            draft.noteCompletion(.deferred, remainingPendingSnapshot: pending)
+            XCTAssertTrue(store.recordFinal(draft.record))
+            XCTAssertEqual(files.counts.writes, writes)
+            XCTAssertEqual(try Data(contentsOf: store.fileURL), replacement)
+            switch finish {
+            case .keep: break
+            case .optOut:
+                defaults.set(false, forKey: AutomaticSyncDiagnosticStore.timingPreference)
+                model.showActivityDiagnostics(advanced: true, timings: false)
+            case .reset:
+                await model.clearPendingOutbox()
+            }
+            files.release.signal()
+            _ = await store.loadPresentation(timings: false)
+            let reopened = AutomaticSyncDiagnosticStore(fileURL: store.fileURL, preferences: defaults)
+            XCTAssertEqual(reopened.counter(for: .trigger)?.count, 1)
+            XCTAssertEqual(reopened.measurement(.grant, type: "heart_rate")?.count, finish == .keep ? 1 : nil)
+            if finish == .reset {
+                XCTAssertEqual(try Data(contentsOf: store.fileURL), prior)
+            } else {
+                XCTAssertEqual(reopened.counter(for: .read)?.count, 1)
+                XCTAssertEqual(reopened.history.map(\.runID), [draft.runID])
+                XCTAssertEqual(reopened.latestRecord?.runOutcome, .deferred)
+                XCTAssertEqual(reopened.latestRecord?.remainingPendingLaneCount, 1)
+            }
+        }
+    }
+
     func testActiveSyncCancellationDoesNotWaitForDiagnosticReplacement() async throws {
         for disconnect in [false, true] {
             let fixture = try AutomaticStepsFaultFixture()

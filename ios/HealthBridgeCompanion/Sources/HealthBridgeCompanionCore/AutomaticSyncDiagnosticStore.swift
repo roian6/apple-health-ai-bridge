@@ -31,6 +31,7 @@ public final class AutomaticSyncDiagnosticStore {
 
     private struct RecordingScope {
         var generation: UInt64 = 0
+        var timingGeneration: UInt64 = 0
         var suspensions = 0
     }
     nonisolated(unsafe) private static var scopes: [URL: RecordingScope] = [:]
@@ -54,6 +55,7 @@ public final class AutomaticSyncDiagnosticStore {
     @MainActor
     func suspendRecording() -> @MainActor () -> Void {
         Self.stateLock.withLock {
+            Self.deferred[fileURL] = nil
             Self.scopes[fileURL, default: RecordingScope()].generation += 1
             Self.scopes[fileURL]?.suspensions += 1
         }
@@ -62,23 +64,57 @@ public final class AutomaticSyncDiagnosticStore {
         }
     }
 
-    // Never queue a revoked callback behind the writer that recovery just
-    // invalidated. Recheck after taking fileLock for concurrent revocation.
-    private func beginCheckpoint(timings: Bool) -> Bool {
-        guard let generation = Self.stateLock.withLock({ admittedGeneration }) else { return false }
-        Self.fileLock.lock()
-        let admitted = Self.stateLock.withLock {
-            guard admittedGeneration == generation else { return false }
-            Self.committing = (fileURL, timings, false)
-            return true
-        }
-        if !admitted { Self.fileLock.unlock() }
-        return admitted
+    private typealias Change = @Sendable (AutomaticSyncDiagnosticStore, inout Snapshot, Bool) -> Bool
+    private struct Request: @unchecked Sendable {
+        let generation: UInt64
+        let timingGeneration: UInt64
+        let preferences: UserDefaults
+        let edits: [Edit]
+        let change: Change
     }
 
-    private func endCheckpoint() {
-        Self.stateLock.withLock { Self.committing = nil }
+    // A contended checkpoint takes the timing edits preceding it. Later
+    // checkpoints for the same file must queue behind it even if the lock
+    // becomes free before the utility queue starts draining.
+    private struct Deferred {
+        let tail: UUID
+        let snapshot: Snapshot
+    }
+    nonisolated(unsafe) private static var deferred: [URL: Deferred] = [:]
+    nonisolated(unsafe) private static var publishing: Snapshot?
+
+    private var provisionalSnapshot: Snapshot? {
+        Self.deferred[fileURL]?.snapshot ?? (Self.committing?.url == fileURL ? Self.publishing : nil)
+    }
+
+    private func endCheckpoint(_ id: UUID? = nil) {
+        Self.stateLock.withLock {
+            if let id, Self.deferred[fileURL]?.tail == id { Self.deferred[fileURL] = nil }
+            Self.publishing = nil
+            Self.committing = nil
+        }
         Self.fileLock.unlock()
+    }
+
+    // Called under stateLock. Synchronous callers never wait for file I/O
+    // owned by the utility queue, including replacement and verification.
+    private func beginCheckpoint(timings: Bool) -> Bool {
+        guard Self.deferred[fileURL] == nil, Self.fileLock.try() else { return false }
+        Self.committing = (fileURL, timings, false)
+        return true
+    }
+
+    // Only the serial utility queue may wait for fileLock. Each request
+    // replays against the last committed file, never the provisional snapshot.
+    private func drainCheckpoint(_ request: Request, id: UUID) {
+        Self.fileLock.lock()
+        defer { endCheckpoint(id) }
+        guard Self.stateLock.withLock({
+            guard admittedGeneration == request.generation else { return false }
+            Self.committing = (fileURL, true, false)
+            return true
+        }) else { return }
+        _ = persist(request)
     }
 
     // Only immutable file configuration crosses queues. The shared manager is
@@ -128,9 +164,10 @@ public final class AutomaticSyncDiagnosticStore {
                     guard Self.pending[fileURL]?.id == id, Self.pending[fileURL]?.scheduled == false else { return false }
                     Self.pending[fileURL] = nil
                     Self.committing = (fileURL, true, false)
+                    Self.publishing = snapshot
                     return true
                 }) else { return }
-                defer { Self.stateLock.withLock { Self.committing = nil } }
+                defer { Self.stateLock.withLock { Self.publishing = nil; Self.committing = nil } }
                 _ = try commit(temporary, consent: batch.preferences)
             }
         } catch {
@@ -146,6 +183,7 @@ public final class AutomaticSyncDiagnosticStore {
     func invalidateTimings(reset: Bool = true) {
         Self.stateLock.withLock {
             Self.pending[fileURL] = nil
+            Self.scopes[fileURL, default: RecordingScope()].timingGeneration += 1
             if Self.committing?.url == fileURL {
                 Self.committing?.timings = false
                 if reset { Self.committing?.revoked = true }
@@ -383,7 +421,7 @@ public final class AutomaticSyncDiagnosticStore {
     }
 
     public func noteEvent(_ event: Event, now: Date = Date()) {
-        checkpoint { snapshot, _ in
+        checkpoint { _, snapshot, _ in
             snapshot.increment(event, now: now)
             return true
         }
@@ -391,7 +429,7 @@ public final class AutomaticSyncDiagnosticStore {
 
     @discardableResult
     public func noteDelivery(itemID: UUID, outcome: AutomaticSyncDeliveryOutcome, now: Date = Date()) -> Bool {
-        checkpoint { snapshot, timings in
+        checkpoint { _, snapshot, timings in
             var matched = false
             var lanes = Set<String>()
             for index in snapshot.records.indices {
@@ -433,17 +471,17 @@ public final class AutomaticSyncDiagnosticStore {
 
     @discardableResult
     public func record(_ record: AutomaticSyncDiagnosticRecord) -> Bool {
-        checkpoint { snapshot, timings in
-            let record = filtered(record, timings: timings)
-            snapshot.records = boundedRecords(snapshot.records + [record])
+        checkpoint { store, snapshot, timings in
+            let record = store.filtered(record, timings: timings)
+            snapshot.records = store.boundedRecords(snapshot.records + [record])
             return true
         }
     }
 
     @discardableResult
     public func recordAccepted(_ record: AutomaticSyncDiagnosticRecord) -> Bool {
-        checkpoint { snapshot, timings in
-            let record = filtered(record, timings: timings)
+        checkpoint { store, snapshot, timings in
+            let record = store.filtered(record, timings: timings)
             snapshot.records = snapshot.records.map {
                 $0.runOutcome == .accepted
                     ? $0.replacingRunOutcome(.interrupted)
@@ -451,15 +489,15 @@ public final class AutomaticSyncDiagnosticStore {
             }
             // Observer-error retention may already have checkpointed this local run.
             snapshot.records.removeAll { $0.runID == record.runID }
-            snapshot.records = boundedRecords(snapshot.records + [record])
+            snapshot.records = store.boundedRecords(snapshot.records + [record])
             return true
         }
     }
 
     @discardableResult
     public func recordFinal(_ record: AutomaticSyncDiagnosticRecord) -> Bool {
-        checkpoint { snapshot, timings in
-            let record = filtered(record, timings: timings)
+        checkpoint { store, snapshot, timings in
+            let record = store.filtered(record, timings: timings)
             if let index = snapshot.records.indices.reversed().first(where: {
                 snapshot.records[$0].runID == record.runID
             }) {
@@ -480,7 +518,7 @@ public final class AutomaticSyncDiagnosticStore {
                 }
                 snapshot.records[index] = merged
             } else {
-                snapshot.records = boundedRecords(snapshot.records + [record])
+                snapshot.records = store.boundedRecords(snapshot.records + [record])
             }
             return true
         }
@@ -491,7 +529,7 @@ public final class AutomaticSyncDiagnosticStore {
         _ latency: TimeInterval,
         runID: UUID
     ) -> Bool {
-        checkpoint { snapshot, _ in
+        checkpoint { _, snapshot, _ in
             guard let index = snapshot.records.indices.reversed().first(where: {
                 snapshot.records[$0].runID == runID
                     && snapshot.records[$0].wakeSource == .healthKitObserver
@@ -527,17 +565,15 @@ public final class AutomaticSyncDiagnosticStore {
         let currentTimeBucket = Int(now.timeIntervalSince1970 / 900)
         var newlyObservedKeys = Set<String>()
         var pending: [String: Int] = [:]
-        checkpoint { snapshot, _ in
-            snapshot.pendingSinceBucketByLane = snapshot.pendingSinceBucketByLane.filter {
-                currentKeys[$0.key] != nil
-            }
-            newlyObservedKeys.removeAll()
-            for key in currentKeys.keys
-                where snapshot.pendingSinceBucketByLane[key] == nil {
+        let keys = Set(currentKeys.keys)
+        checkpoint(observe: { before, after in
+            pending = after.pendingSinceBucketByLane
+            newlyObservedKeys = keys.subtracting(before.pendingSinceBucketByLane.keys)
+        }) { _, snapshot, _ in
+            snapshot.pendingSinceBucketByLane = snapshot.pendingSinceBucketByLane.filter { keys.contains($0.key) }
+            for key in keys where snapshot.pendingSinceBucketByLane[key] == nil {
                 snapshot.pendingSinceBucketByLane[key] = currentTimeBucket
-                newlyObservedKeys.insert(key)
             }
-            pending = snapshot.pendingSinceBucketByLane
             return true
         }
 
@@ -581,7 +617,22 @@ public final class AutomaticSyncDiagnosticStore {
 
 
     private func recoveringSnapshot() -> Snapshot {
-        guard beginCheckpoint(timings: false) else { return .empty }
+        Self.stateLock.lock()
+        guard admittedGeneration != nil else {
+            Self.stateLock.unlock()
+            return .empty
+        }
+        guard beginCheckpoint(timings: false) else {
+            let base = provisionalSnapshot
+            let batch = Self.pending[fileURL]
+            Self.stateLock.unlock()
+            var snapshot = base ?? readSnapshot()
+            if let batch, batch.preferences.bool(forKey: Self.timingPreference) {
+                for edit in batch.edits { edit(&snapshot) }
+            }
+            return snapshot
+        }
+        Self.stateLock.unlock()
         defer { endCheckpoint() }
         var snapshot = readSnapshot()
         let previousCount = snapshot.pendingSinceBucketByLane.count
@@ -618,24 +669,82 @@ public final class AutomaticSyncDiagnosticStore {
         }
     }
 
-    // Rebuild only the durable checkpoint if consent changes
-    // during encoding or publication. A reset revokes the whole transaction.
     @discardableResult
-    private func checkpoint(_ change: (inout Snapshot, Bool) -> Bool) -> Bool {
-        guard beginCheckpoint(timings: true) else { return false }
-        defer { endCheckpoint() }
-        let batch = Self.stateLock.withLock { Self.pending.removeValue(forKey: fileURL) }
+    private func checkpoint(
+        observe: (Snapshot, Snapshot) -> Void = { _, _ in },
+        _ change: @escaping Change
+    ) -> Bool {
+        let timings = timingEnabled
+        Self.stateLock.lock()
+        guard let generation = admittedGeneration else {
+            Self.stateLock.unlock()
+            return false
+        }
+        var immediate = beginCheckpoint(timings: true)
+        var before = provisionalSnapshot
+        if !immediate, before == nil {
+            // Contention during a read (or on another file) has no published
+            // image yet. Seed from disk outside stateLock, then recheck both
+            // admission and ordering before taking ownership of any edits.
+            Self.stateLock.unlock()
+            let disk = readSnapshot()
+            Self.stateLock.lock()
+            guard admittedGeneration == generation else {
+                Self.stateLock.unlock()
+                return false
+            }
+            immediate = beginCheckpoint(timings: true)
+            before = provisionalSnapshot ?? disk
+        }
+        let batch = Self.pending.removeValue(forKey: fileURL)
+        let request = Request(
+            generation: generation, timingGeneration: Self.scopes[fileURL]?.timingGeneration ?? 0,
+            preferences: batch?.preferences ?? preferences, edits: batch?.edits ?? [], change: change
+        )
+        if immediate {
+            Self.stateLock.unlock()
+            defer { endCheckpoint() }
+            return persist(request, observe: observe)
+        }
+
+        // Keep a single read-through snapshot per file for synchronous callers.
+        // Changes are pure value edits. No file or preferences I/O under stateLock.
+        let original = before ?? .empty
+        var snapshot = original
+        let changed = apply(request, to: &snapshot, timings: timings)
+        let id = UUID()
+        Self.deferred[fileURL] = Deferred(tail: id, snapshot: snapshot)
+        Self.utility.async { [location] in location.open().drainCheckpoint(request, id: id) }
+        Self.stateLock.unlock()
+        observe(original, snapshot)
+        return changed
+    }
+
+    private func permitsTiming(_ request: Request) -> Bool {
+        let current = Self.stateLock.withLock { Self.scopes[fileURL]?.timingGeneration ?? 0 }
+        return current == request.timingGeneration && request.preferences.bool(forKey: Self.timingPreference)
+    }
+
+    private func apply(_ request: Request, to snapshot: inout Snapshot, timings: Bool) -> Bool {
+        if timings {
+            for edit in request.edits { edit(&snapshot) }
+        }
+        return request.change(self, &snapshot, timings)
+    }
+
+    // Rebuild only the durable checkpoint if consent changes during encoding
+    // or publication. A reset revokes the whole transaction.
+    private func persist(_ request: Request, observe: (Snapshot, Snapshot) -> Void = { _, _ in }) -> Bool {
         let original = readSnapshot()
-        var consent = batch?.preferences ?? (timingEnabled ? preferences : nil)
+        var consent = permitsTiming(request) ? request.preferences : nil
         do {
             while Self.stateLock.withLock({ Self.committing?.revoked == false }) {
                 var snapshot = original
                 if !canCommit(consent) { consent = nil }
-                if let batch, consent != nil {
-                    for edit in batch.edits { edit(&snapshot) }
-                }
-                let changed = change(&snapshot, consent != nil)
-                guard changed || (batch != nil && consent != nil) else { return false }
+                let changed = apply(request, to: &snapshot, timings: consent != nil)
+                observe(original, snapshot)
+                guard changed || (!request.edits.isEmpty && consent != nil) else { return false }
+                Self.stateLock.withLock { Self.publishing = snapshot }
                 let temporary = try prepare(snapshot)
                 defer { try? fileManager.removeItem(at: temporary) }
                 if try commit(temporary, consent: consent) { return changed }
