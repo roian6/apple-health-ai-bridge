@@ -41,12 +41,10 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
         self.acceptedTransferStore = acceptedTransferStore
         self.waitForRefillExpiry = waitForRefillExpiry
         super.init()
-        if let taskOwnershipStore {
-            self.taskOwnershipStore = taskOwnershipStore
-        }
+        cachedOwnershipStore = taskOwnershipStore
     }
 
-    private let stateLock = NSLock()
+    private let stateLock = NSCondition()
     private let cancellationBarrier = AsyncCompletionBarrier<Int>()
     private let legacyCancellationBarrier = AsyncCompletionBarrier<Int>()
     private let eventFinalizationCoordinator = BackgroundEventFinalizationCoordinator<Int>()
@@ -67,7 +65,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
     private var disconnectGeneration = UUID()
     // Capture before any suspension or deferred confirmation. A rejected
     // disconnect reopens admission only for work from the new generation.
-    private var refillGeneration: UUID? {
+    var refillGeneration: UUID? {
         stateLock.withLock { disconnectSettlements == 0 ? disconnectGeneration : nil }
     }
     @MainActor private var deferredRefill: (id: UUID, arm: UUID, expiry: Task<Void, Never>)? {
@@ -124,7 +122,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
 
     @MainActor
     private func removeRefillPresentation(_ id: UUID) {
-        if stateLock.withLock({ pendingRefills?.removeValue(forKey: id) != nil }) { flightChanged?() }
+        if stateLock.withLock({ pendingRefills?.removeValue(forKey: id) != nil }) { flightChanged?(refillGeneration) }
     }
 
     @MainActor
@@ -136,13 +134,30 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
             pendingRefills = enabled ? [:] : nil
             return hadRefills
         }
-        if changed { flightChanged?() }
+        if changed { flightChanged?(nil) }
     }
 
-    private lazy var taskOwnershipStore: FileBackgroundUploadTaskOwnershipStore? = {
-        guard let fileURL = Self.defaultTaskOwnershipFileURL() else { return nil }
-        return try? FileBackgroundUploadTaskOwnershipStore(fileURL: fileURL)
-    }()
+    private var cachedOwnershipStore: FileBackgroundUploadTaskOwnershipStore?
+    private var openingOwnershipStore = false
+    private var taskOwnershipStore: FileBackgroundUploadTaskOwnershipStore? {
+        stateLock.lock()
+        if cachedOwnershipStore == nil && !openingOwnershipStore {
+            openingOwnershipStore = true
+            stateLock.unlock()
+            #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+            beforeOwnershipStoreOpen?()
+            #endif
+            let store = Self.defaultTaskOwnershipFileURL().flatMap { try? FileBackgroundUploadTaskOwnershipStore(fileURL: $0) }
+            stateLock.lock()
+            cachedOwnershipStore = store
+            openingOwnershipStore = false
+            stateLock.broadcast()
+        } else {
+            while openingOwnershipStore { stateLock.wait() }
+        }
+        defer { stateLock.unlock() }
+        return cachedOwnershipStore
+    }
     @MainActor private var cancellationFlight: (
         id: UUID,
         task: Task<BackgroundUploadCancellationResult, Never>
@@ -371,7 +386,9 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
     }
 
     @MainActor var exclusiveTransfer = false
-    @MainActor var flightChanged: (() -> Void)?
+    // Always refresh presentation. Only the epoch that observed the work
+    // may use an idle transition to start another collection.
+    @MainActor var flightChanged: ((UUID?) -> Void)?
     #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
     @MainActor var beforeAcceptedWorkNotification: (() -> Void)?
     #endif
@@ -442,6 +459,8 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
     }()
 
     #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+    var beforeOwnershipStoreOpen: (@Sendable () -> Void)?
+    var ownershipStoreForTesting: FileBackgroundUploadTaskOwnershipStore? { taskOwnershipStore }
     @MainActor var betweenLeaseSnapshots: (() async -> Void)?
     var testConfiguration: URLSessionConfiguration?
     private var restoredTasks: [URLSessionTask] = []
@@ -733,7 +752,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
             task.resume()
             outbox.automaticSyncDiagnosticStore.noteResume(plan.itemID, file: plan.fileURL)
         }
-        defer { flightChanged?() }
+        defer { flightChanged?(refillGeneration) }
         let publication = try directTransport.publish(admitted)
         outbox.noteDirectHandoff(publication.resumed, generation: receiverGeneration)
         return publication
@@ -1369,7 +1388,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
     @MainActor
     func recoverPersistedTaskCompletions() async {
         let generation = refillGeneration
-        defer { flightChanged?() }
+        defer { flightChanged?(generation) }
         guard let taskOwnershipStore, (try? taskOwnershipStore.retryCompletions()) != nil,
               let records = try? taskOwnershipStore.records() else { return }
         await releaseMissingOwners(records)
@@ -1395,7 +1414,7 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
             )
             do {
                 try taskOwnershipStore.removeFinalized(record) { confirmed() }
-                flightChanged?()
+                flightChanged?(generation)
             } catch {
                 _ = try? taskOwnershipStore.records()
             }
@@ -1584,11 +1603,11 @@ final class BackgroundURLSessionOutboxUploader: NSObject, @unchecked Sendable, U
         Task { @MainActor [weak self] in
             guard let self else { return }
             self.leasedTaskIDs.remove(taskID)
-            self.flightChanged?()
+            self.flightChanged?(generation)
             defer {
                 _ = self.stateLock.withLock { self.completingTaskIDs.remove(taskID) }
                 self.notifySettlement()
-                self.flightChanged?()
+                self.flightChanged?(generation)
             }
             guard self.reconciling.insert(taskID).inserted else { return }
             defer { self.reconciling.remove(taskID) }
