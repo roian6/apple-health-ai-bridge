@@ -6,7 +6,9 @@ import Glibc
 public final class AutomaticSyncDiagnosticStore {
     static let timingPreference = "healthBridge.localStageTiming"
     private let preferences: UserDefaults
-    var timingEnabled: Bool { preferences.bool(forKey: Self.timingPreference) }
+    var timingEnabled: Bool {
+        Self.stateLock.withLock { admittedGeneration != nil } && preferences.bool(forKey: Self.timingPreference)
+    }
     private var sealedAt: [UUID: ContinuousClock.Instant] = [:]
     @MainActor private static var lastFinalization: (URL, ContinuousClock.Instant)?
 
@@ -25,7 +27,59 @@ public final class AutomaticSyncDiagnosticStore {
     private static let stateLock = NSLock()
     nonisolated(unsafe) private static var pending: [URL: Batch] = [:]
     // The file lock admits one commit at a time, including durable checkpoints.
-    nonisolated(unsafe) private static var committing: (url: URL, timings: Bool)?
+    nonisolated(unsafe) private static var committing: (url: URL, timings: Bool, revoked: Bool)?
+
+    private struct RecordingScope {
+        var generation: UInt64 = 0
+        var suspensions = 0
+    }
+    nonisolated(unsafe) private static var scopes: [URL: RecordingScope] = [:]
+    @TaskLocal private static var run: (url: URL, generation: UInt64?)?
+
+    // Caller holds stateLock. Independent callbacks share the file's suspension.
+    // Child tasks also keep their original generation after recovery reopens.
+    private var admittedGeneration: UInt64? {
+        let scope = Self.scopes[fileURL] ?? RecordingScope()
+        guard scope.suspensions == 0, Self.committing?.revoked != true else { return nil }
+        if let run = Self.run, run.url == fileURL, run.generation != scope.generation { return nil }
+        return scope.generation
+    }
+
+    @MainActor
+    func trackedTask(_ work: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
+        let token = Self.stateLock.withLock { (url: fileURL, generation: admittedGeneration) }
+        return Task { await Self.$run.withValue(token) { await work() } }
+    }
+
+    @MainActor
+    func suspendRecording() -> @MainActor () -> Void {
+        Self.stateLock.withLock {
+            Self.scopes[fileURL, default: RecordingScope()].generation += 1
+            Self.scopes[fileURL]?.suspensions += 1
+        }
+        return { [fileURL] in
+            Self.stateLock.withLock { Self.scopes[fileURL]?.suspensions -= 1 }
+        }
+    }
+
+    // Never queue a revoked callback behind the writer that recovery just
+    // invalidated. Recheck after taking fileLock for concurrent revocation.
+    private func beginCheckpoint(timings: Bool) -> Bool {
+        guard let generation = Self.stateLock.withLock({ admittedGeneration }) else { return false }
+        Self.fileLock.lock()
+        let admitted = Self.stateLock.withLock {
+            guard admittedGeneration == generation else { return false }
+            Self.committing = (fileURL, timings, false)
+            return true
+        }
+        if !admitted { Self.fileLock.unlock() }
+        return admitted
+    }
+
+    private func endCheckpoint() {
+        Self.stateLock.withLock { Self.committing = nil }
+        Self.fileLock.unlock()
+    }
 
     // Only immutable file configuration crosses queues. The shared manager is
     // thread-safe. Injected managers must also support concurrent access.
@@ -45,7 +99,7 @@ public final class AutomaticSyncDiagnosticStore {
 
     private func enqueue(_ edit: @escaping Edit) {
         let id = Self.stateLock.withLock { () -> UUID? in
-            guard (Self.pending[fileURL]?.edits.count ?? 0) < 512 else { return nil }
+            guard admittedGeneration != nil, (Self.pending[fileURL]?.edits.count ?? 0) < 512 else { return nil }
             Self.pending[fileURL, default: Batch(preferences: preferences)].edits.append(edit)
             guard Self.pending[fileURL]?.scheduled == false else { return nil }
             Self.pending[fileURL]?.scheduled = true
@@ -73,7 +127,7 @@ public final class AutomaticSyncDiagnosticStore {
                 guard Self.stateLock.withLock({
                     guard Self.pending[fileURL]?.id == id, Self.pending[fileURL]?.scheduled == false else { return false }
                     Self.pending[fileURL] = nil
-                    Self.committing = (fileURL, true)
+                    Self.committing = (fileURL, true, false)
                     return true
                 }) else { return }
                 defer { Self.stateLock.withLock { Self.committing = nil } }
@@ -93,7 +147,8 @@ public final class AutomaticSyncDiagnosticStore {
         Self.stateLock.withLock {
             Self.pending[fileURL] = nil
             if Self.committing?.url == fileURL {
-                Self.committing = reset ? nil : (fileURL, false)
+                Self.committing?.timings = false
+                if reset { Self.committing?.revoked = true }
             }
         }
         sealedAt.removeAll()
@@ -225,7 +280,7 @@ public final class AutomaticSyncDiagnosticStore {
     private static let allowedTypes = Set(HealthBridgeBackgroundSync.allKnownBackgroundDeliveryHealthTypes.map(\.typeCode))
 
     func measurement(_ stage: Stage, type: String) -> Measurement? {
-        Self.fileLock.withLock { recoveringSnapshot().stages?[type]?[stage] }
+        recoveringSnapshot().stages?[type]?[stage]
     }
 
     func measure(_ stage: Stage, types: Set<String>, now: Date, ages: [String: AutomaticSyncPendingAgeBucket] = [:]) {
@@ -324,7 +379,7 @@ public final class AutomaticSyncDiagnosticStore {
     }
 
     public func counter(for event: Event) -> Counter? {
-        Self.fileLock.withLock { recoveringSnapshot().events?[event] }
+        recoveringSnapshot().events?[event]
     }
 
     public func noteEvent(_ event: Event, now: Date = Date()) {
@@ -359,7 +414,7 @@ public final class AutomaticSyncDiagnosticStore {
     }
 
     public var history: [AutomaticSyncDiagnosticRecord] {
-        Self.fileLock.withLock { recoveringSnapshot().records }
+        recoveringSnapshot().records
     }
 
     public var latestRecord: AutomaticSyncDiagnosticRecord? {
@@ -526,8 +581,8 @@ public final class AutomaticSyncDiagnosticStore {
 
 
     private func recoveringSnapshot() -> Snapshot {
-        Self.stateLock.withLock { Self.committing = (fileURL, false) }
-        defer { Self.stateLock.withLock { Self.committing = nil } }
+        guard beginCheckpoint(timings: false) else { return .empty }
+        defer { endCheckpoint() }
         var snapshot = readSnapshot()
         let previousCount = snapshot.pendingSinceBucketByLane.count
         snapshot.pendingSinceBucketByLane = snapshot.pendingSinceBucketByLane.filter {
@@ -567,17 +622,13 @@ public final class AutomaticSyncDiagnosticStore {
     // during encoding or publication. A reset revokes the whole transaction.
     @discardableResult
     private func checkpoint(_ change: (inout Snapshot, Bool) -> Bool) -> Bool {
-        Self.fileLock.lock()
-        defer { Self.fileLock.unlock() }
-        let batch = Self.stateLock.withLock {
-            Self.committing = (fileURL, true)
-            return Self.pending.removeValue(forKey: fileURL)
-        }
-        defer { Self.stateLock.withLock { Self.committing = nil } }
+        guard beginCheckpoint(timings: true) else { return false }
+        defer { endCheckpoint() }
+        let batch = Self.stateLock.withLock { Self.pending.removeValue(forKey: fileURL) }
         let original = readSnapshot()
         var consent = batch?.preferences ?? (timingEnabled ? preferences : nil)
         do {
-            while Self.stateLock.withLock({ Self.committing != nil }) {
+            while Self.stateLock.withLock({ Self.committing?.revoked == false }) {
                 var snapshot = original
                 if !canCommit(consent) { consent = nil }
                 if let batch, consent != nil {
@@ -600,7 +651,7 @@ public final class AutomaticSyncDiagnosticStore {
     private func canCommit(_ consent: UserDefaults?) -> Bool {
         guard consent?.bool(forKey: Self.timingPreference) != false else { return false }
         return Self.stateLock.withLock {
-            guard let active = Self.committing, active.url == fileURL else { return false }
+            guard let active = Self.committing, active.url == fileURL, !active.revoked else { return false }
             return consent == nil || active.timings
         }
     }

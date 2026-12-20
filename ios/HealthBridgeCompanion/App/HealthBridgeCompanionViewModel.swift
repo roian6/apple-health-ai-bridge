@@ -2006,7 +2006,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     func checkConnection() async {
         guard terminalPayloadActionAdmissionIsOpen else { return }
         let taskID = UUID()
-        let task = Task { @MainActor [weak self] in
+        let task = automaticSyncDiagnosticStore.trackedTask { [weak self] in
             guard let self else { return }
             await self.performCheckConnection()
         }
@@ -2079,7 +2079,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             return
         }
         let taskID = UUID()
-        let task = Task { @MainActor in
+        let task = automaticSyncDiagnosticStore.trackedTask {
             await automaticSyncRuntime.runManualSync()
         }
         trackedSyncTasks[taskID] = task
@@ -2537,9 +2537,11 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             return
         }
         terminalRecoveryRequestIsActive = true
+        let resumeDiagnostics = automaticSyncDiagnosticStore.suspendRecording()
         invalidateActivityDiagnostics()
         defer {
             invalidateActivityDiagnostics()
+            resumeDiagnostics()
             terminalRecoveryRequestIsActive = false
             activateAutomaticSyncIfReady()
         }
@@ -3476,6 +3478,8 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             }
             throw error
         }
+        let resumeDiagnostics = automaticSyncDiagnosticStore.suspendRecording()
+        defer { resumeDiagnostics() }
         invalidateActivityDiagnostics()
         beginTerminalTaskUIPublicationSuppression()
         if cancelPairingOperation {
@@ -4983,7 +4987,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         diagnostic.noteObserverAcknowledged()
         let expectedGeneration = settingsStore.receiverSettingsGenerationToken
         let taskID = UUID()
-        let task = Task { @MainActor [weak self] in
+        let task = automaticSyncDiagnosticStore.trackedTask { [weak self] in
             guard let self else { return }
             #if os(iOS)
             self.automaticDirectOwner = taskID

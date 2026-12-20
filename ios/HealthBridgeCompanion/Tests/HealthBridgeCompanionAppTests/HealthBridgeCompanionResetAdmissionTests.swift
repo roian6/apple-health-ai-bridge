@@ -12080,6 +12080,57 @@ extension HealthBridgeCompanionResetAdmissionTests {
         }
     }
 
+    func testResetCancelsHeldInlineTransferBeforeDiagnosticReplacementFinishes() async throws {
+        let fixture = try Issue63StreamFixture()
+        let base = fixture.base
+        defer { base.cleanUp() }
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: base.suiteName))
+        defaults.set(true, forKey: AutomaticSyncDiagnosticStore.timingPreference)
+        let files = DiagnosticFiles()
+        let store = AutomaticSyncDiagnosticStore(
+            fileURL: base.root.appendingPathComponent("diagnostics.json"), fileManager: files, preferences: defaults
+        )
+        let runtime = try await makeIssue63StreamRuntime(
+            fixture, eligible: ["heart_rate"], foreground: false, diagnostics: store
+        )
+        let started = expectation(description: "Inline launch upload held")
+        base.recorder.setHeldResponseHandler { _ in started.fulfill(); return true }
+        _ = try base.admit(["heart_rate"])
+        let queue = try FileOutbox(directory: base.root.appendingPathComponent("outbox"))
+        let pass = Task { await runtime.automaticSyncRuntime.runAutomaticSync(reason: .launchCatchUp) }
+        defer { pass.cancel(); files.release.signal() }
+        await fulfillment(of: [started], timeout: 5)
+        _ = await store.loadPresentation(timings: true)
+        let item = try XCTUnwrap(queue.pendingItems().first)
+        let id = try XCTUnwrap(UUID(uuidString: String(item.id.suffix(36))))
+        XCTAssertTrue(store.latestRecord?.causalChain?.lanes.contains { $0.pendingItems.contains(id) } == true)
+        let prior = try Data(contentsOf: store.fileURL)
+        files.stallReplacement = true
+        store.measure(.grant, types: ["heart_rate"], now: Date())
+        await fulfillment(of: [files.entered], timeout: 5)
+        let replacement = try Data(contentsOf: store.fileURL)
+        XCTAssertNotEqual(replacement, prior)
+        let writes = files.counts.writes
+
+        await runtime.viewModel.clearPendingOutbox()
+        let next = runtime.automaticSyncRuntime.foregroundCatchUpCompletion()
+        runtime.automaticSyncRuntime.stopAdmission()
+        XCTAssertFalse(runtime.viewModel.statusIsError, runtime.viewModel.statusMessage)
+        XCTAssertTrue(try queue.pendingItems().isEmpty)
+        XCTAssertTrue(base.recorder.acceptedPayloads.isEmpty)
+        XCTAssertEqual(files.counts.writes, writes)
+        XCTAssertEqual(try Data(contentsOf: store.fileURL), replacement)
+        files.release.signal()
+        await pass.value
+        await runtime.automaticSyncRuntime.cancelAndWait()
+        await next?()
+        await runtime.viewModel.waitForBootstrapAndForegroundWork()
+        _ = await store.loadPresentation(timings: true)
+        XCTAssertFalse(store.history.contains { record in
+            record.causalChain?.lanes.contains { $0.pendingItems.contains(id) && $0.timing?.stage == .callback } == true
+        })
+    }
+
     func testLeavingForegroundJoinsFrozenInlineTransferBeforeHandoff() async throws {
         let fixture = try Issue63StreamFixture()
         let base = fixture.base
@@ -13287,6 +13338,7 @@ extension HealthBridgeCompanionResetAdmissionTests {
 
     private func makeIssue63StreamRuntime(_ fixture: Issue63StreamFixture,
         eligible: [String] = ["steps"], foreground: Bool, realUploads: Bool = false, runDefaults: UserDefaults? = nil, files: FileManager = .default, cold: Bool = false,
+        diagnostics: AutomaticSyncDiagnosticStore? = nil,
         deadline: @escaping @Sendable (ContinuousClock.Instant) async throws -> Void = {
             try await ContinuousClock().sleep(until: $0)
         }
@@ -13311,7 +13363,7 @@ extension HealthBridgeCompanionResetAdmissionTests {
                 installationIDStore: base.installationStore, cancellationStore: base.pairingCancellationStore,
                 installationIDGenerator: { "synthetic-issue63-stream" }),
             backgroundSyncStore: BackgroundSyncSettingsStore(userDefaults: runDefaults ?? defaults),
-            automaticSyncDiagnosticStore: AutomaticSyncDiagnosticStore(fileURL: base.root.appendingPathComponent("diagnostics.json")),
+            automaticSyncDiagnosticStore: diagnostics ?? AutomaticSyncDiagnosticStore(fileURL: base.root.appendingPathComponent("diagnostics.json")),
             healthPermissionRequestStore: CompanionHealthPermissionRequestStore(userDefaults: defaults),
             healthHistoryDepthStore: HealthHistoryDepthSelectionStore(userDefaults: defaults),
             historicalBackfillStateStore: HealthHistoricalBackfillStateStore(userDefaults: defaults),
