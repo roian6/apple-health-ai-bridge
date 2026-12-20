@@ -38,7 +38,7 @@ body:
     id: steps
     attributes:
       label: What you tried
-      description: Use placeholders for private hosts, IP addresses, account names, and local paths.
+      description: Describe your steps and what happened. Use placeholders for private hosts, IP addresses, account names, and local paths.
       render: text
     validations:
       required: true
@@ -54,7 +54,7 @@ body:
     id: visible-error
     attributes:
       label: Visible error
-      description: Optional. If an error appeared, paste only its redacted visible text. For other setup friction, describe what happened in the steps above. Do not include payloads, tokens, setup links, receiver databases, or real health values.
+      description: Optional. If an error appeared, paste only its redacted visible text. Do not include payloads, tokens, setup links, receiver databases, or real health values.
       render: text
     validations:
       required: false
