@@ -1826,6 +1826,9 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         do {
             #if os(iOS)
             if let outbox, try settingsStore.directUploadSnapshot() != nil {
+                let resumeDiagnostics = automaticSyncDiagnosticStore.suspendRecording()
+                defer { resumeDiagnostics() }
+                automaticSyncDiagnosticStore.invalidateTimings()
                 try await backgroundUploader.settleReceiptsBeforeDisconnect(in: outbox)
             }
             #endif

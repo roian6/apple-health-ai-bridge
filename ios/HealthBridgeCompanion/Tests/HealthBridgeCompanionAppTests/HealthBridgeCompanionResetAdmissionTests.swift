@@ -3097,10 +3097,24 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
     }
 
     func testRoundThreeDisconnectSettlesVerifiedReceiptBeforeEmptyQueueCheck() async throws {
+        try await exerciseVerifiedReceiptDisconnect(stallReplacement: false)
+    }
+
+    func testDisconnectRetiresVerifiedReceiptBeforeDiagnosticReplacementFinishes() async throws {
+        try await exerciseVerifiedReceiptDisconnect(stallReplacement: true)
+    }
+
+    private func exerciseVerifiedReceiptDisconnect(stallReplacement: Bool) async throws {
         let fixture = try Issue63StreamFixture()
         let base = fixture.base
         defer { base.cleanUp() }
-        let runtime = try await makeIssue63StreamRuntime(fixture, eligible: [], foreground: false)
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: base.suiteName))
+        defaults.set(stallReplacement, forKey: AutomaticSyncDiagnosticStore.timingPreference)
+        let files = DiagnosticFiles()
+        let store = AutomaticSyncDiagnosticStore(
+            fileURL: base.root.appendingPathComponent("diagnostics.json"), fileManager: files, preferences: defaults
+        )
+        let runtime = try await makeIssue63StreamRuntime(fixture, eligible: [], foreground: false, diagnostics: store)
         let live = try LiveUploads(base)
         runtime.viewModel.observeBackgroundUploads(live.uploader)
         let item = try live.enqueue("heart_rate")
@@ -3112,12 +3126,26 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         await waitForJournal(live, settled: true)
         base.tokenStore.locked = false
         XCTAssertTrue(try XCTUnwrap(live.owners.records().first?.completion).isAcceptedResponse)
+        defer { files.release.signal() }
+        if stallReplacement {
+            store.noteEvent(.trigger)
+            files.stallReplacement = true
+            store.measure(.grant, types: ["heart_rate"], now: Date())
+            await fulfillment(of: [files.entered], timeout: 5)
+        }
         let outcome = await runtime.viewModel.disconnectReceiver()
         if case .rejected = outcome { XCTFail("A verified receipt can retire before disconnect") }
         XCTAssertTrue(try live.owners.records().isEmpty)
         XCTAssertTrue(try live.queue.pendingItems().isEmpty)
         XCTAssertNil(try live.settings.directUploadSnapshot())
         XCTAssertEqual(base.recorder.payloads.count, 1)
+        if stallReplacement {
+            files.release.signal()
+            _ = await store.loadPresentation(timings: true)
+            XCTAssertNil(store.measurement(.grant, type: "heart_rate"))
+            store.noteEvent(.trigger)
+            XCTAssertEqual(store.counter(for: .trigger)?.count, 2)
+        }
     }
 
     func testRoundThreeRejectedFivePieceSequenceAllowsUnrelatedLimitedRead() async throws {
