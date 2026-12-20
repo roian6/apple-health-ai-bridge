@@ -4,6 +4,98 @@ import XCTest
 
 final class AutomaticSyncEngineContractTests: XCTestCase {
     @MainActor
+    func testGrantsWithSharedDiagnosticIDSettleAtSeparateBoundaries() async throws {
+        let fixture = try PendingGenerationFixture()
+        defer { fixture.remove() }
+        let diagnostic = UUID(), first = UUID(), second = UUID()
+        let started = BoundedAsyncValueLatch<Void>(), release = BoundedAsyncValueLatch<Void>()
+        let joined = BoundedAsyncValueLatch<Void>(), finish = BoundedAsyncValueLatch<Void>()
+        var passes: [Set<UUID>] = []
+        let engine = AutomaticSyncEngine(pendingStore: fixture.store, processType: { _, _ in .blocked },
+            performOpportunity: { opportunity, _ in
+                XCTAssertEqual(opportunity.diagnosticRunID, diagnostic)
+                passes.append(opportunity.processingRequestIDs)
+                if passes.count == 1 {
+                    started.resolve(())
+                    _ = await release.wait(timeout: 8)
+                } else {
+                    _ = await finish.wait(timeout: 8)
+                }
+            })
+        let firstDone = expectation(description: "First grant returned before successor finished")
+        let secondDone = expectation(description: "Second grant returned")
+        var returned: [UUID] = []
+        func submit(_ id: UUID, done: XCTestExpectation) async {
+            if id == second { joined.resolve(()) }
+            do {
+                try await engine.requestRun(reason: .directProcessing, diagnosticRunID: diagnostic, processingRequestID: id)
+                returned.append(id)
+            } catch { XCTFail("Unexpected grant cancellation") }
+            done.fulfill()
+        }
+        Task { @MainActor in await submit(first, done: firstDone) }
+        _ = await started.wait(timeout: 4)
+        Task { @MainActor in await submit(second, done: secondDone) }
+        _ = await joined.wait(timeout: 4)
+        release.resolve(())
+        await fulfillment(of: [firstDone], timeout: 2)
+        XCTAssertEqual(returned, [first])
+        finish.resolve(())
+        await fulfillment(of: [secondDone], timeout: 2)
+        XCTAssertEqual(returned, [first, second])
+        XCTAssertEqual(passes, [[first], [second]])
+        await engine.cancelAndWait()
+    }
+
+    @MainActor
+    func testOverdueReadGetsFirstTurnEvenAfterRotation() throws {
+        let fixture = try PendingGenerationFixture()
+        defer { fixture.remove() }
+        let store = fixture.store
+        try store.admitStaleTypes(for: .scheduledRefresh, eligible: ["weight"], pending: [:],
+                                  now: Date().addingTimeInterval(-4 * 86_400))
+        try store.markPendingObserverTypeCodes(["heart_rate", "weight"])
+        let lanes = ["heart_rate", "weight"]
+        try store.advanceAutomaticSyncContinuation(after: "weight", in: lanes)
+        XCTAssertEqual(store.automaticSyncTypeCodesInContinuationOrder(lanes), lanes)
+        XCTAssertEqual(fixture.reopen().reserveDeferredTurn(lanes, eligible: Set(lanes)), "weight")
+        XCTAssertEqual(store.pendingObserverTypeCodeGenerations, ["heart_rate": 1, "weight": 2])
+    }
+
+    @MainActor
+    func testCancelledGrantLeavesOnlyTrailingLaunch() async throws {
+        let fixture = try PendingGenerationFixture()
+        defer { fixture.remove() }
+        let entered = BoundedAsyncValueLatch<Void>()
+        let release = BoundedAsyncValueLatch<Void>()
+        let joined = BoundedAsyncValueLatch<Void>()
+        var passes: [AutomaticSyncEngine.Opportunity] = []
+        let engine = AutomaticSyncEngine(pendingStore: fixture.store, processType: { _, _ in .blocked },
+            performOpportunity: { opportunity, _ in
+                passes.append(opportunity)
+                if passes.count == 1 {
+                    entered.resolve(())
+                    _ = await release.wait(timeout: 3)
+                }
+            })
+        let owner = Task { try await engine.requestRun(reason: .scheduledRefresh) }
+        _ = await entered.wait(timeout: 2)
+        let grant = Task { @MainActor in
+            joined.resolve(())
+            try? await engine.requestRun(reason: .directProcessing, processingRequestID: UUID())
+        }
+        _ = await joined.wait(timeout: 2)
+        engine.requestRunWithoutWaiting(reason: .launchCatchUp, diagnosticRunID: UUID())
+        grant.cancel()
+        await grant.value
+        release.resolve(())
+        try await owner.value
+        XCTAssertEqual(passes.map(\.reason), [.scheduledRefresh, .launchCatchUp])
+        XCTAssertEqual(passes.last?.processingRequestIDs, [])
+        XCTAssertEqual(passes.last?.requiresBackgroundDelivery, false)
+    }
+
+    @MainActor
     func testInvalidDeferredCountIsDiscardedWithoutLosingGenerations() throws {
         let suite = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -670,6 +762,7 @@ final class AutomaticSyncEngineContractTests: XCTestCase {
         var opportunityRunIDs: [UUID] = []
         var opportunityBootstrapFlags: [Bool] = []
         let firstObserverRunID = UUID()
+        let trailingObserverRunID = UUID()
         let scheduledRunID = UUID()
         let engine = AutomaticSyncEngine(
             pendingStore: fixture.store,
@@ -730,7 +823,7 @@ final class AutomaticSyncEngineContractTests: XCTestCase {
                 eventHandler: {
                     engine.requestRunWithoutWaiting(
                         reason: .observer(typeCode: typeCode),
-                        diagnosticRunID: index == 0 ? firstObserverRunID : UUID()
+                        diagnosticRunID: index == 0 ? firstObserverRunID : (index == 1 ? trailingObserverRunID : UUID())
                     )
                     return nil
                 },
@@ -768,6 +861,7 @@ final class AutomaticSyncEngineContractTests: XCTestCase {
         }
         await Task.yield()
         waitingTrigger.cancel()
+        await waitingTrigger.value
 
         XCTAssertEqual(acknowledgements, Array(repeating: 1, count: callbackCount))
         release.resolve(())
@@ -775,7 +869,6 @@ final class AutomaticSyncEngineContractTests: XCTestCase {
             XCTFail("The bounded automatic opportunities did not finish.")
             return
         }
-        await waitingTrigger.value
         let processed = await observed.values
 
         XCTAssertEqual(processed, typeCodes)
@@ -792,11 +885,11 @@ final class AutomaticSyncEngineContractTests: XCTestCase {
             opportunityReasons,
             [
                 .observer(typeCode: blockedTypeCode),
-                .scheduledRefresh,
+                .observerBatch(typeCodes: Array(typeCodes.dropFirst()).sorted()),
             ]
         )
-        XCTAssertEqual(opportunityRunIDs, [firstObserverRunID, scheduledRunID])
-        XCTAssertEqual(opportunityBootstrapFlags, [false, true])
+        XCTAssertEqual(opportunityRunIDs, [firstObserverRunID, trailingObserverRunID])
+        XCTAssertEqual(opportunityBootstrapFlags, [false, false])
         XCTAssertTrue(
             try fixture.store.loadPendingObserverTypeCodeGenerations().isEmpty
         )
