@@ -1655,8 +1655,14 @@ public final class BackgroundSyncSettingsStore {
         saveSchedule(schedule)
     }
 
-    func nextMissedDailyTurn(eligible: Set<String>) -> String? {
-        loadSchedule().missedDailyTurns?.first { eligible.contains($0) }
+    func prioritizeMissedDailyTurns(in ordered: inout [String], eligible: Set<String>) {
+        guard eligible.count > 1, let missed = loadSchedule().missedDailyTurns else { return }
+        // A failed raw read can leave the first turn unused. Keep every
+        // eligible missed lane ahead of the previous statistics winner.
+        var remaining = eligible
+        let turns = missed.filter { remaining.remove($0) != nil } + ordered.filter { remaining.contains($0) }
+        let slots = ordered.indices.filter { eligible.contains(ordered[$0]) }
+        for (index, lane) in zip(slots, turns) { ordered[index] = lane }
     }
 
     func advanceAutomaticSyncContinuation(after typeCode: String, in typeCodes: [String]) throws {

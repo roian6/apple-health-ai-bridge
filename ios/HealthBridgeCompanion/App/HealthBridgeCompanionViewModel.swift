@@ -5161,10 +5161,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         ordered.sort { priority($0) < priority($1) }
         // Rotate only within the positions available to projection lanes.
         let daily = Set(ordered.filter { usesDailyActivityProjection($0) }).subtracting(automaticDirectPendingTypes ?? [])
-        if daily.count > 1, let next = backgroundSyncStore.nextMissedDailyTurn(eligible: daily),
-           let first = ordered.firstIndex(where: daily.contains), let index = ordered.firstIndex(of: next) {
-            ordered.swapAt(first, index)
-        }
+        backgroundSyncStore.prioritizeMissedDailyTurns(in: &ordered, eligible: daily)
         return ordered
     }
 

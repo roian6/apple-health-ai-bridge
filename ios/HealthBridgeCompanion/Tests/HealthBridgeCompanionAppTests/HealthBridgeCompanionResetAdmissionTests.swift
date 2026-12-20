@@ -10764,12 +10764,24 @@ extension HealthBridgeCompanionResetAdmissionTests {
     }
 
     func testDailyTurnsRotateAcrossOverdueStepsAndEnergyAfterACKs() async throws {
+        try await checkDailyRotation(failingBasal: false)
+        try await checkDailyRotation(failingBasal: true)
+    }
+
+    private func checkDailyRotation(failingBasal: Bool) async throws {
         let fixture = try Issue63StreamFixture()
         let base = fixture.base
         defer { base.cleanUp() }
         let store = BackgroundSyncSettingsStore(userDefaults: try XCTUnwrap(UserDefaults(suiteName: base.suiteName)),
             observerDirtinessStore: FileBackgroundObserverDirtinessStore(fileURL: base.root.appendingPathComponent("pending")))
-        let lanes = ["steps", "energy"]
+        let lanes = failingBasal ? ["steps", "basal_energy", "energy"] : ["steps", "energy"]
+        var failures = 0
+        fixture.beforeQuantity = { type in
+            if type == "basal_energy" {
+                failures += 1
+                throw AutomaticStepsFaultFixture.ReadFailure.injected
+            }
+        }
         let app = try await makeIssue63StreamRuntime(fixture, eligible: lanes, foreground: false, pendingStore: store)
         app.viewModel.directApplicationState = { (false, 20) }
         fixture.advancingSteps = true
@@ -10778,7 +10790,7 @@ extension HealthBridgeCompanionResetAdmissionTests {
         fixture.schedule = { .init(resumed: Set(try queue.pendingItems().map(\.id))) }
         for (index, lane) in lanes.enumerated() {
             try store.admitStaleTypes(for: .scheduledRefresh, eligible: [lane], pending: store.pendingObserverTypeCodeGenerations,
-                                      now: Date().addingTimeInterval(Double(index - 5) * 86_400))
+                                      now: Date().addingTimeInterval(Double(index - lanes.count - 3) * 86_400))
         }
         try store.markPendingObserverTypeCodes(lanes)
         for _ in 0..<6 {
@@ -10790,7 +10802,8 @@ extension HealthBridgeCompanionResetAdmissionTests {
             try acceptDirectFiles(base, in: queue, pending: store)
             XCTAssertEqual(try store.loadPendingObserverTypeCodeGenerations(), newer)
         }
-        for lane in lanes {
+        XCTAssertEqual(failures, failingBasal ? 6 : 0)
+        for lane in ["steps", "energy"] {
             XCTAssertGreaterThanOrEqual(base.dailyRequests.filter { $0 == [lane] }.count, 2, lane)
         }
         XCTAssertGreaterThanOrEqual(fixture.rawTurns, 2)
