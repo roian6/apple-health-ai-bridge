@@ -518,6 +518,12 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         if showingTimings, record.runOutcome != .accepted { showActivityDiagnostics(advanced: true, timings: true) }
     }
 
+    // Reset and connection changes await tracked tasks with admission closed.
+    // Their cleanup must not start another checkpoint behind the revoked writer.
+    private var automaticSyncDiagnosticsRevoked: Bool {
+        terminalRecoveryRequestIsActive || taskUIPublicationIsSuppressed
+    }
+
     private func invalidateActivityDiagnostics() {
         diagnosticsRevision += 1
         automaticSyncDiagnosticStore.invalidateTimings()
@@ -954,6 +960,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     }
 
     func stage(_ event: AutomaticSyncDiagnosticStore.Stage, _ lane: String, at time: Date? = nil) {
+        guard !automaticSyncDiagnosticsRevoked else { return }
         automaticSyncDiagnosticStore.measure(event, types: [lane], now: time ?? directRetryNow())
     }
 
@@ -5710,6 +5717,11 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         startedAt: Date,
         expectedGeneration: String
     ) async {
+        if automaticSyncDiagnosticsRevoked {
+            diagnostic.noteFailure(.classified(stage: .unknown, isCancellation: true))
+            diagnostic.noteCompletion(.interrupted)
+            return
+        }
         let cancelled = Task.isCancelled || diagnostic.wasCancelled
         if cancelled {
             diagnostic.noteFailure(.classified(stage: .unknown, isCancellation: true))
@@ -5782,6 +5794,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         expectedGeneration: String,
         processPendingTypes: @escaping AutomaticSyncEngine.ProcessPendingTypes
     ) async {
+        guard !automaticSyncDiagnosticsRevoked else { return }
         let startedAt = Date()
         guard !Task.isCancelled,
               settingsStore.receiverSettingsGenerationToken == expectedGeneration else {
@@ -6017,6 +6030,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
            (trustedPendingOutboxCount() ?? 0) > 0 {
             await schedulePendingBackgroundOutboxUploadsAndWaitIfAllowed()
         }
+        guard !automaticSyncDiagnosticsRevoked else { return }
         let remaining: [String: Int]
         do {
             remaining = try backgroundSyncStore.loadPendingObserverTypeCodeGenerations()
@@ -6116,6 +6130,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     ) {
         guard executionMode == .automatic else { return }
         backgroundAutomaticSyncQuerySucceeded = true
+        guard !automaticSyncDiagnosticsRevoked else { return }
         automaticSyncDiagnosticStore.noteEvent(.read)
         stages(hasRecords ? .queryRecords : .queryEmpty, Set(checkedTypes))
         if !Task.isCancelled, automaticSyncRuntimeIsReady {
@@ -6145,7 +6160,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         if resolvedStage == .read, (underlyingError as? HKError)?.code == .errorDatabaseInaccessible {
             automaticReadWasLocked = true
             outbox?.automaticSyncDiagnosticDraft?.noteLocked()
-            automaticSyncDiagnosticStore.noteEvent(.lockedRead)
+            if !automaticSyncDiagnosticsRevoked { automaticSyncDiagnosticStore.noteEvent(.lockedRead) }
         }
         #endif
         let failure = AutomaticSyncDiagnosticFailure.classified(

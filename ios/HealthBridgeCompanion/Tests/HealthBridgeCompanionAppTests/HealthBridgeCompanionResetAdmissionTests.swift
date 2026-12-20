@@ -5295,6 +5295,17 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         var stallRead = false
         var stallWrite = false
         var stallMove = false
+        var stallReplacement = false
+
+        override func attributesOfItem(atPath path: String) throws -> [FileAttributeKey: Any] {
+            // The replacement is installed but still under fileLock until verification ends.
+            if stallReplacement, path.hasSuffix("/diagnostics.json"), !Thread.isMainThread {
+                stallReplacement = false
+                entered.fulfill()
+                if release.wait(timeout: .now() + 5) == .timedOut { XCTFail("Recovery waited for the writer") }
+            }
+            return try super.attributesOfItem(atPath: path)
+        }
 
         override func moveItem(at source: URL, to destination: URL) throws {
             if stallMove && destination.lastPathComponent == "diagnostics.json" {
@@ -5330,7 +5341,10 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         }
     }
 
-    private func diagnosticModel(_ fixture: AutomaticStepsFaultFixture, files: DiagnosticFiles) throws
+    private func diagnosticModel(
+        _ fixture: AutomaticStepsFaultFixture, files: DiagnosticFiles,
+        read: (@MainActor (String, String?, Date?, Date) async throws -> HealthKitAnchoredQuantityChanges)? = nil
+    ) throws
         -> (HealthBridgeCompanionViewModel, AutomaticSyncDiagnosticStore) {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: fixture.suiteName))
         defaults.set(true, forKey: AutomaticSyncDiagnosticStore.timingPreference)
@@ -5344,7 +5358,8 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
                 cancellationStore: fixture.pairingCancellationStore
             ),
             outbox: try FileOutbox(directory: fixture.root.appendingPathComponent("outbox")),
-            automaticSyncDiagnosticStore: store, automaticSyncEligibleTypeCodesForTesting: ["heart_rate", "weight"]
+            automaticSyncDiagnosticStore: store, automaticSyncEligibleTypeCodesForTesting: ["heart_rate", "weight"],
+            readAnchoredQuantityChanges: read
         )
         return (model, store)
     }
@@ -5475,6 +5490,58 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
             XCTAssertNil(store.measurement(.pending, type: "weight"))
             XCTAssertEqual(store.counter(for: .trigger)?.count, checkpoint ? 1 : nil)
             XCTAssertEqual(FileManager.default.fileExists(atPath: store.fileURL.path), checkpoint)
+        }
+    }
+
+    func testActiveSyncCancellationDoesNotWaitForDiagnosticReplacement() async throws {
+        for disconnect in [false, true] {
+            let fixture = try AutomaticStepsFaultFixture()
+            defer { fixture.cleanUp() }
+            let files = DiagnosticFiles()
+            let reading = expectation(description: "Scheduled quantity read suspended")
+            let gate = ObserverGate()
+            var cancelled = false
+            let (model, store) = try diagnosticModel(fixture, files: files) { _, _, _, _ in
+                reading.fulfill()
+                await withTaskCancellationHandler {
+                    await gate.wait()
+                } onCancel: {
+                    Task { @MainActor in gate.signal() }
+                }
+                cancelled = Task.isCancelled
+                throw CancellationError()
+            }
+            await model.bootstrap()
+            model.directApplicationState = { (false, 30) }
+            _ = try fixture.admit(["heart_rate"])
+            let runtime = AutomaticSyncRuntime(viewModel: model, platform: .init(beginBackgroundOwner: { _ in {} }))
+            let run = Task { await runtime.runAutomaticSync(reason: .scheduledRefresh) }
+            defer { run.cancel(); gate.signal(); files.release.signal() }
+            await fulfillment(of: [reading], timeout: 5)
+            _ = await store.loadPresentation(timings: true)
+            XCTAssertEqual(store.latestRecord?.runOutcome, .accepted)
+            let prior = try Data(contentsOf: store.fileURL)
+            files.stallReplacement = true
+            store.measure(.grant, types: ["heart_rate"], now: Date())
+            await fulfillment(of: [files.entered], timeout: 5)
+            let replacement = try Data(contentsOf: store.fileURL)
+            XCTAssertNotEqual(replacement, prior)
+            let writes = files.counts.writes
+
+            if disconnect {
+                let result = await model.disconnectReceiver()
+                XCTAssertEqual(result, .disconnected(pendingOutboxCount: 0))
+            } else {
+                await model.clearPendingOutbox()
+                XCTAssertFalse(model.statusIsError)
+            }
+            XCTAssertTrue(cancelled)
+            XCTAssertEqual(files.counts.writes, writes)
+            XCTAssertEqual(try Data(contentsOf: store.fileURL), replacement)
+            files.release.signal()
+            await run.value
+            _ = await store.loadPresentation(timings: true)
+            XCTAssertEqual(try Data(contentsOf: store.fileURL), prior)
         }
     }
 
