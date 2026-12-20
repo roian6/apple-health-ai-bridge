@@ -911,6 +911,7 @@ public enum AutomaticSyncDisableCoordinator {
 
 public enum BackgroundSyncRunOutcome: String, Equatable, Sendable {
     case waitingForCoverage
+    case partial
     case accepted
     case skipped
     case interrupted
@@ -942,6 +943,8 @@ public struct BackgroundSyncLastRun: Equatable {
         switch outcome {
         case .waitingForCoverage:
             return "Waiting for a later check of incomplete daily coverage."
+        case .partial:
+            return succeeded ? "Last sync made progress. More data remains to sync." : "Last background sync was interrupted."
         case .accepted:
             return "Last background sync started but did not finish."
         case .skipped:
@@ -1905,6 +1908,12 @@ public final class BackgroundSyncSettingsStore {
             }
             return
         }
+        // Defaults expose pending writes immediately. Keep success false until
+        // the terminal fields have synchronized, and restore the accepted
+        // marker if either write is rejected.
+        let success = (outcome == .completed || outcome == .partial) && succeeded
+        let previous = success ? lastRun : nil
+        userDefaults.set(false, forKey: Key.lastSucceeded)
         userDefaults.set(dateFormatter.string(from: startedAt), forKey: Key.lastStartedAt)
         if let finishedAt {
             userDefaults.set(
@@ -1915,14 +1924,26 @@ public final class BackgroundSyncSettingsStore {
             userDefaults.removeObject(forKey: Key.lastFinishedAt)
         }
         userDefaults.set(outcome.rawValue, forKey: Key.lastOutcome)
-        userDefaults.set(
-            outcome == .completed && succeeded,
-            forKey: Key.lastSucceeded
-        )
         userDefaults.set(summary, forKey: Key.lastSummary)
-        guard userDefaults.synchronize() else {
-            throw BackgroundSyncSettingsStoreError.persistenceFailed
+        if userDefaults.synchronize() {
+            guard success else { return }
+            userDefaults.set(true, forKey: Key.lastSucceeded)
+            if userDefaults.synchronize() { return }
         }
+        if success {
+            userDefaults.set(false, forKey: Key.lastSucceeded)
+            if let previous, previous.outcome == .accepted {
+                userDefaults.set(previous.startedAt, forKey: Key.lastStartedAt)
+                userDefaults.removeObject(forKey: Key.lastFinishedAt)
+                userDefaults.set(previous.outcome.rawValue, forKey: Key.lastOutcome)
+                userDefaults.set(previous.summary, forKey: Key.lastSummary)
+            } else {
+                userDefaults.set(BackgroundSyncRunOutcome.interrupted.rawValue, forKey: Key.lastOutcome)
+                userDefaults.set("Background refresh could not persist its outcome.", forKey: Key.lastSummary)
+            }
+            _ = userDefaults.synchronize()
+        }
+        throw BackgroundSyncSettingsStoreError.persistenceFailed
     }
 
     public func recordRun(startedAt: Date, finishedAt: Date, succeeded: Bool, summary: String) {
