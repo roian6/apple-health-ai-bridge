@@ -115,7 +115,7 @@ struct AutomaticReadPlan {
 }
 
 public struct AutomaticSyncTypeResult: Equatable, Sendable {
-    enum Query: Equatable, Sendable { case notRun, completed, ambiguous, failed }
+    enum Query: Equatable, Sendable { case notRun, completed, ambiguous, failed, interrupted }
     enum Upload: Equatable, Sendable { case none, sealed }
     enum Coverage: Equatable, Sendable { case unresolved, eligible, awaitingProof }
 
@@ -164,6 +164,7 @@ public struct AutomaticSyncTypeResult: Equatable, Sendable {
     public static let retryableReadFailure = Self(disposition: .retryableReadFailure)
     public static let payloadEnqueued = Self(disposition: .payloadEnqueued)
     public static let blocked = Self(disposition: .blocked)
+    static let interruptedRead = Self(disposition: .blocked, query: .interrupted)
     static let protectedDataUnavailable = Self(disposition: .deferred, inaccessible: true)
 
     public static func noPayloadCovering(
@@ -629,13 +630,14 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
             // Manual preflight can also lose foreground admission while suspended.
             guard canStartAutomaticRead() else { return false }
             let result = try await processType(typeCode, snapshot)
-            // A self-cancelled read can return a completed local operation.
-            // Losing the last execution owner revokes even that late result.
-            guard !executionRevoked, activeTask?.isCancelled != true else { throw CancellationError() }
-            guard !result.inaccessible else { return false }
-            if reason != .manualSync {
+            guard activeTask?.isCancelled != true else { throw CancellationError() }
+            // An expired read spent its turn, but its result cannot retire work.
+            // Preserve the existing blocked-lane rotation on a live pass.
+            if reason != .manualSync, !result.inaccessible, !executionRevoked || result.query != .notRun {
                 try pendingStore.advanceAutomaticSyncContinuation(after: typeCode, in: typeCodes)
             }
+            guard !executionRevoked else { throw CancellationError() }
+            guard !result.inaccessible else { return false }
             let coveredGenerations = (result.coveredGenerations ?? [typeCode: generation])
                 .filter { snapshot[$0.key] == $0.value }
             handled.formUnion(coveredGenerations.keys)

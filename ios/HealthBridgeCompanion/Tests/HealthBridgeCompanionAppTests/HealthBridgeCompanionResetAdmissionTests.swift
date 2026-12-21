@@ -11720,6 +11720,49 @@ extension HealthBridgeCompanionResetAdmissionTests {
     }
 
     #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+    private func checkDeadlineDuringQuantityRead(locked: Bool) async throws {
+        let fixture = try Issue63StreamFixture()
+        defer { fixture.base.cleanUp() }
+        let lanes = ["heart_rate", "weight"]
+        let application = try await makeIssue63StreamRuntime(fixture, eligible: lanes, foreground: false)
+        let vm = application.viewModel
+        vm.directApplicationState = { (false, 15) }
+        var fire: (@MainActor () -> Void)?
+        var platform = AutomaticSyncRuntime.Platform(scheduleRefresh: { _ in }, cancelRefresh: {},
+            setUploadAdmission: { _ in }, beginBackgroundOwner: { _ in {} }, healthDataAvailable: { false })
+        var now = 100.0
+        platform.monotonic = { now }
+        platform.scheduleDeadline = { delay, expire in
+            XCTAssertEqual(delay, 4.5)
+            fire = expire
+            return Task {}
+        }
+        let runtime = AutomaticSyncRuntime(viewModel: vm, platform: platform)
+        vm.installAutomaticSyncRuntime(runtime)
+        _ = try fixture.base.admit(lanes)
+        var attempts: [String] = []
+        fixture.beforeQuantity = { type in
+            attempts.append(type)
+            now += 4.5
+            try XCTUnwrap(fire)()
+            if locked { throw HKError(.errorDatabaseInaccessible) }
+        }
+        var completions = 0
+        for wake in 1...2 {
+            _ = await runtime.observe("heart_rate", id: UUID(), scope: vm.automaticSyncConnectionGeneration,
+                completion: BackgroundObserverAcknowledgement { completions += 1 })
+            let limit = ContinuousClock.now.advanced(by: .seconds(5))
+            while vm.automaticSyncOwnerIsActive && ContinuousClock.now < limit { await Task.yield() }
+            XCTAssertFalse(vm.automaticSyncOwnerIsActive)
+            XCTAssertEqual(completions, wake)
+            XCTAssertEqual(try fixture.base.pending(), ["heart_rate": wake + 1, "weight": 1])
+        }
+        XCTAssertEqual(attempts, ["heart_rate", locked ? "heart_rate" : "weight"])
+        let queue = try FileOutbox(directory: fixture.base.root.appendingPathComponent("outbox"))
+        XCTAssertTrue(try queue.pendingItems().isEmpty)
+        XCTAssertTrue(fixture.base.recorder.payloads.isEmpty)
+    }
+
     private func checkExpiredAdmissionRequestsFallback() async throws {
         let fixture = try Issue63StreamFixture()
         defer { fixture.base.cleanUp() }
@@ -11997,6 +12040,8 @@ extension HealthBridgeCompanionResetAdmissionTests {
 
     func testObserverSettlementBeforeTrailingReadAndDeadlineRace() async throws {
         #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+        try await checkDeadlineDuringQuantityRead(locked: false)
+        try await checkDeadlineDuringQuantityRead(locked: true)
         try await checkExpiredAdmissionRequestsFallback()
         try await checkWatchdogBeforeMainActorAdmission()
         try await checkConcurrentObserverAdmissionsShareOnePass()

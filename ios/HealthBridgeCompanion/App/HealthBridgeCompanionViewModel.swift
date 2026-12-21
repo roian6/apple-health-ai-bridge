@@ -968,7 +968,9 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     }
 
     // Scoped to the current collection only. No subsequent grant consults it.
-    private var readInterruptedByProtection = false
+    private enum AutomaticReadPhase { case idle, started, inaccessible }
+    private var automaticReadPhase = AutomaticReadPhase.idle
+    private var readInterruptedByProtection: Bool { automaticReadPhase == .inaccessible }
 
     private var protectedDataUnlockedAt: Date?
     private var selectedProbes: Set<String>?
@@ -5259,8 +5261,8 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         pendingGenerations: [String: Int]
     ) async -> AutomaticSyncTypeResult {
         guard protectedDataAvailable() else { return .protectedDataUnavailable }
-        readInterruptedByProtection = false
-        defer { readInterruptedByProtection = false }
+        automaticReadPhase = .idle
+        defer { automaticReadPhase = .idle }
         if selectedProbes?.contains(typeCode) == true,
            (try? directHighWater()) != false, let generation = pendingGenerations[typeCode] {
             return .deferredCovering([typeCode: generation])
@@ -5278,7 +5280,10 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         #if os(iOS)
         _ = await automaticDirectHandoff?()
         #endif
-        guard !Task.isCancelled, scope == automaticSyncConnectionGeneration else { return .blocked }
+        guard scope == automaticSyncConnectionGeneration else { return .blocked }
+        if Task.isCancelled {
+            return automaticReadPhase == .started ? .interruptedRead : .blocked
+        }
         if let deferredTurnCandidates {
             _ = backgroundSyncStore.reserveDeferredTurn([], eligible: deferredTurnCandidates)
             self.deferredTurnCandidates = nil
@@ -6204,12 +6209,13 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         try Task.checkCancellation()
         #if os(iOS)
         guard protectedDataAvailable(), !readInterruptedByProtection else {
-            readInterruptedByProtection = true
+            automaticReadPhase = .inaccessible
             outbox?.automaticSyncDiagnosticDraft?.noteLocked()
             throw CancellationError()
         }
         if requiresHandoff, directApplicationState().remaining <= 0.5 { throw CancellationError() }
         #endif
+        automaticReadPhase = .started
         outbox?.automaticSyncDiagnosticDraft?.noteQueryStarted()
     }
 
@@ -6249,7 +6255,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         let underlyingError = storageFailure?.underlyingError ?? error
         #if canImport(HealthKit)
         if resolvedStage == .read, (underlyingError as? HKError)?.code == .errorDatabaseInaccessible {
-            readInterruptedByProtection = true
+            automaticReadPhase = .inaccessible
             outbox?.automaticSyncDiagnosticDraft?.noteLocked()
             if !automaticSyncDiagnosticsRevoked { automaticSyncDiagnosticStore.noteEvent(.lockedRead) }
         }
