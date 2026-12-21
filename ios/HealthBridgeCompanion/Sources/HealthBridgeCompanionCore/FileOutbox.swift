@@ -6,26 +6,45 @@ import Security
 
 // Apply protection before writing any sensitive bytes or making the file visible.
 private enum ProtectedSidecar {
-    static func replace(_ url: URL, with bytes: Data, fileManager: FileManager) throws {
+    static func replace(
+        _ url: URL, with bytes: Data, fileManager: FileManager,
+        completeProtection: Bool = true, onRename: () -> Void = {}
+    ) throws {
         let staged = url.appendingPathExtension("pending-write")
         if fileManager.fileExists(atPath: staged.path) { try fileManager.removeItem(at: staged) }
-        guard fileManager.createFile(atPath: staged.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
-            throw CocoaError(.fileWriteUnknown)
+        let descriptor = open(staged.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard descriptor >= 0 else {
+            let code = POSIXErrorCode(rawValue: errno) ?? .EIO
+            if code == .EACCES || code == .EPERM {
+                throw CocoaError(.fileWriteNoPermission, userInfo: [NSFilePathErrorKey: url.path])
+            }
+            throw POSIXError(code)
         }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         defer { try? fileManager.removeItem(at: staged) }
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
         var target = staged
         try target.setResourceValues(values)
         #if os(iOS)
-        try fileManager.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: staged.path)
+        let protection: FileProtectionType = completeProtection ? .complete : .completeUntilFirstUserAuthentication
+        try fileManager.setAttributes([.protectionKey: protection], ofItemAtPath: staged.path)
         #endif
-        let handle = try FileHandle(forWritingTo: staged)
         try handle.write(contentsOf: bytes)
+        guard fsync(handle.fileDescriptor) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         try handle.close()
         guard rename(staged.path, url.path) == 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
+        onRename()
+        try syncDirectory(url.deletingLastPathComponent())
+    }
+
+    static func syncDirectory(_ url: URL) throws {
+        let directory = open(url.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard directory >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { close(directory) }
+        guard fsync(directory) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
     }
 }
 
@@ -354,6 +373,7 @@ public enum FileOutboxDowngradeHoldReason: String, Codable, Equatable, Sendable 
     case finalizationIntent
     case envelopeArtifact
     case incompatibleEnqueueJournal
+    case projectionIndex
 }
 
 public enum FileOutboxDowngradeReadiness: Equatable, Sendable {
@@ -814,6 +834,19 @@ public final class FileOutbox {
         // Inline intervals are read only during upgrade. The digest commits the
         // immutable sidecar and the corresponding repair set in one FIFO rename.
         var projectionIndex: String?
+        // An independent witness distinguishes a lost JSON key from a FIFO
+        // that never published an index or explicitly retired it.
+        var projectionIndexSeal: String?
+        static let noIndex = "unindexed-v1"
+
+        var validIndexReference: Bool {
+            if let projectionIndex {
+                return projectionIntervals == nil && FileOutbox.isSHA256(projectionIndex)
+                    && projectionIndexSeal == FileOutbox.sha256(Data(projectionIndex.utf8))
+            }
+            return projectionIndexSeal == nil || (projectionIndexSeal == Self.noIndex && projectionIntervals == nil)
+        }
+
         var projectionIntervals: [String: ProjectionInterval]? = nil
         var projectionRepairs: [String: [ProjectionRepair]]? = nil
         var projectionHistory: [String: Date]? = nil
@@ -884,6 +917,17 @@ public final class FileOutbox {
 
     private struct ManifestVersion: Decodable {
         let version: Int
+        let hasDetachedIndex: Bool
+
+        private enum CodingKeys: String, CodingKey { case version, projectionIndex, projectionIndexSeal }
+
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: CodingKeys.self)
+            version = try fields.decode(Int.self, forKey: .version)
+            // A damaged reference must not mask a Mailbox version hold.
+            hasDetachedIndex = fields.contains(.projectionIndex) || (fields.contains(.projectionIndexSeal)
+                && (try? fields.decode(String.self, forKey: .projectionIndexSeal)) != SequenceManifest.noIndex)
+        }
     }
 
     private struct EnqueueTransaction: Codable, Equatable {
@@ -1269,7 +1313,7 @@ public final class FileOutbox {
             _ = try loadEnqueueTransactions()
             try recoverMailboxEnvelopeFinalizationIfNeeded()
             let manifest = try reconciledManifest()
-            try retireProjectionIndexes(except: manifest.projectionIndex)
+            if manifest.projectionIndexSeal == SequenceManifest.noIndex { try retireProjectionIndexes(except: nil) }
         } catch FileOutboxCompatibilityError.unverifiedDirectLedger {
             // Keep the original queue intact for a verified drain on its writer.
             requiresLegacyDirectDrain = true
@@ -1366,6 +1410,7 @@ public final class FileOutbox {
             manifest.observationNamespace = nil
             manifest.projectionIntervals = nil
             manifest.projectionIndex = nil
+            manifest.projectionIndexSeal = SequenceManifest.noIndex
             manifest.projectionRepairs = nil
             manifest.projectionHistory = nil
             manifest.projectionCompleted = nil
@@ -1712,6 +1757,12 @@ public final class FileOutbox {
                     note(ProjectionInterval(start: start, end: today))
                 }
             }
+        }
+        // Before the first detached generation, record that there was no
+        // previous one. A crash while staging can then replay the old FIFO.
+        if indexChanged, manifest.projectionIndexSeal == nil {
+            manifest.projectionIndexSeal = SequenceManifest.noIndex
+            try persistManifest(manifest)
         }
         manifest.projectionRepairs = repairs
         if indexChanged {
@@ -2155,6 +2206,9 @@ public final class FileOutbox {
                   manifest.directRetries?.keys.allSatisfy(ids.contains) != false,
                   manifest.probeDeferrals?.keys.allSatisfy(ids.contains) != false else { return nil }
             let files = try reader.fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            if manifest.projectionIndexSeal == nil, files.contains(where: { $0.lastPathComponent.hasPrefix(FileOutbox.indexPrefix) }) {
+                throw SequenceError.invalidManifest
+            }
             guard files.allSatisfy({ !FileOutbox.isEnvelopeArtifact($0) && $0.pathExtension != "staged" }),
                   Set(files.filter { $0.pathExtension == "json" }.map(reader.payloadID)) == ids else { return nil }
             return (manifest, try reader.pendingItems(in: manifest))
@@ -4160,7 +4214,7 @@ public final class FileOutbox {
         directory: URL,
         fileManager: FileManager = .default
     ) throws -> FileOutboxDowngradeReadiness {
-        let readiness = try mailboxArtifactReadiness(directory: directory, fileManager: fileManager)
+        let readiness = try mailboxArtifactReadiness(directory: directory, fileManager: fileManager, forDowngrade: true)
         guard readiness == .ready else { return readiness }
         let journalURL = directory.appendingPathComponent(enqueueTransactionFilename)
         guard fileManager.fileExists(atPath: journalURL.path) else { return .ready }
@@ -4187,7 +4241,8 @@ public final class FileOutbox {
 
     private static func mailboxArtifactReadiness(
         directory: URL,
-        fileManager: FileManager
+        fileManager: FileManager,
+        forDowngrade: Bool = false
     ) throws -> FileOutboxDowngradeReadiness {
         let manifestURL = directory.appendingPathComponent(sequenceFilename)
         if fileManager.fileExists(atPath: manifestURL.path) {
@@ -4199,6 +4254,10 @@ public final class FileOutbox {
                header.version != SequenceManifest.nutritionDirectVersion {
                 return .hold(.v4Manifest)
             }
+            // A legacy v3 writer would silently discard the index reference.
+            if forDowngrade, header?.hasDetachedIndex == true {
+                return .hold(.projectionIndex)
+            }
         }
         if fileManager.fileExists(
             atPath: directory.appendingPathComponent(mailboxEnvelopeIntentFilename).path
@@ -4209,6 +4268,9 @@ public final class FileOutbox {
             at: directory,
             includingPropertiesForKeys: nil
         )
+        if forDowngrade, children.contains(where: { $0.lastPathComponent.hasPrefix(indexPrefix) }) {
+            return .hold(.projectionIndex)
+        }
         if children.contains(where: { isEnvelopeArtifact($0) }) {
             return .hold(.envelopeArtifact)
         }
@@ -5588,7 +5650,10 @@ public final class FileOutbox {
         let url = directory.appendingPathComponent(Self.indexPrefix + digest)
         let bytes = try Data(contentsOf: url)
         guard Self.sha256(bytes) == digest else { throw SequenceError.invalidManifest }
-        return try JSONDecoder().decode([String: ProjectionInterval].self, from: bytes)
+        let intervals = try JSONDecoder().decode([String: ProjectionInterval].self, from: bytes)
+        // Only a verified generation can supersede other indexed files.
+        try retireProjectionIndexes(except: digest)
+        return intervals
     }
 
     private func publishProjectionIndex(
@@ -5602,6 +5667,7 @@ public final class FileOutbox {
         try ProtectedSidecar.replace(url, with: bytes, fileManager: fileManager)
         manifest.projectionIntervals = nil
         manifest.projectionIndex = digest
+        manifest.projectionIndexSeal = Self.sha256(Data(digest.utf8))
         try persistManifest(manifest)
         try retireProjectionIndexes(except: digest)
     }
@@ -5610,13 +5676,19 @@ public final class FileOutbox {
     // generation. Only the authoritative FIFO determines which one survives.
     private func retireProjectionIndexes(except current: String?) throws {
         let names = try fileManager.contentsOfDirectory(atPath: directory.path)
-        if let current, !names.contains(Self.indexPrefix + current) { return }
+        if let current, !names.contains(Self.indexPrefix + current) { throw SequenceError.invalidManifest }
+        var synced = false
         for name in names where name.hasPrefix(Self.indexPrefix) {
             let url = directory.appendingPathComponent(name)
             let basename = url.deletingPathExtension().lastPathComponent
             let digest = String(basename.dropFirst(Self.indexPrefix.count))
             guard Self.isSHA256(digest) else { continue }
             if url.pathExtension == "pending-write" || (url.pathExtension.isEmpty && digest != current) {
+                // Also cover reopening after a failed directory sync.
+                if !synced {
+                    try ProtectedSidecar.syncDirectory(directory)
+                    synced = true
+                }
                 try fileManager.removeItem(at: url)
             }
         }
@@ -5631,7 +5703,7 @@ public final class FileOutbox {
             }
             return nil
         }
-        let revision = try NutritionPayloadRevision(sequenceURL)
+        var revision = try NutritionPayloadRevision(sequenceURL)
         if let verifiedManifest, verifiedManifest.revision == revision { return verifiedManifest.value }
         let bytes = try Data(contentsOf: sequenceURL)
         #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
@@ -5639,7 +5711,26 @@ public final class FileOutbox {
         #endif
         var manifest = try JSONDecoder().decode(SequenceManifest.self, from: bytes)
         try Self.validate(manifest)
-        guard try NutritionPayloadRevision(sequenceURL) == revision else { throw CancellationError() }
+        let current = try NutritionPayloadRevision(sequenceURL)
+        if current != revision {
+            // Darwin can update only ctime just after a synced rename. Accept
+            // that change only after a second identical read under a stable
+            // revision. Replacements and content changes still cancel.
+            guard current.device == revision.device, current.inode == revision.inode,
+                  current.modifiedSeconds == revision.modifiedSeconds,
+                  current.modifiedNanoseconds == revision.modifiedNanoseconds,
+                  current.size == revision.size else { throw CancellationError() }
+            let reread = try Data(contentsOf: sequenceURL)
+            #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+            observeManifestRead?(reread.count)
+            #endif
+            guard reread == bytes, try NutritionPayloadRevision(sequenceURL) == current else { throw CancellationError() }
+            revision = current
+        }
+        if manifest.projectionIndexSeal == nil, manifest.projectionIntervals == nil,
+           try fileManager.contentsOfDirectory(atPath: directory.path).contains(where: { $0.hasPrefix(Self.indexPrefix) }) {
+            throw SequenceError.invalidManifest
+        }
         if let intervals = manifest.projectionIntervals, !destructiveRecoveryIsRequested {
             try publishProjectionIndex(intervals, in: &manifest)
             return manifest
@@ -5656,9 +5747,12 @@ public final class FileOutbox {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let bytes = try encoder.encode(manifest)
-        try bytes.write(to: sequenceURL, options: [.atomic])
-        // The replacement is visible on disk even if hardening the new file fails.
-        onAtomicWrite()
+        // Preserve the existing visibility callback even on a directory sync
+        // failure. Do not retire prior generations until the rename is durable.
+        try ProtectedSidecar.replace(sequenceURL, with: bytes, fileManager: fileManager,
+                                     completeProtection: false, onRename: onAtomicWrite)
+        // Keep post-publication verification in the enqueue transaction. A
+        // protection failure here must still surface even if a later flush succeeds.
         try Self.applySensitiveFileAttributes(to: sequenceURL, fileManager: fileManager)
         decodedManifest = (bytes, manifest)
     }
@@ -5668,8 +5762,7 @@ public final class FileOutbox {
         let sequences = manifest.entries.map(\.sequence)
         let mailboxBindings = manifest.entries.compactMap(\.mailboxBinding)
         let deliveryStates = manifest.entries.compactMap(\.deliveryState)
-        guard manifest.projectionIndex.map(isSHA256) != false,
-              manifest.projectionIndex == nil || manifest.projectionIntervals == nil,
+        guard manifest.validIndexReference,
               (1 ... SequenceManifest.nutritionMailboxVersion).contains(manifest.version),
               manifest.nextSequence > 0,
               ids.allSatisfy(isSafeItemID),
@@ -6237,6 +6330,7 @@ public protocol SleepSyncManifestStoring: AnyObject {
     func savePendingTransition(_ transition: SleepSyncPendingTransition) throws
     func clearPendingTransition(id: String) throws
     func resetSynchronizationState() throws
+    func retireHeaderForDisconnect() throws
     var recoveryMayBeNeeded: Bool { get }
     func revisionForSync() throws -> SleepSyncStorageRevision
     @MainActor func loadManifestForSync(validate: @MainActor () throws -> Void) async throws -> SleepSyncManifest?
@@ -6356,8 +6450,7 @@ public final class FileSleepSyncManifestStore: SleepSyncManifestStoring {
     }
 
     private func publishManifest(_ bytes: Data, header: SleepSyncHeader) throws -> SleepSyncHeader {
-        try bytes.write(to: fileURL, options: [.atomic])
-        try Self.applySensitiveFileAttributes(to: fileURL, permissions: 0o600, fileManager: fileManager)
+        try ProtectedSidecar.replace(fileURL, with: bytes, fileManager: fileManager)
         var committed = header
         committed.revision = try revisionForSync()
         try writeHeader(committed)
@@ -6471,8 +6564,7 @@ public final class FileSleepSyncManifestStore: SleepSyncManifestStoring {
         }
         try validateSnapshot(snapshot, validate: validate)
         let bytes = try encoded.get()
-        try bytes.write(to: pendingTransitionFileURL, options: [.atomic])
-        try Self.applySensitiveFileAttributes(to: pendingTransitionFileURL, permissions: 0o600, fileManager: fileManager)
+        try ProtectedSidecar.replace(pendingTransitionFileURL, with: bytes, fileManager: fileManager)
         try refreshJournalRevision()
         validatedPending = try revision(pendingTransitionFileURL)
         return try revisionForSync()
@@ -6551,12 +6643,7 @@ public final class FileSleepSyncManifestStore: SleepSyncManifestStoring {
         encoder.outputFormatting = [.sortedKeys]
         observeCodec(.encodePending(tracked: transition.outboxItemID != nil))
         let data = try encoder.encode(transition)
-        try data.write(to: pendingTransitionFileURL, options: [.atomic])
-        try Self.applySensitiveFileAttributes(
-            to: pendingTransitionFileURL,
-            permissions: 0o600,
-            fileManager: fileManager
-        )
+        try ProtectedSidecar.replace(pendingTransitionFileURL, with: data, fileManager: fileManager)
         try refreshJournalRevision()
     }
 
@@ -6569,14 +6656,29 @@ public final class FileSleepSyncManifestStore: SleepSyncManifestStoring {
         try refreshJournalRevision()
     }
 
+    private func removeFiles(_ urls: [URL]) throws {
+        var removed = false
+        for url in urls where try revision(url) != .missing {
+            try fileManager.removeItem(at: url)
+            removed = true
+        }
+        if removed { try ProtectedSidecar.syncDirectory(fileURL.deletingLastPathComponent()) }
+    }
+
+    public func retireHeaderForDisconnect() throws {
+        // Disconnect revokes the derived view. The committed baseline and any
+        // pending transition still belong to the existing ACK/reset protocol.
+        try removeFiles([headerURL.appendingPathExtension("pending-write"), headerURL])
+        let snapshot = try revisions()
+        validatedManifest = snapshot[0]
+        validatedPending = snapshot[1] == .missing ? .missing : nil
+    }
+
     public func resetSynchronizationState() throws {
         defer { validatedManifest = nil; validatedPending = nil }
-        let snapshot = try revisions()
-        for url in [headerURL.appendingPathExtension("pending-write"), headerURL] where try revision(url) != .missing {
-            try fileManager.removeItem(at: url)
-        }
-        if snapshot[0] != .missing { try fileManager.removeItem(at: fileURL) }
-        if snapshot[1] != .missing { try fileManager.removeItem(at: pendingTransitionFileURL) }
+        try removeFiles([headerURL, fileURL, pendingTransitionFileURL].flatMap {
+            [$0.appendingPathExtension("pending-write"), $0]
+        })
     }
 
     private static func applySensitiveFileAttributes(
@@ -6594,10 +6696,8 @@ public final class FileSleepSyncManifestStore: SleepSyncManifestStoring {
         )
 
         #if os(iOS)
-        try fileManager.setAttributes(
-            [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
-            ofItemAtPath: url.path
-        )
+        let protection: FileProtectionType = permissions == 0o700 ? .completeUntilFirstUserAuthentication : .complete
+        try fileManager.setAttributes([.protectionKey: protection], ofItemAtPath: url.path)
         #endif
     }
 }

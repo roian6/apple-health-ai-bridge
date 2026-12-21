@@ -570,6 +570,7 @@ final class DailyProjectionRepairTests: XCTestCase {
             var migrated = try fixture.manifest()
             XCTAssertNil(migrated["projectionIntervals"])
             XCTAssertNotNil(migrated.removeValue(forKey: "projectionIndex"))
+            XCTAssertNotNil(migrated.removeValue(forKey: "projectionIndexSeal"))
             XCTAssertEqual(migrated as NSDictionary, legacy.filter { $0.key != "projectionIntervals" } as NSDictionary)
             XCTAssertLessThan(try Data(contentsOf: fixture.directory.appendingPathComponent(".fifo-sequence")).count, 25 * 1024)
         }
@@ -594,6 +595,41 @@ final class DailyProjectionRepairTests: XCTestCase {
         XCTAssertNil(try fixture.manifest()["projectionIndex"])
     }
 
+    func testLostOrReplacedIndexReferenceCannotRetireHistoryOrPermitDowngrade() throws {
+        for damage in ["typo", "missing", "null", "different", "both", "wrongType"] {
+            let fixture = try Fixture()
+            defer { fixture.remove() }
+            _ = try fixture.prepareAnchoredSteps()
+            let original = try XCTUnwrap(fixture.indexFiles().first)
+            let bytes = try Data(contentsOf: original)
+            XCTAssertNotEqual(try fixture.outbox.downgradeReadiness(), .ready)
+            XCTAssertThrowsError(try FileOutbox.assertReadableByLegacyV3Reader(directory: fixture.directory))
+            var broken = try fixture.manifest()
+            let reference = try XCTUnwrap(broken.removeValue(forKey: "projectionIndex"))
+            if damage == "both" { broken.removeValue(forKey: "projectionIndexSeal") }
+            if damage == "typo" { broken["projectionIndey"] = reference }
+            if damage == "null" { broken["projectionIndex"] = NSNull() }
+            if damage == "wrongType" {
+                broken["projectionIndex"] = 3
+                broken["version"] = 4
+            }
+            if damage == "different" {
+                let digest = String(repeating: "a", count: 64)
+                try Data("{}".utf8).write(to: fixture.directory.appendingPathComponent(".projection-intervals-" + digest))
+                broken["projectionIndex"] = digest
+            }
+            try fixture.writeManifest(broken)
+            if damage == "wrongType" {
+                XCTAssertEqual(try fixture.outbox.downgradeReadiness(), .hold(.v4Manifest))
+            }
+            XCTAssertThrowsError(try fixture.outbox.pendingItems(), damage)
+            XCTAssertThrowsError(try fixture.reopen(), damage)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: original.path), damage)
+            XCTAssertEqual(try? Data(contentsOf: original), bytes, damage)
+            XCTAssertEqual(try fixture.manifest() as NSDictionary, broken as NSDictionary)
+        }
+    }
+
     func testUncommittedIndexCannotReplaceLiveHistoryOrSurviveConfirmedDisconnect() throws {
         let fixture = try Fixture()
         defer { fixture.remove() }
@@ -612,9 +648,15 @@ final class DailyProjectionRepairTests: XCTestCase {
         try bytes.write(to: active)
         try before.write(to: sequence, options: .atomic)
         try fixture.reopen()
+        XCTAssertEqual(Set(try fixture.indexFiles()), [active, staged])
+        try Data("corrupt".utf8).write(to: active)
+        try fixture.reopen()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: staged.path))
+        try bytes.write(to: active)
+        XCTAssertEqual(try Data(contentsOf: sequence), before)
+        _ = try fixture.prepareAnchoredSteps(ids: [id])
         XCTAssertEqual(try fixture.indexFiles(), [active])
         XCTAssertEqual(try Data(contentsOf: active), bytes)
-        XCTAssertEqual(try Data(contentsOf: sequence), before)
         try FileManager.default.removeItem(at: sequence)
         XCTAssertThrowsError(try fixture.reopen())
         XCTAssertEqual(try Data(contentsOf: active), bytes)

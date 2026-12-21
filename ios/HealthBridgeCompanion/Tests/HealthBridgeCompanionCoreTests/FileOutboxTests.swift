@@ -2018,6 +2018,7 @@ private struct RecoveryDiskFixture {
         return [
             "observationNamespace": "synthetic-namespace",
             "projectionIndex": indexDigest,
+            "projectionIndexSeal": SHA256.hash(data: Data(indexDigest.utf8)).map { String(format: "%02x", $0) }.joined(),
             "projectionHistory": ["synthetic-history": 50],
             "projectionRepairs": ["synthetic-repair": [repair]],
             "projectionCompleted": ["synthetic-completed": [repair]],

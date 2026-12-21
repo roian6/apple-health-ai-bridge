@@ -1387,8 +1387,36 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         let second = try queue.reserveDailyProjectionObservation()
         XCTAssertEqual(first.namespace, second.namespace)
         XCTAssertGreaterThan(second.sequence, first.sequence)
+        let sleepURL = fixture.root.appendingPathComponent("sleep.json")
+        let header = sleepURL.appendingPathExtension("header")
+        let staged = header.appendingPathExtension("pending-write")
+        let sleep = try FileSleepSyncManifestStore(fileURL: sleepURL)
+        let installation = try fixture.installationStore.loadToken()
+        let committed = SleepSyncBatchFactory.makeManifestReservation(
+            receiverSettingsGeneration: model.automaticSyncConnectionGeneration, historyDepth: .allAvailable,
+            historyStartDate: nil, sourceKey: "apple_health.phone." + installation.lowercased(), baselineResetEpoch: 17)
+        try sleep.saveManifest(committed)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: header.path))
+        try Data(contentsOf: header).write(to: staged)
         _ = await model.disconnectReceiver()
         XCTAssertFalse(model.statusIsError, model.statusMessage)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: header.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staged.path))
+        // Recover a crash after credential removal but before header cleanup.
+        let pending = SleepSyncPendingTransition(payload: Data("synthetic".utf8), manifest: committed,
+            receiverBindingID: fixture.receiverBindingID, connectionGeneration: committed.receiverSettingsGeneration)
+        try sleep.savePendingTransition(pending)
+        try sleep.saveManifest(committed)
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: fixture.suiteName))
+        let unpaired = try makeViewModel(root: fixture.root, defaults: defaults,
+            settingsStore: fixture.makeSettingsStore(defaults: defaults),
+            pairingStateStore: ReceiverPairingStateStore(pendingStore: fixture.pairingPendingStore,
+                installationIDStore: fixture.installationStore, cancellationStore: fixture.pairingCancellationStore),
+            outbox: try FileOutbox(directory: queue.directoryURL))
+        await unpaired.bootstrap()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: header.path))
+        XCTAssertEqual(try sleep.loadPendingTransition(), pending)
+        XCTAssertEqual(try sleep.loadManifest(), committed)
         XCTAssertThrowsError(try queue.reserveDailyProjectionObservation())
         let manifest = try JSONDecoder().decode(Issue63OutboxOrderSnapshot.self,
             from: Data(contentsOf: queue.directoryURL.appendingPathComponent(".fifo-sequence")))
@@ -1972,9 +2000,15 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
 
         override func setAttributes(_ attributes: [FileAttributeKey: Any], ofItemAtPath path: String) throws {
             try super.setAttributes(attributes, ofItemAtPath: path)
-            guard attributes[.protectionKey] as? FileProtectionType == .complete else { return }
+            if path.hasSuffix("/sleep.json") || path.hasSuffix("/sleep.json.pending"),
+               let protection = attributes[.protectionKey] as? FileProtectionType {
+                XCTAssertEqual(protection, .complete, "Reopening must not downgrade Sleep protection")
+            }
+            guard path.hasSuffix(".pending-write"), attributes[.protectionKey] as? FileProtectionType == .complete else { return }
             let staged = try attributesOfItem(atPath: path)
             XCTAssertEqual((staged[.size] as? NSNumber)?.intValue, 0)
+            XCTAssertEqual((staged[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+            XCTAssertEqual(try URL(fileURLWithPath: path).resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
             let number = try XCTUnwrap(staged[.systemFileNumber] as? NSNumber)
             lock.withLock { _ = protectedFiles.insert(number.uint64Value) }
         }
@@ -2037,7 +2071,18 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         try saveSleep(model.automaticSyncConnectionGeneration, children: [child])
         let active = try await model.provenActivity(lanes)
         XCTAssertEqual(active, ["sleep_analysis"])
+        try files.assertProtected(sleepURL)
         try files.assertProtected(sleepURL.appendingPathExtension("header"))
+        let reservation = SleepSyncBatchFactory.makeManifestReservation(
+            receiverSettingsGeneration: model.automaticSyncConnectionGeneration,
+            historyDepth: .allAvailable, historyStartDate: nil)
+        let pending = SleepSyncPendingTransition(payload: Data("synthetic".utf8), manifest: reservation,
+            receiverBindingID: base.receiverBindingID, connectionGeneration: reservation.receiverSettingsGeneration)
+        try store.savePendingTransition(pending)
+        try files.assertProtected(sleepURL.appendingPathExtension("pending"))
+        _ = try FileSleepSyncManifestStore(fileURL: sleepURL, fileManager: files)
+        try files.assertProtected(sleepURL)
+        try store.clearPendingTransition(id: pending.id)
         let directory = base.root.appendingPathComponent("legacy")
         try files.createDirectory(at: directory, withIntermediateDirectories: true)
         let legacy = #"{"version":3,"nextSequence":2,"entries":[],"projectionIntervals":{"synthetic":{"start":1,"end":2}}}"#
@@ -10311,6 +10356,7 @@ private final class FaultingSleepManifestStore: SleepSyncManifestStoring, @unche
 
     func loadManifest() throws -> SleepSyncManifest? { try base.loadManifest() }
     func loadPendingTransition() throws -> SleepSyncPendingTransition? { try base.loadPendingTransition() }
+    func retireHeaderForDisconnect() throws { try base.retireHeaderForDisconnect() }
     var recoveryMayBeNeeded: Bool { base.recoveryMayBeNeeded }
     func revisionForSync() throws -> SleepSyncStorageRevision { try base.revisionForSync() }
     @MainActor

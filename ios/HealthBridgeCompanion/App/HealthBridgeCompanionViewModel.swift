@@ -3577,6 +3577,12 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 let result = try await commit(expectedGeneration)
                 self.invalidateActivityDiagnostics()
                 let committedBindingID = self.settingsStore.receiverBindingID
+                if committedBindingID == nil {
+                    // Credentials are already gone. Admission below retries any
+                    // interrupted cleanup without reopening the previous scope.
+                    do { try self.sleepManifestStore?.retireHeaderForDisconnect() }
+                    catch { self.privateStorageAdmissionReady = false }
+                }
                 if committedBindingID != previousBindingID {
                     self.sleepSourceKey = nil
                     do {
@@ -8807,17 +8813,26 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         // may already match on retry, so refresh the source on every admission.
         let installationID = try pairingStateStore.loadOrCreateInstallationID()
         let sleepSourceKey = "apple_health.phone.\(installationID.lowercased())"
-        self.sleepSourceKey = sleepSourceKey
         try outbox.requireUploadAdmission()
+        let binding = try settingsStore.ensureAtomicConnectionRecord()
+        self.sleepSourceKey = binding == nil ? nil : sleepSourceKey
+        if binding == nil { try sleepManifestStore.retireHeaderForDisconnect() }
         do {
-            try pairingStateStore.prepareObservationOrder(in: outbox, binding: settingsStore.ensureAtomicConnectionRecord())
+            try pairingStateStore.prepareObservationOrder(in: outbox, binding: binding)
             missingObservationOrder = nil
         } catch let error as FileOutbox.MissingObservationOrder {
             missingObservationOrder = error
             throw error
         }
-        if settingsStore.activeTransport == .directHTTP,
-           let receiverBindingID = settingsStore.receiverBindingID {
+        // The installation identifier survives disconnect and cannot alone
+        // authorize rebuilding the previous receiver's Sleep header.
+        guard let receiverBindingID = binding else {
+            legacySleepEvidence = nil
+            privateStorageAdmissionReady = true
+            refreshPendingOutboxCount()
+            return
+        }
+        if settingsStore.activeTransport == .directHTTP {
             let recovery = try sleepOperationSnapshot(store: sleepManifestStore, outbox: outbox)
             let finalizer = OutboxDeliveryCursorFinalizer(
                 outbox: outbox,
