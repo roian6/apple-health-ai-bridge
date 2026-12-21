@@ -386,7 +386,12 @@ def test_private_store_retry_recovery_and_manifest_probe_are_explicit() -> None:
         "private func recoverRejectedSleepBaseline", preflight_start
     )
     preflight = source[preflight_start:preflight_end]
+    header_read = preflight.index("await sleepManifestStore.loadHeaderForSync")
+    legacy_ack = preflight.index(
+        "outbox.acceptedFinalizationHold()?.reason == .proofMissing"
+    )
     manifest_read = preflight.index("await sleepManifestStore.loadManifestForSync")
+    assert preflight.count("await sleepManifestStore.loadManifestForSync") == 1
     pending_read = preflight.index("await sleepManifestStore.loadPendingForSync")
     hold = preflight.index(
         "if try sleepFinalizationHold(in: outbox)?.reason == .proofMissing {"
@@ -398,7 +403,8 @@ def test_private_store_retry_recovery_and_manifest_probe_are_explicit() -> None:
         "            return",
     ]
     ready = preflight.index("privateStorageAdmissionReady = true", hold_end)
-    assert manifest_read < pending_read < hold < hold_end < ready
+    assert header_read < pending_read < legacy_ack < manifest_read
+    assert manifest_read < hold < hold_end < ready
 
     refresh_start = source.index("private func refreshPendingOutboxCount()")
     refresh_end = source.index(

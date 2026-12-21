@@ -2009,12 +2009,15 @@ private struct RecoveryDiskFixture {
             .appendingPathExtension(staged ? "staged" : "json")
     }
 
+    var indexBytes: Data { Data(#"{"synthetic-interval":{"end":20,"start":10}}"#.utf8) }
+    var indexDigest: String { SHA256.hash(data: indexBytes).map { String(format: "%02x", $0) }.joined() }
+    var indexURL: URL { directory.appendingPathComponent(".projection-intervals-" + indexDigest) }
+
     var projectionMetadata: [String: Any] {
-        let interval: [String: Any] = ["start": 10, "end": 20]
         let repair: [String: Any] = ["start": 30, "end": 40, "sequence": 1]
         return [
             "observationNamespace": "synthetic-namespace",
-            "projectionIntervals": ["synthetic-interval": interval],
+            "projectionIndex": indexDigest,
             "projectionHistory": ["synthetic-history": 50],
             "projectionRepairs": ["synthetic-repair": [repair]],
             "projectionCompleted": ["synthetic-completed": [repair]],
@@ -2022,6 +2025,7 @@ private struct RecoveryDiskFixture {
     }
 
     func writeManifest(entries: [[String: Any]], nextSequence: Int) throws {
+        try indexBytes.write(to: indexURL)
         var manifest = projectionMetadata
         manifest["version"] = 3
         manifest["nextSequence"] = nextSequence
@@ -2051,6 +2055,7 @@ private struct RecoveryDiskFixture {
                 "datasetGeneration": 1, "committedAtMS": 1,
             ],
         ] as [String: Any]
+        try indexBytes.write(to: indexURL)
         var manifest = projectionMetadata
         manifest["version"] = 4
         manifest["nextSequence"] = 4
@@ -2060,6 +2065,7 @@ private struct RecoveryDiskFixture {
     }
 
     func assertProjectionMetadata(file: StaticString = #filePath, line: UInt = #line) throws {
+        XCTAssertEqual(try Data(contentsOf: indexURL), indexBytes, file: file, line: line)
         let manifest = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(
             contentsOf: directory.appendingPathComponent(".fifo-sequence")
         )) as? [String: Any], file: file, line: line)

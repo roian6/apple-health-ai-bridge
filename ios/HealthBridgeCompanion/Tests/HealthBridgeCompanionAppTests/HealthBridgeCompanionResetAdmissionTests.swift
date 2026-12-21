@@ -1966,6 +1966,33 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         try assertStepsFaultCompletion(fixture)
     }
 
+    private final class SidecarFiles: FileManager, @unchecked Sendable {
+        private let lock = NSLock()
+        private var protectedFiles = Set<UInt64>()
+
+        override func setAttributes(_ attributes: [FileAttributeKey: Any], ofItemAtPath path: String) throws {
+            try super.setAttributes(attributes, ofItemAtPath: path)
+            guard attributes[.protectionKey] as? FileProtectionType == .complete else { return }
+            let staged = try attributesOfItem(atPath: path)
+            XCTAssertEqual((staged[.size] as? NSNumber)?.intValue, 0)
+            let number = try XCTUnwrap(staged[.systemFileNumber] as? NSNumber)
+            lock.withLock { _ = protectedFiles.insert(number.uint64Value) }
+        }
+
+        func assertProtected(_ url: URL) throws {
+            let attributes = try attributesOfItem(atPath: url.path)
+            // Simulator does not report a protection class. Verify the inode
+            // protected before the first write survived the atomic rename.
+            let number = try XCTUnwrap(attributes[.systemFileNumber] as? NSNumber)
+            XCTAssertTrue(lock.withLock { protectedFiles.contains(number.uint64Value) })
+            #if !targetEnvironment(simulator)
+            XCTAssertEqual(attributes[.protectionKey] as? FileProtectionType, .complete)
+            #endif
+            XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+            XCTAssertEqual(try url.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
+        }
+    }
+
     private func checkScopedEvidence() async throws {
         let fixture = try Issue63StreamFixture()
         let base = fixture.base
@@ -1973,9 +2000,14 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: base.suiteName))
         CoreLaneUploadProofStore(userDefaults: defaults).resetAll()
         let lanes = ["steps", "workout", "sleep_analysis", "inhaler_usage", "nike_fuel", "distance_swimming"]
+        let sleepURL = base.root.appendingPathComponent("sleep.json")
+        let files = SidecarFiles()
+        let store = try FileSleepSyncManifestStore(fileURL: sleepURL, fileManager: files, observeCodec: { operation in
+            if operation == .decodeManifest { XCTFail("Tier selection must not load committed history") }
+        })
+        fixture.sleepStore = FaultingSleepManifestStore(base: store, point: .pendingSave)
         let application = try await makeIssue63StreamRuntime(fixture, eligible: lanes, foreground: false)
         let model = application.viewModel
-        let store = try FileSleepSyncManifestStore(fileURL: base.root.appendingPathComponent("sleep.json"))
         let installation = try base.installationStore.loadToken()
         func saveSleep(_ generation: String, children: [HealthKitSleepChildSample]) throws {
             try store.saveManifest(.init(receiverSettingsGeneration: generation, historyDepth: .allAvailable,
@@ -2005,6 +2037,14 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         try saveSleep(model.automaticSyncConnectionGeneration, children: [child])
         let active = try await model.provenActivity(lanes)
         XCTAssertEqual(active, ["sleep_analysis"])
+        try files.assertProtected(sleepURL.appendingPathExtension("header"))
+        let directory = base.root.appendingPathComponent("legacy")
+        try files.createDirectory(at: directory, withIntermediateDirectories: true)
+        let legacy = #"{"version":3,"nextSequence":2,"entries":[],"projectionIntervals":{"synthetic":{"start":1,"end":2}}}"#
+        try Data(legacy.utf8).write(to: directory.appendingPathComponent(".fifo-sequence"))
+        _ = try FileOutbox(directory: directory, fileManager: files)
+        let migrated = try files.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        try files.assertProtected(XCTUnwrap(migrated.first { $0.lastPathComponent.hasPrefix(".projection-intervals-") }))
         fixture.deleteQuantities = true
         let queue = try FileOutbox(directory: base.root.appendingPathComponent("outbox"))
         fixture.schedule = { .init(resumed: Set(try queue.pendingItems().map(\.id))) }
@@ -10273,6 +10313,11 @@ private final class FaultingSleepManifestStore: SleepSyncManifestStoring, @unche
     func loadPendingTransition() throws -> SleepSyncPendingTransition? { try base.loadPendingTransition() }
     var recoveryMayBeNeeded: Bool { base.recoveryMayBeNeeded }
     func revisionForSync() throws -> SleepSyncStorageRevision { try base.revisionForSync() }
+    @MainActor
+    func loadHeaderForSync(validate: @MainActor () throws -> Void) async throws -> SleepSyncHeader? {
+        await pauseManifest?()
+        return try await base.loadHeaderForSync(validate: validate)
+    }
 
     @MainActor
     func loadManifestForSync(validate: @MainActor () throws -> Void) async throws -> SleepSyncManifest? {

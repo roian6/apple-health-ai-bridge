@@ -1139,6 +1139,10 @@ private final class SecondPendingReadFaultStore: SleepSyncManifestStoring {
     func resetSynchronizationState() throws { try wrapped.resetSynchronizationState() }
     var recoveryMayBeNeeded: Bool { wrapped.recoveryMayBeNeeded }
     func revisionForSync() throws -> SleepSyncStorageRevision { try wrapped.revisionForSync() }
+    @MainActor
+    func loadHeaderForSync(validate: @MainActor () throws -> Void) async throws -> SleepSyncHeader? {
+        return try await wrapped.loadHeaderForSync(validate: validate)
+    }
     func loadManifestForSync(validate: @MainActor () throws -> Void) async throws -> SleepSyncManifest? {
         try await wrapped.loadManifestForSync(validate: validate)
     }
