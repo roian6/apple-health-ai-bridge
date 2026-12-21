@@ -112,6 +112,67 @@ final class AutomaticSyncEngineContractTests: XCTestCase {
     }
 
     @MainActor
+    func testExpiredObserverRotatesOnlyAnAttemptedAccessibleRead() async throws {
+        let lanes = ["heart_rate", "weight"]
+        for lateResult in [AutomaticSyncTypeResult.noPayload, .protectedDataUnavailable, .blocked] {
+            let fixture = try PendingGenerationFixture()
+            defer { fixture.remove() }
+            try fixture.store.markPendingObserverTypeCodes(lanes)
+            let entered = BoundedAsyncValueLatch<Void>()
+            let release = BoundedAsyncValueLatch<Void>()
+            var attempts: [String] = []
+            let engine = AutomaticSyncEngine(pendingStore: fixture.store, processType: { type, _ in
+                attempts.append(type)
+                entered.resolve(())
+                _ = await release.wait(timeout: 2)
+                return lateResult
+            }, localBoundary: { _, _ in XCTFail("An expired result reached local settlement") })
+            let reason = AutomaticSyncReason.observer(typeCode: lanes[0])
+            let work = Task { @MainActor in try await engine.requestRun(reason: reason) }
+            guard await entered.wait(timeout: 2) != nil else { work.cancel(); return XCTFail("No lane selected") }
+            engine.expireAssertion()
+            release.resolve(())
+            guard case .failure(let error) = await work.result, error is CancellationError else {
+                return XCTFail("The expired pass must reject its late result")
+            }
+
+            let reopened = fixture.reopen()
+            XCTAssertEqual(try reopened.loadPendingObserverTypeCodeGenerations(), ["heart_rate": 1, "weight": 1])
+            let next = AutomaticSyncEngine(pendingStore: reopened, processType: { type, _ in
+                attempts.append(type)
+                return .blocked
+            })
+            try await next.requestRun(reason: reason)
+            XCTAssertEqual(attempts, ["heart_rate", lateResult == .noPayload ? "weight" : "heart_rate"])
+        }
+    }
+
+    @MainActor
+    func testExpiredAssertionRejectsLateNoChangeUnlessGrantStillOwnsRead() async throws {
+        for grant in [false, true] {
+            let fixture = try PendingGenerationFixture()
+            defer { fixture.remove() }
+            try fixture.store.markPendingObserverTypeCodes(["weight"])
+            let entered = BoundedAsyncValueLatch<Void>()
+            let release = BoundedAsyncValueLatch<Void>()
+            let engine = AutomaticSyncEngine(pendingStore: fixture.store, processType: { _, _ in
+                entered.resolve(())
+                _ = await release.wait(timeout: 2)
+                return .noPayload
+            })
+            let work = Task { @MainActor in
+                try await engine.requestRun(reason: grant ? .scheduledRefresh : .observer(typeCode: "weight"),
+                                            bootstrapBeforeRun: grant)
+            }
+            guard await entered.wait(timeout: 2) != nil else { work.cancel(); return XCTFail("No read") }
+            engine.expireAssertion()
+            release.resolve(())
+            _ = await work.result
+            XCTAssertEqual(try fixture.reopen().loadPendingObserverTypeCodeGenerations(), grant ? [:] : ["weight": 1])
+        }
+    }
+
+    @MainActor
     func testProcessingIdentitiesBelongOnlyToTheirCoalescedOpportunity() async throws {
         for firstSucceeded in [false, true] {
             let fixture = try PendingGenerationFixture()

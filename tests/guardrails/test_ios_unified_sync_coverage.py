@@ -189,10 +189,13 @@ def test_grants_consume_their_own_queue_without_waiting_for_other_lookups() -> N
 
 def test_missed_observer_recovery_does_not_depend_on_submission_result() -> None:
     admission = _swift_body(AUTOMATIC_SYNC_RUNTIME, "observe")
-    assert (
-        admission.index("viewModel.admitAutomaticSyncObserver(")
-        < admission.index("viewModel.retryObserverRecoveryMarker(scope: scope)")
-        < admission.index("BackgroundRefreshScheduler.armObserverRetry(")
+    assert admission.index("viewModel.admitAutomaticSyncObserver(") < admission.index(
+        "viewModel.retryObserverRecoveryMarker(scope: scope)"
+    )
+    assert "BackgroundRefreshScheduler." not in admission
+    assert "scheduleRefresh(" not in admission
+    assert admission.index("armDeadline(") < admission.index(
+        "viewModel.admitAutomaticSyncObserver("
     )
 
 

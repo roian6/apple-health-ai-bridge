@@ -115,11 +115,12 @@ struct AutomaticReadPlan {
 }
 
 public struct AutomaticSyncTypeResult: Equatable, Sendable {
-    enum Query: Equatable, Sendable { case notRun, completed, ambiguous, failed }
+    enum Query: Equatable, Sendable { case notRun, completed, ambiguous, failed, interrupted }
     enum Upload: Equatable, Sendable { case none, sealed }
     enum Coverage: Equatable, Sendable { case unresolved, eligible, awaitingProof }
 
     let query: Query
+    fileprivate let inaccessible: Bool
     let upload: Upload
     let coverage: Coverage
     fileprivate enum Disposition: Equatable, Sendable {
@@ -139,8 +140,10 @@ public struct AutomaticSyncTypeResult: Equatable, Sendable {
         disposition: Disposition,
         coveredGenerations: [String: Int]? = nil,
         clearedGenerations: [String: Int]? = nil,
-        query: Query? = nil, upload: Upload? = nil, coverage: Coverage? = nil
+        query: Query? = nil, upload: Upload? = nil, coverage: Coverage? = nil,
+        inaccessible: Bool = false
     ) {
+        self.inaccessible = inaccessible
         self.query = query ?? {
             switch disposition {
             case .noPayload, .payloadEnqueued: return .completed
@@ -161,6 +164,8 @@ public struct AutomaticSyncTypeResult: Equatable, Sendable {
     public static let retryableReadFailure = Self(disposition: .retryableReadFailure)
     public static let payloadEnqueued = Self(disposition: .payloadEnqueued)
     public static let blocked = Self(disposition: .blocked)
+    static let interruptedRead = Self(disposition: .blocked, query: .interrupted)
+    static let protectedDataUnavailable = Self(disposition: .deferred, inaccessible: true)
 
     public static func noPayloadCovering(
         _ generations: [String: Int]
@@ -322,6 +327,14 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
     @MainActor private var trailing: [Request] = []
     @MainActor private var grantWaiters: [UUID: FollowerResultWaiter] = [:]
     @MainActor private var pass: Task<Void, Error>?
+    @MainActor private var executionRevoked = false
+
+    @MainActor
+    private func revokePass() {
+        executionRevoked = true
+        pass?.cancel()
+    }
+
     @MainActor var isRunning: Bool { activeTask != nil }
     @MainActor var activeReason: AutomaticSyncReason? { combined?.reason }
     @MainActor var includesLaunch: Bool { current.contains { $0.opportunity.reason == .launchCatchUp } }
@@ -503,7 +516,7 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
         if let index = current.firstIndex(where: { $0.key == id }) {
             current.remove(at: index)
             if current.isEmpty || !ownsExecution() {
-                pass?.cancel()
+                revokePass()
                 _ = await pass?.result
             }
         }
@@ -514,14 +527,15 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
     func sceneLeftActive() {
         trailing.removeAll { $0.opportunity.reason == .launchCatchUp }
         current.removeAll { $0.opportunity.reason == .launchCatchUp }
-        if !ownsExecution() { pass?.cancel() }
+        if !ownsExecution() { revokePass() }
     }
 
     @MainActor
     func expireAssertion() {
         // The assertion's deadline cannot revoke a queued system grant.
         trailing.removeAll { !$0.opportunity.reason.observerTypeCodes.isEmpty }
-        if !hasGrant { pass?.cancel() }
+        if pass == nil { current.removeAll { !$0.opportunity.reason.observerTypeCodes.isEmpty } }
+        if !hasGrant { revokePass() }
     }
 
     @MainActor
@@ -541,6 +555,18 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
         key: UUID = UUID(), for opportunity: Opportunity
     ) -> (task: Task<Result<Void, Error>, Never>, ownsTask: Bool) {
         if let activeTask {
+            // Until dispatch, fold the whole burst into the same snapshot.
+            // Once dispatched only one trailing observer set is needed.
+            if !opportunity.observerIDs.isEmpty {
+                if pass == nil, let index = current.firstIndex(where: { !$0.opportunity.observerIDs.isEmpty }) {
+                    current[index].opportunity = current[index].opportunity.coalescing(opportunity)
+                    return (activeTask, false)
+                }
+                if let index = trailing.firstIndex(where: { !$0.opportunity.observerIDs.isEmpty }) {
+                    trailing[index].opportunity = trailing[index].opportunity.coalescing(opportunity)
+                    return (activeTask, false)
+                }
+            }
             trailing.append((key, opportunity))
             return (activeTask, false)
         }
@@ -557,6 +583,7 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
                         try await self.processStableSnapshot(reason: opportunity.reason)
                     }
                 }
+                self.executionRevoked = false
                 self.pass = work
                 result = await withTaskCancellationHandler {
                     await work.result
@@ -602,15 +629,15 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
             guard let generation = snapshot[typeCode] else { continue }
             // Manual preflight can also lose foreground admission while suspended.
             guard canStartAutomaticRead() else { return false }
-            if reason != .manualSync {
-                // Retain this generation, but let the next opportunity reach
-                // other types if processing consumes the remaining lifetime.
-                try pendingStore.advanceAutomaticSyncContinuation(
-                    after: typeCode,
-                    in: typeCodes
-                )
-            }
             let result = try await processType(typeCode, snapshot)
+            guard activeTask?.isCancelled != true else { throw CancellationError() }
+            // An expired read spent its turn, but its result cannot retire work.
+            // Preserve the existing blocked-lane rotation on a live pass.
+            if reason != .manualSync, !result.inaccessible, !executionRevoked || result.query != .notRun {
+                try pendingStore.advanceAutomaticSyncContinuation(after: typeCode, in: typeCodes)
+            }
+            guard !executionRevoked else { throw CancellationError() }
+            guard !result.inaccessible else { return false }
             let coveredGenerations = (result.coveredGenerations ?? [typeCode: generation])
                 .filter { snapshot[$0.key] == $0.value }
             handled.formUnion(coveredGenerations.keys)
@@ -1298,6 +1325,7 @@ public final class BackgroundSyncSettingsStore {
     private let observerDirtinessUsesUserDefaults: Bool
     private let dateFormatter: ISO8601DateFormatter
     private let wakeEventRecorder: WakeEventRecorder
+    let observerRecovery: ObserverRecovery
 
     public convenience init() {
         self.init(
@@ -1314,6 +1342,7 @@ public final class BackgroundSyncSettingsStore {
     ) {
         self.userDefaults = userDefaults
         self.wakeEventRecorder = WakeEventRecorder(userDefaults: userDefaults)
+        self.observerRecovery = ObserverRecovery(userDefaults)
         self.disableIntentStore = disableIntentStore
             ?? EphemeralBackgroundSyncDisableIntentStore()
         if let observerDirtinessStore {
@@ -1493,26 +1522,73 @@ public final class BackgroundSyncSettingsStore {
         try markPending(typeCodes, speculative: false, now: Date())
     }
 
-    // The fallback lives outside the private journal. It records no sample data,
-    // only a request to reconcile the enabled scope after a failed write.
+    // The watchdog can only write the scope marker. Generation and schedule
+    // mutations stay with the admission owner, outside this short lock.
+    final class ObserverRecovery: @unchecked Sendable {
+        struct Ticket: Hashable, Sendable {
+            let scope: String
+            fileprivate let epoch: UInt64
+        }
+
+        private let defaults: UserDefaults
+        private let lock = NSLock()
+        private var epoch: UInt64 = 0
+        private var revision: UInt64 = 0
+
+        fileprivate init(_ defaults: UserDefaults) { self.defaults = defaults }
+
+        func ticket(for scope: String) -> Ticket {
+            lock.withLock { Ticket(scope: scope, epoch: epoch) }
+        }
+
+        func revokeTickets() {
+            lock.withLock { epoch &+= 1 }
+        }
+
+        func recordWithRetry(_ ticket: Ticket) -> Bool {
+            if record(ticket) { return true }
+            return record(ticket)
+        }
+
+        fileprivate func record(_ ticket: Ticket) -> Bool {
+            lock.withLock {
+                guard ticket.epoch == epoch else { return false }
+                revision &+= 1
+                defaults.set(ticket.scope, forKey: Key.missedObserver)
+                return defaults.synchronize() && defaults.string(forKey: Key.missedObserver) == ticket.scope
+            }
+        }
+
+        fileprivate func current(_ scope: String) -> UInt64? {
+            lock.withLock { defaults.string(forKey: Key.missedObserver) == scope ? revision : nil }
+        }
+
+        fileprivate func retire(_ scope: String, matching saved: UInt64) throws {
+            try lock.withLock {
+                // A new timeout during journal I/O needs its own recovery.
+                guard revision == saved, defaults.string(forKey: Key.missedObserver) == scope else { return }
+                defaults.removeObject(forKey: Key.missedObserver)
+                guard defaults.synchronize() else {
+                    defaults.set(scope, forKey: Key.missedObserver)
+                    throw BackgroundSyncSettingsStoreError.persistenceFailed
+                }
+            }
+        }
+    }
+
     @discardableResult
     func recordMissedObserver(scope: String) -> Bool {
-        userDefaults.set(scope, forKey: Key.missedObserver)
-        return userDefaults.synchronize() && needsObserverRecovery(scope: scope)
+        observerRecovery.record(observerRecovery.ticket(for: scope))
     }
 
     func needsObserverRecovery(scope: String) -> Bool {
-        userDefaults.string(forKey: Key.missedObserver) == scope
+        observerRecovery.current(scope) != nil
     }
 
     func recoverMissedObserver(scope: String, eligible: [String]) throws {
-        guard needsObserverRecovery(scope: scope), !eligible.isEmpty else { return }
+        guard !eligible.isEmpty, let saved = observerRecovery.current(scope) else { return }
         try markPendingObserverTypeCodes(eligible)
-        userDefaults.removeObject(forKey: Key.missedObserver)
-        guard userDefaults.synchronize() else {
-            userDefaults.set(scope, forKey: Key.missedObserver)
-            throw BackgroundSyncSettingsStoreError.persistenceFailed
-        }
+        try observerRecovery.retire(scope, matching: saved)
     }
 
     func admitObserver(_ type: String) throws -> Int {
@@ -1621,7 +1697,7 @@ public final class BackgroundSyncSettingsStore {
 
     // A speculative lane or dependency normally runs after changed data.
     // After two missed opportunities reserve the first read for the oldest one.
-    func reserveDeferredTurn(_ ordered: [String], eligible: Set<String>) -> String? {
+    func reserveDeferredTurn(_ ordered: [String], eligible: Set<String>, charge: Bool = true) -> String? {
         var schedule = loadSchedule()
         var waits = (schedule.deferredTurns ?? [:]).filter { eligible.contains($0.key) }
         // A long-silent device can have no recent scheduling hints. Admit
@@ -1635,6 +1711,7 @@ public final class BackgroundSyncSettingsStore {
             if lhs != rhs { return lhs > rhs }
             return (dates[$0] ?? .distantFuture) < (dates[$1] ?? .distantFuture)
         }
+        guard charge else { return reserved }
         for type in eligible {
             waits[type] = min(99, max(0, waits[type, default: 0])) + 1
         }
@@ -1844,6 +1921,7 @@ public final class BackgroundSyncSettingsStore {
         if let scheduleURL, FileManager.default.fileExists(atPath: scheduleURL.path) {
             try FileManager.default.removeItem(at: scheduleURL)
         }
+        observerRecovery.revokeTickets()
         userDefaults.removeObject(forKey: Key.missedObserver)
         userDefaults.removeObject(forKey: Key.automaticSchedule)
         userDefaults.removeObject(forKey: Key.automaticSyncContinuationTypeCode)
