@@ -113,9 +113,10 @@ def test_view_model_registers_and_syncs_unified_automatic_coverage() -> None:
     call = "".join(SwiftLexer(source).views().structure.split())
     assert (
         "syncBackgroundAutomaticQuantityMetrics("
-        "typeCodes:groupedDaily?retirementGenerations.keys.sorted():[typeCode],"
-        "historyDepth:groupedDaily?healthHistoryDepthStore.historyDepth:.lastDays(1),"
-        "pendingGenerationRetirements:retirementGenerations)"
+        "typeCodes:[typeCode],"
+        "historyDepth:usesDailyActivityProjection(typeCode)?"
+        "healthHistoryDepthStore.historyDepth:.lastDays(1),"
+        "pendingGenerationRetirements:exactGeneration)"
     ) in call
 
 

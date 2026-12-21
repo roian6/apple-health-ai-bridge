@@ -198,6 +198,10 @@ final class AutomaticSyncRuntime {
                 pendingGenerations: pendingGenerations
             )
         },
+        processRepair: { @MainActor [weak viewModel] type, pending in
+            guard let viewModel else { return .blocked }
+            return await viewModel.processAutomaticSyncType(type, pendingGenerations: pending, daily: true)
+        },
         performOpportunity: { @MainActor [weak self, weak viewModel] opportunity, processPendingTypes in
             guard let self, let viewModel else { return }
             defer { self.deferObservers(opportunity.observerIDs) }
@@ -236,7 +240,7 @@ final class AutomaticSyncRuntime {
             self?.beginOwner(cancelOwner: cancelOwner) ?? {}
         },
         selectReads: { @MainActor [weak viewModel] continuation, pending in
-            try viewModel?.selectAutomaticReads(continuation, pending: pending) ?? []
+            try await viewModel?.automaticReadJobs(continuation, pending: pending) ?? []
         },
         localBoundary: { [weak self] generations, _ in
             self?.resolveObservers(generations)
@@ -439,7 +443,7 @@ final class AutomaticSyncRuntime {
 
     private func hasOnlyFutureWork(_ snapshot: HealthBridgeCompanionViewModel.ProcessingSnapshot) -> Bool {
         snapshot.work == .pending && snapshot.nextDue != nil && snapshot.ready.isEmpty
-            && viewModel.automaticSyncSettingsStore.staleCandidates(
+            && viewModel.automaticSyncSettingsStore.discovery(
                 for: .scheduledRefresh, eligible: viewModel.automaticSyncSelectedEligibleTypeCodes(),
                 pending: snapshot.pending, now: viewModel.directRetryNow()
             ).isEmpty
