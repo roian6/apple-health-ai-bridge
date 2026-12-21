@@ -249,8 +249,14 @@ def test_anchored_sleep_uses_receiver_bound_manifest_after_durable_delivery() ->
     assert "SleepSyncBatchFactory.manifestPlan(" in body
     assert "receiverSettingsGeneration: currentReceiverGeneration" in body
     assert "historyDepth: currentHistoryDepth" in body
-    assert "anchorCursorValue: manifestPlan.anchorCursorValue" in body
-    assert "historyStartDate: manifestPlan.historyStartDate" in body
+    header = body.index("sleepManifestStore.loadHeaderForSync")
+    query = body.index("HealthKitSleepReader().readAnchoredSleepChanges(")
+    materialize = body.index("sleepManifestStore.loadManifestForSync")
+    assert header < query < materialize
+    assert "anchorCursorValue: readAnchor" in body
+    assert "historyStartDate: readStart" in body
+    assert "manifestPlan.anchorCursorValue == readAnchor" in body
+    assert "manifestPlan.historyStartDate == readStart" in body
     assert "plan: manifestPlan" in body
     factory = (
         ROOT

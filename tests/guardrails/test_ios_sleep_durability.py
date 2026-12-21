@@ -46,6 +46,31 @@ HEALTHKIT_QUANTITIES = (
 )
 
 
+def test_index_fifo_and_sleep_publication_sync_before_retirement() -> None:
+    source = FILE_OUTBOX.read_text()
+    helper = source.split("private enum ProtectedSidecar {", 1)[1].split("\n}", 1)[0]
+    write = helper.index("handle.write(contentsOf: bytes)")
+    sync = helper.index("guard fsync(handle.fileDescriptor) == 0")
+    rename = helper.index("guard rename(staged.path, url.path) == 0")
+    directory = helper.index("guard fsync(directory) == 0")
+    assert write < sync < rename < directory
+    for destination in (
+        "sequenceURL",
+        "fileURL",
+        "headerURL",
+        "pendingTransitionFileURL",
+    ):
+        assert f"ProtectedSidecar.replace({destination}," in source
+    publish = source.split("private func publishProjectionIndex(", 1)[1].split(
+        "\n    }", 1
+    )[0]
+    assert (
+        publish.index("ProtectedSidecar.replace(url,")
+        < publish.index("persistManifest(manifest)")
+        < publish.index("retireProjectionIndexes(")
+    )
+
+
 def test_sleep_delivery_cannot_report_completion_while_tracked_item_is_queued() -> None:
     source = VIEW_MODEL.read_text(encoding="utf-8")
     helper_start = source.index("private func deliverPendingSleepTransition(")
@@ -386,7 +411,12 @@ def test_private_store_retry_recovery_and_manifest_probe_are_explicit() -> None:
         "private func recoverRejectedSleepBaseline", preflight_start
     )
     preflight = source[preflight_start:preflight_end]
+    header_read = preflight.index("await sleepManifestStore.loadHeaderForSync")
+    legacy_ack = preflight.index(
+        "outbox.acceptedFinalizationHold()?.reason == .proofMissing"
+    )
     manifest_read = preflight.index("await sleepManifestStore.loadManifestForSync")
+    assert preflight.count("await sleepManifestStore.loadManifestForSync") == 1
     pending_read = preflight.index("await sleepManifestStore.loadPendingForSync")
     hold = preflight.index(
         "if try sleepFinalizationHold(in: outbox)?.reason == .proofMissing {"
@@ -398,7 +428,8 @@ def test_private_store_retry_recovery_and_manifest_probe_are_explicit() -> None:
         "            return",
     ]
     ready = preflight.index("privateStorageAdmissionReady = true", hold_end)
-    assert manifest_read < pending_read < hold < hold_end < ready
+    assert header_read < pending_read < legacy_ack < manifest_read
+    assert manifest_read < hold < hold_end < ready
 
     refresh_start = source.index("private func refreshPendingOutboxCount()")
     refresh_end = source.index(
