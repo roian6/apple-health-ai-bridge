@@ -11588,14 +11588,19 @@ extension HealthBridgeCompanionResetAdmissionTests {
          "blood_glucose", "heart_rate_variability_sdnn", "oxygen_saturation", "height"]
     }
 
-    private func checkProvenNutritionUnderFullGrants() async throws {
+    private func checkProvenNutritionUnderFullGrants(multiFileSibling: Bool) async throws {
         let fixture = try Issue63StreamFixture()
         let base = fixture.base
         defer { base.cleanUp() }
         let nutrition = "dietary_protein"
-        let busy = Array(independentQuantities.prefix(8))
+        let busy = multiFileSibling ? ["heart_rate"] : Array(independentQuantities.prefix(8))
         let types = [nutrition] + busy
         fixture.advancingEnergy = true
+        if multiFileSibling {
+            fixture.beforeQuantity = { [weak fixture] type in
+                fixture?.quantityCount = type == "heart_rate" ? 3_501 : 1
+            }
+        }
         base.recorder.setCapabilitySupport(true)
         let queue = try FileOutbox(directory: base.root.appendingPathComponent("outbox"))
         fixture.schedule = { .init(resumed: Set(try queue.pendingItems().map(\.id))) }
@@ -11609,21 +11614,49 @@ extension HealthBridgeCompanionResetAdmissionTests {
         })
         let store = runtime.viewModel.automaticSyncSettingsStore
         try store.markPendingObserverTypeCodes([nutrition])
-        for _ in 0..<2 {
+        for grant in 0..<2 {
             try store.markPendingObserverTypeCodes(busy)
             await runtime.automaticSyncRuntime.runAutomaticSync(reason: .scheduledRefresh)
-            XCTAssertEqual(try queue.pendingItems().count, 8)
+            let items = try queue.pendingItems()
+            if multiFileSibling {
+                // The limit controls starting another query. A started sequence must seal in full.
+                let batches = try items.map { try JSONDecoder().decode(HealthBridgeBatchV1.self, from: Data(contentsOf: $0.fileURL)) }
+                let heart = batches.filter { $0.healthTypes.first?.typeCode == "heart_rate" }
+                XCTAssertEqual(heart.count, 8)
+                XCTAssertEqual(heart.reduce(0) { $0 + $1.samples.count }, 3_501)
+                if grant == 0 {
+                    XCTAssertEqual(fixture.readOrder.first, nutrition)
+                    XCTAssertTrue(try queue.hasPendingGenerationRetirements([nutrition: 1]))
+                }
+            } else {
+                XCTAssertEqual(items.count, 8)
+            }
             try acceptDirectFiles(base, in: queue)
         }
         XCTAssertEqual(fixture.readOrder.filter { $0 == nutrition }.count, 1)
         XCTAssertEqual(Set(fixture.readOrder), Set(types))
         XCTAssertNil(try base.pending()[nutrition])
         XCTAssertEqual(base.recorder.capabilityRequestCount, 1)
+
+        if multiFileSibling {
+            // The earlier raw ACK proves activity, never current receiver support.
+            fixture.beforeQuantity = nil
+            fixture.quantityCount = 1
+            fixture.readOrder.removeAll()
+            base.recorder.setCapabilitySupport(false)
+            let pending = try base.admit(types)
+            await runtime.automaticSyncRuntime.runAutomaticSync(reason: .scheduledRefresh)
+            XCTAssertEqual(base.recorder.capabilityRequestCount, 2)
+            XCTAssertEqual(fixture.readOrder, busy)
+            try acceptDirectFiles(base, in: queue)
+            XCTAssertEqual(try base.pending(), pending.filter { $0.key == nutrition })
+        }
         await runtime.automaticSyncRuntime.cancelAndWait()
     }
 
     func testLimitedPassLeavesNinthFilePendingAndAdmitsEight() async throws {
-        try await checkProvenNutritionUnderFullGrants()
+        try await checkProvenNutritionUnderFullGrants(multiFileSibling: true)
+        try await checkProvenNutritionUnderFullGrants(multiFileSibling: false)
         let fixture = try Issue63StreamFixture()
         defer { fixture.base.cleanUp() }
         let application = try await makeIssue63StreamRuntime(fixture, eligible: independentQuantities, foreground: false)

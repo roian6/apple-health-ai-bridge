@@ -841,15 +841,10 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         // Active launches can drain successive windows as uploads retire.
         // Never truncate a factory sequence to fit a collection budget.
         if activeLaunch { return !requiresHandoff && (try? directHighWater()) == false }
-        var limit = requiresHandoff ? AutomaticReadPlan.fileLimit : 4
+        let limit = requiresHandoff ? AutomaticReadPlan.fileLimit : 4
         #if os(iOS)
         if requiresHandoff {
-            // Leave one slot in both the FIFO and this grant for deferred nutrition.
-            let reserve = automaticDirectReentryTypes == nil
-                && !automaticDirectDeferredTypes.isDisjoint(with: provenNutrition) && hasCapabilityBudget
-            if reserve { limit -= 1 }
-            guard directApplicationState().remaining > 0.5,
-                  (try? directHighWater(reserving: reserve ? 1 : 0)) == false else { return false }
+            guard directApplicationState().remaining > 0.5, (try? directHighWater()) == false else { return false }
         }
         #endif
         return sealedSequences < limit && sealedFiles + directPacker.files.count < limit
@@ -5143,14 +5138,14 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         }
     }
 
-    private func directHighWater(reserving files: Int = 0) throws -> Bool {
+    private func directHighWater() throws -> Bool {
         guard let outbox else { throw CompanionPrivateStorageError.outboxUnavailable }
         let items = try outbox.pendingItems()
         let staged = directPacker?.files ?? []
         guard let scope = try settingsStore.directUploadSnapshot() else { throw CancellationError() }
         let rejected = try outbox.rejectedDirectPredecessors(generation: scope.generation)
         var blockedSequences = Set<String>()
-        var count = staged.count + files
+        var count = staged.count
         var bytes = staged.reduce(0) { $0 + $1.payload.count }
         var heldCount = 0
         var heldBytes = 0
@@ -5337,11 +5332,12 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         }
         guard isRuntimeEligible else { return .noPayloadCovering(exactGeneration) }
         if automaticDirectPendingTypes != nil, NutritionCompatibility.isNutrition(typeCode) {
-            // A capability request can outlive the grant. During launch or
-            // handoff, finish independent collection before resolving it.
-            let needsAdmission = automaticDirectReentryTypes == nil && (activeLaunch || requiresHandoff)
+            // A sibling query can fill the entire grant. Check support at a proven
+            // lane's fair turn, but let independent reads precede discovery.
+            let deferDiscovery = !provenNutrition.contains(typeCode) && automaticDirectReentryTypes == nil
+                && (activeLaunch || requiresHandoff)
                 && pendingGenerations.keys.contains { !NutritionCompatibility.isNutrition($0) }
-            if needsAdmission || (requiresHandoff && !hasCapabilityBudget) {
+            if deferDiscovery || (requiresHandoff && !hasCapabilityBudget) {
                 return deferAutomaticDirectTypes(exactGeneration)
             }
         }
