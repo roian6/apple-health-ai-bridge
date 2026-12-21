@@ -1043,9 +1043,19 @@ public final class FileOutbox {
     // untagged recovery against the live binding when it becomes available.
     weak var recoverySettingsStore: ReceiverSettingsStore?
     #endif
+    #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+    var observeManifestRead: ((Int) -> Void)?
+    var observeSeal: (() -> Void)?
+    #endif
     var observeDirectPayloadHash: (Int) -> Void = { _ in }
     private var decodedJournal: (bytes: Data, transactions: [EnqueueTransaction])?
-    private var decodedManifest: (bytes: Data, value: SequenceManifest)?
+    // A write hook can replace the file. The first read must compare the
+    // bytes before pinning a revision, then release the encoded copy.
+    private var decodedManifest: (bytes: Data, value: SequenceManifest)? {
+        didSet { if decodedManifest != nil { verifiedManifest = nil } }
+    }
+    private var verifiedManifest: (revision: NutritionPayloadRevision, value: SequenceManifest)?
+    private var cleanQueue: (revision: UploadRevision, items: [FileOutboxItem])?
     var observeNutritionCodec: @Sendable () -> Void = {}
     var preparedNutritionPayloads: [String: PreparedNutritionPayload] = [:]
     var lastNutritionSelection: (binding: String, generation: String, itemIDs: Set<String>, support: NutritionSupport)?
@@ -1961,6 +1971,9 @@ public final class FileOutbox {
             manifest: prepared.manifest
         )
         #if !HEALTH_BRIDGE_MAILBOX_QA
+        #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+        observeSeal?()
+        #endif
         noteDiagnosticEnqueue(items, complete: true, types: direct?.types ?? [])
         #endif
         return items
@@ -2059,8 +2072,88 @@ public final class FileOutbox {
         try validatedFIFOHeadSnapshot(snapshot).item
     }
 
+    // The worker only examines immutable input. Recovery writes, if needed,
+    // still belong to the existing gated outbox. Never create a second writer.
+    private actor QueueReader {
+        static let shared = QueueReader()
+
+        func read(_ directory: URL, cached: SequenceManifest?,
+                  written: (bytes: Data, value: SequenceManifest)?) throws -> (SequenceManifest, [FileOutboxItem])? {
+            let reader = FileOutbox(reading: directory)
+            let manifest: SequenceManifest
+            if let cached {
+                manifest = cached
+            } else {
+                let bytes = try Data(contentsOf: reader.sequenceURL)
+                if let written, written.bytes == bytes {
+                    manifest = written.value
+                } else {
+                    manifest = try JSONDecoder().decode(SequenceManifest.self, from: bytes)
+                    try FileOutbox.validate(manifest)
+                }
+            }
+            guard manifest.version == SequenceManifest.directOnlyVersion, manifest.entries.count <= 64,
+                  manifest.nutritionSplits?.isEmpty != false,
+                  manifest.entries.allSatisfy({ $0.directPayloadSHA256 != nil }) else { return nil }
+            let transactions = try reader.loadEnqueueTransactions()
+            guard transactions.allSatisfy({ $0.direct != nil && $0.directAcknowledgedIDs.isEmpty
+                && $0.invalidatedSleepDigest == nil && $0.directSleepCleanupIntent == nil }) else { return nil }
+            let entries = transactions.flatMap(\.entries).sorted { $0.sequence < $1.sequence }
+            let ids = Set(entries.map(\.id))
+            guard entries == manifest.entries.sorted(by: { $0.sequence < $1.sequence }),
+                  manifest.directRetries?.keys.allSatisfy(ids.contains) != false,
+                  manifest.probeDeferrals?.keys.allSatisfy(ids.contains) != false else { return nil }
+            let files = try reader.fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            guard files.allSatisfy({ !FileOutbox.isEnvelopeArtifact($0) && $0.pathExtension != "staged" }),
+                  Set(files.filter { $0.pathExtension == "json" }.map(reader.payloadID)) == ids else { return nil }
+            return (manifest, try reader.pendingItems(in: manifest))
+        }
+    }
+
+    private init(reading directory: URL) {
+        self.directory = directory
+        fileManager = .default
+    }
+
+    @MainActor
+    func prepareDirectQueue() async throws {
+        guard fileManager === FileManager.default, !hasStagedSizeHold else { return }
+        let revision = try uploadRevision()
+        guard let file = revision.manifest, revision != cleanQueue?.revision else { return }
+        let cached = verifiedManifest.flatMap { $0.revision == file ? $0.value : nil }
+        let result = try await QueueReader.shared.read(directory, cached: cached, written: decodedManifest)
+        try Task.checkCancellation()
+        guard try uploadRevision() == revision else { throw CancellationError() }
+        #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+        if cached == nil { observeManifestRead?(Int(file.size)) }
+        #endif
+        guard let (manifest, items) = result else { return }
+        if cached == nil { try Self.applySensitiveFileAttributes(to: sequenceURL, fileManager: fileManager) }
+        guard try uploadRevision() == revision else { return }
+        decodedManifest = nil
+        verifiedManifest = (file, manifest)
+        cleanQueue = (revision, items)
+    }
+
     public func pendingItems() throws -> [FileOutboxItem] {
-        try pendingItems(in: reconciledManifest())
+        if let cleanQueue, !destructiveRecoveryIsRequested,
+           try uploadRevision() == cleanQueue.revision { return cleanQueue.items }
+        cleanQueue = nil
+        let start = try? uploadRevision()
+        let manifest = try reconciledManifest()
+        let items = try pendingItems(in: manifest)
+        // Only settled, immutable Direct entries can reuse a directory listing.
+        // ACKs, splits, Mailbox and incomplete publication always replay recovery.
+        if let start, fileManager === FileManager.default, !manifest.isMailbox, !destructiveRecoveryIsRequested,
+           try uploadRevision() == start,
+           items.count <= 64, items.count == manifest.entries.count, oversizedEnqueue.isEmpty,
+           manifest.nutritionSplits?.isEmpty != false,
+           manifest.entries.allSatisfy({ $0.directPayloadSHA256 != nil }),
+           try loadEnqueueTransactions().allSatisfy({ $0.direct != nil && $0.directAcknowledgedIDs.isEmpty
+               && $0.invalidatedSleepDigest == nil && $0.directSleepCleanupIntent == nil }) {
+            cleanQueue = (start, items)
+        }
+        return items
     }
 
     // Staged files cannot be leased, but still count as pending work for
@@ -2790,12 +2883,15 @@ public final class FileOutbox {
     // Only the raw ACK earns a statistics read. Offer it once, even when
     // another observer has arrived. A failed read still leaves dirty work
     // and the next accepted raw sequence can earn another turn.
-    func takeDailyQuantityTurn(type: String, binding: String, connection: String, pending: Int) throws -> Int? {
+    func takeDailyQuantityTurn(type: String, binding: String, connection: String, pending: Int,
+                               consume: Bool = true) throws -> Int? {
         var manifest = try reconciledManifest()
         guard let turn = manifest.dailyQuantityTurns?[type], turn.binding == binding,
               turn.connection == connection, turn.generation <= pending else { return nil }
-        manifest.dailyQuantityTurns?[type] = nil
-        try persistManifest(manifest)
+        if consume {
+            manifest.dailyQuantityTurns?[type] = nil
+            try persistManifest(manifest)
+        }
         return turn.generation
     }
 
@@ -2911,6 +3007,7 @@ public final class FileOutbox {
                 guard let batch = try? JSONDecoder().decode(HealthBridgeBatchV1.self, from: Data(contentsOf: url)),
                       let inventory = PreparedNutritionPayload.blockedKeys(batch),
                       try NutritionPayloadRevision(url) == revision else { return nil }
+                if stagedDependencies.count >= 64 { stagedDependencies.removeAll() }
                 stagedDependencies[entry.id] = (revision, inventory)
                 keys.formUnion(inventory)
             }
@@ -3969,7 +4066,13 @@ public final class FileOutbox {
             sequenceURL,
             maximumBytes: 64 * 1024 * 1024
         )
-        let manifest = try JSONDecoder().decode(SequenceManifest.self, from: bytes)
+        let manifest: SequenceManifest
+        if let decodedManifest, decodedManifest.bytes == bytes {
+            manifest = decodedManifest.value
+        } else {
+            manifest = try JSONDecoder().decode(SequenceManifest.self, from: bytes)
+        }
+        decodedManifest = nil
         try Self.validate(manifest)
         return manifest.entries
             .sorted { $0.sequence < $1.sequence }
@@ -5294,6 +5397,9 @@ public final class FileOutbox {
             return try loadManifest() ?? .empty
         }
         if requiresLegacyDirectDrain { throw FileOutboxCompatibilityError.unverifiedDirectLedger }
+        if let cleanQueue, let verifiedManifest, try uploadRevision() == cleanQueue.revision,
+           verifiedManifest.revision == cleanQueue.revision.manifest { return verifiedManifest.value }
+        cleanQueue = nil
         try recoverNutritionSplits()
         try recoverEnqueueTransactionsIfNeeded()
         let loadedManifest = try loadManifest()
@@ -5399,18 +5505,37 @@ public final class FileOutbox {
         return manifest
     }
 
+    struct UploadRevision: Equatable, Sendable {
+        let directory: NutritionPayloadRevision
+        let manifest: NutritionPayloadRevision?
+        let journal: NutritionPayloadRevision?
+    }
+
+    func uploadRevision() throws -> UploadRevision {
+        try requireUploadAdmission()
+        return try UploadRevision(
+            directory: NutritionPayloadRevision(directory),
+            manifest: fileManager.fileExists(atPath: sequenceURL.path) ? NutritionPayloadRevision(sequenceURL) : nil,
+            journal: fileManager.fileExists(atPath: enqueueTransactionURL.path) ? NutritionPayloadRevision(enqueueTransactionURL) : nil
+        )
+    }
+
     private func loadManifest() throws -> SequenceManifest? {
-        guard fileManager.fileExists(atPath: sequenceURL.path) else { return nil }
-        let bytes = try Data(contentsOf: sequenceURL)
-        let manifest: SequenceManifest
-        if let decodedManifest, decodedManifest.bytes == bytes {
-            manifest = decodedManifest.value
-        } else {
-            manifest = try JSONDecoder().decode(SequenceManifest.self, from: bytes)
+        guard fileManager.fileExists(atPath: sequenceURL.path) else {
+            verifiedManifest = nil
+            return nil
         }
+        let revision = try NutritionPayloadRevision(sequenceURL)
+        if let verifiedManifest, verifiedManifest.revision == revision { return verifiedManifest.value }
+        let bytes = try Data(contentsOf: sequenceURL)
+        #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+        observeManifestRead?(bytes.count)
+        #endif
+        let manifest = try JSONDecoder().decode(SequenceManifest.self, from: bytes)
         try Self.validate(manifest)
+        guard try NutritionPayloadRevision(sequenceURL) == revision else { throw CancellationError() }
         try Self.applySensitiveFileAttributes(to: sequenceURL, fileManager: fileManager)
-        decodedManifest = (bytes, manifest)
+        verifiedManifest = (revision, manifest)
         return manifest
     }
 

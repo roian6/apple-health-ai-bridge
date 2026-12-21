@@ -120,6 +120,7 @@ public struct AutomaticSyncTypeResult: Equatable, Sendable {
     enum Coverage: Equatable, Sendable { case unresolved, eligible, awaitingProof }
 
     let query: Query
+    fileprivate let inaccessible: Bool
     let upload: Upload
     let coverage: Coverage
     fileprivate enum Disposition: Equatable, Sendable {
@@ -139,8 +140,10 @@ public struct AutomaticSyncTypeResult: Equatable, Sendable {
         disposition: Disposition,
         coveredGenerations: [String: Int]? = nil,
         clearedGenerations: [String: Int]? = nil,
-        query: Query? = nil, upload: Upload? = nil, coverage: Coverage? = nil
+        query: Query? = nil, upload: Upload? = nil, coverage: Coverage? = nil,
+        inaccessible: Bool = false
     ) {
+        self.inaccessible = inaccessible
         self.query = query ?? {
             switch disposition {
             case .noPayload, .payloadEnqueued: return .completed
@@ -161,6 +164,7 @@ public struct AutomaticSyncTypeResult: Equatable, Sendable {
     public static let retryableReadFailure = Self(disposition: .retryableReadFailure)
     public static let payloadEnqueued = Self(disposition: .payloadEnqueued)
     public static let blocked = Self(disposition: .blocked)
+    static let protectedDataUnavailable = Self(disposition: .deferred, inaccessible: true)
 
     public static func noPayloadCovering(
         _ generations: [String: Int]
@@ -322,6 +326,14 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
     @MainActor private var trailing: [Request] = []
     @MainActor private var grantWaiters: [UUID: FollowerResultWaiter] = [:]
     @MainActor private var pass: Task<Void, Error>?
+    @MainActor private var executionRevoked = false
+
+    @MainActor
+    private func revokePass() {
+        executionRevoked = true
+        pass?.cancel()
+    }
+
     @MainActor var isRunning: Bool { activeTask != nil }
     @MainActor var activeReason: AutomaticSyncReason? { combined?.reason }
     @MainActor var includesLaunch: Bool { current.contains { $0.opportunity.reason == .launchCatchUp } }
@@ -503,7 +515,7 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
         if let index = current.firstIndex(where: { $0.key == id }) {
             current.remove(at: index)
             if current.isEmpty || !ownsExecution() {
-                pass?.cancel()
+                revokePass()
                 _ = await pass?.result
             }
         }
@@ -514,14 +526,15 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
     func sceneLeftActive() {
         trailing.removeAll { $0.opportunity.reason == .launchCatchUp }
         current.removeAll { $0.opportunity.reason == .launchCatchUp }
-        if !ownsExecution() { pass?.cancel() }
+        if !ownsExecution() { revokePass() }
     }
 
     @MainActor
     func expireAssertion() {
         // The assertion's deadline cannot revoke a queued system grant.
         trailing.removeAll { !$0.opportunity.reason.observerTypeCodes.isEmpty }
-        if !hasGrant { pass?.cancel() }
+        if pass == nil { current.removeAll { !$0.opportunity.reason.observerTypeCodes.isEmpty } }
+        if !hasGrant { revokePass() }
     }
 
     @MainActor
@@ -541,6 +554,18 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
         key: UUID = UUID(), for opportunity: Opportunity
     ) -> (task: Task<Result<Void, Error>, Never>, ownsTask: Bool) {
         if let activeTask {
+            // Until dispatch, fold the whole burst into the same snapshot.
+            // Once dispatched only one trailing observer set is needed.
+            if !opportunity.observerIDs.isEmpty {
+                if pass == nil, let index = current.firstIndex(where: { !$0.opportunity.observerIDs.isEmpty }) {
+                    current[index].opportunity = current[index].opportunity.coalescing(opportunity)
+                    return (activeTask, false)
+                }
+                if let index = trailing.firstIndex(where: { !$0.opportunity.observerIDs.isEmpty }) {
+                    trailing[index].opportunity = trailing[index].opportunity.coalescing(opportunity)
+                    return (activeTask, false)
+                }
+            }
             trailing.append((key, opportunity))
             return (activeTask, false)
         }
@@ -557,6 +582,7 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
                         try await self.processStableSnapshot(reason: opportunity.reason)
                     }
                 }
+                self.executionRevoked = false
                 self.pass = work
                 result = await withTaskCancellationHandler {
                     await work.result
@@ -602,15 +628,14 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
             guard let generation = snapshot[typeCode] else { continue }
             // Manual preflight can also lose foreground admission while suspended.
             guard canStartAutomaticRead() else { return false }
-            if reason != .manualSync {
-                // Retain this generation, but let the next opportunity reach
-                // other types if processing consumes the remaining lifetime.
-                try pendingStore.advanceAutomaticSyncContinuation(
-                    after: typeCode,
-                    in: typeCodes
-                )
-            }
             let result = try await processType(typeCode, snapshot)
+            // A self-cancelled read can return a completed local operation.
+            // Losing the last execution owner revokes even that late result.
+            guard !executionRevoked, activeTask?.isCancelled != true else { throw CancellationError() }
+            guard !result.inaccessible else { return false }
+            if reason != .manualSync {
+                try pendingStore.advanceAutomaticSyncContinuation(after: typeCode, in: typeCodes)
+            }
             let coveredGenerations = (result.coveredGenerations ?? [typeCode: generation])
                 .filter { snapshot[$0.key] == $0.value }
             handled.formUnion(coveredGenerations.keys)
@@ -1621,7 +1646,7 @@ public final class BackgroundSyncSettingsStore {
 
     // A speculative lane or dependency normally runs after changed data.
     // After two missed opportunities reserve the first read for the oldest one.
-    func reserveDeferredTurn(_ ordered: [String], eligible: Set<String>) -> String? {
+    func reserveDeferredTurn(_ ordered: [String], eligible: Set<String>, charge: Bool = true) -> String? {
         var schedule = loadSchedule()
         var waits = (schedule.deferredTurns ?? [:]).filter { eligible.contains($0.key) }
         // A long-silent device can have no recent scheduling hints. Admit
@@ -1635,6 +1660,7 @@ public final class BackgroundSyncSettingsStore {
             if lhs != rhs { return lhs > rhs }
             return (dates[$0] ?? .distantFuture) < (dates[$1] ?? .distantFuture)
         }
+        guard charge else { return reserved }
         for type in eligible {
             waits[type] = min(99, max(0, waits[type, default: 0])) + 1
         }

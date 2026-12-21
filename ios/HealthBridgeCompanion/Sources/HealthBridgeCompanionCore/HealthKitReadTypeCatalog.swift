@@ -114,6 +114,7 @@ public final class HealthKitBackgroundDeliveryCoordinator {
     #endif
     private var activeObserverQueries: [HKObserverQuery] = []
     private var callbackGeneration: UInt64 = 0
+    private var enabledOrEnabling = Set<String>()
     private var registrationTypes: [String: HKSampleType] = [:]
     private var registrationHandler: @MainActor (String, Bool) -> Void = { _, _ in }
     private var isCurrent: @MainActor () -> Bool = { false }
@@ -145,6 +146,7 @@ public final class HealthKitBackgroundDeliveryCoordinator {
         healthTypes: [HealthBridgeHealthType] = HealthBridgeBackgroundSync.observedHealthTypes,
         registrationHandler: @escaping @MainActor (_ typeCode: String, _ succeeded: Bool) -> Void = { _, _ in },
         observerEntryHandler: @escaping @Sendable (_ typeCode: String, _ runID: UUID) -> Void = { _, _ in },
+        willDeliver: @escaping @Sendable (UUID, TimeInterval, BackgroundObserverAcknowledgement) -> BackgroundObserverAcknowledgement = { _, _, completion in completion },
         isCurrent: @escaping @MainActor () -> Bool,
         observerAdmissionHandler: @escaping @MainActor (_ typeCode: String, _ runID: UUID, _ enteredAt: TimeInterval, _ completion: BackgroundObserverAcknowledgement) async -> AutomaticSyncObserverEventAdmission,
         observerCompletionHandler: @escaping @MainActor (AutomaticSyncDiagnosticDraft, TimeInterval) -> Void = { _, _ in },
@@ -154,6 +156,7 @@ public final class HealthKitBackgroundDeliveryCoordinator {
         let expectedCallbackGeneration = callbackGeneration
         self.registrationHandler = registrationHandler
         self.isCurrent = isCurrent
+        enabledOrEnabling.removeAll()
         registrationTypes = [:]
         stopActiveObserverQueries()
         guard healthDataAvailable(), isCurrent() else { return }
@@ -164,7 +167,11 @@ public final class HealthKitBackgroundDeliveryCoordinator {
                 completion.call()
                 return
             }
-            observerEntryHandler(type, runID)
+            defer {
+                if self.callbackGeneration == expectedCallbackGeneration && self.isCurrent() {
+                    observerEntryHandler(type, runID)
+                }
+            }
             await AutomaticSyncObserverEventLifecycle.process(
                 startedAt: startedAt,
                 admissionHandler: {
@@ -204,7 +211,7 @@ public final class HealthKitBackgroundDeliveryCoordinator {
                 let startedAt = Date()
                 let runID = UUID()
                 let failed = error != nil
-                let completion = BackgroundObserverAcknowledgement(completionHandler)
+                let completion = willDeliver(runID, enteredAt, BackgroundObserverAcknowledgement(completionHandler))
                 Task { @MainActor in
                     await deliver(healthType.typeCode, runID, startedAt, enteredAt, failed, completion)
                 }
@@ -218,13 +225,16 @@ public final class HealthKitBackgroundDeliveryCoordinator {
     public func reconcileRegistrations() {
         guard isCurrent() else { return }
         let expectedGeneration = callbackGeneration
-        for (typeCode, sampleType) in registrationTypes {
+        for (typeCode, sampleType) in registrationTypes where enabledOrEnabling.insert(typeCode).inserted {
             enableDelivery(sampleType) { [weak self] succeeded, error in
                 let enabled = succeeded && error == nil
                 Task { @MainActor [weak self] in
-                    guard let self,
-                          self.callbackGeneration == expectedGeneration,
-                          self.isCurrent() else { return }
+                    guard let self, self.callbackGeneration == expectedGeneration else { return }
+                    guard self.isCurrent() else {
+                        self.enabledOrEnabling.remove(typeCode)
+                        return
+                    }
+                    if !enabled { self.enabledOrEnabling.remove(typeCode) }
                     self.registrationHandler(typeCode, enabled)
                 }
             }
@@ -236,6 +246,7 @@ public final class HealthKitBackgroundDeliveryCoordinator {
     ) {
         callbackGeneration &+= 1
         isCurrent = { false }
+        enabledOrEnabling.removeAll()
         registrationTypes = [:]
         guard healthDataAvailable() else {
             activeObserverQueries.removeAll()

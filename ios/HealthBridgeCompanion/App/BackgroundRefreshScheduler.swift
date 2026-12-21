@@ -19,8 +19,32 @@ enum BackgroundRefreshScheduler {
         #endif
     }
 
+    private static var scheduled: Task<Void, Never>?
+    private static var ticket = UUID()
+    private static let refreshID = HealthBridgeBackgroundSync.appRefreshIdentifier
+
+    private static func supersedePlan() {
+        ticket = UUID()
+        scheduled?.cancel()
+        scheduled = nil
+    }
+
     static func noteProcessingRequestConsumed() {
+        supersedePlan()
         processing.requestWasConsumed()
+    }
+
+    static func noteRequestConsumed() {
+        supersedePlan()
+        requests.requestWasConsumed()
+    }
+
+    static func cancelPendingRefresh() {
+        supersedePlan()
+        requests.invalidate()
+        processing.invalidate()
+        BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: processingID)
+        BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: refreshID)
     }
 
     #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
@@ -29,158 +53,122 @@ enum BackgroundRefreshScheduler {
     static var pendingForTesting: ((String) async -> (Date?, Bool))?
 
     static func simulateColdLaunch() {
+        supersedePlan()
         processing.invalidate()
         requests.invalidate()
     }
 
-    // Test teardown can drain injected lookups after releasing their gates.
-    private static var submissions: [UUID: Task<Void, Never>] = [:]
-
     static func finishSubmissions() async {
-        for task in Array(submissions.values) { await task.value }
+        while let scheduled { await scheduled.value }
     }
     #endif
 
-    private static func arrange(
-        _ queue: BackgroundRefreshRequestCoalescer, identifier: String,
-        viewModel: HealthBridgeCompanionViewModel, proposed: Date, network: Bool,
-        settled: @escaping @MainActor (Bool) -> Void,
-        submit: @escaping @MainActor (Date) throws -> Void, failed: @escaping @MainActor (Error) -> Void
+    static func scheduleNextRefreshIfNeeded(viewModel: HealthBridgeCompanionViewModel, now: Date? = nil) {
+        // A consumed grant reconciles its final backlog at exit.
+        guard !viewModel.grantWillReconcileFallback else { return }
+        scheduleDirectProcessingIfNeeded(viewModel: viewModel, now: now)
+    }
+
+    // Both system identifiers share one decision. A newer backlog change
+    // invalidates an outstanding system lookup before it can submit.
+    static func scheduleDirectProcessingIfNeeded(
+        viewModel: HealthBridgeCompanionViewModel, expectedGeneration: String? = nil, now: Date? = nil
     ) {
-        let epoch = queue.epoch
+        #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+        guard submitProcessingForTesting != nil || submitRefreshForTesting != nil else { return }
+        #endif
+        guard viewModel.protectedDataAvailable(), viewModel.canRevalidateBackgroundWork else { return }
         let scope = viewModel.backgroundRefreshConnectionGeneration
-        let reconcile = { @MainActor (existing: Date?, existingNetwork: Bool) in
-            guard queue.epoch == epoch, viewModel.canRevalidateBackgroundWork,
-                  viewModel.backgroundRefreshConnectionGeneration == scope else { return settled(false) }
-            do {
-                try queue.reconcile(generation: scope, proposed: proposed, requiresNetwork: network,
-                                    existing: existing, existingNetwork: existingNetwork, submit: submit)
-                settled(true)
-            } catch {
-                failed(error)
-                settled(false)
+        guard expectedGeneration == nil || expectedGeneration == scope else { return }
+        supersedePlan()
+        let current = ticket
+        scheduled = Task { @MainActor [weak viewModel] in
+            defer { if current == ticket { scheduled = nil } }
+            guard current == ticket, let viewModel, viewModel.protectedDataAvailable() else { return }
+            let pending = await pendingRequests()
+            guard current == ticket, viewModel.protectedDataAvailable(),
+                  scope == viewModel.backgroundRefreshConnectionGeneration else { return }
+            await viewModel.prepareRetrySummary()
+            guard current == ticket, viewModel.protectedDataAvailable(), viewModel.canRevalidateBackgroundWork,
+                  scope == viewModel.backgroundRefreshConnectionGeneration else { return }
+            reconcile(viewModel, scope: scope, now: now ?? viewModel.directRetryNow(), pending: pending)
+        }
+    }
+
+    private typealias Pending = [String: (Date?, Bool)]
+
+    private static func pendingRequests() async -> Pending {
+        guard !processing.reconciled || !requests.reconciled else { return [:] }
+        #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+        guard let pendingForTesting else { return [:] }
+        var result: Pending = [:]
+        if !requests.reconciled { result[refreshID] = await pendingForTesting(refreshID) }
+        if !processing.reconciled && !Task.isCancelled { result[processingID] = await pendingForTesting(processingID) }
+        return result
+        #else
+        var result: Pending = [:]
+        for request in await BGTaskScheduler.shared.pendingTaskRequests() {
+            result[request.identifier] = (request.earliestBeginDate ?? .distantPast,
+                (request as? BGProcessingTaskRequest)?.requiresNetworkConnectivity ?? false)
+        }
+        return result
+        #endif
+    }
+
+    private static func reconcile(_ viewModel: HealthBridgeCompanionViewModel, scope: String, now: Date, pending: Pending) {
+        let summary = viewModel.directProcessingSnapshot()
+        if case .held(let reason) = summary.work { return viewModel.noteDirectHold(reason) }
+        let longRecovery = summary.sealed || summary.accepted || summary.recovery || summary.orphanSleep
+            || summary.revalidateSleep || summary.work == .unavailable
+        if !longRecovery {
+            guard summary.generation != nil || viewModel.usesMailboxTransport else { return }
+            if viewModel.backgroundRefreshSchedulingAdmissionIsOpen && !viewModel.canSendConnectionTest {
+                return viewModel.noteBackgroundRefreshSchedulingSkipped()
             }
         }
-        // After this process has a confirmed request (or consumes one),
-        // subsequent deferrals can commit synchronously before relinquishing
-        // the observer assertion. Only a cold process must query the system.
-        if queue.reconciled {
-            reconcile(nil, false)
-            return
-        }
-        #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
-        guard let pendingForTesting else {
-            reconcile(nil, false)
-            return
-        }
-        let id = UUID()
-        submissions[id] = Task { @MainActor in
-            defer { submissions[id] = nil }
-            let existing = await pendingForTesting(identifier)
-            reconcile(existing.0, existing.1)
-        }
-        #else
-        Task { @MainActor in
-            let pending = await BGTaskScheduler.shared.pendingTaskRequests()
-            let existing = pending.first { $0.identifier == identifier }
-            reconcile(existing.map { $0.earliestBeginDate ?? .distantPast },
-                      (existing as? BGProcessingTaskRequest)?.requiresNetworkConnectivity ?? false)
-        }
-        #endif
-    }
-
-    // Either a matching earlier request or a successful submission is a
-    // confirmed retry. The observer owner independently enforces its deadline.
-    static func armObserverRetry(
-        viewModel: HealthBridgeCompanionViewModel, scope: String,
-        settled: @escaping @MainActor (Bool) -> Void
-    ) {
-        var outstanding = 2
-        let result = { @MainActor (confirmed: Bool) in
-            guard outstanding > 0 else { return }
-            outstanding = confirmed ? 0 : outstanding - 1
-            if outstanding == 0 { settled(confirmed) }
-        }
-        scheduleNextRefreshIfNeeded(viewModel: viewModel, settled: result)
-        scheduleDirectProcessingIfNeeded(viewModel: viewModel, expectedGeneration: scope, settled: result)
-    }
-
-    static func scheduleDirectProcessingIfNeeded(
-        viewModel: HealthBridgeCompanionViewModel, expectedGeneration: String? = nil,
-        settled: @escaping @MainActor (Bool) -> Void = { _ in }
-    ) {
-        #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
-        guard let submitProcessingForTesting else { return settled(false) }
-        #endif
-        guard viewModel.canRevalidateBackgroundWork else { return settled(false) }
-        let snapshot = viewModel.directProcessingSnapshot()
-        if let expectedGeneration, expectedGeneration != viewModel.backgroundRefreshConnectionGeneration { return settled(false) }
-        switch snapshot.work {
-        case .empty: return settled(false)
-        case .held(let reason):
-            viewModel.noteDirectHold(reason)
-            return settled(false)
-        case .unavailable, .pending: break
-        }
-        let minimum = viewModel.directRetryNow().addingTimeInterval(HealthBridgeBackgroundSync.defaultMinimumInterval)
-        arrange(processing, identifier: processingID, viewModel: viewModel,
-                proposed: max(minimum, snapshot.nextDue ?? minimum), network: snapshot.needsNetwork, settled: settled) { date in
-            let request = BGProcessingTaskRequest(identifier: processingID)
-            request.requiresNetworkConnectivity = snapshot.needsNetwork
-            request.earliestBeginDate = date
-            #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
-            try submitProcessingForTesting(request)
-            #else
-            try BGTaskScheduler.shared.submit(request)
+        let identifier = longRecovery ? processingID : refreshID
+        let queue = longRecovery ? processing : requests
+        let network = longRecovery && summary.needsNetwork
+        let minimum = now.addingTimeInterval(HealthBridgeBackgroundSync.defaultMinimumInterval)
+        guard viewModel.canRevalidateBackgroundWork, scope == viewModel.backgroundRefreshConnectionGeneration else { return }
+        do {
+            try queue.reconcile(generation: scope, proposed: max(minimum, summary.nextDue ?? minimum),
+                                requiresNetwork: network, existing: pending[identifier]?.0,
+                                existingNetwork: pending[identifier]?.1 ?? false) { date in
+                if longRecovery {
+                    let request = BGProcessingTaskRequest(identifier: identifier)
+                    request.requiresNetworkConnectivity = network
+                    request.earliestBeginDate = date
+                    #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+                    guard let submitProcessingForTesting else { throw CancellationError() }
+                    try submitProcessingForTesting(request)
+                    #else
+                    try BGTaskScheduler.shared.submit(request)
+                    #endif
+                    viewModel.noteDirectProcessingSchedule(submitted: true)
+                } else {
+                    let request = BGAppRefreshTaskRequest(identifier: identifier)
+                    request.earliestBeginDate = date
+                    #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+                    guard let submitRefreshForTesting else { throw CancellationError() }
+                    try submitRefreshForTesting(request)
+                    #else
+                    try BGTaskScheduler.shared.submit(request)
+                    #endif
+                    viewModel.noteBackgroundRefreshScheduled(earliestBeginDate: date)
+                }
+                viewModel.stages(.submission, summary.pending)
+            }
+            // Do not discard an earlier fallback until its replacement exists.
+            let other = longRecovery ? requests : processing
+            #if !HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+            BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: longRecovery ? refreshID : processingID)
             #endif
-            viewModel.stages(.submission, snapshot.pending)
-            viewModel.noteDirectProcessingSchedule(submitted: true)
-        } failed: { _ in
-            viewModel.noteDirectProcessingSchedule(submitted: false)
-        }
-    }
-
-    static func noteRequestConsumed() {
-        requests.requestWasConsumed()
-    }
-
-    static func cancelPendingRefresh() {
-        requests.invalidate()
-        processing.invalidate()
-        BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: processingID)
-        BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: HealthBridgeBackgroundSync.appRefreshIdentifier)
-    }
-
-    static func scheduleNextRefreshIfNeeded(
-        viewModel: HealthBridgeCompanionViewModel,
-        now: Date = Date(),
-        settled: @escaping @MainActor (Bool) -> Void = { _ in }
-    ) {
-        #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
-        guard let submitRefreshForTesting else { return settled(false) }
-        #endif
-        guard viewModel.canRevalidateBackgroundWork else { return settled(false) }
-        let snapshot = viewModel.directProcessingSnapshot()
-        if case .held = snapshot.work { return settled(false) }
-        if snapshot.work != .unavailable && !viewModel.usesMailboxTransport && snapshot.generation == nil { return settled(false) }
-        if viewModel.backgroundRefreshSchedulingAdmissionIsOpen && !viewModel.canSendConnectionTest {
-            viewModel.noteBackgroundRefreshSchedulingSkipped()
-            return settled(false)
-        }
-        guard let date = HealthBridgeBackgroundSync.nextEarliestBeginDate(enabled: true, now: now) else { return settled(false) }
-        let identifier = HealthBridgeBackgroundSync.appRefreshIdentifier
-        arrange(requests, identifier: identifier, viewModel: viewModel, proposed: max(date, snapshot.nextDue ?? date), network: false, settled: settled) { earliest in
-            let request = BGAppRefreshTaskRequest(identifier: identifier)
-            request.earliestBeginDate = earliest
-            #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
-            try submitRefreshForTesting(request)
-            #else
-            try BGTaskScheduler.shared.submit(request)
-            #endif
-            viewModel.stages(.submission, snapshot.pending)
-            viewModel.noteBackgroundRefreshScheduled(earliestBeginDate: earliest)
-        } failed: { error in
-            viewModel.noteBackgroundRefreshScheduleFailed(error)
+            other.requestWasConsumed()
+        } catch {
+            if error is CancellationError { return }
+            if longRecovery { viewModel.noteDirectProcessingSchedule(submitted: false) }
+            else { viewModel.noteBackgroundRefreshScheduleFailed(error) }
         }
     }
 }

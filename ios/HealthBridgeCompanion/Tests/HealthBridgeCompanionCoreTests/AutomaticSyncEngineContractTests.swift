@@ -112,6 +112,31 @@ final class AutomaticSyncEngineContractTests: XCTestCase {
     }
 
     @MainActor
+    func testExpiredAssertionRejectsLateNoChangeUnlessGrantStillOwnsRead() async throws {
+        for grant in [false, true] {
+            let fixture = try PendingGenerationFixture()
+            defer { fixture.remove() }
+            try fixture.store.markPendingObserverTypeCodes(["weight"])
+            let entered = BoundedAsyncValueLatch<Void>()
+            let release = BoundedAsyncValueLatch<Void>()
+            let engine = AutomaticSyncEngine(pendingStore: fixture.store, processType: { _, _ in
+                entered.resolve(())
+                _ = await release.wait(timeout: 2)
+                return .noPayload
+            })
+            let work = Task { @MainActor in
+                try await engine.requestRun(reason: grant ? .scheduledRefresh : .observer(typeCode: "weight"),
+                                            bootstrapBeforeRun: grant)
+            }
+            guard await entered.wait(timeout: 2) != nil else { work.cancel(); return XCTFail("No read") }
+            engine.expireAssertion()
+            release.resolve(())
+            _ = await work.result
+            XCTAssertEqual(try fixture.reopen().loadPendingObserverTypeCodeGenerations(), grant ? [:] : ["weight": 1])
+        }
+    }
+
+    @MainActor
     func testProcessingIdentitiesBelongOnlyToTheirCoalescedOpportunity() async throws {
         for firstSucceeded in [false, true] {
             let fixture = try PendingGenerationFixture()
