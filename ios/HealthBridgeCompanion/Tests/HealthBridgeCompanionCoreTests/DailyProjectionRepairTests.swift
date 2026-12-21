@@ -1189,8 +1189,8 @@ final class DailyProjectionRepairTests: XCTestCase {
             at date: Date, generation: Int = 1, history: HealthHistoryDepth = .allAvailable,
             calendar: Calendar? = nil, unlockedAt: Date? = nil,
             binding: String? = nil, source: String? = nil
-        ) throws -> AutomaticReadPriority? {
-            try fixture.outbox.projectionProbePriorities(
+        ) throws -> FileOutbox.DailyCoverage? {
+            try fixture.outbox.dailyCoverage(
                 receiverBindingID: binding ?? fixture.receiver, sourceKey: source ?? fixture.source.sourceKey,
                 pending: [fixture.type: generation], history: history, now: date,
                 calendar: calendar ?? fixture.calendar, unlockedAt: unlockedAt
@@ -1216,7 +1216,7 @@ final class DailyProjectionRepairTests: XCTestCase {
             XCTAssertEqual(try priority(at: before, calendar: other), .changed)
             XCTAssertEqual(try fixture.repairStart(), fixture.a)
             now = now.addingTimeInterval(delay)
-            XCTAssertEqual(try priority(at: now), .probe)
+            XCTAssertEqual(try priority(at: now), .due)
         }
 
         let zero = try fixture.queue([(fixture.a, 0), (fixture.b, 0)], end: now)
@@ -1225,6 +1225,28 @@ final class DailyProjectionRepairTests: XCTestCase {
         try fixture.reopen()
         XCTAssertNil(try priority(at: now))
         XCTAssertNil(try fixture.repairStart())
+    }
+
+    func testLegacyOutstandingWorkSurvivesReopenWithoutTreatingOffersAsRawProof() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        _ = try fixture.outbox.reserveDailyProjectionObservation()
+        let proof: [String: Any] = ["binding": fixture.receiver, "connection": "current", "generation": 7]
+        var legacy = try fixture.manifest()
+        legacy["dailyQuantityTurns"] = ["energy": proof]
+        legacy["offeredDailyTurn"] = proof
+        try fixture.writeManifest(legacy)
+        try fixture.reopen()
+        let outstanding = try fixture.outbox.repairState(binding: fixture.receiver, connection: "current")
+        XCTAssertEqual(outstanding.outstanding, ["steps", "energy"])
+        XCTAssertEqual(outstanding.rawAcknowledged, ["energy": 7])
+        legacy["rawStepsTurn"] = proof
+        try fixture.writeManifest(legacy)
+        try fixture.reopen()
+        XCTAssertEqual(try fixture.outbox.repairState(binding: fixture.receiver,
+            connection: "current").rawAcknowledged, ["steps": 7, "energy": 7])
+        XCTAssertTrue(try fixture.outbox.repairState(binding: fixture.receiver, connection: "other").outstanding.isEmpty)
+        XCTAssertTrue(try fixture.outbox.repairState(binding: "other", connection: "current").outstanding.isEmpty)
     }
 
     private final class Fixture {

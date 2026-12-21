@@ -370,6 +370,8 @@ public struct FileOutboxCursorCheckpoint: Codable, Equatable, Sendable {
     public let cursorKind: String
     public let cursorValue: String
     public let coreLaneUploadProof: FileOutboxCoreLaneUploadProof?
+    // Nil on legacy, cursor-only and deletion-only transactions.
+    let hasRawRecords: Bool?
     /// Coverage associated with this workout anchor, earned by the same transaction.
     public let workoutHistoryStart: Date?
 
@@ -379,7 +381,8 @@ public struct FileOutboxCursorCheckpoint: Codable, Equatable, Sendable {
         cursorKind: String,
         cursorValue: String,
         coreLaneUploadProof: FileOutboxCoreLaneUploadProof? = nil,
-        workoutHistoryStart: Date? = nil
+        workoutHistoryStart: Date? = nil,
+        hasRawRecords: Bool = false
     ) {
         self.receiverIdentity = receiverIdentity
         self.sourceKey = sourceKey
@@ -387,6 +390,7 @@ public struct FileOutboxCursorCheckpoint: Codable, Equatable, Sendable {
         self.cursorValue = cursorValue
         self.coreLaneUploadProof = coreLaneUploadProof
         self.workoutHistoryStart = workoutHistoryStart
+        self.hasRawRecords = hasRawRecords ? true : nil
     }
 }
 
@@ -1760,13 +1764,14 @@ public final class FileOutbox {
         var acknowledged: ProjectionProbe?
     }
 
-    func projectionProbePriorities(
+    enum DailyCoverage { case changed, due, waitingForCoverage }
+
+    func dailyCoverage(
         receiverBindingID: String, sourceKey: String, pending: [String: Int],
-        history: HealthHistoryDepth, now: Date, calendar: Calendar, unlockedAt: Date?,
-        onWaiting: (String, Date) -> Void = { _, _ in }
-    ) throws -> [String: AutomaticReadPriority] {
+        history: HealthHistoryDepth, now: Date, calendar: Calendar, unlockedAt: Date?
+    ) throws -> [String: DailyCoverage] {
         let manifest = try loadManifest()
-        var result: [String: AutomaticReadPriority] = [:]
+        var result: [String: DailyCoverage] = [:]
         for (type, generation) in pending {
             let key = receiverBindingID + "\n" + sourceKey + "\n" + type
             guard let scope = manifest?.projectionProbes?[key]?.acknowledged,
@@ -1780,8 +1785,7 @@ public final class FileOutbox {
                 result[type] = .changed
                 continue
             }
-            if due > now { onWaiting(type, due) }
-            result[type] = due <= now ? .probe : .waitingForCoverage
+            result[type] = due <= now ? .due : .waitingForCoverage
         }
         return result
     }
@@ -1907,6 +1911,10 @@ public final class FileOutbox {
                 if let attempt = state.outstanding, attempt.sequence == observation.sequence {
                     state.acknowledged = attempt
                     state.outstanding = nil
+                    if let proof = manifest.dailyQuantityTurns?[observation.typeCode],
+                       proof.binding == receiverBindingID, proof.generation == attempt.generation {
+                        manifest.dailyQuantityTurns?[observation.typeCode] = nil
+                    }
                 } else {
                     // A newer foreground observation supersedes the old scope.
                     state.acknowledged = nil
@@ -2880,36 +2888,49 @@ public final class FileOutbox {
         return true
     }
 
-    // Only the raw ACK earns a statistics read. Offer it once, even when
-    // another observer has arrived. A failed read still leaves dirty work
-    // and the next accepted raw sequence can earn another turn.
-    func takeDailyQuantityTurn(type: String, binding: String, connection: String, pending: Int,
-                               consume: Bool = true) throws -> Int? {
-        var manifest = try reconciledManifest()
-        guard let turn = manifest.dailyQuantityTurns?[type], turn.binding == binding,
-              turn.connection == connection, turn.generation <= pending else { return nil }
-        if consume {
-            manifest.dailyQuantityTurns?[type] = nil
-            try persistManifest(manifest)
-        }
-        return turn.generation
+    #if !HEALTH_BRIDGE_MAILBOX_QA
+    // Keep reading v3 keys in place. A failed attempt cannot consume an ACK.
+    // An offered Steps turn alone does not prove a successful raw upload.
+    struct RepairState {
+        var rawAcknowledged: [String: Int] = [:]
+        var outstanding = Set<String>()
     }
 
-    func hasRawStepsTurn(binding: String, connection: String, generation: Int) throws -> Bool {
-        try reconciledManifest().rawStepsTurn == RawProjectionTurn(
-            binding: binding, connection: connection, generation: generation
-        )
-    }
-
-    // A failed daily read yields to raw again. Fallback can offer daily
-    // before the raw callback, so remember the offer across that callback.
-    func offerDailyStepsTurn(binding: String, connection: String, generation: Int) throws {
+    // The same v3 map holds ACKed changes and conclusive no-change reads.
+    // Persist before the next budget check so a single-query grant can make progress.
+    func confirmUnchangedRaw(type: String, binding: String, connection: String, generation: Int) throws {
         var manifest = try reconciledManifest()
-        let turn = RawProjectionTurn(binding: binding, connection: connection, generation: generation)
-        if manifest.rawStepsTurn == turn { manifest.rawStepsTurn = nil }
-        manifest.offeredDailyTurn = turn
+        let proof = RawProjectionTurn(binding: binding, connection: connection, generation: generation)
+        if manifest.dailyQuantityTurns == nil { manifest.dailyQuantityTurns = [:] }
+        manifest.dailyQuantityTurns?[type] = proof
         try persistManifest(manifest)
     }
+
+    func repairState(binding: String, connection: String) throws -> RepairState {
+        var result = RepairState()
+        guard let manifest = try loadManifest() else { return result }
+        let prefix = binding + "\n" + HealthBridgeAppleHealthSource.phone.sourceKey + "\n"
+        for (key, intervals) in manifest.projectionRepairs ?? [:] where key.hasPrefix(prefix) && !intervals.isEmpty {
+            result.outstanding.insert(String(key.dropFirst(prefix.count)))
+        }
+        var proofs = manifest.dailyQuantityTurns ?? [:]
+        if let legacy = manifest.rawStepsTurn, proofs["steps"] == nil { proofs["steps"] = legacy }
+        if let offer = manifest.offeredDailyTurn, offer.binding == binding, offer.connection == connection {
+            result.outstanding.insert("steps")
+        }
+        for (type, proof) in proofs where proof.binding == binding && proof.connection == connection && proof.generation > 0 {
+            result.rawAcknowledged[type] = proof.generation
+            result.outstanding.insert(type)
+        }
+        for proof in manifest.mailboxDailyProjectionTurns ?? [] where proof.receiverIdentity == binding
+            && proof.connectionGeneration == connection {
+            result.rawAcknowledged[proof.typeCode] = proof.observerGeneration
+            result.outstanding.insert(proof.typeCode)
+        }
+        return result
+    }
+
+    #endif
 
     // Keep immutable bytes after rejection. A manual retry can prove a
     // corrected receiver. Auth failures apply to this entire connection.
@@ -5055,28 +5076,25 @@ public final class FileOutbox {
                             let batch = try JSONDecoder().decode(HealthBridgeBatchV1.self, from: bytes)
                             try applyCoverage(batch, receiverBindingID: binding, to: &manifest)
                             if entry.id == transaction.entries.last?.id, let ledger = transaction.direct {
-                                for member in ledger.members where member.type != "steps" && member.coverage == nil
-                                    && Self.projectsDailyActivity(member.type) {
-                                    guard let generation = member.generation,
-                                          batch.sync.cursors.contains(where: {
-                                              $0.cursorKind == DailyProjectionObservation.cursorPrefix + member.type
-                                          }) else { continue }
-                                    let turn = RawProjectionTurn(binding: binding, connection: ledger.connection, generation: generation)
-                                    manifest.dailyQuantityTurns = (manifest.dailyQuantityTurns ?? [:]).merging(
-                                        [member.type: turn], uniquingKeysWith: { _, next in next }
-                                    )
-                                }
-                            }
-                            // Intermediate raw pages have no anchor and must not
-                            // consume the pending daily turn as a statistics ACK.
-                            if entry.id == transaction.entries.last?.id, let ledger = transaction.direct,
-                               let generation = ledger.members.first(where: { $0.type == "steps" })?.generation {
-                                let turn = RawProjectionTurn(binding: binding, connection: ledger.connection, generation: generation)
-                                if batch.sync.cursors.contains(where: { $0.cursorKind == StepCountSyncBatchFactory.anchoredCursorKind }) {
-                                    if manifest.offeredDailyTurn != turn { manifest.rawStepsTurn = turn }
-                                } else {
-                                    if manifest.rawStepsTurn == turn { manifest.rawStepsTurn = nil }
-                                    if manifest.offeredDailyTurn == turn { manifest.offeredDailyTurn = nil }
+                                for member in ledger.members where Self.projectsDailyActivity(member.type) {
+                                    guard let generation = member.generation else { continue }
+                                    let proof = RawProjectionTurn(binding: binding, connection: ledger.connection, generation: generation)
+                                    if member.coverage != nil {
+                                        if manifest.dailyQuantityTurns?[member.type] == proof {
+                                            manifest.dailyQuantityTurns?[member.type] = nil
+                                        }
+                                        if member.type == "steps" {
+                                            if manifest.rawStepsTurn == proof { manifest.rawStepsTurn = nil }
+                                            manifest.offeredDailyTurn = nil
+                                        }
+                                    } else if batch.sync.cursors.contains(where: {
+                                        $0.cursorKind == DailyProjectionObservation.cursorPrefix + member.type
+                                            || (member.type == "steps" && $0.cursorKind == StepCountSyncBatchFactory.anchoredCursorKind)
+                                    }) {
+                                        if manifest.dailyQuantityTurns == nil { manifest.dailyQuantityTurns = [:] }
+                                        manifest.dailyQuantityTurns?[member.type] = proof
+                                        if member.type == "steps" { manifest.rawStepsTurn = nil }
+                                    }
                                 }
                             }
                             try persistManifest(manifest)
@@ -5916,11 +5934,29 @@ public final class FileSyncCursorStore: SyncCursorStoring {
         try persist(cursors)
     }
 
+    func provenActivity(_ types: [String], binding: String, source: String) throws -> Set<String> {
+        let cursors = try loadAll()
+        func hasProof(_ kind: String) -> Bool {
+            func value(_ kind: String) -> String? {
+                cursors[Self.key(receiverBindingID: binding, sourceKey: source, cursorKind: kind)]
+            }
+            return value("acknowledged_raw." + kind) == "1" && HealthKitAnchoredCursorPolicy.hasUsableCursorValue(value(kind))
+        }
+        return Set(types.filter {
+            hasProof(GenericQuantitySyncBatchFactory.anchoredCursorKind(for: $0))
+                || hasProof(GenericQuantitySyncBatchFactory.automaticAnchoredCursorKind(for: $0))
+        })
+    }
+
     func savePackedAnchors(_ checkpoints: [FileOutboxCursorCheckpoint]) throws {
         var cursors = try loadAll()
         for checkpoint in checkpoints {
             cursors[Self.key(receiverBindingID: checkpoint.receiverIdentity,
                              sourceKey: checkpoint.sourceKey, cursorKind: checkpoint.cursorKind)] = checkpoint.cursorValue
+            if checkpoint.hasRawRecords == true {
+                cursors[Self.key(receiverBindingID: checkpoint.receiverIdentity, sourceKey: checkpoint.sourceKey,
+                                 cursorKind: "acknowledged_raw." + checkpoint.cursorKind)] = "1"
+            }
         }
         try persist(cursors)
     }

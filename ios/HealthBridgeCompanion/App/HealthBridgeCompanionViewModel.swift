@@ -825,8 +825,8 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     #endif
     var inlineTimeLimit: TimeInterval = 25
     var directRetryNow: () -> Date = Date.init
-    private var reservedDirectTurn: String?
-    private var deferredTurnCandidates: Set<String>?
+    private var dailyCandidates = Set<String>()
+    private var rawConfirmed: [String: Int] = [:]
     private var inlineDeadline: ContinuousClock.Instant?
     private var inlineRemaining: Int?
     private var retainedOwners = Set<String>()
@@ -834,18 +834,13 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     private var sealedSequences = 0
     private var sealedFiles = 0
     private var activeLaunch = false
-    private var limitedDailyLane: String?
     var canStartDirectRead: Bool {
         guard protectedDataAvailable(), canContinueManualDirect else { return false }
         guard let directPacker else { return true }
         // Active launches can drain successive windows as uploads retire.
         // Never truncate a factory sequence to fit a collection budget.
         if activeLaunch { return !requiresHandoff && (try? directHighWater()) == false }
-        // An overdue shared-anchor read needs two files. Leave its daily
-        // slot free until raw is acknowledged and the second pass begins.
-        let reserveDaily = reservedDirectTurn == "steps" && automaticDirectRawStepsGeneration != nil
-            && automaticDirectReentryTypes == nil
-        let limit = requiresHandoff ? AutomaticReadPlan.fileLimit : (reserveDaily ? 3 : 4)
+        let limit = requiresHandoff ? AutomaticReadPlan.fileLimit : 4
         #if os(iOS)
         if requiresHandoff {
             guard directApplicationState().remaining > 0.5, (try? directHighWater()) == false else { return false }
@@ -857,7 +852,6 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     private var automaticDirectPendingTypes: Set<String>?
     private var automaticDirectReentryTypes: Set<String>?
     private var automaticDirectDeferredTypes: Set<String> = []
-    private var automaticDirectRawStepsGeneration: Int?
     private var bootstrapCompleted = false
     private var backgroundSyncPreferenceGeneration: UInt64 = 0
     private var automaticSyncPreferenceTask: Task<Void, Never>?
@@ -968,12 +962,11 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     }
 
     // Scoped to the current collection only. No subsequent grant consults it.
-    private enum AutomaticReadPhase { case idle, started, inaccessible }
+    private enum AutomaticReadPhase { case idle, inaccessible }
     private var automaticReadPhase = AutomaticReadPhase.idle
     private var readInterruptedByProtection: Bool { automaticReadPhase == .inaccessible }
 
     private var protectedDataUnlockedAt: Date?
-    private var selectedProbes: Set<String>?
 
     func noteProtectedDataUnlock() {
         protectedDataUnlockedAt = Date()
@@ -997,7 +990,6 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     }
 
     private var backgroundAutomaticSyncQuerySucceeded = false
-    private var backgroundAutomaticSyncUnknownStatistics = false
     private var lastOutboxNotice = ""
     #if canImport(HealthKit)
     private var automaticSyncActiveObserverCount = 0
@@ -1468,12 +1460,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         snapshot.accepted = try outbox.directFinalizationRecordReady(receiverIdentity: scope.binding) { record, unchecked, intent in
             intent != nil || !record.isDirectSleepRecord || unchecked.isEmpty
         } != nil
-        var deadlines = backgroundSyncStore.readDeadlines(pending, now: now)
-        _ = try outbox.projectionProbePriorities(
-            receiverBindingID: scope.binding, sourceKey: HealthBridgeAppleHealthSource.phone.sourceKey,
-            pending: pending, history: healthHistoryDepthStore.historyDepth, now: now,
-            calendar: .current, unlockedAt: protectedDataUnlockedAt
-        ) { type, date in deadlines[type] = max(date, deadlines[type] ?? date) }
+        let deadlines = backgroundSyncStore.readDeadlines(pending, now: now)
         snapshot.pending = Set(pending.keys)
         if journal || snapshot.sleepSuccessor { snapshot.pending.insert(sleep) }
         let independent = snapshot.pending.subtracting(blocked)
@@ -2253,14 +2240,12 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
 
     private func collectAutomaticDirectTypes(
         _ processPendingTypes: @escaping AutomaticSyncEngine.ProcessPendingTypes,
-        reentryTypes: Set<String>?,
-        acknowledgedRawStepsGeneration: Int?
+        reentryTypes: Set<String>?
     ) async throws -> (
         processing: Result<Bool, Error>,
         deferredTypes: Set<String>,
         enqueuedPayloads: Bool,
-        handedOff: Bool,
-        rawStepsGeneration: Int?
+        handedOff: Bool
     ) {
         var handedOff = false
         #if os(iOS)
@@ -2313,14 +2298,12 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             self.automaticDirectPendingTypes = pendingTypes.union(stagedTypes ?? Set(self.automaticSyncSelectedEligibleTypeCodes()))
             self.automaticDirectReentryTypes = reentryTypes
             self.automaticDirectDeferredTypes = []
-            self.automaticDirectRawStepsGeneration = acknowledgedRawStepsGeneration
             defer {
                 self.directPacker = nil
                 self.collectingGenerations = [:]
                 self.automaticDirectPendingTypes = nil
                 self.automaticDirectReentryTypes = nil
                 self.automaticDirectDeferredTypes = []
-                self.automaticDirectRawStepsGeneration = nil
             }
             #if os(iOS)
             defer {
@@ -2383,8 +2366,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 _ = await self.automaticDirectHandoff?()
                 #endif
                 if !self.requiresHandoff { self.refreshPendingOutboxCount() }
-                if handedOff, !self.requiresHandoff, reentryTypes == nil {
-                    // URLSession owns delivery and cannot resume HealthKit collection.
+                if (handedOff || self.requiresHandoff), self.hasCapabilityBudget, reentryTypes == nil {
                     // Check receiver support once independent reads are safely queued.
                     // Same-lane progress still has to wait for its FIFO acknowledgment.
                     let independent = self.automaticDirectDeferredTypes
@@ -2418,8 +2400,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 processing.flatMap { processed in enqueuedPayloads.map { _ in processed } },
                 self.automaticDirectDeferredTypes,
                 (try? enqueuedPayloads.get()) == true,
-                handedOff,
-                self.automaticDirectRawStepsGeneration
+                handedOff
             )
         }
     }
@@ -5189,89 +5170,90 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         return false
     }
 
-    private func projectionPriorities(_ pending: [String: Int]) throws -> [String: AutomaticReadPriority] {
+    private func dailyCoverage(_ pending: [String: Int]) throws -> [String: FileOutbox.DailyCoverage] {
         guard let outbox, let binding = settingsStore.receiverBindingID else { return [:] }
-        return try outbox.projectionProbePriorities(
+        return try outbox.dailyCoverage(
             receiverBindingID: binding, sourceKey: HealthBridgeAppleHealthSource.phone.sourceKey,
             pending: pending, history: healthHistoryDepthStore.historyDepth, now: directRetryNow(),
             calendar: .current, unlockedAt: protectedDataUnlockedAt
         )
     }
 
-    func selectAutomaticReads(_ continuation: [String], pending: [String: Int]) throws -> [String] {
-        guard protectedDataAvailable() else { return [] }
-        guard automaticDirectPendingTypes != nil, let outbox else { return continuation }
-        var priorities = try backgroundSyncStore.speculativeReads(pending)
-        priorities.merge(try projectionPriorities(pending)) { _, current in current }
-        // A post-ACK reentry is part of the same opportunity. It may resolve a
-        // dependency but must never refill the speculative budget.
-        let deadlines = backgroundSyncStore.readDeadlines(pending, now: directRetryNow())
-        let candidates = continuation.filter { type in
-            guard deadlines[type] == nil else { return false }
-            guard let reentry = automaticDirectReentryTypes else { return true }
-            if type == "steps", let acknowledged = automaticDirectRawStepsGeneration,
-               let live = pending[type], live < acknowledged { return false }
-            return reentry.contains(type) && (priorities[type] != .probe || selectedProbes?.contains(type) == true)
-        }
-        let highWater = try directHighWater()
-        let plan = AutomaticReadPlan(continuation: candidates, priorities: priorities, highWater: highWater)
-        if selectedProbes == nil {
-            stages(.pending, Set(pending.keys))
-            stages(.waiting, plan.waitingForCoverage.union(deadlines.keys))
-            stages(.dependency, Set(candidates).intersection(automaticDirectPendingTypes ?? []))
-            stages(highWater ? .pressure : .budget, Set(candidates).subtracting(plan.ordered).subtracting(plan.waitingForCoverage))
-            selectedProbes = plan.probes
-            let deferred = requiresHandoff ? Set(plan.ordered)
-                : Set(plan.ordered.filter { NutritionCompatibility.isNutrition($0) || $0 == "steps" })
-            deferredTurnCandidates = highWater && requiresHandoff ? nil
-                : deferred.union(plan.probes).subtracting(automaticDirectPendingTypes ?? [])
-            reservedDirectTurn = deferredTurnCandidates.flatMap {
-                backgroundSyncStore.reserveDeferredTurn(plan.ordered, eligible: $0, charge: false)
+    func provenActivity(_ types: [String]) async throws -> Set<String> {
+        guard let binding = settingsStore.receiverBindingID, let cursorStore else { return [] }
+        let source = HealthBridgeAppleHealthSource.phone.sourceKey
+        var active = try cursorStore.provenActivity(types, binding: binding, source: source)
+        for lane in CoreLaneUploadProofStore.Lane.allCases {
+            let type = lane == .steps ? HealthBridgeHealthType.steps.typeCode : HealthBridgeHealthType.workouts.typeCode
+            if types.contains(type), coreLaneUploadProofStore.hasUploadedRecords(lane: lane, receiverBindingID: binding) {
+                active.insert(type)
             }
-            outbox.automaticSyncDiagnosticDraft?.noteSelection(
-                plan, highWater: highWater, held: automaticDirectPendingTypes ?? []
-            )
         }
-        // Only unread lanes and explicit dependencies can reenter this launch.
-        // A successful ACK alone must never repeat an already attempted read.
-        if activeLaunch { automaticDirectDeferredTypes.formUnion(plan.ordered) }
-        var ordered = plan.ordered
-        if let reservedDirectTurn, ordered.contains(reservedDirectTurn) {
-            ordered = [reservedDirectTurn] + ordered.filter { $0 != reservedDirectTurn }
+        let sleep = HealthBridgeHealthType.sleepAnalysis.typeCode
+        let generation = automaticSyncConnectionGeneration
+        if types.contains(sleep), let sleepSourceKey,
+           let manifest = try await sleepManifestStore?.loadManifestForSync(validate: {
+               try self.requireCurrentConnectionGeneration(generation)
+           }), manifest.sourceKey == sleepSourceKey, manifest.receiverSettingsGeneration == generation,
+           !manifest.activeChildSamples.isEmpty || !manifest.publishedSessions.isEmpty {
+            active.insert(sleep)
         }
-        guard requiresHandoff else { return ordered }
-        // A single read may consume all remaining files. Give an aged
-        // dependency the first available slot before any such read starts.
-        // Fresh discovery still yields to independent work.
-        func priority(_ type: String) -> Int {
-            if type == reservedDirectTurn { return 0 }
-            if NutritionCompatibility.isNutrition(type) { return 4 }
-            if plan.probes.contains(type) { return 3 }
-            return type != "steps" && usesDailyActivityProjection(type) ? 2 : 1
+        return active
+    }
+
+    func automaticReadJobs(_ continuation: [String], pending: [String: Int]) async throws -> [AutomaticReadJob] {
+        guard protectedDataAvailable(), let outbox, let binding = settingsStore.receiverBindingID else { return [] }
+        let deadlines = manualDirectPrepass || usesMailboxTransport ? [:] : backgroundSyncStore.readDeadlines(pending, now: directRetryNow())
+        let lanes = continuation.filter { deadlines[$0] == nil && automaticDirectReentryTypes?.contains($0) != false }
+        let eligible = Set(automaticSyncSelectedEligibleTypeCodes()).intersection(lanes)
+        let generation = automaticSyncConnectionGeneration
+        let proven = try await provenActivity(Array(eligible))
+        try requireCurrentConnectionGeneration(generation)
+        guard self.outbox === outbox, binding == settingsStore.receiverBindingID else { throw CancellationError() }
+        let state = try outbox.repairState(binding: binding, connection: automaticSyncConnectionGeneration)
+        let waiting = Set(try dailyCoverage(pending).filter { $0.value == .waitingForCoverage }.keys)
+        dailyCandidates = eligible.intersection(proven.union(state.outstanding)).filter(usesDailyActivityProjection)
+        rawConfirmed = state.rawAcknowledged.filter { type, generation in
+            dailyCandidates.contains(type) && generation <= (pending[type] ?? 0)
+                && !waiting.contains(type)
         }
-        ordered.sort { priority($0) < priority($1) }
-        // Rotate only within the positions available to projection lanes.
-        let daily = Set(ordered.filter { usesDailyActivityProjection($0) }).subtracting(automaticDirectPendingTypes ?? [])
-        backgroundSyncStore.prioritizeMissedDailyTurns(in: &ordered, eligible: daily)
-        return ordered
+        if usesMailboxTransport, eligible.contains("steps"), let receipt = try mailboxStepsProjectionTurn() {
+            dailyCandidates.insert("steps")
+            if !receipt.yieldsToRaw { rawConfirmed["steps"] = pending["steps"] }
+        }
+        let plan = backgroundSyncStore.readPlan(raw: lanes.filter { rawConfirmed[$0] == nil },
+            daily: dailyCandidates, proven: proven, waiting: waiting)
+        if automaticDirectReentryTypes == nil {
+            let held = automaticDirectPendingTypes ?? []
+            stages(.pending, Set(pending.keys))
+            stages(.waiting, waiting.union(deadlines.keys))
+            stages(.dependency, Set(lanes).intersection(held))
+            let pressure = try !usesMailboxTransport && directHighWater()
+            outbox.automaticSyncDiagnosticDraft?.noteSelection(plan, highWater: pressure, held: held)
+        }
+        if activeLaunch { automaticDirectDeferredTypes.formUnion(plan.types) }
+        return plan.jobs
     }
 
     func processAutomaticSyncType(
         _ typeCode: String,
-        pendingGenerations: [String: Int]
+        pendingGenerations: [String: Int],
+        daily: Bool = false
     ) async -> AutomaticSyncTypeResult {
         guard protectedDataAvailable() else { return .protectedDataUnavailable }
         automaticReadPhase = .idle
         defer { automaticReadPhase = .idle }
-        if selectedProbes?.contains(typeCode) == true,
-           (try? directHighWater()) != false, let generation = pendingGenerations[typeCode] {
-            return .deferredCovering([typeCode: generation])
+        if daily, rawConfirmed[typeCode] == nil {
+            return .deferredCovering([:])
         }
         if activeLaunch { automaticDirectDeferredTypes.remove(typeCode) }
         if directPacker != nil { collectingGenerations = pendingGenerations }
         let scope = automaticSyncConnectionGeneration
         stage(.selected, typeCode)
-        let result = await collectAutomaticSyncType(typeCode, pendingGenerations: pendingGenerations)
+        let attempt = HealthKitQueryAttempt()
+        let result = await HealthKitQueryAttempt.$current.withValue(attempt) {
+            await collectAutomaticSyncType(typeCode, pendingGenerations: pendingGenerations, daily: daily)
+        }
         if result.query == .failed { stage(.queryFailed, typeCode) }
         if readInterruptedByProtection {
             stage(.locked, typeCode)
@@ -5281,22 +5263,14 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         _ = await automaticDirectHandoff?()
         #endif
         guard scope == automaticSyncConnectionGeneration else { return .blocked }
-        if Task.isCancelled {
-            return automaticReadPhase == .started ? .interruptedRead : .blocked
-        }
-        if let deferredTurnCandidates {
-            _ = backgroundSyncStore.reserveDeferredTurn([], eligible: deferredTurnCandidates)
-            self.deferredTurnCandidates = nil
-        }
-        // An attempted limited-window lane goes to the back even if it is
-        // still waiting on raw progress. Foreground reentry keeps its turn.
-        if requiresHandoff { backgroundSyncStore.finishDeferredTurn(typeCode) }
-        return result
+        if Task.isCancelled { return attempt.executed ? .interruptedRead : .blocked }
+        return result.recordingAttempt(attempt.executed)
     }
 
     private func collectAutomaticSyncType(
         _ typeCode: String,
-        pendingGenerations: [String: Int]
+        pendingGenerations: [String: Int],
+        daily: Bool
     ) async -> AutomaticSyncTypeResult {
         guard !Task.isCancelled,
               terminalPayloadActionAdmissionIsOpen,
@@ -5314,20 +5288,6 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             return .deferredCovering(exactGeneration)
         }
         let runtimeEligibleTypeCodes = Set(automaticSyncSelectedEligibleTypeCodes())
-        let plannedRetirementGenerations: [String: Int]
-        if usesMailboxTransport, runtimeEligibleTypeCodes.contains(typeCode),
-           typeCode != HealthBridgeHealthType.steps.typeCode,
-           HealthBridgeBackgroundSync.dailyActivityTypeCodes.contains(typeCode) {
-            plannedRetirementGenerations = pendingGenerations.filter {
-                runtimeEligibleTypeCodes.contains($0.key)
-                    && HealthBridgeBackgroundSync.dailyActivityTypeCodes.contains($0.key)
-                    && $0.key != HealthBridgeHealthType.steps.typeCode
-            }
-        } else {
-            plannedRetirementGenerations = exactGeneration
-        }
-        var retirementGenerations = plannedRetirementGenerations
-        var generationsClearedWithoutCollection: [String: Int] = [:]
         guard let outbox else { return .blocked }
         let usesMailbox = settingsStore.activeTransport == .mailbox
         let isRuntimeEligible: Bool
@@ -5347,28 +5307,10 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 return deferAutomaticDirectTypes(exactGeneration)
             }
             if usesMailbox {
-                let heldTypeCodes = try automaticMailboxHeldTypeCodes(
-                    Set(retirementGenerations.keys), in: outbox
-                )
-                retirementGenerations = retirementGenerations.filter {
-                    !heldTypeCodes.contains($0.key)
+                if try automaticMailboxHeldTypeCodes([typeCode], in: outbox).contains(typeCode) {
+                    return .deferredCovering(exactGeneration)
                 }
-                generationsClearedWithoutCollection = retirementGenerations.filter {
-                    !runtimeEligibleTypeCodes.contains($0.key)
-                }
-                retirementGenerations = retirementGenerations.filter {
-                    runtimeEligibleTypeCodes.contains($0.key)
-                }
-                if retirementGenerations.isEmpty {
-                    if !generationsClearedWithoutCollection.isEmpty {
-                        return .noPayloadCovering(
-                            plannedRetirementGenerations,
-                            clearing: generationsClearedWithoutCollection
-                        )
-                    }
-                    return .payloadEnqueuedCovering(plannedRetirementGenerations)
-                }
-            } else if try outbox.hasPendingGenerationRetirements(plannedRetirementGenerations) {
+            } else if try outbox.hasPendingGenerationRetirements(exactGeneration) {
                 return .payloadEnqueued
             }
             if !usesMailbox,
@@ -5387,21 +5329,19 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             )
             return .blocked
         }
-        guard usesMailbox || isRuntimeEligible else {
-            return .noPayloadCovering(exactGeneration)
-        }
-        let handledRetirementGenerations = usesMailbox
-            ? plannedRetirementGenerations
-            : retirementGenerations
-        if automaticDirectPendingTypes != nil, NutritionCompatibility.isNutrition(typeCode),
-           requiresHandoff ? !hasCapabilityBudget : automaticDirectReentryTypes == nil && typeCode != reservedDirectTurn {
-            // Receiver admission is a dependency, not part of independent collection.
-            return deferAutomaticDirectTypes(exactGeneration)
+        guard isRuntimeEligible else { return .noPayloadCovering(exactGeneration) }
+        if automaticDirectPendingTypes != nil, NutritionCompatibility.isNutrition(typeCode) {
+            // A capability request can outlive the grant. During launch or
+            // handoff, finish independent collection before resolving it.
+            let needsAdmission = automaticDirectReentryTypes == nil && (activeLaunch || requiresHandoff)
+                && pendingGenerations.keys.contains { !NutritionCompatibility.isNutrition($0) }
+            if needsAdmission || (requiresHandoff && !hasCapabilityBudget) {
+                return deferAutomaticDirectTypes(exactGeneration)
+            }
         }
         statusIsError = false
         backgroundAutomaticSyncFailure = nil
         backgroundAutomaticSyncQuerySucceeded = false
-        backgroundAutomaticSyncUnknownStatistics = false
         #if os(iOS)
         // A later scene exit must not append an earlier foreground pack
         // to the FIFO captured by Sleep across its suspensions.
@@ -5412,16 +5352,19 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             }
         }
         #endif
+        if daily {
+            return await collectRepair(typeCode, pending: generation, in: outbox)
+        }
         let pendingBefore = trustedPendingOutboxCount()
         var enqueuedMailboxWork = false
         var sleepPagePending = false
         switch typeCode {
         case HealthBridgeHealthType.steps.typeCode:
-            return await processAutomaticStepRepresentations(pendingGeneration: generation)
+            return await collectRawSteps(generation: generation)
         case HealthBridgeHealthType.workouts.typeCode:
             _ = await syncAnchoredWorkoutChanges(
                 executionMode: .automatic,
-                pendingGenerationRetirements: retirementGenerations
+                pendingGenerationRetirements: exactGeneration
             )
         case HealthBridgeHealthType.sleepAnalysis.typeCode:
             let sleepOwner = (
@@ -5431,7 +5374,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             )
             _ = await syncRecentSleepSessions(
                 executionMode: .automatic,
-                pendingGenerationRetirements: retirementGenerations,
+                pendingGenerationRetirements: exactGeneration,
                 onPagePending: { sleepPagePending = true }
             )
             guard !Task.isCancelled, terminalPayloadActionAdmissionIsOpen,
@@ -5442,24 +5385,18 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                     backgroundSyncPreferenceGeneration
                   ) else { return .blocked }
         default:
-            let groupedDaily = HealthBridgeBackgroundSync.dailyActivityTypeCodes.contains(typeCode)
             let admission = await syncBackgroundAutomaticQuantityMetrics(
-                typeCodes: groupedDaily ? retirementGenerations.keys.sorted() : [typeCode],
-                historyDepth: groupedDaily ? healthHistoryDepthStore.historyDepth : .lastDays(1),
-                pendingGenerationRetirements: retirementGenerations
+                typeCodes: [typeCode],
+                historyDepth: usesDailyActivityProjection(typeCode) ? healthHistoryDepthStore.historyDepth : .lastDays(1),
+                pendingGenerationRetirements: exactGeneration
             )
             switch admission {
-            case .directObservation(let observation):
-                return observation
             case .enqueuedMailboxWork:
                 enqueuedMailboxWork = true
             case .heldForReceiverSupport:
-                return .unknownAvailabilityCovering(handledRetirementGenerations)
+                return .unknownAvailabilityCovering(exactGeneration)
             case .heldForProgress:
-                return .deferredCovering(
-                    handledRetirementGenerations,
-                    clearing: generationsClearedWithoutCollection
-                )
+                return .deferredCovering(exactGeneration)
             case .attempted:
                 break
             }
@@ -5482,7 +5419,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                failure.stage == .read,
                failure.category != .cancellation {
                 statusIsError = false
-                return .retryableReadFailureCovering(handledRetirementGenerations)
+                return .retryableReadFailureCovering(exactGeneration)
             }
             return .blocked
         }
@@ -5492,15 +5429,12 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         if automaticDirectPendingTypes != nil, usesDailyActivityProjection(typeCode),
            staged || (pendingAfter ?? 0) > (pendingBefore ?? 0) {
             // Query statistics only after this lane's raw progress has been committed.
-            return deferAutomaticDirectTypes(retirementGenerations)
+            return deferAutomaticDirectTypes(exactGeneration)
         }
-        if staged { return .stagedQuantityCovering(handledRetirementGenerations) }
+        if staged { return .stagedQuantityCovering(exactGeneration) }
         do {
-            if try outbox.hasPendingGenerationRetirements(retirementGenerations) {
-                return .payloadEnqueuedCovering(
-                    handledRetirementGenerations,
-                    clearing: generationsClearedWithoutCollection
-                )
+            if try outbox.hasPendingGenerationRetirements(exactGeneration) {
+                return .payloadEnqueuedCovering(exactGeneration)
             }
         } catch {
             noteBackgroundAutomaticSyncFailure(
@@ -5512,29 +5446,37 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         }
         guard let pendingAfter else { return .blocked }
         if enqueuedMailboxWork || pendingAfter > (pendingBefore ?? pendingAfter) {
-            return .payloadEnqueuedCovering(
-                handledRetirementGenerations,
-                clearing: generationsClearedWithoutCollection
-            )
+            return .payloadEnqueuedCovering(exactGeneration)
         }
         // An inline ACK can drain the queue before we check for another
         // Sleep page. Only the last page covers this generation.
         if sleepPagePending { return .deferredCovering(exactGeneration) }
-        if backgroundAutomaticSyncUnknownStatistics {
-            return .unknownAvailabilityCovering(handledRetirementGenerations)
-        }
         guard backgroundAutomaticSyncQuerySucceeded else { return .blocked }
-        let clearedGenerations = retirementGenerations.merging(
-            generationsClearedWithoutCollection,
-            uniquingKeysWith: { current, _ in current }
-        )
-        if clearedGenerations == handledRetirementGenerations {
-            return .noPayloadCovering(handledRetirementGenerations)
+        return confirmUnchangedRaw(typeCode, generation: generation)
+    }
+
+    private func confirmUnchangedRaw(_ type: String, generation: Int) -> AutomaticSyncTypeResult {
+        guard dailyCandidates.contains(type) else {
+            return type == "steps" ? .deferredCovering([type: generation]) : .noPayloadCovering([type: generation])
         }
-        return .noPayloadCovering(
-            handledRetirementGenerations,
-            clearing: clearedGenerations
-        )
+        guard let binding = settingsStore.receiverBindingID, let outbox else { return .blocked }
+        do {
+            try Task.checkCancellation()
+            if usesMailboxTransport {
+                try requireNoPendingAutomaticMailboxProgressHold(typeCode: type, outbox: outbox)
+            }
+            if try dailyCoverage([type: generation])[type] != .waitingForCoverage {
+                try outbox.confirmUnchangedRaw(type: type, binding: binding,
+                    connection: automaticSyncConnectionGeneration, generation: generation)
+                rawConfirmed[type] = generation
+            }
+            return .deferredCovering([type: generation])
+        } catch is AutomaticSyncProgressHold {
+            return .deferredCovering([type: generation])
+        } catch {
+            noteBackgroundAutomaticSyncFailure(stage: .store, error: error, executionMode: .automatic)
+            return .blocked
+        }
     }
 
     private enum QuantitySyncOutcome {
@@ -5542,13 +5484,13 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         case noPayload
         case heldForProgress
         case accepted(hasRecords: Bool)
-        case queued(hasRecords: Bool, canProjectBehindRaw: Bool = false)
+        case queued(hasRecords: Bool)
         case failed
 
         var hasRecords: Bool {
             switch self {
             case .noPayload, .heldForProgress, .failed: return false
-            case .accepted(let hasRecords), .queued(let hasRecords, _),
+            case .accepted(let hasRecords), .queued(let hasRecords),
                  .directObservation(_, let hasRecords): return hasRecords
             }
         }
@@ -5571,12 +5513,9 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         }
     }
 
-    private func processAutomaticStepRepresentations(
-        pendingGeneration: Int
-    ) async -> AutomaticSyncTypeResult {
+    private func collectRawSteps(generation: Int) async -> AutomaticSyncTypeResult {
         let expectedGeneration = settingsStore.receiverSettingsGenerationToken
-        let dailyGeneration = automaticDirectRawStepsGeneration ?? pendingGeneration
-        let pendingGenerationRetirements = [HealthBridgeHealthType.steps.typeCode: dailyGeneration]
+        let pendingGenerationRetirements = ["steps": generation]
         do {
             guard let pendingBeforeRead = trustedPendingOutboxCount() else { return .blocked }
             let mailbox = settingsStore.activeTransport == .mailbox
@@ -5610,111 +5549,76 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             }
             try requireCurrentConnectionGeneration(expectedGeneration)
 
-            let mailboxTurn = mailbox ? try mailboxStepsProjectionTurn() : nil
-            let acknowledgedMailboxTurn = mailboxTurn?.yieldsToRaw == false
-            if let mailboxTurn, mailboxTurn.yieldsToRaw {
-                // Offer raw one attempt. A failed raw read must leave daily eligible;
-                // a newly enqueued raw payload still has to clear FIFO before daily can run.
-                try mailboxTurn.save(mailboxTurn.acknowledgedValue)
-            }
-            // A raw ACK from this opportunity covers only the generation that produced it.
-            let hasRawTurn = try !mailbox && automaticDirectPendingTypes != nil && outbox?.hasRawStepsTurn(
-                binding: settingsStore.receiverBindingID ?? "", connection: expectedGeneration, generation: dailyGeneration
-            ) == true
-            if dailyGeneration != pendingGeneration {
-                // An observer advanced during the raw POST. Only the proven
-                // generation owns this daily file and its retirement.
-                guard hasRawTurn, dailyGeneration < pendingGeneration else {
-                    return .deferredCovering(["steps": pendingGeneration])
-                }
-                collectingGenerations["steps"] = dailyGeneration
-            }
-            if !acknowledgedMailboxTurn, !hasRawTurn, automaticDirectRawStepsGeneration != pendingGeneration {
-                let raw = await performRecentStepCounts(executionMode: .automatic)
-                try requireCurrentConnectionGeneration(expectedGeneration)
-                if readInterruptedByProtection, let mailboxTurn, mailboxTurn.yieldsToRaw {
-                    try requireCurrentReceiverSyncProgressScope(mailboxTurn.scope)
-                    try mailboxTurn.save(mailboxTurn.acknowledgedValue + MailboxStepsProjectionTurn.rawYieldSuffix)
-                    return .protectedDataUnavailable
-                }
-                switch raw {
-                case .heldForProgress:
-                    return .deferredCovering(pendingGenerationRetirements)
-                case .noPayload, .accepted:
-                    break
-                case .directObservation(let result, _):
-                    return result
-                case .queued(_, let canProjectBehindRaw):
-                    if mailbox { return .payloadEnqueued }
-                    guard automaticDirectPendingTypes != nil else { return .blocked }
-                    if !canProjectBehindRaw || !canStartDirectRead {
-                        automaticDirectRawStepsGeneration = pendingGeneration
-                        return deferAutomaticDirectTypes(pendingGenerationRetirements)
-                    }
-                case .failed:
-                    return automaticStepReadFailureResult(pendingGenerationRetirements)
-                }
-            }
-
-            // Reconcile older deliveries only after this lane reached a successful read.
-            // A read failure must not consume another selected lane's pending transition.
-            guard let pendingCount = trustedPendingOutboxCount() else { return .blocked }
-            if mailbox {
-                guard pendingCount == 0 else {
-                    return .deferredCovering(pendingGenerationRetirements)
-                }
-            } else if pendingCount > 0, automaticDirectPendingTypes == nil {
-                let flushed = try await flushAutomaticPendingOutbox()
-                try requireCurrentConnectionGeneration(expectedGeneration)
-                guard flushed, !statusIsError, trustedPendingOutboxCount() == 0 else {
-                    return .blocked
-                }
-            }
-            try requireCurrentConnectionGeneration(expectedGeneration)
-
-            if requiresHandoff, limitedDailyLane != nil || !canStartDirectRead {
-                return .deferredCovering(pendingGenerationRetirements)
-            }
-            // The daily retirement follows the raw read. For Direct fallback
-            // and background handoff, FIFO ensures the raw payload is accepted first.
-            // A priority Mailbox turn repairs acknowledged work but has not read any
-            // newly available raw changes, so it cannot retire the pending generation.
-            let daily = await performDailyActivityAggregates(
-                typeCodes: [HealthBridgeHealthType.steps.typeCode],
-                executionMode: .automatic,
-                pendingGenerationRetirements: acknowledgedMailboxTurn ? [:] : pendingGenerationRetirements,
-                stepsRawAndDailyCoverage: !acknowledgedMailboxTurn
-            )
+            let receipt = mailbox ? try mailboxStepsProjectionTurn() : nil
+            let raw = await performRecentStepCounts(executionMode: .automatic)
             try requireCurrentConnectionGeneration(expectedGeneration)
             if readInterruptedByProtection { return .protectedDataUnavailable }
-            if let mailboxTurn {
-                try requireCurrentReceiverSyncProgressScope(mailboxTurn.scope)
-                switch daily {
-                case .heldForProgress:
-                    return .deferredCovering(pendingGenerationRetirements)
-                case .noPayload, .accepted, .queued, .directObservation:
-                    // Even empty statistics enqueue a durable observation.
-                    try mailboxTurn.save("")
-                case .failed:
-                    try mailboxTurn.save(mailboxTurn.acknowledgedValue + MailboxStepsProjectionTurn.rawYieldSuffix)
-                }
+            if let receipt, receipt.yieldsToRaw, HealthKitQueryAttempt.current?.executed == true,
+               try mailboxStepsProjectionTurn()?.yieldsToRaw == true {
+                try requireCurrentReceiverSyncProgressScope(receipt.scope)
+                try receipt.save(receipt.acknowledgedValue)
             }
-            switch daily {
-            case .directObservation(let result, _):
-                return result
-            case .heldForProgress:
-                return .deferredCovering(pendingGenerationRetirements)
-            case .noPayload:
-                return .unknownAvailabilityCovering(pendingGenerationRetirements)
-            case .accepted, .queued:
-                return .payloadEnqueued
-            case .failed:
-                return automaticStepReadFailureResult(pendingGenerationRetirements)
+            switch raw {
+            case .heldForProgress: return .deferredCovering(pendingGenerationRetirements)
+            case .noPayload, .accepted: return confirmUnchangedRaw("steps", generation: generation)
+            case .directObservation(let result, _): return result
+            case .queued:
+                if mailbox { return .payloadEnqueued }
+                return deferAutomaticDirectTypes(pendingGenerationRetirements)
+            case .failed: return automaticReadFailureResult(pendingGenerationRetirements)
             }
         } catch {
-            noteBackgroundAutomaticSyncFailure(
-                stage: .unknown, error: error, executionMode: .automatic
+            noteBackgroundAutomaticSyncFailure(stage: .unknown, error: error, executionMode: .automatic)
+            return .blocked
+        }
+    }
+
+    private func collectRepair(_ type: String, pending: Int, in outbox: FileOutbox) async -> AutomaticSyncTypeResult {
+        guard let generation = rawConfirmed[type], generation <= pending,
+              let binding = settingsStore.receiverBindingID else { return .deferredCovering([:]) }
+        let connection = automaticSyncConnectionGeneration
+        let mailbox = usesMailboxTransport
+        let steps = type == "steps"
+        let exact = [type: generation]
+        do {
+            if steps, mailbox, trustedPendingOutboxCount() != 0 { return .deferredCovering(exact) }
+            let receipt = mailbox && steps ? try mailboxStepsProjectionTurn() : nil
+            let current = {
+                try outbox.mailboxDailyProjectionTurn(typeCode: type, receiverIdentity: binding, connectionGeneration: connection)
+            }
+            let turn = mailbox && !steps ? try current() : nil
+            if directPacker != nil { collectingGenerations[type] = generation }
+            let result = await performDailyActivityAggregates(
+                typeCodes: [type], executionMode: .automatic,
+                pendingGenerationRetirements: receipt == nil ? exact : [:],
+                stepsRawAndDailyCoverage: steps ? receipt == nil : nil,
+                projectionTurn: turn,
+                validateDurableEnqueue: {
+                    guard mailbox else { return }
+                    try self.requireCurrentConnectionGeneration(connection)
+                    try self.requireNoPendingAutomaticMailboxProgressHold(typeCode: type, outbox: outbox)
+                    if !steps, try current() != turn { throw AutomaticSyncProgressHold() }
+                }
             )
+            try requireCurrentConnectionGeneration(connection)
+            if readInterruptedByProtection { return .protectedDataUnavailable }
+            if let receipt {
+                try requireCurrentReceiverSyncProgressScope(receipt.scope)
+                switch result {
+                case .failed: try receipt.save(receipt.acknowledgedValue + MailboxStepsProjectionTurn.rawYieldSuffix)
+                case .heldForProgress: break
+                default: try receipt.save("")
+                }
+            }
+            switch result {
+            case .directObservation(let observation, _): return observation
+            case .heldForProgress: return .deferredCovering(exact)
+            case .noPayload: return .unknownAvailabilityCovering(exact)
+            case .accepted, .queued: return .payloadEnqueuedCovering(exact)
+            case .failed: return automaticReadFailureResult(exact)
+            }
+        } catch {
+            noteBackgroundAutomaticSyncFailure(stage: .store, error: error, executionMode: .automatic)
             return .blocked
         }
     }
@@ -5743,7 +5647,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         return nil
     }
 
-    private func automaticStepReadFailureResult(
+    private func automaticReadFailureResult(
         _ pendingGenerations: [String: Int]
     ) -> AutomaticSyncTypeResult {
         if let failure = backgroundAutomaticSyncFailure,
@@ -5933,8 +5837,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         }
 
         automaticSyncDiagnosticStore.noteEvent(.trigger)
-        selectedProbes = nil
-        defer { selectedProbes = nil; deferredTurnCandidates = nil }
+        defer { rawConfirmed = [:]; dailyCandidates = [] }
         let observerGenerationSnapshot: [String: Int]
         do {
             if !usesMailboxTransport,
@@ -5948,13 +5851,17 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             )
             let pendingGenerations = try backgroundSyncStore
                 .loadPendingObserverTypeCodeGenerations()
+            let eligible = automaticSyncSelectedEligibleTypeCodes()
             if try usesMailboxTransport || !directHighWater() {
-                try backgroundSyncStore.admitStaleTypes(
-                    for: reason,
-                    eligible: automaticSyncSelectedEligibleTypeCodes(),
-                    pending: pendingGenerations,
-                    now: startedAt
+                let discovery = backgroundSyncStore.discovery(
+                    for: reason, eligible: eligible, pending: Set(pendingGenerations.keys), now: startedAt
                 )
+                var recovery = Set<String>()
+                if let binding = settingsStore.receiverBindingID, let outbox {
+                    recovery = try outbox.repairState(binding: binding, connection: expectedGeneration)
+                        .outstanding.intersection(eligible)
+                }
+                try backgroundSyncStore.reconcile(discovery + recovery, now: startedAt)
             }
             observerGenerationSnapshot = try backgroundSyncStore
                 .loadPendingObserverTypeCodeGenerations()
@@ -6031,7 +5938,6 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         }
         sealedSequences = 0
         sealedFiles = 0
-        limitedDailyLane = nil
         inlineRemaining = 24
         inlineDeadline = nil
         defer { inlineDeadline = nil; inlineRemaining = nil }
@@ -6043,14 +5949,12 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             try requireCurrentConnectionGeneration(expectedGeneration)
             if settingsStore.activeTransport == .directHTTP {
                 var reentryTypes: Set<String>?
-                var acknowledgedRawStepsGeneration: Int?
                 // Only an active launch can reopen collection after making
                 // upload progress. All other passes retain one dependency retry.
                 var retriedDependencies = false
                 while !Task.isCancelled {
                     let collection = try await collectAutomaticDirectTypes(
-                        processPendingTypes, reentryTypes: reentryTypes,
-                        acknowledgedRawStepsGeneration: acknowledgedRawStepsGeneration
+                        processPendingTypes, reentryTypes: reentryTypes
                     )
                     collectedNewPayloads = collectedNewPayloads || collection.enqueuedPayloads
                     handedOff = collection.handedOff
@@ -6076,21 +5980,10 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                             let ready = next.ready.intersection(collection.deferredTypes)
                             guard next.work == .pending, !ready.isEmpty, try !directHighWater() else { break }
                             if remaining >= queued { retriedDependencies = true }
-                            acknowledgedRawStepsGeneration = collection.rawStepsGeneration
                             reentryTypes = ready
                             continue
                         }
-                        if remaining > 0 || statusIsError {
-                            // An unrelated hold cannot consume the reserved daily
-                            // turn. Reenter only for a proven raw generation.
-                            guard let raw = collection.rawStepsGeneration,
-                                  collection.deferredTypes.contains("steps"),
-                                  let binding = settingsStore.receiverBindingID,
-                                  try outbox?.hasRawStepsTurn(binding: binding, connection: expectedGeneration,
-                                                              generation: raw) == true else { break }
-                            reentryTypes = ["steps"]
-                        }
-                        acknowledgedRawStepsGeneration = collection.rawStepsGeneration
+                        if statusIsError { break }
                     }
                     if retriedDependencies || collection.deferredTypes.isEmpty { break }
                     retriedDependencies = true
@@ -6147,7 +6040,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         let incomplete = processedAllPending == false || !pendingTypeCodes.isEmpty
         let waitingForCoverage = !failed && !usesMailboxTransport && !remaining.isEmpty
             && trustedPendingOutboxCount() == 0
-            && (try? projectionPriorities(remaining).values.filter { $0 == .waitingForCoverage }.count) == remaining.count
+            && (try? dailyCoverage(remaining).values.filter { $0 == .waitingForCoverage }.count) == remaining.count
         // A retained generation need not be a failed read. Require evidence of
         // progress so an entirely blocked pass still reports an interruption.
         let partial = incomplete && !failed && !Task.isCancelled && !diagnostic.wasCancelled && reason != .manualSync && (
@@ -6158,7 +6051,8 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 } == true
         )
         let outcome: BackgroundSyncRunOutcome
-        if partial { outcome = .partial }
+        if waitingForCoverage && remaining == observerGenerationSnapshot { outcome = .waitingForCoverage }
+        else if partial { outcome = .partial }
         else if waitingForCoverage { outcome = .waitingForCoverage }
         else if failed || incomplete { outcome = .interrupted }
         else { outcome = .completed }
@@ -6215,7 +6109,6 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         }
         if requiresHandoff, directApplicationState().remaining <= 0.5 { throw CancellationError() }
         #endif
-        automaticReadPhase = .started
         outbox?.automaticSyncDiagnosticDraft?.noteQueryStarted()
     }
 
@@ -6230,9 +6123,6 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         guard !automaticSyncDiagnosticsRevoked else { return }
         automaticSyncDiagnosticStore.noteEvent(.read)
         stages(hasRecords ? .queryRecords : .queryEmpty, Set(checkedTypes))
-        if !Task.isCancelled, automaticSyncRuntimeIsReady {
-            backgroundSyncStore.noteSuccessfulCheck(for: checkedTypes)
-        }
         guard let diagnostic = outbox?.automaticSyncDiagnosticDraft else { return }
         let completedAt = Date()
         diagnostic.noteQuery(
@@ -6489,6 +6379,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             try noteAutomaticSyncQueryStarted(executionMode: executionMode)
             let changes: HealthKitAnchoredStepChanges
             if let readAnchoredStepChanges {
+                HealthKitQueryAttempt.current?.markExecuted()
                 changes = try await readAnchoredStepChanges(
                     anchorCursorValue, queryPlan.queryStart, now
                 )
@@ -6566,7 +6457,8 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                     sourceKey: sourceKey,
                     cursorKind: checkpointKind,
                     cursorValue: changes.anchorCursorValue,
-                    coreLaneUploadProof: shouldPersistSharedProgress && uploadedRecords ? .steps : nil
+                    coreLaneUploadProof: shouldPersistSharedProgress && uploadedRecords ? .steps : nil,
+                    hasRawRecords: uploadedRecords
                 )
                 : nil
             try requireCurrentReceiverSyncProgressScope(progressScope)
@@ -6588,16 +6480,6 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                     cursorKind: MailboxStepsProjectionTurn.cursorKind
                 )
             }
-            var canProjectBehindRaw = usesAutomaticFallback && target.route != .mailbox
-            #if os(iOS)
-            // A handed-off upload has no inline ACK pass. Start it immediately,
-            // then journal daily coverage behind raw while the collector still
-            // owns the FIFO. Only the daily ACK can retire this generation.
-            if executionMode == .automatic, target.route != .mailbox,
-               deliveryResult.directUpload == nil, await automaticDirectHandoff?() == true {
-                canProjectBehindRaw = true
-            }
-            #endif
             try requireCurrentReceiverSyncProgressScope(
                 progressScope,
                 deliveryGeneration: deliveryResult.connectionGeneration
@@ -6615,10 +6497,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 outboxNotice: outboxNotice
             )
             return deliveryResult.directUpload == nil
-                ? .queued(
-                    hasRecords: uploadedRecords,
-                    canProjectBehindRaw: canProjectBehindRaw
-                )
+                ? .queued(hasRecords: uploadedRecords)
                 : .accepted(hasRecords: uploadedRecords)
         } catch {
             noteBackgroundAutomaticSyncFailure(
@@ -6663,6 +6542,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         typeCodes: [String], start: Date, end: Date, calendar: Calendar
     ) async throws -> [HealthKitDailyActivityAggregate] {
         if let readDailyActivityAggregates, manualDirectForeground == nil {
+            HealthKitQueryAttempt.current?.markExecuted()
             return try await readDailyActivityAggregates(typeCodes, start, end, calendar)
         }
         let reader = HealthKitGenericQuantityReader()
@@ -6671,6 +6551,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         ) { entry in
             guard self.canContinueManualDirect else { throw CancellationError() }
             if let read = self.readDailyActivityAggregates {
+                HealthKitQueryAttempt.current?.markExecuted()
                 return try await read([entry.typeCode], start, end, calendar)
             }
             return try await reader.readDailyActivityAggregates(entry: entry, start: start, end: end, calendar: calendar)
@@ -6683,7 +6564,6 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         executionMode: HealthBridgeSyncExecutionMode,
         pendingGenerationRetirements: [String: Int],
         stepsRawAndDailyCoverage: Bool? = nil,
-        earnedQuantityTurn: Int? = nil,
         projectionTurn: MailboxDailyProjectionTurn? = nil,
         validateDurableEnqueue: () throws -> Void = {}
     ) async -> QuantitySyncOutcome {
@@ -6747,46 +6627,15 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             let start = min(replayStart, repairStart ?? replayStart)
             if executionMode == .automatic, requiresHandoff {
                 guard canStartDirectRead else { return .heldForProgress }
-                if automaticDirectPendingTypes != nil {
-                    guard limitedDailyLane == nil, let lane = typeCodes.first else { return .heldForProgress }
-                    limitedDailyLane = lane
-                }
             }
             let observationOrder = try outbox.reserveDailyProjectionObservation(
                 for: observationOwner(receiverBindingID), directTypes: target.route == .mailbox ? [] : typeCodes
             )
             failureStage = .read
-            func chargeStatisticsTurn() throws {
-                // A lock is not a statistics attempt. Charge every other outcome,
-                // but only under the same binding and execution owner.
-                try requireCurrentReceiverSyncProgressScope(progressScope)
-                try requireCurrentPayloadDeliveryTarget(target)
-                if executionMode == .automatic, automaticDirectPendingTypes != nil, let lane = typeCodes.first {
-                    if requiresHandoff {
-                        let daily = Set(collectingGenerations.keys.filter { usesDailyActivityProjection($0) })
-                        backgroundSyncStore.noteDailyTurn(lane, pending: daily)
-                    }
-                    if let earnedQuantityTurn {
-                        guard try outbox.takeDailyQuantityTurn(type: lane, binding: receiverBindingID,
-                            connection: target.generation, pending: earnedQuantityTurn) == earnedQuantityTurn else {
-                            throw CancellationError()
-                        }
-                    } else if stepsRawAndDailyCoverage == true, let generation = pendingGenerationRetirements[lane] {
-                        try outbox.offerDailyStepsTurn(binding: receiverBindingID, connection: target.generation, generation: generation)
-                    }
-                }
-            }
             try noteAutomaticSyncQueryStarted(executionMode: executionMode)
-            let aggregates: [HealthKitDailyActivityAggregate]
-            do {
-                aggregates = try await readDailyStatistics(
-                    typeCodes: typeCodes, start: start, end: end, calendar: calendar
-                )
-            } catch {
-                if (error as? HKError)?.code != .errorDatabaseInaccessible { try chargeStatisticsTurn() }
-                throw error
-            }
-            try chargeStatisticsTurn()
+            let aggregates = try await readDailyStatistics(
+                typeCodes: typeCodes, start: start, end: end, calendar: calendar
+            )
             guard canContinueManualDirect else { throw CancellationError() }
             noteAutomaticSyncQueryResult(
                 checkedTypes: typeCodes,
@@ -6813,11 +6662,10 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             }
             let hasValues = !aggregateBatch.samples.isEmpty
             try validateDurableEnqueue()
-            if !hasValues, executionMode == .automatic { backgroundAutomaticSyncUnknownStatistics = true }
             try outbox.noteProjectionStatisticsWindow(
                 batch: aggregateBatch, order: observationOrder, receiverBindingID: receiverBindingID,
                 typeCodes: typeCodes, start: start, end: end, calendar: calendar,
-                directGenerations: target.route == .mailbox ? [:] : pendingGenerationRetirements,
+                directGenerations: pendingGenerationRetirements,
                 history: observedHistory
             )
             var batch = aggregateBatch
@@ -6834,9 +6682,6 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 pendingGenerationRetirements, batch: batch, order: observationOrder,
                 receiverBindingID: receiverBindingID
             )
-            if executionMode == .automatic, coveredRetirements.count < pendingGenerationRetirements.count {
-                backgroundAutomaticSyncUnknownStatistics = true
-            }
 
             statusMessage = target.uploadStatus("\(batch.samples.count) daily activity total(s)")
             failureStage = .encoding
@@ -7112,6 +6957,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             let workoutReader = HealthKitWorkoutReader()
             let changes: HealthKitAnchoredWorkoutChanges
             if let readAnchoredWorkoutChanges {
+                HealthKitQueryAttempt.current?.markExecuted()
                 changes = try await readAnchoredWorkoutChanges(anchorCursorValue, queryPlan.queryStart, now)
             } else {
                 changes = try await workoutReader.readAnchoredWorkoutChanges(
@@ -7200,19 +7046,16 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                     : "\(batch.workouts.count) workout add/update(s), \(batch.deletedRecords.count) workout deletion(s)"
             statusMessage = target.uploadStatus(uploadDescription)
             let anchorCountsAsUploaded = uploadedRecords || uploadedHistoricalWorkouts
-            let shouldPersistAnchorCursor = shouldPersistSharedProgress
-                && CoreLaneSyncCursorPolicy.shouldPersistCursor(
-                    uploadedRecords: anchorCountsAsUploaded,
-                    hasUploadedRecords: hasUploadedWorkoutRecords
-                )
+            let shouldPersistAnchorCursor = anchorCountsAsUploaded || (shouldPersistSharedProgress && hasUploadedWorkoutRecords)
             let cursorCheckpoint = shouldPersistAnchorCursor
                 ? FileOutboxCursorCheckpoint(
                     receiverIdentity: receiverBindingID,
                     sourceKey: sourceKey,
-                    cursorKind: WorkoutSyncBatchFactory.anchoredCursorKind,
+                    cursorKind: shouldPersistSharedProgress ? WorkoutSyncBatchFactory.anchoredCursorKind
+                        : GenericQuantitySyncBatchFactory.automaticAnchoredCursorKind(for: "workout"),
                     cursorValue: changes.anchorCursorValue,
-                    coreLaneUploadProof: anchorCountsAsUploaded ? .workouts : nil,
-                    workoutHistoryStart: acknowledgedCoverageCandidate
+                    coreLaneUploadProof: shouldPersistSharedProgress && anchorCountsAsUploaded ? .workouts : nil,
+                    workoutHistoryStart: acknowledgedCoverageCandidate, hasRawRecords: anchorCountsAsUploaded
                 )
                 : nil
             failureStage = .transport
@@ -7536,6 +7379,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             try noteAutomaticSyncQueryStarted(executionMode: executionMode)
             let changes: HealthKitAnchoredSleepChanges
             if let readAnchoredSleepChanges {
+                HealthKitQueryAttempt.current?.markExecuted()
                 changes = try await readAnchoredSleepChanges(manifestPlan.anchorCursorValue, manifestPlan.historyStartDate, now)
             } else {
                 changes = try await HealthKitSleepReader().readAnchoredSleepChanges(
@@ -7940,7 +7784,6 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     }
 
     private enum QuantityCollectionAdmission {
-        case directObservation(AutomaticSyncTypeResult)
         case attempted
         case enqueuedMailboxWork
         case heldForReceiverSupport
@@ -8062,21 +7905,6 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                     try requireCurrentReceiverSyncProgressScope(progressScope)
                     try requireCurrentPayloadDeliveryTarget(target)
                     guard let outbox else { throw CompanionPrivateStorageError.outboxUnavailable }
-                    if mode == .background, automaticDirectPendingTypes != nil, usesDailyActivityProjection(typeCode),
-                       limitedDailyLane == nil, let pending = pendingGenerationRetirements[typeCode],
-                       let earned = try outbox.takeDailyQuantityTurn(
-                           type: typeCode, binding: receiverBindingID, connection: target.generation, pending: pending, consume: false
-                       ) {
-                        collectingGenerations[typeCode] = earned
-                        let daily = await performDailyActivityAggregates(
-                            typeCodes: [typeCode], executionMode: .automatic,
-                            pendingGenerationRetirements: [typeCode: earned], earnedQuantityTurn: earned
-                        )
-                        try requireCurrentReceiverSyncProgressScope(progressScope)
-                        try requireCurrentPayloadDeliveryTarget(target)
-                        if case .directObservation(let result, _) = daily { return .directObservation(result) }
-                        return .heldForProgress(typeCodes: [typeCode])
-                    }
                     let projectsMailboxRaw = mode == .background && target.route == .mailbox && usesDailyActivityProjection(typeCode)
                     let currentTurn = {
                         try outbox.mailboxDailyProjectionTurn(
@@ -8089,28 +7917,6 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                         try self.requireCurrentPayloadDeliveryTarget(target)
                         try self.requireNoPendingAutomaticMailboxProgressHold(typeCode: typeCode, outbox: outbox)
                         if projectsMailboxRaw, try currentTurn() != turn { throw AutomaticSyncProgressHold() }
-                    }
-                    if let turn {
-                        let projection = await performDailyActivityAggregates(
-                            typeCodes: [typeCode], executionMode: mode.executionMode,
-                            pendingGenerationRetirements: pendingGenerationRetirements.filter {
-                                $0.key == typeCode && $0.value == turn.observerGeneration
-                            },
-                            projectionTurn: turn, validateDurableEnqueue: validateMailboxProgress
-                        )
-                        try requireCurrentReceiverSyncProgressScope(progressScope)
-                        try requireCurrentPayloadDeliveryTarget(target)
-                        switch projection {
-                        case .failed:
-                            progressHeldTypeCodes.insert(typeCode)
-                            try validateMailboxProgress()
-                        case .heldForProgress:
-                            progressHeldTypeCodes.insert(typeCode)
-                            continue
-                        case .noPayload, .accepted, .queued, .directObservation:
-                            admission = .enqueuedMailboxWork
-                            continue
-                        }
                     }
                     let sharedCursorValue = try cursorStore.cursorValue(
                         receiverBindingID: receiverBindingID,
@@ -8173,6 +7979,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                     try noteAutomaticSyncQueryStarted(executionMode: mode.executionMode)
                     let changes: HealthKitAnchoredQuantityChanges
                     if let readAnchoredQuantityChanges {
+                        HealthKitQueryAttempt.current?.markExecuted()
                         changes = try await readAnchoredQuantityChanges(
                             queryPlan.canonicalTypeCode, cursorOwnership.cursorValue,
                             queryPlan.predicateStart, now
@@ -8210,6 +8017,11 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                             activeSampleCount: changes.samples.count,
                             deletedSampleCount: changes.deletedSamples.count
                         )
+                    // A legacy cursor can represent only deletions. Advancing it
+                    // through an empty window cannot earn a speculative repair.
+                    if mode == .background, usesDailyActivityProjection(typeCode),
+                       !dailyCandidates.contains(typeCode), changes.samples.isEmpty,
+                       changes.deletedSamples.isEmpty { continue }
                     let rawBatches = GenericQuantitySyncBatchFactory.makeAnchoredQuantityBatches(
                         changes: changes,
                         generatedAt: now,
@@ -8224,7 +8036,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                         end: now, calendar: .current
                     )
                     guard !batches.isEmpty else {
-                        if turn != nil { continue }
+                        guard mode == .foreground else { continue }
                         let projection = await reaggregateActivityIfNeeded(
                             typeCode: typeCode, executionMode: mode.executionMode,
                             retirements: pendingGenerationRetirements, validateDurableEnqueue: validateMailboxProgress
@@ -8232,9 +8044,6 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                         if case .heldForProgress = projection { progressHeldTypeCodes.insert(typeCode) }
                         try requireCurrentReceiverSyncProgressScope(progressScope)
                         try requireCurrentPayloadDeliveryTarget(target)
-                        if case .directObservation(let result, _) = projection {
-                            return .directObservation(result)
-                        }
                         continue
                     }
 
@@ -8250,7 +8059,8 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                             receiverIdentity: receiverBindingID,
                             sourceKey: sourceKey,
                             cursorKind: cursorOwnership.cursorKind,
-                            cursorValue: changes.anchorCursorValue
+                            cursorValue: changes.anchorCursorValue,
+                            hasRawRecords: batches.contains { !$0.samples.isEmpty }
                         )
                         : nil
                     failureStage = .transport
@@ -8265,7 +8075,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                         // lifetime on HTTP before later selected lanes can journal.
                         // Daily activity retains its raw-before-projection acceptance.
                         deferDirectDelivery: mode == .background
-                            && !HealthBridgeBackgroundSync.dailyActivityTypeCodes.contains(typeCode),
+                            && !usesDailyActivityProjection(typeCode),
                         packQuantity: true,
                         validateDurableEnqueue: validateMailboxProgress,
                         // Nutrition has no separate daily-activity owner; its receipt retires this generation.
@@ -8282,7 +8092,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                     try requireCurrentPayloadDeliveryTarget(target)
                     if projectsMailboxRaw {
                         admission = .enqueuedMailboxWork
-                    } else if automaticDirectPendingTypes == nil || deliveryResult.directUpload != nil {
+                    } else if mode == .foreground {
                         await reaggregateActivityIfNeeded(
                             typeCode: typeCode, executionMode: mode.executionMode,
                             retirements: pendingGenerationRetirements
@@ -8532,6 +8342,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             }
             if typeCode == HealthBridgeHealthType.workouts.typeCode {
                 return pendingCursorKinds.contains(WorkoutSyncBatchFactory.anchoredCursorKind)
+                    || pendingCursorKinds.contains(GenericQuantitySyncBatchFactory.automaticAnchoredCursorKind(for: typeCode))
             }
             return pendingCursorKinds.contains(GenericQuantityForegroundSyncPolicy.cursorKind(for: typeCode))
                 || pendingCursorKinds.contains(GenericQuantitySyncBatchFactory.anchoredCursorKind(for: typeCode))

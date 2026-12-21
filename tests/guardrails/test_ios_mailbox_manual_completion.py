@@ -705,8 +705,14 @@ def test_automatic_quantity_rechecks_lane_hold_atomically_with_enqueue() -> None
     assert "validateDurableEnqueue:" in quantity
     assert "case heldForProgress" in source
     assert "return .deferredCovering(" in source
-    assert "handledRetirementGenerations" in source
-    assert "clearing: generationsClearedWithoutCollection" in source
+    collection = source.split("private func collectAutomaticSyncType(", 1)[1].split(
+        "private func confirmUnchangedRaw(", 1
+    )[0]
+    assert "let exactGeneration = [typeCode: generation]" in collection
+    assert collection.index(
+        "try automaticMailboxHeldTypeCodes([typeCode], in: outbox)"
+    ) < collection.index("guard isRuntimeEligible else")
+    assert "return .deferredCovering(exactGeneration)" in collection
     assert "receiverIdentity: settingsStore.receiverBindingID" in source
 
     app_tests = (
