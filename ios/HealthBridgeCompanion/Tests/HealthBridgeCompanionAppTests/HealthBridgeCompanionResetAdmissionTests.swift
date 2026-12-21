@@ -11417,7 +11417,42 @@ extension HealthBridgeCompanionResetAdmissionTests {
         }
     }
 
+    private func checkNewRawAfterFailedRepair() async throws {
+        let fixture = try Issue63StreamFixture()
+        let base = fixture.base
+        defer { base.cleanUp() }
+        fixture.advancingSteps = true
+        base.failStepsDailyRead = true
+        let queue = try FileOutbox(directory: base.root.appendingPathComponent("outbox"))
+        fixture.schedule = { .init(resumed: Set(try queue.pendingItems().map(\.id))) }
+        let runtime = try await makeIssue63StreamRuntime(fixture, foreground: false)
+        let pending = try base.admit(["steps"])
+        await runtime.automaticSyncRuntime.runAutomaticSync(reason: .scheduledRefresh)
+        try acceptDirectFiles(base, in: queue)
+        await runtime.automaticSyncRuntime.runAutomaticSync(reason: .scheduledRefresh)
+        XCTAssertEqual(base.dailyRequests, [["steps"]])
+        XCTAssertTrue(try queue.pendingItems().isEmpty)
+        XCTAssertEqual(try base.pending(), pending)
+        await runtime.automaticSyncRuntime.cancelAndWait()
+
+        let resumed = try await makeIssue63StreamRuntime(fixture, foreground: false)
+        let newer = try base.admit(["steps"])
+        await resumed.automaticSyncRuntime.runAutomaticSync(reason: .observer(typeCode: "steps"))
+        XCTAssertEqual(fixture.rawTurns, 2, "A failed repair cannot spend the next generation's raw turn.")
+        XCTAssertEqual(try queue.pendingItems().count, 1)
+        XCTAssertEqual(try base.pending(), newer)
+        try acceptDirectFiles(base, in: queue)
+        XCTAssertEqual(try base.pending(), newer)
+        base.failStepsDailyRead = false
+        await resumed.automaticSyncRuntime.runAutomaticSync(reason: .scheduledRefresh)
+        XCTAssertTrue(try queue.hasPendingGenerationRetirements(newer))
+        try acceptDirectFiles(base, in: queue)
+        XCTAssertTrue(try base.pending().isEmpty)
+        await resumed.automaticSyncRuntime.cancelAndWait()
+    }
+
     func testDailyTurnsRotateAcrossOverdueStepsAndEnergyAfterACKs() async throws {
+        try await checkNewRawAfterFailedRepair()
         try await checkDailyRotation(failingBasal: false)
         try await checkDailyRotation(failingBasal: true)
     }
@@ -11553,7 +11588,42 @@ extension HealthBridgeCompanionResetAdmissionTests {
          "blood_glucose", "heart_rate_variability_sdnn", "oxygen_saturation", "height"]
     }
 
+    private func checkProvenNutritionUnderFullGrants() async throws {
+        let fixture = try Issue63StreamFixture()
+        let base = fixture.base
+        defer { base.cleanUp() }
+        let nutrition = "dietary_protein"
+        let busy = Array(independentQuantities.prefix(8))
+        let types = [nutrition] + busy
+        fixture.advancingEnergy = true
+        base.recorder.setCapabilitySupport(true)
+        let queue = try FileOutbox(directory: base.root.appendingPathComponent("outbox"))
+        fixture.schedule = { .init(resumed: Set(try queue.pendingItems().map(\.id))) }
+        let runtime = try await makeIssue63StreamRuntime(fixture, eligible: types, foreground: false)
+        runtime.viewModel.directApplicationState = { (false, 30) }
+        let cursors = try FileSyncCursorStore(fileURL: base.root.appendingPathComponent("cursors.json"))
+        try cursors.savePackedAnchors(types.map { type in
+            .init(receiverIdentity: base.receiverBindingID, sourceKey: HealthBridgeAppleHealthSource.phone.sourceKey,
+                  cursorKind: GenericQuantitySyncBatchFactory.automaticAnchoredCursorKind(for: type),
+                  cursorValue: base.previousAnchor, hasRawRecords: true)
+        })
+        let store = runtime.viewModel.automaticSyncSettingsStore
+        try store.markPendingObserverTypeCodes([nutrition])
+        for _ in 0..<2 {
+            try store.markPendingObserverTypeCodes(busy)
+            await runtime.automaticSyncRuntime.runAutomaticSync(reason: .scheduledRefresh)
+            XCTAssertEqual(try queue.pendingItems().count, 8)
+            try acceptDirectFiles(base, in: queue)
+        }
+        XCTAssertEqual(fixture.readOrder.filter { $0 == nutrition }.count, 1)
+        XCTAssertEqual(Set(fixture.readOrder), Set(types))
+        XCTAssertNil(try base.pending()[nutrition])
+        XCTAssertEqual(base.recorder.capabilityRequestCount, 1)
+        await runtime.automaticSyncRuntime.cancelAndWait()
+    }
+
     func testLimitedPassLeavesNinthFilePendingAndAdmitsEight() async throws {
+        try await checkProvenNutritionUnderFullGrants()
         let fixture = try Issue63StreamFixture()
         defer { fixture.base.cleanUp() }
         let application = try await makeIssue63StreamRuntime(fixture, eligible: independentQuantities, foreground: false)

@@ -111,12 +111,15 @@ struct AutomaticReadPlan {
 
     // Stable partitions of the same queue. A repair never occupies a raw slot.
     init(raw: [String], daily: [String], proven: Set<String>, unseen: Set<String> = [],
-         waiting: Set<String> = []) {
+         waiting: Set<String> = [], emptyFIFORepair: String? = nil) {
         waitingForCoverage = waiting
         let reads = raw.map { AutomaticReadJob($0) }
-        let repairs = daily.filter { !waiting.contains($0) }.map { AutomaticReadJob($0, daily: true) }
+        let due = daily.filter { !waiting.contains($0) }.map { AutomaticReadJob($0, daily: true) }
+        let repairs = due.filter { $0.type != emptyFIFORepair }
         let discovery = reads.filter { !proven.contains($0.type) }
-        jobs = reads.filter { proven.contains($0.type) }
+        // A job requiring an empty FIFO loses eligibility on the first sibling seal.
+        jobs = due.filter { $0.type == emptyFIFORepair }
+            + reads.filter { proven.contains($0.type) }
             + repairs.filter { proven.contains($0.type) }
             + discovery.filter { unseen.contains($0.type) }
             + discovery.filter { !unseen.contains($0.type) }
@@ -1708,18 +1711,33 @@ public final class BackgroundSyncSettingsStore {
         loadSchedule().ordered(Set(GenericQuantityCoveragePolicy.canonicalTypeCodes(for: typeCodes)))
     }
 
+    func readyRepairProofs(_ proofs: [String: Int], pending: [String: Int]) -> [String: Int] {
+        guard !proofs.isEmpty else { return [:] }
+        let order = loadSchedule().order
+        return proofs.filter { type, generation in
+            guard let current = pending[type], generation <= current else { return false }
+            if generation == current { return true }
+            // Allow an older ACK one repair attempt under continuous changes.
+            // After that attempt the cursor favors newer raw work, even on failure.
+            let repair = AutomaticReadJob(type, daily: true).key
+            return order.last { $0 == type || $0 == repair } == type
+        }
+    }
+
     func readPlan(raw: [String], daily: Set<String>, proven: Set<String>,
-                  waiting: Set<String> = []) -> AutomaticReadPlan {
+                  waiting: Set<String> = [], emptyFIFORepair: String? = nil) -> AutomaticReadPlan {
         let schedule = loadSchedule()
         let keys = Set(daily.map { AutomaticReadJob($0, daily: true).key })
         let repairs = schedule.ordered(keys).map { String($0.dropFirst("daily.".count)) }
         return AutomaticReadPlan(raw: raw, daily: repairs, proven: proven,
-                                 unseen: Set(raw.filter { schedule.lastCheck[$0] == nil }), waiting: waiting)
+                                 unseen: Set(raw.filter { schedule.lastCheck[$0] == nil }),
+                                 waiting: waiting, emptyFIFORepair: emptyFIFORepair)
     }
 
     func recordAttempt(_ job: AutomaticReadJob, in types: [String]) throws {
         var schedule = loadSchedule()
-        let keys = types.map { AutomaticReadJob($0, daily: job.daily).key }
+        // Initialize both positions together. Only the executed job moves to the tail.
+        let keys = types.flatMap { [$0, AutomaticReadJob($0, daily: true).key] }
         let all = Set(schedule.order).union(keys)
         schedule.order = schedule.ordered(all).filter { $0 != job.key } + [job.key]
         if !job.daily { schedule.lastCheck[job.type] = Date() }

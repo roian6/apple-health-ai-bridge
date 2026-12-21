@@ -827,6 +827,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     var directRetryNow: () -> Date = Date.init
     private var dailyCandidates = Set<String>()
     private var rawConfirmed: [String: Int] = [:]
+    private var provenNutrition = Set<String>()
     private var inlineDeadline: ContinuousClock.Instant?
     private var inlineRemaining: Int?
     private var retainedOwners = Set<String>()
@@ -840,10 +841,15 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         // Active launches can drain successive windows as uploads retire.
         // Never truncate a factory sequence to fit a collection budget.
         if activeLaunch { return !requiresHandoff && (try? directHighWater()) == false }
-        let limit = requiresHandoff ? AutomaticReadPlan.fileLimit : 4
+        var limit = requiresHandoff ? AutomaticReadPlan.fileLimit : 4
         #if os(iOS)
         if requiresHandoff {
-            guard directApplicationState().remaining > 0.5, (try? directHighWater()) == false else { return false }
+            // Leave one slot in both the FIFO and this grant for deferred nutrition.
+            let reserve = automaticDirectReentryTypes == nil
+                && !automaticDirectDeferredTypes.isDisjoint(with: provenNutrition) && hasCapabilityBudget
+            if reserve { limit -= 1 }
+            guard directApplicationState().remaining > 0.5,
+                  (try? directHighWater(reserving: reserve ? 1 : 0)) == false else { return false }
         }
         #endif
         return sealedSequences < limit && sealedFiles + directPacker.files.count < limit
@@ -5137,14 +5143,14 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         }
     }
 
-    private func directHighWater() throws -> Bool {
+    private func directHighWater(reserving files: Int = 0) throws -> Bool {
         guard let outbox else { throw CompanionPrivateStorageError.outboxUnavailable }
         let items = try outbox.pendingItems()
         let staged = directPacker?.files ?? []
         guard let scope = try settingsStore.directUploadSnapshot() else { throw CancellationError() }
         let rejected = try outbox.rejectedDirectPredecessors(generation: scope.generation)
         var blockedSequences = Set<String>()
-        var count = staged.count
+        var count = staged.count + files
         var bytes = staged.reduce(0) { $0 + $1.payload.count }
         var heldCount = 0
         var heldBytes = 0
@@ -5213,16 +5219,16 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         let state = try outbox.repairState(binding: binding, connection: automaticSyncConnectionGeneration)
         let waiting = Set(try dailyCoverage(pending).filter { $0.value == .waitingForCoverage }.keys)
         dailyCandidates = eligible.intersection(proven.union(state.outstanding)).filter(usesDailyActivityProjection)
-        rawConfirmed = state.rawAcknowledged.filter { type, generation in
-            dailyCandidates.contains(type) && generation <= (pending[type] ?? 0)
-                && !waiting.contains(type)
-        }
+        provenNutrition = proven.subtracting(automaticDirectPendingTypes ?? []).filter(NutritionCompatibility.isNutrition)
+        rawConfirmed = backgroundSyncStore.readyRepairProofs(state.rawAcknowledged, pending: pending)
+            .filter { dailyCandidates.contains($0.key) && !waiting.contains($0.key) }
         if usesMailboxTransport, eligible.contains("steps"), let receipt = try mailboxStepsProjectionTurn() {
             dailyCandidates.insert("steps")
             if !receipt.yieldsToRaw { rawConfirmed["steps"] = pending["steps"] }
         }
+        let reserveSteps = usesMailboxTransport && rawConfirmed["steps"] != nil && trustedPendingOutboxCount() == 0
         let plan = backgroundSyncStore.readPlan(raw: lanes.filter { rawConfirmed[$0] == nil },
-            daily: dailyCandidates, proven: proven, waiting: waiting)
+            daily: dailyCandidates, proven: proven, waiting: waiting, emptyFIFORepair: reserveSteps ? "steps" : nil)
         if automaticDirectReentryTypes == nil {
             let held = automaticDirectPendingTypes ?? []
             stages(.pending, Set(pending.keys))
@@ -5579,14 +5585,17 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         let connection = automaticSyncConnectionGeneration
         let mailbox = usesMailboxTransport
         let steps = type == "steps"
-        let exact = [type: generation]
         do {
-            if steps, mailbox, trustedPendingOutboxCount() != 0 { return .deferredCovering(exact) }
+            if steps, mailbox, trustedPendingOutboxCount() != 0 { return .deferredCovering([type: generation]) }
             let receipt = mailbox && steps ? try mailboxStepsProjectionTurn() : nil
             let current = {
                 try outbox.mailboxDailyProjectionTurn(typeCode: type, receiverIdentity: binding, connectionGeneration: connection)
             }
             let turn = mailbox && !steps ? try current() : nil
+            // A newer no-change read cannot broaden a signed raw receipt.
+            let covered = turn?.observerGeneration ?? generation
+            guard covered <= generation else { return .deferredCovering([:]) }
+            let exact = [type: covered]
             if directPacker != nil { collectingGenerations[type] = generation }
             let result = await performDailyActivityAggregates(
                 typeCodes: [type], executionMode: .automatic,
@@ -5837,7 +5846,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         }
 
         automaticSyncDiagnosticStore.noteEvent(.trigger)
-        defer { rawConfirmed = [:]; dailyCandidates = [] }
+        defer { rawConfirmed = [:]; dailyCandidates = []; provenNutrition = [] }
         let observerGenerationSnapshot: [String: Int]
         do {
             if !usesMailboxTransport,
