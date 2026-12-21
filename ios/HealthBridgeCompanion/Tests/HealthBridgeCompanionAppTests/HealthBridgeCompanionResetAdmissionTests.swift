@@ -11716,6 +11716,48 @@ extension HealthBridgeCompanionResetAdmissionTests {
     }
 
     #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+    private func checkWatchdogBeforeMainActorAdmission() async throws {
+        let fixture = try Issue63StreamFixture()
+        defer { fixture.base.cleanUp() }
+        let defaults = try XCTUnwrap(DroppedRecoveryDefaults(suiteName: fixture.base.suiteName))
+        let application = try await makeIssue63StreamRuntime(
+            fixture, eligible: ["heart_rate"], foreground: false, runDefaults: defaults
+        )
+        let vm = application.viewModel
+        let coordinator = HealthKitBackgroundDeliveryCoordinator(healthDataAvailable: { true },
+            executeQuery: { _ in }, stopQuery: { _ in }, enableDelivery: { _, done in done(true, nil) },
+            disableDelivery: { _ in })
+        let runtime = AutomaticSyncRuntime(viewModel: vm, platform: .init(
+            scheduleRefresh: { _ in }, cancelRefresh: {}, setUploadAdmission: { _ in },
+            beginBackgroundOwner: { _ in {} }, healthDataAvailable: { true }, backgroundDeliveryCoordinator: coordinator
+        ))
+        vm.installAutomaticSyncRuntime(runtime)
+        runtime.prepareForBackgroundLaunch()
+        defer { runtime.stopAdmission() }
+        let enter = try XCTUnwrap(coordinator.willDeliverForTesting)
+        let scope = vm.automaticSyncConnectionGeneration
+        let suite = fixture.base.suiteName
+        let finished = DispatchSemaphore(value: 0)
+        let now = ProcessInfo.processInfo.systemUptime
+        let first = enter(UUID(), now - 4.2, BackgroundObserverAcknowledgement {})
+        let late = enter(UUID(), now, BackgroundObserverAcknowledgement {
+            defer { finished.signal() }
+            guard let defaults = UserDefaults(suiteName: suite) else { return XCTFail("No defaults") }
+            let reopened = BackgroundSyncSettingsStore(userDefaults: defaults)
+            XCTAssertTrue(reopened.needsObserverRecovery(scope: scope))
+            XCTAssertFalse(reopened.needsObserverRecovery(scope: scope + "-other"))
+        })
+        // Deliberately prevent MainActor admission until the shared deadline.
+        XCTAssertEqual(finished.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(defaults.attempts, 2, "One burst marker, including the failed first write")
+        first.call()
+        late.call()
+        XCTAssertEqual(finished.wait(timeout: .now()), .timedOut)
+        XCTAssertTrue(try fixture.base.pending().isEmpty)
+        try vm.automaticSyncSettingsStore.recoverMissedObserver(scope: scope, eligible: ["heart_rate"])
+        XCTAssertEqual(try fixture.base.pending(), ["heart_rate": 1])
+    }
+
     private func checkConcurrentObserverAdmissionsShareOnePass() async throws {
         let fixture = try Issue63StreamFixture()
         defer { fixture.base.cleanUp() }
@@ -11878,6 +11920,7 @@ extension HealthBridgeCompanionResetAdmissionTests {
 
     func testObserverSettlementBeforeTrailingReadAndDeadlineRace() async throws {
         #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+        try await checkWatchdogBeforeMainActorAdmission()
         try await checkConcurrentObserverAdmissionsShareOnePass()
         #endif
         for expires in [false, true] {

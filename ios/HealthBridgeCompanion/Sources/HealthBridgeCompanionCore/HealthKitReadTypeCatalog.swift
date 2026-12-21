@@ -111,6 +111,7 @@ public final class HealthKitBackgroundDeliveryCoordinator {
     ) async -> Void
     #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
     private(set) var deliverForTesting: ObserverDelivery?
+    private(set) var willDeliverForTesting: (@Sendable (UUID, TimeInterval, BackgroundObserverAcknowledgement) -> BackgroundObserverAcknowledgement)?
     #endif
     private var activeObserverQueries: [HKObserverQuery] = []
     private var callbackGeneration: UInt64 = 0
@@ -199,6 +200,7 @@ public final class HealthKitBackgroundDeliveryCoordinator {
         }
         #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
         deliverForTesting = deliver
+        willDeliverForTesting = willDeliver
         #endif
 
         for healthType in healthTypes {

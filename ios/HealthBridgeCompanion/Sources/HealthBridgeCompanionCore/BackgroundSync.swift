@@ -1323,6 +1323,7 @@ public final class BackgroundSyncSettingsStore {
     private let observerDirtinessUsesUserDefaults: Bool
     private let dateFormatter: ISO8601DateFormatter
     private let wakeEventRecorder: WakeEventRecorder
+    let observerRecovery: ObserverRecovery
 
     public convenience init() {
         self.init(
@@ -1339,6 +1340,7 @@ public final class BackgroundSyncSettingsStore {
     ) {
         self.userDefaults = userDefaults
         self.wakeEventRecorder = WakeEventRecorder(userDefaults: userDefaults)
+        self.observerRecovery = ObserverRecovery(userDefaults)
         self.disableIntentStore = disableIntentStore
             ?? EphemeralBackgroundSyncDisableIntentStore()
         if let observerDirtinessStore {
@@ -1518,26 +1520,73 @@ public final class BackgroundSyncSettingsStore {
         try markPending(typeCodes, speculative: false, now: Date())
     }
 
-    // The fallback lives outside the private journal. It records no sample data,
-    // only a request to reconcile the enabled scope after a failed write.
+    // The watchdog can only write the scope marker. Generation and schedule
+    // mutations stay with the admission owner, outside this short lock.
+    final class ObserverRecovery: @unchecked Sendable {
+        struct Ticket: Hashable, Sendable {
+            let scope: String
+            fileprivate let epoch: UInt64
+        }
+
+        private let defaults: UserDefaults
+        private let lock = NSLock()
+        private var epoch: UInt64 = 0
+        private var revision: UInt64 = 0
+
+        fileprivate init(_ defaults: UserDefaults) { self.defaults = defaults }
+
+        func ticket(for scope: String) -> Ticket {
+            lock.withLock { Ticket(scope: scope, epoch: epoch) }
+        }
+
+        func revokeTickets() {
+            lock.withLock { epoch &+= 1 }
+        }
+
+        func recordWithRetry(_ ticket: Ticket) -> Bool {
+            if record(ticket) { return true }
+            return record(ticket)
+        }
+
+        fileprivate func record(_ ticket: Ticket) -> Bool {
+            lock.withLock {
+                guard ticket.epoch == epoch else { return false }
+                revision &+= 1
+                defaults.set(ticket.scope, forKey: Key.missedObserver)
+                return defaults.synchronize() && defaults.string(forKey: Key.missedObserver) == ticket.scope
+            }
+        }
+
+        fileprivate func current(_ scope: String) -> UInt64? {
+            lock.withLock { defaults.string(forKey: Key.missedObserver) == scope ? revision : nil }
+        }
+
+        fileprivate func retire(_ scope: String, matching saved: UInt64) throws {
+            try lock.withLock {
+                // A new timeout during journal I/O needs its own recovery.
+                guard revision == saved, defaults.string(forKey: Key.missedObserver) == scope else { return }
+                defaults.removeObject(forKey: Key.missedObserver)
+                guard defaults.synchronize() else {
+                    defaults.set(scope, forKey: Key.missedObserver)
+                    throw BackgroundSyncSettingsStoreError.persistenceFailed
+                }
+            }
+        }
+    }
+
     @discardableResult
     func recordMissedObserver(scope: String) -> Bool {
-        userDefaults.set(scope, forKey: Key.missedObserver)
-        return userDefaults.synchronize() && needsObserverRecovery(scope: scope)
+        observerRecovery.record(observerRecovery.ticket(for: scope))
     }
 
     func needsObserverRecovery(scope: String) -> Bool {
-        userDefaults.string(forKey: Key.missedObserver) == scope
+        observerRecovery.current(scope) != nil
     }
 
     func recoverMissedObserver(scope: String, eligible: [String]) throws {
-        guard needsObserverRecovery(scope: scope), !eligible.isEmpty else { return }
+        guard !eligible.isEmpty, let saved = observerRecovery.current(scope) else { return }
         try markPendingObserverTypeCodes(eligible)
-        userDefaults.removeObject(forKey: Key.missedObserver)
-        guard userDefaults.synchronize() else {
-            userDefaults.set(scope, forKey: Key.missedObserver)
-            throw BackgroundSyncSettingsStoreError.persistenceFailed
-        }
+        try observerRecovery.retire(scope, matching: saved)
     }
 
     func admitObserver(_ type: String) throws -> Int {
@@ -1870,6 +1919,7 @@ public final class BackgroundSyncSettingsStore {
         if let scheduleURL, FileManager.default.fileExists(atPath: scheduleURL.path) {
             try FileManager.default.removeItem(at: scheduleURL)
         }
+        observerRecovery.revokeTickets()
         userDefaults.removeObject(forKey: Key.missedObserver)
         userDefaults.removeObject(forKey: Key.automaticSchedule)
         userDefaults.removeObject(forKey: Key.automaticSyncContinuationTypeCode)

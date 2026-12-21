@@ -1461,8 +1461,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         }
         snapshot.sleepSuccessor = try backgroundSyncStore.hasSleepSuccessor()
         snapshot.orphanSleep = journal && !blocked.contains(sleep)
-        snapshot.recovery = unconfirmedObserverRecovery == scope.generation
-            || backgroundSyncStore.needsObserverRecovery(scope: scope.generation)
+        snapshot.recovery = needsObserverRecovery(scope: scope.generation)
         snapshot.sealed = !items.isEmpty
         snapshot.accepted = try outbox.directFinalizationRecordReady(receiverIdentity: scope.binding) { record, unchecked, intent in
             intent != nil || !record.isDirectSleepRecord || unchecked.isEmpty
@@ -4400,6 +4399,10 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     #endif
 
     private var unconfirmedObserverRecovery: String?
+
+    func needsObserverRecovery(scope: String) -> Bool {
+        unconfirmedObserverRecovery == scope || backgroundSyncStore.needsObserverRecovery(scope: scope)
+    }
 
     func retryObserverRecoveryMarker(scope: String) {
         guard unconfirmedObserverRecovery == scope, canRevalidateBackgroundWork,

@@ -1272,7 +1272,56 @@ final class MailboxForegroundLaunchCatchUpTests: XCTestCase {
         }
     }
 
+    #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+    private enum RecoveryOpportunity: CaseIterable { case unlock, refresh, processing }
+
+    private func checkLockedRefreshWithOnlyMailboxRecoveryMarker(_ opportunity: RecoveryOpportunity) async throws {
+        let (fixture, runtime) = try makeFixture(representation: .raw, mailboxOnly: true)
+        await runtime.bootstrap()
+        await fixture.join(runtime)
+        try await fixture.arm(runtime)
+        let store = fixture.background
+        try store.clearPendingObserverTypeCodes(matching: fixture.pending(), typeCodes: ["steps"])
+        let scope = runtime.viewModel.automaticSyncConnectionGeneration
+        XCTAssertTrue(store.recordMissedObserver(scope: scope))
+        var refreshes = 0
+        BackgroundRefreshScheduler.simulateColdLaunch()
+        BackgroundRefreshScheduler.submitRefreshForTesting = { _ in refreshes += 1 }
+        defer {
+            BackgroundRefreshScheduler.submitRefreshForTesting = nil
+            BackgroundRefreshScheduler.simulateColdLaunch()
+        }
+        runtime.viewModel.protectedDataAvailable = { false }
+        await runtime.handleBackgroundRefresh()
+        XCTAssertEqual(fixture.refreshesConsumed, 1)
+        XCTAssertTrue(fixture.reads.isEmpty)
+        XCTAssertTrue(try fixture.pending().isEmpty)
+        XCTAssertTrue(store.needsObserverRecovery(scope: scope))
+        XCTAssertEqual(refreshes, 0)
+
+        runtime.viewModel.protectedDataAvailable = { true }
+        switch opportunity {
+        case .unlock: runtime.automaticSyncRuntime.protectedDataDidBecomeAvailable()
+        case .refresh: await runtime.handleBackgroundRefresh()
+        case .processing: _ = await runtime.automaticSyncRuntime.handleDirectProcessing()
+        }
+        await fixture.join(runtime)
+        await BackgroundRefreshScheduler.finishSubmissions()
+        XCTAssertEqual(refreshes, 1)
+        XCTAssertFalse(store.needsObserverRecovery(scope: scope))
+        XCTAssertEqual(fixture.reads, ["raw"])
+        XCTAssertNotNil(try fixture.pending()["steps"])
+        XCTAssertEqual(try fixture.outbox.pendingItems().count, 1)
+        try fixture.assertOldProgress(allowRawProjectionTurn: true)
+    }
+    #endif
+
     func testScheduledRefreshProcessesSameMailboxDurablePending() async throws {
+        #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+        for opportunity in RecoveryOpportunity.allCases {
+            try await checkLockedRefreshWithOnlyMailboxRecoveryMarker(opportunity)
+        }
+        #endif
         try await AppTestRow.run(MailboxLaunchFixture.Representation.allCases) { representation, row in
             let (fixture, runtime) = try makeFixture(row: row, representation: representation)
             await runtime.bootstrap()

@@ -10,13 +10,29 @@ import UIKit
 // acknowledge the burst independently. UIKit ownership stays on MainActor.
 private final class ObserverWatchdog: @unchecked Sendable {
     private let lock = NSLock()
-    private var pending: [UUID: BackgroundObserverAcknowledgement] = [:]
+    private typealias Ticket = BackgroundSyncSettingsStore.ObserverRecovery.Ticket
+    private struct Pending {
+        let completion: BackgroundObserverAcknowledgement
+        var recovery: Ticket?
+    }
+
+    private let marker: BackgroundSyncSettingsStore.ObserverRecovery
+    private var pending: [UUID: Pending] = [:]
     private var timer: Task<Void, Never>?
     private var deadline: TimeInterval = .infinity
     private var expiry: (@MainActor @Sendable () -> Void)?
 
-    func add(_ id: UUID, _ completion: BackgroundObserverAcknowledgement) {
-        lock.withLock { pending[id] = completion }
+    init(marker: BackgroundSyncSettingsStore.ObserverRecovery) {
+        self.marker = marker
+    }
+
+    func add(_ id: UUID, _ completion: BackgroundObserverAcknowledgement,
+             recovery: BackgroundSyncSettingsStore.ObserverRecovery.Ticket) {
+        lock.withLock { pending[id] = Pending(completion: completion, recovery: recovery) }
+    }
+
+    func admitted(_ id: UUID) {
+        lock.withLock { pending[id]?.recovery = nil }
     }
 
     func remove(_ id: UUID) {
@@ -54,7 +70,14 @@ private final class ObserverWatchdog: @unchecked Sendable {
         deadline = .infinity
         expiry = nil
         lock.unlock()
-        for callback in callbacks { callback.call() }
+        // The earliest deadline can overtake a later callback before its
+        // MainActor hop. Persist one fallback per scope before acknowledging
+        // those callbacks. If both writes fail, admission still owns completion.
+        for callback in callbacks where callback.recovery == nil { callback.completion.call() }
+        for ticket in Set(callbacks.compactMap(\.recovery)) {
+            guard marker.recordWithRetry(ticket) else { continue }
+            for callback in callbacks where callback.recovery == ticket { callback.completion.call() }
+        }
         Task { @MainActor in expire?() }
     }
 }
@@ -114,7 +137,7 @@ final class AutomaticSyncRuntime {
     private var takingOver = false
     private var finishAssertion: AutomaticSyncEngine.FinishOwner?
     private var watchdog: Task<Void, Never>?
-    private let acknowledgements = ObserverWatchdog()
+    private let acknowledgements: ObserverWatchdog
     private var deadline: TimeInterval?
     private var stopped = false
     private var observerEpoch: UInt64 = 0
@@ -216,6 +239,7 @@ final class AutomaticSyncRuntime {
     init(viewModel: HealthBridgeCompanionViewModel, platform: Platform? = nil) {
         self.viewModel = viewModel
         self.platform = platform ?? Platform()
+        acknowledgements = ObserverWatchdog(marker: viewModel.automaticSyncSettingsStore.observerRecovery)
     }
 
     func prepareForBackgroundLaunch() {
@@ -253,6 +277,7 @@ final class AutomaticSyncRuntime {
 
     func stopAdmission() {
         stopped = true
+        viewModel.automaticSyncSettingsStore.observerRecovery.revokeTickets()
         observerEpoch &+= 1
         platform.setUploadAdmission(false)
         isActivated = false
@@ -294,19 +319,23 @@ final class AutomaticSyncRuntime {
     func protectedDataDidBecomeAvailable() {
         guard viewModel.protectedDataAvailable(), !stopped, viewModel.canRevalidateBackgroundWork else { return }
         viewModel.noteProtectedDataUnlock()
+        let scope = viewModel.automaticSyncConnectionGeneration
+        // A locked grant consumed the system request without inspecting
+        // storage. Restore the fallback even if the local retry is interrupted.
+        scheduleRetry(scope: scope)
         guard viewModel.automaticSyncRuntimeIsReady else {
             // Protected storage may have prevented launch bootstrap. Rejoin its
             // single flight and let normal activation check all prerequisites.
-            scheduleRetry(scope: viewModel.automaticSyncConnectionGeneration)
             retryBootstrapAfterUnlock()
             return
         }
         do {
             let pending = try viewModel.automaticSyncSettingsStore.loadPendingObserverTypeCodeGenerations()
-            let snapshot = viewModel.directProcessingSnapshot()
-            guard !pending.isEmpty || snapshot.work == .pending || snapshot.work == .unavailable else { return }
+            if pending.isEmpty, !viewModel.needsObserverRecovery(scope: scope) {
+                let snapshot = viewModel.directProcessingSnapshot()
+                guard snapshot.work == .pending || snapshot.work == .unavailable else { return }
+            }
         } catch {
-            scheduleRetry(scope: viewModel.automaticSyncConnectionGeneration)
             retryBootstrapAfterUnlock()
             return
         }
@@ -452,7 +481,10 @@ final class AutomaticSyncRuntime {
         guard scope == viewModel.backgroundRefreshConnectionGeneration else { return false }
         if hasOnlyFutureWork(current) { return true }
         switch current.work {
-        case .empty: return true
+        case .empty:
+            // A previously submitted processing grant can be the first
+            // executable opportunity after a locked Mailbox refresh.
+            guard viewModel.usesMailboxTransport, viewModel.needsObserverRecovery(scope: scope) else { return true }
         case .unavailable: return false
         case .held(let reason):
             viewModel.noteDirectHold(reason)
@@ -647,7 +679,7 @@ final class AutomaticSyncRuntime {
         let entry = Date()
         let epoch = observerEpoch
         if platform.scheduleDeadline == nil {
-            acknowledgements.add(id, completion)
+            acknowledgements.add(id, completion, recovery: viewModel.automaticSyncSettingsStore.observerRecovery.ticket(for: scope))
             acknowledgements.arm(until: started + platform.observerLimit - platform.safetyMargin)
         }
         guard scope == viewModel.automaticSyncConnectionGeneration else {
@@ -669,6 +701,7 @@ final class AutomaticSyncRuntime {
         var generation: Int?
         let admission = viewModel.admitAutomaticSyncObserver(typeCode: type, diagnosticRunID: id) { generation = $0 }
         let admitted = Date()
+        if generation != nil { acknowledgements.admitted(id) }
         if generation == nil { viewModel.retryObserverRecoveryMarker(scope: scope) }
         let completedAt = await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
@@ -718,6 +751,7 @@ final class AutomaticSyncRuntime {
         }
         let healthTypes = viewModel.automaticSyncObserverHealthTypes()
         let expectedConnectionGeneration = viewModel.automaticSyncConnectionGeneration
+        let recovery = viewModel.automaticSyncSettingsStore.observerRecovery.ticket(for: expectedConnectionGeneration)
         backgroundDeliveryCoordinator.start(
             healthTypes: healthTypes,
             registrationHandler: { [weak viewModel] typeCode, succeeded in
@@ -728,7 +762,7 @@ final class AutomaticSyncRuntime {
             },
             observerEntryHandler: viewModel.automaticSyncObserverEntryHandler(),
             willDeliver: { [acknowledgements, limit = platform.observerLimit - platform.safetyMargin] id, entry, completion in
-                acknowledgements.add(id, completion)
+                acknowledgements.add(id, completion, recovery: recovery)
                 acknowledgements.arm(until: entry + limit)
                 return BackgroundObserverAcknowledgement {
                     acknowledgements.remove(id)
