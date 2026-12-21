@@ -18,12 +18,29 @@ private final class ObserverWatchdog: @unchecked Sendable {
 
     private let marker: BackgroundSyncSettingsStore.ObserverRecovery
     private var pending: [UUID: Pending] = [:]
+    private var deliveries: [UUID: BackgroundObserverAcknowledgement] = [:]
     private var timer: Task<Void, Never>?
     private var deadline: TimeInterval = .infinity
     private var expiry: (@MainActor @Sendable () -> Void)?
 
     init(marker: BackgroundSyncSettingsStore.ObserverRecovery) {
         self.marker = marker
+    }
+
+    // The HealthKit lifecycle also calls completion when admission returns.
+    // Give it the same revocable, once-only completion as the watchdog.
+    func delivery(_ id: UUID, _ completion: BackgroundObserverAcknowledgement) -> BackgroundObserverAcknowledgement {
+        lock.withLock { deliveries[id] = completion }
+        return BackgroundObserverAcknowledgement { [self] in
+            remove(id)
+            let original = lock.withLock { deliveries.removeValue(forKey: id) }
+            original?.call()
+        }
+    }
+
+    func withhold(_ id: UUID) {
+        lock.withLock { deliveries[id] = nil }
+        remove(id)
     }
 
     func add(_ id: UUID, _ completion: BackgroundObserverAcknowledgement,
@@ -698,11 +715,25 @@ final class AutomaticSyncRuntime {
             releaseIdleAssertion()
             return .complete(nil)
         }
+        var dispatched = false
+        defer {
+            if available, !stopped, epoch == observerEpoch, !engine.isRunning,
+               !dispatched || Task.isCancelled, scope == viewModel.automaticSyncConnectionGeneration {
+                requestDeferredFallback(scope: scope)
+            }
+        }
         var generation: Int?
         let admission = viewModel.admitAutomaticSyncObserver(typeCode: type, diagnosticRunID: id) { generation = $0 }
         let admitted = Date()
-        if generation != nil { acknowledgements.admitted(id) }
-        if generation == nil { viewModel.retryObserverRecoveryMarker(scope: scope) }
+        // A marker can be visible in defaults even after synchronize failed.
+        // Require a confirmed write before either completion path can proceed.
+        guard generation != nil || viewModel.automaticSyncSettingsStore.recordMissedObserver(scope: scope) else {
+            acknowledgements.withhold(id)
+            releaseIdleAssertion()
+            viewModel.stage(.admissionFailed, type, at: admitted)
+            return admission
+        }
+        acknowledgements.admitted(id)
         let completedAt = await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 observers[id] = Observer(lane: GenericQuantityCoveragePolicy.canonicalTypeCode(for: type),
@@ -714,6 +745,7 @@ final class AutomaticSyncRuntime {
                     return
                 }
                 let deferCallback = engine.isRunning && !(observerOwnsEngine && observers.count > 1)
+                dispatched = true
                 engine.requestRunWithoutWaiting(reason: .observer(typeCode: type), diagnosticRunID: id)
                 if deferCallback { deferObservers([id]) }
             }
@@ -725,9 +757,9 @@ final class AutomaticSyncRuntime {
             }
         }
         if available, !stopped, epoch == observerEpoch, scope == viewModel.automaticSyncConnectionGeneration {
-            if !engine.isRunning && (!acquired || generation == nil || Task.isCancelled) {
-                requestDeferredFallback(scope: scope)
-            }
+            // Reconcile the view model's in-memory failure flag after the
+            // callback is settled. This helper does not report durability.
+            if generation == nil { viewModel.retryObserverRecoveryMarker(scope: scope) }
             viewModel.stage(.observer, type, at: entry)
             viewModel.stage(generation == nil ? .admissionFailed : .admitted, type, at: admitted)
             if acquired { viewModel.stage(.assertion, type, at: assertion) }
@@ -762,12 +794,10 @@ final class AutomaticSyncRuntime {
             },
             observerEntryHandler: viewModel.automaticSyncObserverEntryHandler(),
             willDeliver: { [acknowledgements, limit = platform.observerLimit - platform.safetyMargin] id, entry, completion in
-                acknowledgements.add(id, completion, recovery: recovery)
+                let delivery = acknowledgements.delivery(id, completion)
+                acknowledgements.add(id, delivery, recovery: recovery)
                 acknowledgements.arm(until: entry + limit)
-                return BackgroundObserverAcknowledgement {
-                    acknowledgements.remove(id)
-                    completion.call()
-                }
+                return delivery
             },
             isCurrent: { [weak self, weak viewModel] in
                 guard let self, let viewModel, self.isActivated else { return false }

@@ -11063,11 +11063,15 @@ final class MemoryMailboxKeychain: MailboxKeychainClient {
 private final class DroppedRecoveryDefaults: UserDefaults {
     private(set) var attempts = 0
     private var dropSync = false
+    var failEveryMarkerSync = false
 
     override func set(_ value: Any?, forKey defaultName: String) {
         if defaultName == "healthBridge.backgroundSync.missedObserver", value != nil {
             attempts += 1
-            if attempts == 1 {
+            if failEveryMarkerSync {
+                // A visible defaults value is not proof of a successful sync.
+                dropSync = true
+            } else if attempts == 1 {
                 dropSync = true
                 return
             }
@@ -11716,6 +11720,79 @@ extension HealthBridgeCompanionResetAdmissionTests {
     }
 
     #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+    private func checkExpiredAdmissionRequestsFallback() async throws {
+        let fixture = try Issue63StreamFixture()
+        defer { fixture.base.cleanUp() }
+        let application = try await makeIssue63StreamRuntime(fixture, eligible: ["heart_rate"], foreground: false)
+        let vm = application.viewModel
+        vm.directApplicationState = { (false, 10) }
+        var ends = 0
+        var completions = 0
+        var platform = AutomaticSyncRuntime.Platform(scheduleRefresh: { _ in }, cancelRefresh: {},
+            setUploadAdmission: { _ in }, beginBackgroundOwner: { _ in { ends += 1 } }, healthDataAvailable: { false })
+        platform.monotonic = { 100 }
+        platform.scheduleDeadline = { _, _ in XCTFail("Deadline already elapsed"); return Task {} }
+        let runtime = AutomaticSyncRuntime(viewModel: vm, platform: platform)
+        vm.installAutomaticSyncRuntime(runtime)
+        let fallback = expectation(description: "Expired callback gets one deferred refresh")
+        BackgroundRefreshScheduler.simulateColdLaunch()
+        BackgroundRefreshScheduler.submitRefreshForTesting = { _ in
+            XCTAssertEqual(completions, 1)
+            fallback.fulfill()
+        }
+        defer {
+            runtime.stopAdmission()
+            BackgroundRefreshScheduler.submitRefreshForTesting = nil
+            BackgroundRefreshScheduler.simulateColdLaunch()
+        }
+        _ = await runtime.observe("heart_rate", id: UUID(), scope: vm.automaticSyncConnectionGeneration,
+            enteredAt: 90, completion: BackgroundObserverAcknowledgement { completions += 1 })
+        await fulfillment(of: [fallback], timeout: 2)
+        await BackgroundRefreshScheduler.finishSubmissions()
+        XCTAssertEqual(try fixture.base.pending(), ["heart_rate": 1])
+        XCTAssertEqual(completions, 1)
+        XCTAssertEqual(ends, 1)
+        XCTAssertTrue(fixture.readOrder.isEmpty)
+    }
+
+    private func checkUnconfirmedAdmissionWithholdsAcknowledgement() async throws {
+        let fixture = try Issue63StreamFixture()
+        defer { fixture.base.cleanUp() }
+        let defaults = try XCTUnwrap(DroppedRecoveryDefaults(suiteName: fixture.base.suiteName))
+        let application = try await makeIssue63StreamRuntime(
+            fixture, eligible: ["heart_rate"], foreground: false, runDefaults: defaults, cold: true
+        )
+        let vm = application.viewModel
+        let coordinator = HealthKitBackgroundDeliveryCoordinator(healthDataAvailable: { true },
+            executeQuery: { _ in }, stopQuery: { _ in }, enableDelivery: { _, _ in }, disableDelivery: { _ in })
+        var ends = 0
+        let runtime = AutomaticSyncRuntime(viewModel: vm, platform: .init(
+            scheduleRefresh: { _ in }, cancelRefresh: {}, setUploadAdmission: { _ in },
+            beginBackgroundOwner: { _ in { ends += 1 } }, healthDataAvailable: { true }, backgroundDeliveryCoordinator: coordinator
+        ))
+        vm.installAutomaticSyncRuntime(runtime)
+        runtime.prepareForBackgroundLaunch()
+        let enter = try XCTUnwrap(coordinator.willDeliverForTesting)
+        let deliver = try XCTUnwrap(coordinator.deliverForTesting)
+        let scope = vm.automaticSyncConnectionGeneration
+        defaults.set("unreadable", forKey: "healthBridge.backgroundSync.pendingObserverTypeCodeGenerations")
+        defaults.failEveryMarkerSync = true
+        var completions = 0
+        _ = await runtime.observe("heart_rate", id: UUID(), scope: scope,
+            completion: BackgroundObserverAcknowledgement { completions += 1 })
+        XCTAssertEqual(completions, 0)
+        let id = UUID()
+        let entry = ProcessInfo.processInfo.systemUptime
+        let completion = enter(id, entry, BackgroundObserverAcknowledgement { completions += 1 })
+        await deliver("heart_rate", id, Date(), entry, false, completion)
+        runtime.stopAdmission()
+        XCTAssertEqual(completions, 0)
+        XCTAssertEqual(ends, 2)
+        XCTAssertGreaterThanOrEqual(defaults.attempts, 4)
+        XCTAssertTrue(vm.needsObserverRecovery(scope: scope))
+        XCTAssertTrue(fixture.readOrder.isEmpty)
+    }
+
     private func checkWatchdogBeforeMainActorAdmission() async throws {
         let fixture = try Issue63StreamFixture()
         defer { fixture.base.cleanUp() }
@@ -11920,6 +11997,7 @@ extension HealthBridgeCompanionResetAdmissionTests {
 
     func testObserverSettlementBeforeTrailingReadAndDeadlineRace() async throws {
         #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+        try await checkExpiredAdmissionRequestsFallback()
         try await checkWatchdogBeforeMainActorAdmission()
         try await checkConcurrentObserverAdmissionsShareOnePass()
         #endif
@@ -12198,6 +12276,7 @@ extension HealthBridgeCompanionResetAdmissionTests {
 
     func testObserverPersistsRecoveryAfterFirstSyncFails() async throws {
         #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+        try await checkUnconfirmedAdmissionWithholdsAcknowledgement()
         let fixture = try Issue63StreamFixture()
         let defaults = try XCTUnwrap(DroppedRecoveryDefaults(suiteName: fixture.base.suiteName))
         let application = try await makeIssue63StreamRuntime(
