@@ -3,12 +3,14 @@ import re
 import shutil
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import cast
 
 import pytest
 
 from tests.guardrails import file_outbox_sources as outbox_sources
+from tests.guardrails.viewmodel_sources import STEM, VMSource, vm_paths
 
 IOS_ROOT = Path("ios/HealthBridgeCompanion")
 PROJECT = IOS_ROOT / "HealthBridgeCompanion.xcodeproj/project.pbxproj"
@@ -28,7 +30,7 @@ BUILD_GUARD = Path("scripts/ios-mailbox-qa-build.sh")
 INSTALL_GUARD = Path("scripts/ios-mailbox-qa-install.sh")
 
 
-def _source_members(project: str, target_name: str) -> set[str]:
+def _source_entries(project: str, target_name: str) -> list[tuple[str, str]]:
     target_pattern = "".join(
         (
             rf"/\* {target_name} \*/ = \{{\n\s+isa = PBXNativeTarget;",
@@ -55,7 +57,7 @@ def _source_members(project: str, target_name: str) -> set[str]:
         ),
     )
     assert source_phase_ids
-    members: set[str] = set()
+    members: list[tuple[str, str]] = []
     for source_phase_id in source_phase_ids:
         phase_pattern = "".join(
             (
@@ -70,13 +72,127 @@ def _source_members(project: str, target_name: str) -> set[str]:
             re.DOTALL,
         )
         assert phase is not None
-        members.update(
-            re.findall(
-                r"/\* ([A-Za-z0-9]+\.swift) in Sources \*/",
-                phase.group("body"),
+        for entry in phase.group("body").strip().removesuffix(",").split(","):
+            # The shipping and hosted test phases have bare Nutrition IDs.
+            # Keep them visible so a bare ViewModel ID cannot evade validation.
+            if target_name in (
+                "HealthBridgeCompanion",
+                "HealthBridgeCompanionAppTests",
+            ) and re.fullmatch(r"[A-F0-9]{24}", entry.strip()):
+                members.append((entry.strip(), ""))
+                continue
+            member = re.fullmatch(
+                r"\s*([A-F0-9]{24}) /\* ([A-Za-z0-9]+\.swift) in Sources \*/\s*",
+                entry,
             )
-        )
+            assert member, entry
+            members.append((member[1], member[2]))
     return members
+
+
+def _source_members(project: str, target_name: str) -> set[str]:
+    return {name for _, name in _source_entries(project, target_name) if name}
+
+
+def _view_model_references(project: str) -> dict[str, str]:
+    references: dict[str, str] = {}
+    pattern = "".join(
+        (
+            rf"\s*([A-F0-9]{{24}}) /\* ({STEM}[A-Za-z0-9]*\.swift) \*/ = ",
+            r"\{isa = PBXFileReference; lastKnownFileType = sourcecode.swift; ",
+            r'path = \2; sourceTree = "<group>"; \};',
+        )
+    )
+    for line in project.splitlines():
+        if "isa = PBXFileReference;" not in line or STEM not in line:
+            continue
+        match = re.fullmatch(pattern, line)
+        assert match, line
+        assert match[1] not in references
+        references[match[1]] = match[2]
+    assert Counter(references.values()) == Counter(p.name for p in vm_paths().values())
+    return references
+
+
+def _view_model_builds(project: str, refs: dict[str, str]) -> dict[str, str]:
+    builds: dict[str, str] = {}
+    pattern = "".join(
+        (
+            rf"\s*([A-F0-9]{{24}}) /\* ({STEM}[A-Za-z0-9]*\.swift) in Sources \*/ = ",
+            r"\{isa = PBXBuildFile; fileRef = ([A-F0-9]{24}) /\* \2 \*/; \};",
+        )
+    )
+    for line in project.splitlines():
+        if "isa = PBXBuildFile;" not in line:
+            continue
+        if STEM not in line and not any(ref in line for ref in refs):
+            continue
+        match = re.fullmatch(pattern, line)
+        assert match, line
+        assert match[1] not in builds
+        assert refs.get(match[3]) == match[2]
+        builds[match[1]] = match[2]
+    assert Counter(builds.values()) == Counter(refs.values())
+    return builds
+
+
+def _assert_view_model_membership(project: str) -> None:
+    refs = _view_model_references(project)
+    builds = _view_model_builds(project, refs)
+    definitions = Counter(
+        match[1]
+        for match in re.finditer(
+            r"^\s*([A-F0-9]{24}) (?:/\* [^*]* \*/ )?= \{isa =", project, re.MULTILINE
+        )
+    )
+    assert refs.keys().isdisjoint(builds)
+    assert all(definitions[key] == 1 for key in (*refs, *builds))
+    group = re.search(r"/\* App \*/ = \{isa = PBXGroup; children = \((.*?)\);", project)
+    assert group
+    children = [
+        entry.strip()
+        for entry in group[1].split(",")
+        if STEM in entry or any(ref in entry for ref in refs)
+    ]
+    assert Counter(children) == Counter(
+        f"{ref} /* {name} */" for ref, name in refs.items()
+    )
+    for target in (
+        "HealthBridgeCompanion",
+        "HealthBridgeCompanionAppTests",
+        HIDDEN_TARGET,
+        PUBLIC_TARGET,
+    ):
+        entries = [
+            (build, name)
+            for build, name in _source_entries(project, target)
+            if build in builds or name.startswith(STEM)
+        ]
+        expected = list(builds.items()) if target == "HealthBridgeCompanion" else []
+        assert Counter(entries) == Counter(expected), target
+
+
+def test_view_model_membership_rejects_malformed_and_misrouted_entries() -> None:
+    project = PROJECT.read_text(encoding="utf-8")
+    build, name = next(
+        iter(_view_model_builds(project, _view_model_references(project)).items())
+    )
+    member = f"{build} /* {name} in Sources */, "
+    assert project.count(member) == 1
+    for replacement in (
+        "",
+        member * 2,
+        f"{build}, ",
+        member.replace(name, f"{STEM}Extra.swift"),
+    ):
+        with pytest.raises(AssertionError):
+            _assert_view_model_membership(project.replace(member, replacement))
+    for target in (HIDDEN_TARGET, PUBLIC_TARGET, "HealthBridgeCompanionAppTests"):
+        first, comment = _source_entries(project, target)[0]
+        marker = f"{first} /* {comment} in Sources */, "
+        assert project.count(marker) == 1
+        with pytest.raises(AssertionError):
+            _assert_view_model_membership(project.replace(marker, member + marker))
 
 
 def test_source_phases_do_not_share_build_file_objects() -> None:
@@ -206,26 +322,85 @@ def test_production_seal_target_guard_accepts_public_lane_and_rejects_mixed_lane
         "791B6DD3C7F0AD1188DEA17C, ",
         "791B6DD3C7F0AD1188DEA17C /* HealthBridgeCompanionApp.swift in Sources */, ",
         "791B6DD3C7F0AD1188DEA17C /* ReceiverCapabilities.swift in Sources */, ",
+        f"3885335D99B91D57A88E2657 /* {STEM}.swift in Sources */, ",
+        f"3885335D99B91D57A88E2657 /* {STEM}+Sync.swift in Sources */, ",
     ],
-    ids=["uncommented-source", "unexpected-member", "duplicate-member"],
+    ids=[
+        "uncommented-source",
+        "unexpected-member",
+        "duplicate-member",
+        "view-model",
+        "plus-sign",
+    ],
 )
 def test_production_seal_rejects_extra_source_entries(
     tmp_path: Path, lane: tuple[str, str], extra_entry: str
 ) -> None:
     # Given: a temporary project with real schemes and an extra production source.
     target_name, phase_id = lane
-    project = tmp_path / "HealthBridgeCompanion.xcodeproj/project.pbxproj"
-    project.parent.mkdir()
-    _ = shutil.copytree(
-        PROJECT.parent / "xcshareddata", project.parent / "xcshareddata"
-    )
     text = PROJECT.read_text(encoding="utf-8")
     marker = (
         f"{phase_id} /* Sources */ = {{isa = PBXSourcesBuildPhase; "
         "buildActionMask = 2147483647; files = ("
     )
     assert text.count(marker) == 1
-    _ = project.write_text(text.replace(marker, marker + extra_entry), encoding="utf-8")
+    _assert_seal_rejects(
+        tmp_path, target_name, text.replace(marker, marker + extra_entry)
+    )
+
+
+@pytest.mark.parametrize("target", [HIDDEN_TARGET, PUBLIC_TARGET])
+@pytest.mark.parametrize("source", [path.name for path in vm_paths().values()])
+def test_seal_rejects_view_model_build_id_under_qa_comment(
+    tmp_path: Path, target: str, source: str
+) -> None:
+    text = PROJECT.read_text(encoding="utf-8")
+    builds = _view_model_builds(text, _view_model_references(text))
+    (foreign_id,) = [key for key, name in builds.items() if name == source]
+    build, name = _source_entries(text, target)[0]
+    entry = f"{build} /* {name} in Sources */,"
+    assert text.count(entry) == 1
+    mutant = text.replace(entry, entry.replace(build, foreign_id))
+    # Every phase comment and the member count still match the approved lane.
+    assert [n for _, n in _source_entries(mutant, target)] == [
+        n for _, n in _source_entries(text, target)
+    ]
+    _assert_seal_rejects(tmp_path, target, mutant)
+
+
+@pytest.mark.parametrize("target", [HIDDEN_TARGET, PUBLIC_TARGET])
+@pytest.mark.parametrize("change", ["file-ref", "path", "duplicate", "missing"])
+def test_seal_rejects_invalid_qa_source_definition(
+    tmp_path: Path, target: str, change: str
+) -> None:
+    text = PROJECT.read_text(encoding="utf-8")
+    (build,) = [
+        key for key, name in _source_entries(text, target) if name == "FileOutbox.swift"
+    ]
+    (definition,) = [
+        line for line in text.splitlines() if line.lstrip().startswith(f"{build} ")
+    ]
+    if change == "file-ref":
+        ref = definition.split("fileRef = ")[1].split()[0]
+        replacement = definition.replace(ref, next(iter(_view_model_references(text))))
+    elif change == "path":
+        definition = "path = FileOutbox.swift;"
+        replacement = f"path = {STEM}.swift;"
+    elif change == "duplicate":
+        replacement = f"{definition}\n{definition}"
+    else:
+        replacement = ""
+    assert text.count(definition) == 1
+    _assert_seal_rejects(tmp_path, target, text.replace(definition, replacement))
+
+
+def _assert_seal_rejects(tmp_path: Path, target_name: str, text: str) -> None:
+    project = tmp_path / "HealthBridgeCompanion.xcodeproj/project.pbxproj"
+    project.parent.mkdir()
+    _ = shutil.copytree(
+        PROJECT.parent / "xcshareddata", project.parent / "xcshareddata"
+    )
+    _ = project.write_text(text, encoding="utf-8")
 
     # When: the real seal CLI validates the mutated target and matching scheme.
     result = subprocess.run(
@@ -344,6 +519,7 @@ def test_production_is_public_documents_while_hidden_qa_remains_non_public() -> 
 
 def test_production_runtime_is_wired_without_qa_controls() -> None:
     project = PROJECT.read_text(encoding="utf-8")
+    _assert_view_model_membership(project)
     production_members = _source_members(project, "HealthBridgeCompanion")
     production_identity = (
         IOS_ROOT / "Sources/HealthBridgeCompanionCore/HealthBridgeAppIdentity.swift"
@@ -372,9 +548,7 @@ def test_production_runtime_is_wired_without_qa_controls() -> None:
 
 
 def test_production_mailbox_ui_is_truthful_about_readiness_and_holds() -> None:
-    view_model = (IOS_ROOT / "App/HealthBridgeCompanionViewModel.swift").read_text(
-        encoding="utf-8"
-    )
+    view_model = VMSource().read_text(encoding="utf-8")
     content = (IOS_ROOT / "App/ConnectionSettingsView.swift").read_text(
         encoding="utf-8"
     )
@@ -386,6 +560,12 @@ def test_production_mailbox_ui_is_truthful_about_readiness_and_holds() -> None:
     assert "Receiver delivery has not been verified" in view_model
     assert "Receiver rejected" in view_model
     assert "signed ACK" not in view_model
+    paths = vm_paths()
+    assert "Receiver delivery has not been verified" in paths["Connection"].read_text()
+    for owner in ("Background", "DirectSync"):
+        assert "Receiver rejected a secure mailbox item" in paths[owner].read_text()
+    for path in paths.values():
+        assert "signed ACK" not in path.read_text()
     assert 'viewModel.usesMailboxTransport ? "Check Mailbox Folder"' in content
     mailbox_queue = presentation.index(
         "snapshot.pendingOutboxCount > 0 && usesMailboxTransport"

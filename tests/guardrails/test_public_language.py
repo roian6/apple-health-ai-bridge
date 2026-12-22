@@ -6,6 +6,7 @@ from typing import cast
 
 from health_bridge import __version__
 from tests.guardrails.html_links import html_links
+from tests.guardrails.viewmodel_sources import vm_paths
 
 APP_STORE = "https://apps.apple.com/us/app/health-bridge-for-ai/id6786152806"
 
@@ -55,9 +56,7 @@ def test_public_surfaces_avoid_forbidden_claim_phrases() -> None:
 
 
 def test_foreground_sync_exposes_cancel_without_deleting_durable_queue() -> None:
-    view_model = Path(
-        "ios/HealthBridgeCompanion/App/HealthBridgeCompanionViewModel.swift",
-    ).read_text(encoding="utf-8")
+    view_model = vm_paths()["Connection"].read_text(encoding="utf-8")
     content_view = Path(
         "ios/HealthBridgeCompanion/App/ContentView.swift",
     ).read_text(encoding="utf-8")

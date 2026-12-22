@@ -28,7 +28,7 @@ def test_local_outbox_evidence_is_not_payload_or_receiver_proof() -> None:
     assert "noteDiagnosticDelivery(itemID: itemID, outcome: .rejected)" in source
     for relative, item_id in (
         ("App/BackgroundURLSessionOutboxUploader.swift", "itemID"),
-        ("App/HealthBridgeCompanionViewModel.swift", "item.id"),
+        ("App/HealthBridgeCompanionViewModelDirectSync.swift", "item.id"),
     ):
         assert (
             f"noteDiagnosticDelivery(itemID: {item_id}, outcome: .accepted)"

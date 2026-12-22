@@ -4,6 +4,8 @@ import re
 from pathlib import Path
 from typing import Final
 
+from tests.guardrails.viewmodel_sources import VMSource
+
 ROOT: Final = Path(__file__).parents[2]
 DIAGNOSTICS: Final = ROOT / (
     "ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore/"
@@ -108,7 +110,7 @@ def test_settings_render_distinct_read_only_automatic_sync_evidence_lines() -> N
     content = CONTENT_VIEW.with_name("ActivityDiagnosticsView.swift").read_text(
         encoding="utf-8"
     )
-    view_model = VIEW_MODEL.read_text(encoding="utf-8")
+    view_model = VMSource(VIEW_MODEL).read_text(encoding="utf-8")
 
     # When: the read-only diagnostic labels and values are inspected.
     properties = (
