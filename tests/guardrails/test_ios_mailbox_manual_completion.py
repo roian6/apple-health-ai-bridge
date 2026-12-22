@@ -693,7 +693,7 @@ def test_automatic_quantity_rechecks_lane_hold_atomically_with_enqueue() -> None
     assert "pendingCursorCheckpoint()" not in enqueue
 
     hold_start = source.index(
-        "private func requireNoPendingAutomaticMailboxProgressHold("
+        "internal func requireNoPendingAutomaticMailboxProgressHold("
     )
     hold_end = source.index("internal func deliveryStatusMessage(", hold_start + 20)
     hold = source[hold_start:hold_end]
@@ -701,7 +701,7 @@ def test_automatic_quantity_rechecks_lane_hold_atomically_with_enqueue() -> None
 
     held_codes_start = source.index("internal func automaticMailboxHeldTypeCodes(")
     held_codes_end = source.index(
-        "private func requireNoPendingAutomaticMailboxProgressHold(",
+        "internal func requireNoPendingAutomaticMailboxProgressHold(",
         held_codes_start + 20,
     )
     held_codes = source[held_codes_start:held_codes_end]
