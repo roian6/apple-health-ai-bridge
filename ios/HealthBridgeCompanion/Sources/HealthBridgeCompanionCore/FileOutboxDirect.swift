@@ -368,33 +368,49 @@ extension FileOutbox {
         return true
     }
 
-    // Only the raw ACK earns a statistics read. Offer it once, even when
-    // another observer has arrived. A failed read still leaves dirty work
-    // and the next accepted raw sequence can earn another turn.
-    func takeDailyQuantityTurn(type: String, binding: String, connection: String, pending: Int) throws -> Int? {
-        var manifest = try reconciledManifest()
-        guard let turn = manifest.dailyQuantityTurns?[type], turn.binding == binding,
-              turn.connection == connection, turn.generation <= pending else { return nil }
-        manifest.dailyQuantityTurns?[type] = nil
-        try persistManifest(manifest)
-        return turn.generation
+    #if !HEALTH_BRIDGE_MAILBOX_QA
+    // Keep reading v3 keys in place. A failed attempt cannot consume an ACK.
+    // An offered Steps turn alone does not prove a successful raw upload.
+    struct RepairState {
+        var rawAcknowledged: [String: Int] = [:]
+        var outstanding = Set<String>()
     }
 
-    func hasRawStepsTurn(binding: String, connection: String, generation: Int) throws -> Bool {
-        try reconciledManifest().rawStepsTurn == RawProjectionTurn(
-            binding: binding, connection: connection, generation: generation
-        )
-    }
-
-    // A failed daily read yields to raw again. Fallback can offer daily
-    // before the raw callback, so remember the offer across that callback.
-    func offerDailyStepsTurn(binding: String, connection: String, generation: Int) throws {
+    // The same v3 map holds ACKed changes and conclusive no-change reads.
+    // Persist before the next budget check so a single-query grant can make progress.
+    func confirmUnchangedRaw(type: String, binding: String, connection: String, generation: Int) throws {
         var manifest = try reconciledManifest()
-        let turn = RawProjectionTurn(binding: binding, connection: connection, generation: generation)
-        if manifest.rawStepsTurn == turn { manifest.rawStepsTurn = nil }
-        manifest.offeredDailyTurn = turn
+        let proof = RawProjectionTurn(binding: binding, connection: connection, generation: generation)
+        if manifest.dailyQuantityTurns == nil { manifest.dailyQuantityTurns = [:] }
+        manifest.dailyQuantityTurns?[type] = proof
         try persistManifest(manifest)
     }
+
+    func repairState(binding: String, connection: String) throws -> RepairState {
+        var result = RepairState()
+        guard let manifest = try loadManifest() else { return result }
+        let prefix = binding + "\n" + HealthBridgeAppleHealthSource.phone.sourceKey + "\n"
+        for (key, intervals) in manifest.projectionRepairs ?? [:] where key.hasPrefix(prefix) && !intervals.isEmpty {
+            result.outstanding.insert(String(key.dropFirst(prefix.count)))
+        }
+        var proofs = manifest.dailyQuantityTurns ?? [:]
+        if let legacy = manifest.rawStepsTurn, proofs["steps"] == nil { proofs["steps"] = legacy }
+        if let offer = manifest.offeredDailyTurn, offer.binding == binding, offer.connection == connection {
+            result.outstanding.insert("steps")
+        }
+        for (type, proof) in proofs where proof.binding == binding && proof.connection == connection && proof.generation > 0 {
+            result.rawAcknowledged[type] = proof.generation
+            result.outstanding.insert(type)
+        }
+        for proof in manifest.mailboxDailyProjectionTurns ?? [] where proof.receiverIdentity == binding
+            && proof.connectionGeneration == connection {
+            result.rawAcknowledged[proof.typeCode] = proof.observerGeneration
+            result.outstanding.insert(proof.typeCode)
+        }
+        return result
+    }
+
+    #endif
 
     // Keep immutable bytes after rejection. A manual retry can prove a
     // corrected receiver. Auth failures apply to this entire connection.

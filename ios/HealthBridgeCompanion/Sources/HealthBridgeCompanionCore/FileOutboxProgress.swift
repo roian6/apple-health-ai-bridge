@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 #if !HEALTH_BRIDGE_MAILBOX_QA
@@ -18,7 +19,11 @@ extension FileOutbox {
         let source = batches.first?.sources.first?.sourceKey ?? HealthBridgeAppleHealthSource.phone.sourceKey
         let key = receiverBindingID + "\n" + source + "\n" + typeCode
         let tracksDaily = typeCode == "steps" || Self.projectsDailyActivity(typeCode)
-        var index = manifest.projectionIntervals ?? [:]
+        let needsIndex = tracksDaily && batches.contains {
+            !$0.samples.isEmpty || !$0.supersededSampleIntervals.isEmpty || $0.deletedRecords.contains { $0.recordFamily == "sample" }
+        }
+        var index = try needsIndex ? projectionIntervals(in: manifest) : [:]
+        var indexChanged = false
         var repairs = manifest.projectionRepairs ?? [:]
         var evidence: [String: DailyProjectionObservation.RawInterval] = [:]
         let today = calendar.startOfDay(for: end)
@@ -48,7 +53,10 @@ extension FileOutbox {
             if let previous = index[identity] { note(previous) }
             let interval = ProjectionInterval(start: start, end: end)
             note(interval)
-            if tracksDaily { index[identity] = interval }
+            if tracksDaily, index[identity] != interval {
+                index[identity] = interval
+                indexChanged = true
+            }
             evidence[id] = .init(clientRecordID: id, startTime: startTime, endTime: endTime)
             return interval
         }
@@ -96,9 +104,18 @@ extension FileOutbox {
                 }
             }
         }
-        manifest.projectionIntervals = index
+        // Before the first detached generation, record that there was no
+        // previous one. A crash while staging can then replay the old FIFO.
+        if indexChanged, manifest.projectionIndexSeal == nil {
+            manifest.projectionIndexSeal = SequenceManifest.noIndex
+            try persistManifest(manifest)
+        }
         manifest.projectionRepairs = repairs
-        try persistManifest(manifest)
+        if indexChanged {
+            try publishProjectionIndex(index, in: &manifest)
+        } else {
+            try persistManifest(manifest)
+        }
         return try batches.map { batch in
             let ids = Set(batch.samples.map(\.clientRecordID) + batch.deletedRecords.map(\.clientRecordID))
             return try DailyProjectionObservation(
@@ -186,13 +203,14 @@ extension FileOutbox {
         var acknowledged: ProjectionProbe?
     }
 
-    func projectionProbePriorities(
+    enum DailyCoverage { case changed, due, waitingForCoverage }
+
+    func dailyCoverage(
         receiverBindingID: String, sourceKey: String, pending: [String: Int],
-        history: HealthHistoryDepth, now: Date, calendar: Calendar, unlockedAt: Date?,
-        onWaiting: (String, Date) -> Void = { _, _ in }
-    ) throws -> [String: AutomaticReadPriority] {
+        history: HealthHistoryDepth, now: Date, calendar: Calendar, unlockedAt: Date?
+    ) throws -> [String: DailyCoverage] {
         let manifest = try loadManifest()
-        var result: [String: AutomaticReadPriority] = [:]
+        var result: [String: DailyCoverage] = [:]
         for (type, generation) in pending {
             let key = receiverBindingID + "\n" + sourceKey + "\n" + type
             guard let scope = manifest?.projectionProbes?[key]?.acknowledged,
@@ -206,8 +224,7 @@ extension FileOutbox {
                 result[type] = .changed
                 continue
             }
-            if due > now { onWaiting(type, due) }
-            result[type] = due <= now ? .probe : .waitingForCoverage
+            result[type] = due <= now ? .due : .waitingForCoverage
         }
         return result
     }
@@ -333,6 +350,10 @@ extension FileOutbox {
                 if let attempt = state.outstanding, attempt.sequence == observation.sequence {
                     state.acknowledged = attempt
                     state.outstanding = nil
+                    if let proof = manifest.dailyQuantityTurns?[observation.typeCode],
+                       proof.binding == receiverBindingID, proof.generation == attempt.generation {
+                        manifest.dailyQuantityTurns?[observation.typeCode] = nil
+                    }
                 } else {
                     // A newer foreground observation supersedes the old scope.
                     state.acknowledged = nil
@@ -471,11 +492,29 @@ public final class FileSyncCursorStore: SyncCursorStoring {
         try persist(cursors)
     }
 
+    func provenActivity(_ types: [String], binding: String, source: String) throws -> Set<String> {
+        let cursors = try loadAll()
+        func hasProof(_ kind: String) -> Bool {
+            func value(_ kind: String) -> String? {
+                cursors[Self.key(receiverBindingID: binding, sourceKey: source, cursorKind: kind)]
+            }
+            return value("acknowledged_raw." + kind) == "1" && HealthKitAnchoredCursorPolicy.hasUsableCursorValue(value(kind))
+        }
+        return Set(types.filter {
+            hasProof(GenericQuantitySyncBatchFactory.anchoredCursorKind(for: $0))
+                || hasProof(GenericQuantitySyncBatchFactory.automaticAnchoredCursorKind(for: $0))
+        })
+    }
+
     func savePackedAnchors(_ checkpoints: [FileOutboxCursorCheckpoint]) throws {
         var cursors = try loadAll()
         for checkpoint in checkpoints {
             cursors[Self.key(receiverBindingID: checkpoint.receiverIdentity,
                              sourceKey: checkpoint.sourceKey, cursorKind: checkpoint.cursorKind)] = checkpoint.cursorValue
+            if checkpoint.hasRawRecords == true {
+                cursors[Self.key(receiverBindingID: checkpoint.receiverIdentity, sourceKey: checkpoint.sourceKey,
+                                 cursorKind: "acknowledged_raw." + checkpoint.cursorKind)] = "1"
+            }
         }
         try persist(cursors)
     }
@@ -604,14 +643,14 @@ public struct SleepSyncPendingTransition: Codable, Equatable, Sendable {
     }
 }
 
-fileprivate struct SleepSyncFileRevision: Equatable, Sendable {
+fileprivate struct SleepSyncFileRevision: Codable, Equatable, Sendable {
     let number: UInt64?
     let size: UInt64?
     let modified: Date?
     static let missing = SleepSyncFileRevision(number: nil, size: nil, modified: nil)
 }
 
-public struct SleepSyncStorageRevision: Equatable, Sendable {
+public struct SleepSyncStorageRevision: Codable, Equatable, Sendable {
     fileprivate let files: [SleepSyncFileRevision]
 
     // Metadata only. The asynchronous read validates scope and decodes the
@@ -620,13 +659,59 @@ public struct SleepSyncStorageRevision: Equatable, Sendable {
     var hasManifest: Bool { files.first.map { $0 != .missing } ?? false }
 }
 
+// Each operation owns its box so validation closures see the latest successful write.
+@MainActor
+final class MainActorBox<Value> {
+    var value: Value
+
+    init(_ value: Value) {
+        self.value = value
+    }
+}
+
+// This is a rebuildable view, never the authority for an ACK. Both file
+// revisions travel with it so an interrupted journal update cannot hide work.
+public struct SleepSyncHeader: Codable, Sendable {
+    public let schemaVersion: Int
+    public let receiverSettingsGeneration: String
+    public let historyDepth: HealthHistoryDepth
+    public let historyStartDate: Date?
+    public let sourceKey: String?
+    public let baselineResetEpoch: UInt64?
+    public let identityNamespace: UUID
+    public let nextRevisionSequence: UInt64
+    public let anchorCursorValue: String?
+    public let baselineResetPending: Bool?
+    public let hasCommittedSleepActivity: Bool
+    let consistentSource: Bool
+    fileprivate(set) var revision: SleepSyncStorageRevision
+
+    fileprivate init(_ manifest: SleepSyncManifest, revision: SleepSyncStorageRevision) {
+        schemaVersion = manifest.schemaVersion
+        receiverSettingsGeneration = manifest.receiverSettingsGeneration
+        historyDepth = manifest.historyDepth
+        historyStartDate = manifest.historyStartDate
+        sourceKey = manifest.sourceKey
+        baselineResetEpoch = manifest.baselineResetEpoch
+        identityNamespace = manifest.identityNamespace
+        nextRevisionSequence = manifest.nextRevisionSequence
+        anchorCursorValue = manifest.anchorCursorValue
+        baselineResetPending = manifest.baselineResetPending
+        hasCommittedSleepActivity = !manifest.activeChildSamples.isEmpty || !manifest.publishedSessions.isEmpty
+        consistentSource = manifest.publishedSessions.allSatisfy { $0.sourceKey == manifest.sourceKey }
+        self.revision = revision
+    }
+}
+
 public protocol SleepSyncManifestStoring: AnyObject {
+    @MainActor func loadHeaderForSync(validate: @MainActor () throws -> Void) async throws -> SleepSyncHeader?
     func loadManifest() throws -> SleepSyncManifest?
     func saveManifest(_ manifest: SleepSyncManifest) throws
     func loadPendingTransition() throws -> SleepSyncPendingTransition?
     func savePendingTransition(_ transition: SleepSyncPendingTransition) throws
     func clearPendingTransition(id: String) throws
     func resetSynchronizationState() throws
+    func retireHeaderForDisconnect() throws
     var recoveryMayBeNeeded: Bool { get }
     func revisionForSync() throws -> SleepSyncStorageRevision
     @MainActor func loadManifestForSync(validate: @MainActor () throws -> Void) async throws -> SleepSyncManifest?
@@ -645,6 +730,7 @@ public final class FileSleepSyncManifestStore: SleepSyncManifestStoring {
     }
 
     private let fileURL: URL
+    private var headerURL: URL { fileURL.appendingPathExtension("header") }
     private let pendingTransitionFileURL: URL
     private let fileManager: FileManager
     private var observeCodec: @Sendable (CodecOperation) -> Void = { _ in }
@@ -674,6 +760,8 @@ public final class FileSleepSyncManifestStore: SleepSyncManifestStoring {
     }
 
     public func revisionForSync() throws -> SleepSyncStorageRevision {
+        // A stat-only fence, also used to validate the cached header. Never
+        // depend on the header alone to discover a newly committed journal.
         try SleepSyncStorageRevision(files: revisions())
     }
 
@@ -690,6 +778,83 @@ public final class FileSleepSyncManifestStore: SleepSyncManifestStoring {
         guard try revisions() == snapshot else { throw CancellationError() }
     }
 
+    private func readHeader(for current: SleepSyncStorageRevision) throws -> SleepSyncHeader? {
+        guard let size = try revision(headerURL).size, size < 2048 else { return nil }
+        let bytes = try Data(contentsOf: headerURL)
+        let json = bytes.dropFirst(SHA256.Digest.byteCount)
+        guard bytes.prefix(SHA256.Digest.byteCount).elementsEqual(SHA256.hash(data: json)),
+              var header = try? JSONDecoder().decode(SleepSyncHeader.self, from: json),
+              header.revision.files.first == current.files.first else { return nil }
+        // Journal existence is authoritative even after a crash between writes.
+        if header.revision != current {
+            header.revision = current
+            try writeHeader(header)
+        }
+        return header
+    }
+
+    private func writeHeader(_ header: SleepSyncHeader) throws {
+        let json = try JSONEncoder().encode(header)
+        try ProtectedSidecar.replace(headerURL, with: Data(SHA256.hash(data: json)) + json, fileManager: fileManager)
+    }
+
+    private func refreshJournalRevision() throws {
+        let current = try revisionForSync()
+        if current.hasManifest { _ = try readHeader(for: current) }
+    }
+
+    private static func encodeArchive(_ manifest: SleepSyncManifest) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return try encoder.encode(SleepSyncManifest.Archive(manifest))
+    }
+
+    private func publishManifest(_ bytes: Data, header: SleepSyncHeader) throws -> SleepSyncHeader {
+        try ProtectedSidecar.replace(fileURL, with: bytes, fileManager: fileManager)
+        var committed = header
+        committed.revision = try revisionForSync()
+        try writeHeader(committed)
+        return committed
+    }
+
+    @MainActor
+    public func loadHeaderForSync(validate: @MainActor () throws -> Void) async throws -> SleepSyncHeader? {
+        let current = try revisionForSync()
+        try validateSnapshot(current.files, validate: validate)
+        guard current.hasManifest else {
+            guard try revision(headerURL) == .missing else { throw CocoaError(.fileReadCorruptFile) }
+            validatedManifest = .missing
+            return nil
+        }
+        if let header = try readHeader(for: current) {
+            try validateSnapshot(current.files, validate: validate)
+            validatedManifest = current.files[0]
+            return header
+        }
+
+        // Never synthesize progress from a broken header. Read and transform the
+        // authoritative snapshot off actor, then recheck the writer and both
+        // file identities before publishing anything.
+        let observer = observeCodec
+        let url = fileURL
+        let (rebuilt, replacement) = try await SleepSyncValueWork.run {
+            observer(.decodeManifest)
+            let archive = try JSONDecoder().decode(SleepSyncManifest.Archive.self, from: Data(contentsOf: url))
+            let replacement = archive.isLegacy ? try Self.encodeArchive(archive.manifest) : nil
+            return (SleepSyncHeader(archive.manifest, revision: current), replacement)
+        }
+        try validateSnapshot(current.files, validate: validate)
+        let header: SleepSyncHeader
+        if let replacement {
+            header = try publishManifest(replacement, header: rebuilt)
+        } else {
+            header = rebuilt
+            try writeHeader(header)
+        }
+        validatedManifest = header.revision.files[0]
+        return header
+    }
+
     @MainActor
     public func loadManifestForSync(validate: @MainActor () throws -> Void) async throws -> SleepSyncManifest? {
         let snapshot = try revisions()
@@ -698,11 +863,11 @@ public final class FileSleepSyncManifestStore: SleepSyncManifestStoring {
             validatedManifest = .missing
             return nil
         }
-        let bytes = try Data(contentsOf: fileURL)
+        let url = fileURL
         let observer = observeCodec
         let value = try await SleepSyncValueWork.run {
             observer(.decodeManifest)
-            return Result { try JSONDecoder().decode(SleepSyncManifest.self, from: bytes) }
+            return Result { try JSONDecoder().decode(SleepSyncManifest.self, from: Data(contentsOf: url)) }
         }
         try validateSnapshot(snapshot, validate: validate)
         let decoded = try value.get()
@@ -718,11 +883,11 @@ public final class FileSleepSyncManifestStore: SleepSyncManifestStoring {
             validatedPending = .missing
             return nil
         }
-        let bytes = try Data(contentsOf: pendingTransitionFileURL)
+        let url = pendingTransitionFileURL
         let observer = observeCodec
         let value = try await SleepSyncValueWork.run {
             observer(.decodePending)
-            return Result { try JSONDecoder().decode(SleepSyncPendingTransition.self, from: bytes) }
+            return Result { try JSONDecoder().decode(SleepSyncPendingTransition.self, from: Data(contentsOf: url)) }
         }
         try validateSnapshot(snapshot, validate: validate)
         let decoded = try value.get()
@@ -735,17 +900,16 @@ public final class FileSleepSyncManifestStore: SleepSyncManifestStoring {
         let snapshot = try revisions()
         let observer = observeCodec
         let encoded = try await SleepSyncValueWork.run {
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.sortedKeys]
             observer(.encodeManifest)
-            return Result { try encoder.encode(manifest) }
+            return Result {
+                try (Self.encodeArchive(manifest), SleepSyncHeader(manifest, revision: SleepSyncStorageRevision(files: snapshot)))
+            }
         }
         try validateSnapshot(snapshot, validate: validate)
-        let bytes = try encoded.get()
-        try bytes.write(to: fileURL, options: [.atomic])
-        try Self.applySensitiveFileAttributes(to: fileURL, permissions: 0o600, fileManager: fileManager)
-        validatedManifest = try revision(fileURL)
-        return try revisionForSync()
+        let (bytes, metadata) = try encoded.get()
+        let header = try publishManifest(bytes, header: metadata)
+        validatedManifest = header.revision.files[0]
+        return header.revision
     }
 
     @MainActor
@@ -760,8 +924,8 @@ public final class FileSleepSyncManifestStore: SleepSyncManifestStoring {
         }
         try validateSnapshot(snapshot, validate: validate)
         let bytes = try encoded.get()
-        try bytes.write(to: pendingTransitionFileURL, options: [.atomic])
-        try Self.applySensitiveFileAttributes(to: pendingTransitionFileURL, permissions: 0o600, fileManager: fileManager)
+        try ProtectedSidecar.replace(pendingTransitionFileURL, with: bytes, fileManager: fileManager)
+        try refreshJournalRevision()
         validatedPending = try revision(pendingTransitionFileURL)
         return try revisionForSync()
     }
@@ -772,6 +936,7 @@ public final class FileSleepSyncManifestStore: SleepSyncManifestStoring {
         guard pending.id == id else { throw CocoaError(.fileWriteFileExists) }
         try validate()
         try fileManager.removeItem(at: pendingTransitionFileURL)
+        try refreshJournalRevision()
         validatedPending = .missing
         return try revisionForSync()
     }
@@ -813,6 +978,8 @@ public final class FileSleepSyncManifestStore: SleepSyncManifestStoring {
     }
 
     public func loadManifest() throws -> SleepSyncManifest? {
+        // Synchronous receipt inspection is read-only. Upgrade only under
+        // the revision and ownership checks in loadHeaderForSync.
         guard try revision(fileURL) != .missing else { return nil }
         let data = try Data(contentsOf: fileURL)
         observeCodec(.decodeManifest)
@@ -820,16 +987,8 @@ public final class FileSleepSyncManifestStore: SleepSyncManifestStoring {
     }
 
     public func saveManifest(_ manifest: SleepSyncManifest) throws {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
         observeCodec(.encodeManifest)
-        let data = try encoder.encode(manifest)
-        try data.write(to: fileURL, options: [.atomic])
-        try Self.applySensitiveFileAttributes(
-            to: fileURL,
-            permissions: 0o600,
-            fileManager: fileManager
-        )
+        _ = try publishManifest(Self.encodeArchive(manifest), header: SleepSyncHeader(manifest, revision: revisionForSync()))
     }
 
     public func loadPendingTransition() throws -> SleepSyncPendingTransition? {
@@ -844,12 +1003,8 @@ public final class FileSleepSyncManifestStore: SleepSyncManifestStoring {
         encoder.outputFormatting = [.sortedKeys]
         observeCodec(.encodePending(tracked: transition.outboxItemID != nil))
         let data = try encoder.encode(transition)
-        try data.write(to: pendingTransitionFileURL, options: [.atomic])
-        try Self.applySensitiveFileAttributes(
-            to: pendingTransitionFileURL,
-            permissions: 0o600,
-            fileManager: fileManager
-        )
+        try ProtectedSidecar.replace(pendingTransitionFileURL, with: data, fileManager: fileManager)
+        try refreshJournalRevision()
     }
 
     public func clearPendingTransition(id: String) throws {
@@ -858,13 +1013,32 @@ public final class FileSleepSyncManifestStore: SleepSyncManifestStoring {
             throw CocoaError(.fileWriteFileExists)
         }
         try fileManager.removeItem(at: pendingTransitionFileURL)
+        try refreshJournalRevision()
+    }
+
+    private func removeFiles(_ urls: [URL]) throws {
+        var removed = false
+        for url in urls where try revision(url) != .missing {
+            try fileManager.removeItem(at: url)
+            removed = true
+        }
+        if removed { try ProtectedSidecar.syncDirectory(fileURL.deletingLastPathComponent()) }
+    }
+
+    public func retireHeaderForDisconnect() throws {
+        // Disconnect revokes the derived view. The committed baseline and any
+        // pending transition still belong to the existing ACK/reset protocol.
+        try removeFiles([headerURL.appendingPathExtension("pending-write"), headerURL])
+        let snapshot = try revisions()
+        validatedManifest = snapshot[0]
+        validatedPending = snapshot[1] == .missing ? .missing : nil
     }
 
     public func resetSynchronizationState() throws {
         defer { validatedManifest = nil; validatedPending = nil }
-        let snapshot = try revisions()
-        if snapshot[0] != .missing { try fileManager.removeItem(at: fileURL) }
-        if snapshot[1] != .missing { try fileManager.removeItem(at: pendingTransitionFileURL) }
+        try removeFiles([headerURL, fileURL, pendingTransitionFileURL].flatMap {
+            [$0.appendingPathExtension("pending-write"), $0]
+        })
     }
 
     private static func applySensitiveFileAttributes(
@@ -882,10 +1056,8 @@ public final class FileSleepSyncManifestStore: SleepSyncManifestStoring {
         )
 
         #if os(iOS)
-        try fileManager.setAttributes(
-            [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
-            ofItemAtPath: url.path
-        )
+        let protection: FileProtectionType = permissions == 0o700 ? .completeUntilFirstUserAuthentication : .complete
+        try fileManager.setAttributes([.protectionKey: protection], ofItemAtPath: url.path)
         #endif
     }
 }
@@ -975,13 +1147,13 @@ public enum SleepBaselineRejectionRecovery {
         epochStore: SleepResetEpochStore,
         validate: @escaping @MainActor () throws -> Void = {}
     ) async throws {
-        var revision = try manifestStore.revisionForSync()
+        let revision = MainActorBox(try manifestStore.revisionForSync())
         let items = try outbox.pendingItems()
         let check = { @MainActor in
             try Task.checkCancellation()
             try validate()
             try outbox.requireUploadAdmission()
-            guard try manifestStore.revisionForSync() == revision,
+            guard try manifestStore.revisionForSync() == revision.value,
                   try outbox.pendingItems() == items else { throw CancellationError() }
         }
         guard var pending = try await manifestStore.loadPendingForSync(validate: check) else {
@@ -1011,7 +1183,7 @@ public enum SleepBaselineRejectionRecovery {
         // Avoid journaling a rejection that cannot be recovered.
         _ = try epochStore.pendingRecoveryReservation(after: floor)
         let rejected = pending.markingRejected(minimumResetEpoch: floor)
-        revision = try await manifestStore.savePendingForSync(rejected, validate: check)
+        revision.value = try await manifestStore.savePendingForSync(rejected, validate: check)
         try check()
         matching = try await matchingOutboxItems(rejected, in: outbox, validate: check)
         // Recheck durable capacity after the last suspension, before deleting anything.

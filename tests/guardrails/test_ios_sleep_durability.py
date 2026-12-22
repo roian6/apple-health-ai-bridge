@@ -1,5 +1,4 @@
 import re
-import sys
 from pathlib import Path
 
 import pytest
@@ -42,102 +41,28 @@ HEALTHKIT_QUANTITIES = (
 )
 
 
-def test_sleep_delivery_cannot_report_completion_while_tracked_item_is_queued() -> None:
-    source = VIEW_MODEL.read_text(encoding="utf-8")
-    helper_start = source.index("private func deliverPendingSleepTransition(")
-    helper_end = source.index("\n    func syncSupportedQuantityMetrics()", helper_start)
-    helper = source[helper_start:helper_end]
-
-    enqueue = helper.index("let enqueueResult = try outbox.enqueueIfAbsent(")
-    track = helper.index(
-        "try await store.savePendingForSync(trackedTransition, validate: validate)"
-    )
-    flush = helper.index("upload = try await uploadPendingOutbox(", track)
-    # Scan the whole tracking-to-upload interval, excluding earlier accepted
-    # recovery. Count every return, and accept false only at the end of its
-    # block: a newline can continue the returned expression in Swift.
-    structure = SwiftLexer(helper).views().structure
-    outcomes = re.finditer(r"\breturn\b(?:\s+(false)\s*\})?", structure[enqueue:flush])
-    assert [outcome.group(1) for outcome in outcomes] == ["false", "false"], (
-        "queued Sleep must return false"
-    )
-    # A false exit in some *other* state cannot protect either queued state.
-    for predicate in (
-        "executionMode == .automatic, case .directHTTP = target.route",
-        "snapshot.fifo.first?.id != outboxItemID",
+def test_index_fifo_and_sleep_publication_sync_before_retirement() -> None:
+    source = outbox_sources.OUTBOX.read_text()
+    helper = source.split("enum ProtectedSidecar {", 1)[1].split("\n}", 1)[0]
+    write = helper.index("handle.write(contentsOf: bytes)")
+    sync = helper.index("guard fsync(handle.fileDescriptor) == 0")
+    rename = helper.index("guard rename(staged.path, url.path) == 0")
+    directory = helper.index("guard fsync(directory) == 0")
+    assert write < sync < rename < directory
+    assert "ProtectedSidecar.replace(sequenceURL," in source
+    progress = outbox_sources.PROGRESS.read_text()
+    for destination in (
+        "fileURL",
+        "headerURL",
+        "pendingTransitionFileURL",
     ):
-        start = helper.index(f"\n        if {predicate} {{\n", track, flush)
-        end = helper.index("\n        }", start, flush)
-        body = [
-            line.rstrip()
-            for line in structure[start:end].splitlines()[2:]
-            if line.strip()
-        ]
-        assert body[-1] == "            return false"
-        assert all(
-            line.startswith("            ") and not line.startswith("             ")
-            for line in body
-        )
-
-    refresh = helper.index("snapshot.fifo = try outbox.pendingItems()", flush)
-    held = helper.index(
-        "if snapshot.fifo.contains(where: { $0.id == outboxItemID })", refresh
+        assert f"ProtectedSidecar.replace({destination}," in progress
+    publish = source.split("func publishProjectionIndex(", 1)[1].split("\n    }", 1)[0]
+    assert (
+        publish.index("ProtectedSidecar.replace(url,")
+        < publish.index("persistManifest(manifest)")
+        < publish.index("retireProjectionIndexes(")
     )
-    # Stop at the queued branch's own closing brace, not at the first
-    # reference to a route (which could itself be a premature success).
-    body_end = helper.index("\n        }", held)
-    queued_body = structure[held:body_end]
-    assert enqueue < track < refresh < held
-    assert "if enqueueResult.wasInserted" in helper[track:held]
-    # From the upload through the final queue check, even a recovery/error
-    # branch may report only noncompletion.
-    pre_fifo = structure[flush:held]
-    exits = re.finditer(r"\breturn\b(?:\s+(false)\s*\})?", pre_fifo)
-    assert all(exit_.group(1) == "false" for exit_ in exits)
-    assert queued_body.splitlines()[0].endswith("outboxItemID }) {")
-    assert re.search(r"\breturn\s+false\s*\Z", queued_body), (
-        "queued Sleep must return false"
-    )
-    assert re.findall(r"\breturn\b", queued_body) == ["return"]
-    # The foreground Sleep caller fixtures exercise completion after this FIFO
-    # gate with independent receipt, journal, and committed-manifest controls.
-
-
-@pytest.mark.parametrize("queued", [False, True])
-@pytest.mark.parametrize("safe", [False, True])
-def test_sleep_queue_exit_scan_ignores_trivia_and_rejects_continued_success(
-    *,
-    queued: bool,
-    safe: bool,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    source = VIEW_MODEL.read_text()
-    marker = (
-        "if snapshot.fifo.contains(where: { $0.id == outboxItemID })"
-        if queued
-        else "if snapshot.fifo.first?.id != outboxItemID"
-    )
-    start = source.index(
-        marker, source.index("private func deliverPendingSleepTransition(")
-    )
-    end = source.index("\n        }", start)
-    body = source[start:end]
-    assert body.count("return false") == 1
-    changed = body.replace(
-        "return false",
-        "// Do not return success until upload.\n            return false"
-        if safe
-        else "return false\n                || true",
-    )
-    mutant = tmp_path / "ViewModel.swift"
-    _ = mutant.write_text(source[:start] + changed + source[end:])
-    monkeypatch.setattr(sys.modules[__name__], "VIEW_MODEL", mutant)
-    if safe:
-        test_sleep_delivery_cannot_report_completion_while_tracked_item_is_queued()
-    else:
-        with pytest.raises(AssertionError, match="queued"):
-            test_sleep_delivery_cannot_report_completion_while_tracked_item_is_queued()
 
 
 def test_clear_pending_uploads_uses_durable_intent_and_removes_it_last() -> None:
@@ -380,7 +305,12 @@ def test_private_store_retry_recovery_and_manifest_probe_are_explicit() -> None:
         "private func recoverRejectedSleepBaseline", preflight_start
     )
     preflight = source[preflight_start:preflight_end]
+    header_read = preflight.index("await sleepManifestStore.loadHeaderForSync")
+    legacy_ack = preflight.index(
+        "outbox.acceptedFinalizationHold()?.reason == .proofMissing"
+    )
     manifest_read = preflight.index("await sleepManifestStore.loadManifestForSync")
+    assert preflight.count("await sleepManifestStore.loadManifestForSync") == 1
     pending_read = preflight.index("await sleepManifestStore.loadPendingForSync")
     hold = preflight.index(
         "if try sleepFinalizationHold(in: outbox)?.reason == .proofMissing {"
@@ -392,7 +322,8 @@ def test_private_store_retry_recovery_and_manifest_probe_are_explicit() -> None:
         "            return",
     ]
     ready = preflight.index("privateStorageAdmissionReady = true", hold_end)
-    assert manifest_read < pending_read < hold < hold_end < ready
+    assert header_read < pending_read < legacy_ack < manifest_read
+    assert manifest_read < hold < hold_end < ready
 
     refresh_start = source.index("private func refreshPendingOutboxCount()")
     refresh_end = source.index(

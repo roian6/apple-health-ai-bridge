@@ -34,7 +34,10 @@ def test_private_automatic_sync_diagnostic_store_is_bounded_and_recoverable() ->
     source = DIAGNOSTIC_STORE.read_text(encoding="utf-8")
 
     # Then: it is bounded, atomic, private, backup-excluded, and fail-open on damage.
-    assert "maximumRecordCount = 32" in source
+    assert "maximumRecordCount = 4" in source
+    assert "maximumStorageBytes = 20 * 1024" in source
+    assert "legacyReadLimit = 512 * 1024" in source
+    assert "snapshot.records.count <= 32" in source
     assert ".suffix(maximumRecordCount)" in source
     assert "recordAccepted" in source
     assert "recordFinal" in source

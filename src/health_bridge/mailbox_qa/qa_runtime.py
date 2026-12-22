@@ -4,8 +4,7 @@ import hashlib
 import sqlite3
 from dataclasses import dataclass
 from http import HTTPStatus
-from http.server import ThreadingHTTPServer
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, cast, final
 from urllib.parse import urlparse
 
 from pydantic import ValidationError
@@ -31,7 +30,6 @@ from health_bridge.receiver.invitations import (
 from health_bridge.receiver.mailbox_keys import MailboxKeyStore, MailboxKeyStoreError
 from health_bridge.receiver.server import (
     MAX_PAIRING_REDEEM_BYTES,
-    PairingRedeemRateLimiter,
     ReceiverHTTPServer,
     ReceiverRequestHandler,
 )
@@ -41,7 +39,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from health_bridge.receiver.delivery_acceptance import DeliveryTrustedConnection
-    from health_bridge.receiver.mailbox_runtime import MailboxRuntimeWorker
 
 
 @dataclass(frozen=True)
@@ -52,15 +49,11 @@ class QAReceiverRuntime:
     namespace: str
 
 
+@final
 class QAReceiverHTTPServer(ReceiverHTTPServer):
-    db_path: Path
     runtime_root: Path
     mailbox_root: Path
     namespace: str
-    mailbox_key_store: MailboxKeyStore | None
-    mailbox_connection_store: MailboxConnectionStore | None
-    mailbox_worker: MailboxRuntimeWorker | None
-    pairing_redeem_limiter: PairingRedeemRateLimiter
 
     def __init__(
         self,
@@ -68,15 +61,11 @@ class QAReceiverHTTPServer(ReceiverHTTPServer):
         port: int,
         runtime: QAReceiverRuntime,
     ) -> None:
-        self.db_path = runtime.db_path
+        super().__init__(host, port, runtime.db_path)
+        self.RequestHandlerClass = QAReceiverRequestHandler
         self.runtime_root = runtime.runtime_root
         self.mailbox_root = runtime.mailbox_root
         self.namespace = runtime.namespace
-        self.mailbox_key_store = None
-        self.mailbox_connection_store = None
-        self.mailbox_worker = None
-        self.pairing_redeem_limiter = PairingRedeemRateLimiter()
-        ThreadingHTTPServer.__init__(self, (host, port), QAReceiverRequestHandler)
 
 
 class QAReceiverRequestHandler(ReceiverRequestHandler):
@@ -113,7 +102,7 @@ class QAReceiverRequestHandler(ReceiverRequestHandler):
                 return trusted.enrollment_digest()
 
             _ = redeem_pairing_invitation(
-                self.qa_server.db_path,
+                self._recorder.db_path,
                 invitation_secret=request.invitation_secret,
                 installation_id=request.installation_id,
                 device_credential=request.device_credential,

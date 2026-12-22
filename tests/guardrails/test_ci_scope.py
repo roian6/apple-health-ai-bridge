@@ -21,12 +21,16 @@ METADATA: Final = (
 SCOPED: Final = {
     "documentation": (
         ("README.md", "maintenance"),
+        ("AGENTS.md", "maintenance"),
+        ("docs/setup.md", "maintenance"),
+        ("docs/clients.md", "catalog"),
         (".github/SUPPORT.md", "maintenance"),
         (".coderabbit.yaml", "maintenance"),
         ("assets/brand/health-bridge-lockup.svg", "maintenance"),
         ("docs/reference/cli.md", "maintenance"),
         ("scripts/public-release-audit.py", "catalog"),
         ("tests/guardrails/test_client_catalog.py", "catalog"),
+        ("tests/guardrails/test_public_language.py", "maintenance"),
         ("assets/clients/provenance.json", "catalog"),
     ),
     "runtime": (
@@ -55,6 +59,8 @@ SCOPED: Final = {
     ),
 }
 UNCLASSIFIED: Final = (
+    "component-versions.json",
+    "ios/Foo.xcodeproj/project.pbxproj",
     "src/health_bridge/__init__.py",
     "pyproject.toml",
     ".github/workflows/python.yml",
@@ -183,6 +189,7 @@ def test_metadata_path_without_ordinary_file_modification_keeps_full_checks(
     result = _scope(repo, "classify", "pull_request", base, head)
     # Then: filename membership alone is insufficient.
     assert (result.returncode, result.stdout) == (0, "full\n"), result.stderr
+    _assert_push_routes(repo, base, "full")
 
 
 def test_new_allowlisted_file_keeps_full_checks(history: tuple[Path, str]) -> None:
@@ -480,39 +487,177 @@ def test_all_checkout_qa_target_sources_select_qa_compilation(tmp_path: Path) ->
         _ = _git(repo, "restore", str(path))
 
 
-@pytest.mark.parametrize(
-    ("event", "ref"),
-    [
-        ("push", "refs/heads/main"),
-        ("push", "refs/tags/ios-v1.0.0-build.1"),
-        ("push", "refs/tags/receiver-v1.0.0"),
-        ("schedule", "refs/heads/main"),
-        ("workflow_dispatch", "refs/heads/main"),
-    ],
-)
-def test_non_pr_events_always_run_full_checks(
-    history: tuple[Path, str],
-    event: str,
-    ref: str,
+def _assert_push_routes(
+    repo: Path,
+    base: str,
+    expected: str,
+    *,
+    context: tuple[str, str] = ("push", "refs/heads/main"),
+    changes: dict[str, object] | None = None,
 ) -> None:
-    repo, _ = history
-    _ = (repo / "README.md").write_text("synthetic edit")
-    after = _commit(repo)
+    event, ref = context
+    after = _git(repo, "rev-parse", "HEAD")
+    overrides = dict(changes or {})
+    checkout = str(overrides.pop("GITHUB_SHA", after))
+    payload = repo.parent / "push.json"
+    _ = payload.write_text(
+        json.dumps(
+            {
+                "before": base,
+                "after": after,
+                "ref": ref,
+                "forced": False,
+                "created": False,
+                "deleted": False,
+                **overrides,
+            }
+        )
+    )
     output = repo.parent / "output"
     for options in [[], ["native"]]:
+        _ = output.write_text("")
         _ = subprocess.run(
             ["bash", str(SCRIPT), "route", *options],
             cwd=repo,
             env={
                 **os.environ,
                 "GITHUB_EVENT_NAME": event,
+                "GITHUB_EVENT_PATH": str(payload),
                 "GITHUB_REF": ref,
-                "GITHUB_SHA": after,
+                "GITHUB_SHA": checkout,
                 "GITHUB_OUTPUT": str(output),
             },
             check=True,
+            timeout=10,
         )
-    assert output.read_text().splitlines().count("mode=full") == 2
+        assert output.read_text().splitlines() == [f"mode={expected}", "policy=release"]
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("README.md", "maintenance"),
+        ("AGENTS.md", "maintenance"),
+        ("docs/setup.md", "maintenance"),
+        ("assets/brand/health-bridge-lockup.svg", "maintenance"),
+        *((name, "maintenance") for name in METADATA),
+        ("docs/clients.md", "catalog"),
+        ("assets/clients/provenance.json", "catalog"),
+        ("assets/clients/new.svg", "catalog"),
+    ],
+)
+def test_verified_noncode_main_push_skips_native_and_fuzz(
+    history: tuple[Path, str], name: str, expected: str
+) -> None:
+    repo, base = history
+    _ = (repo / name).write_text("synthetic edit")
+    _ = _commit(repo)
+    _assert_push_routes(repo, base, expected)
+    for gate, result in (
+        ("native", "skipped"),
+        ("fuzz", "skipped"),
+        ("python", "success"),
+    ):
+        assert _scope(repo, "check", gate, "success", expected, result).returncode == 0
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "src/health_bridge/queries/daily.py",
+        "ios/HealthBridgeCompanion/App/ContentView.swift",
+        "macos/HealthBridgeMailboxAckPublisher/main.swift",
+        "ios/HealthBridgeCompanion/MailboxQA/MailboxQAApp.swift",
+        "scripts/public-release-audit.py",
+        "tests/guardrails/test_client_catalog.py",
+        "tests/guardrails/test_public_language.py",
+        *UNCLASSIFIED,
+    ],
+)
+def test_code_and_unknown_main_pushes_keep_both_full_profiles(
+    history: tuple[Path, str], name: str
+) -> None:
+    repo, base = history
+    _ = (repo / name).write_text("synthetic edit")
+    _ = _commit(repo)
+    _assert_push_routes(repo, base, "full")
+
+
+def test_main_push_uses_the_complete_range(history: tuple[Path, str]) -> None:
+    repo, base = history
+    _ = (repo / "src/health_bridge/queries/daily.py").write_text("synthetic code")
+    code = _commit(repo)
+    _ = (repo / "README.md").write_text("synthetic docs")
+    _ = _commit(repo)
+    _assert_push_routes(repo, code, "maintenance")
+    _assert_push_routes(repo, base, "full")
+    _ = (repo / "ios/HealthBridgeCompanion/App/ContentView.swift").write_text("edit")
+    _ = _commit(repo)
+    _assert_push_routes(repo, base, "full")
+
+
+@pytest.mark.parametrize(
+    ("event", "ref"),
+    [
+        ("push", "refs/heads/other"),
+        ("push", "refs/tags/ios-v1.0.0-build.1"),
+        ("push", "refs/tags/receiver-v1.0.0"),
+        ("schedule", "refs/heads/main"),
+        ("workflow_dispatch", "refs/heads/main"),
+    ],
+)
+def test_only_main_push_can_reduce_non_pr_checks(
+    history: tuple[Path, str], event: str, ref: str
+) -> None:
+    repo, base = history
+    _ = (repo / "README.md").write_text("synthetic edit")
+    _ = _commit(repo)
+    _assert_push_routes(repo, base, "full", context=(event, ref))
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("before", None),
+        ("before", "0" * 40),
+        ("before", "a" * 40),
+        ("before", "HEAD~1"),
+        ("after", None),
+        ("after", "a" * 40),
+        ("after", "HEAD"),
+        ("GITHUB_SHA", ""),
+        ("GITHUB_SHA", "HEAD"),
+        ("GITHUB_SHA", "a" * 40),
+        ("ref", "refs/tags/receiver-v1.0.0"),
+        ("forced", True),
+        ("forced", None),
+        ("created", True),
+        ("deleted", True),
+    ],
+)
+def test_uncertain_main_push_payload_keeps_full_checks(
+    history: tuple[Path, str], field: str, value: object
+) -> None:
+    repo, base = history
+    _ = (repo / "README.md").write_text("synthetic edit")
+    _ = _commit(repo)
+    _assert_push_routes(repo, base, "full", changes={field: value})
+
+
+def test_empty_and_non_ancestor_main_pushes_keep_full_checks(
+    history: tuple[Path, str],
+) -> None:
+    repo, base = history
+    _ = _git(repo, "switch", "-qc", "diverged")
+    _ = (repo / "README.md").write_text("other documentation")
+    other = _commit(repo)
+    _ = _git(repo, "switch", "main")
+    _ = _git(repo, "commit", "--allow-empty", "-qm", "empty")
+    _assert_push_routes(repo, base, "full")
+    _ = (repo / "README.md").write_text("synthetic edit")
+    head = _commit(repo)
+    _assert_push_routes(repo, head, "full")
+    _assert_push_routes(repo, other, "full")
 
 
 @pytest.mark.parametrize(

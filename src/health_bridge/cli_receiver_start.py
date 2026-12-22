@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import sqlite3
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, Protocol
 
 import typer
 
 from health_bridge.launchd import LaunchdServiceError
+from health_bridge.launchd.service_log import bounded_service_stderr
+from health_bridge.mailbox.connections import MailboxConnectionError
+from health_bridge.receiver.mailbox_keys import MailboxKeyStoreError
 from health_bridge.receiver.transports import ReceiverTransport
 
 if TYPE_CHECKING:
@@ -19,6 +23,15 @@ if TYPE_CHECKING:
 
 DEFAULT_RECEIVER_HOST: Final = "127.0.0.1"
 DEFAULT_RECEIVER_PORT: Final = 8765
+_STARTUP_ERRORS: Final = (
+    OSError,
+    sqlite3.Error,
+    RuntimeError,
+    ValueError,
+    OverflowError,
+    MailboxConnectionError,
+    MailboxKeyStoreError,
+)
 
 
 class TransportSelector(Protocol):
@@ -65,6 +78,29 @@ class ReceiverStartDependencies:
 
 
 def run_receiver_start(
+    options: ReceiverStartOptions,
+    dependencies: ReceiverStartDependencies,
+) -> None:
+    try:
+        with bounded_service_stderr(managed=options.service_config is not None):
+            try:
+                _run_receiver(options, dependencies)
+            except typer.Exit:
+                raise
+            except _STARTUP_ERRORS:
+                # The CLI is the disclosure boundary for storage, bind and
+                # service errors. Even exception messages can contain paths.
+                typer.echo("receiver_start_failed", err=True)
+                raise typer.Exit(code=1) from None
+    except typer.Exit:
+        raise
+    except _STARTUP_ERRORS:
+        # Context entry and teardown can fail before a private stream is
+        # available. Never print the underlying error or use an unverified fd.
+        raise typer.Exit(code=1) from None
+
+
+def _run_receiver(
     options: ReceiverStartOptions,
     dependencies: ReceiverStartDependencies,
 ) -> None:
@@ -117,7 +153,9 @@ def run_receiver_start(
         else None
     )
     typer.echo(
-        f"health-bridge receiver listening on http://{host}:{port}",
+        "health-bridge receiver listening on http://127.0.0.1:8765"
+        if host == DEFAULT_RECEIVER_HOST and port == DEFAULT_RECEIVER_PORT
+        else "health-bridge receiver listening",
         err=True,
     )
     try:

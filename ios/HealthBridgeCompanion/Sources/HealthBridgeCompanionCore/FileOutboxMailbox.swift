@@ -62,7 +62,24 @@ extension FileOutbox {
     }
 
     public func pendingItems() throws -> [FileOutboxItem] {
-        try pendingItems(in: reconciledManifest())
+        if let cleanQueue, !destructiveRecoveryIsRequested,
+           try uploadRevision() == cleanQueue.revision { return cleanQueue.items }
+        cleanQueue = nil
+        let start = try? uploadRevision()
+        let manifest = try reconciledManifest()
+        let items = try pendingItems(in: manifest)
+        // Only settled, immutable Direct entries can reuse a directory listing.
+        // ACKs, splits, Mailbox and incomplete publication always replay recovery.
+        if let start, fileManager === FileManager.default, !manifest.isMailbox, !destructiveRecoveryIsRequested,
+           try uploadRevision() == start,
+           items.count <= 64, items.count == manifest.entries.count, oversizedEnqueue.isEmpty,
+           manifest.nutritionSplits?.isEmpty != false,
+           manifest.entries.allSatisfy({ $0.directPayloadSHA256 != nil }),
+           try loadEnqueueTransactions().allSatisfy({ $0.direct != nil && $0.directAcknowledgedIDs.isEmpty
+               && $0.invalidatedSleepDigest == nil && $0.directSleepCleanupIntent == nil }) {
+            cleanQueue = (start, items)
+        }
+        return items
     }
 
     // Staged files cannot be leased, but still count as pending work for
@@ -633,7 +650,13 @@ extension FileOutbox {
             sequenceURL,
             maximumBytes: 64 * 1024 * 1024
         )
-        let manifest = try JSONDecoder().decode(SequenceManifest.self, from: bytes)
+        let manifest: SequenceManifest
+        if let decodedManifest, decodedManifest.bytes == bytes {
+            manifest = decodedManifest.value
+        } else {
+            manifest = try JSONDecoder().decode(SequenceManifest.self, from: bytes)
+        }
+        decodedManifest = nil
         try Self.validate(manifest)
         return manifest.entries
             .sorted { $0.sequence < $1.sequence }

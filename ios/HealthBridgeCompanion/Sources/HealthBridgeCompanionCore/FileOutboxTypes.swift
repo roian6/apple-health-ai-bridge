@@ -326,6 +326,7 @@ public enum FileOutboxDowngradeHoldReason: String, Codable, Equatable, Sendable 
     case finalizationIntent
     case envelopeArtifact
     case incompatibleEnqueueJournal
+    case projectionIndex
 }
 
 public enum FileOutboxDowngradeReadiness: Equatable, Sendable {
@@ -367,6 +368,8 @@ public struct FileOutboxCursorCheckpoint: Codable, Equatable, Sendable {
     public let cursorKind: String
     public let cursorValue: String
     public let coreLaneUploadProof: FileOutboxCoreLaneUploadProof?
+    // Nil on legacy, cursor-only and deletion-only transactions.
+    let hasRawRecords: Bool?
     /// Coverage associated with this workout anchor, earned by the same transaction.
     public let workoutHistoryStart: Date?
 
@@ -376,7 +379,8 @@ public struct FileOutboxCursorCheckpoint: Codable, Equatable, Sendable {
         cursorKind: String,
         cursorValue: String,
         coreLaneUploadProof: FileOutboxCoreLaneUploadProof? = nil,
-        workoutHistoryStart: Date? = nil
+        workoutHistoryStart: Date? = nil,
+        hasRawRecords: Bool = false
     ) {
         self.receiverIdentity = receiverIdentity
         self.sourceKey = sourceKey
@@ -384,6 +388,7 @@ public struct FileOutboxCursorCheckpoint: Codable, Equatable, Sendable {
         self.cursorValue = cursorValue
         self.coreLaneUploadProof = coreLaneUploadProof
         self.workoutHistoryStart = workoutHistoryStart
+        self.hasRawRecords = hasRawRecords ? true : nil
     }
 }
 
@@ -774,6 +779,22 @@ extension FileOutbox {
         var entries: [SequenceEntry]
         var observationNamespace: String? = nil
         var observationOwner: ObservationOwner?
+        // Inline intervals are read only during upgrade. The digest commits the
+        // immutable sidecar and the corresponding repair set in one FIFO rename.
+        var projectionIndex: String?
+        // An independent witness distinguishes a lost JSON key from a FIFO
+        // that never published an index or explicitly retired it.
+        var projectionIndexSeal: String?
+        static let noIndex = "unindexed-v1"
+
+        var validIndexReference: Bool {
+            if let projectionIndex {
+                return projectionIntervals == nil && FileOutbox.isSHA256(projectionIndex)
+                    && projectionIndexSeal == FileOutbox.sha256(Data(projectionIndex.utf8))
+            }
+            return projectionIndexSeal == nil || (projectionIndexSeal == Self.noIndex && projectionIntervals == nil)
+        }
+
         var projectionIntervals: [String: ProjectionInterval]? = nil
         var projectionRepairs: [String: [ProjectionRepair]]? = nil
         var projectionHistory: [String: Date]? = nil

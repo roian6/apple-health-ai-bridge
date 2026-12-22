@@ -382,8 +382,10 @@ def assert_mailbox_journal_finalization_contract(
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys]
             let bytes = try encoder.encode(manifest)
-            try bytes.write(to: sequenceURL, options: [.atomic])
-            onAtomicWrite()
+            try ProtectedSidecar.replace(
+                sequenceURL, with: bytes, fileManager: fileManager,
+                completeProtection: false, onRename: onAtomicWrite
+            )
             try Self.applySensitiveFileAttributes(
                 to: sequenceURL, fileManager: fileManager
             )
@@ -393,3 +395,26 @@ def assert_mailbox_journal_finalization_contract(
     assert swift_tokens(SwiftLexer(persist).views().structure) == swift_tokens(
         atomic_write
     ), "Signal after the atomic manifest write and before throwing hardening"
+    helper = _declaration(
+        outbox, "enum ProtectedSidecar {", "static func syncDirectory("
+    )
+    views = SwiftLexer(helper).views()
+    publication = """
+        try handle.write(contentsOf: bytes)
+        guard fsync(handle.fileDescriptor) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        try handle.close()
+        guard rename(staged.path, url.path) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        onRename()
+        try syncDirectory(url.deletingLastPathComponent())
+        }
+    """
+    assert swift_tokens(views.structure).endswith(swift_tokens(publication)), (
+        "Signal after the atomic manifest write and before throwing directory sync"
+    )
+    assert swift_tokens(views.executable).split().count("onRename") == 2, (
+        "Only the successful rename may signal acceptance"
+    )

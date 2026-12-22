@@ -79,7 +79,7 @@ class BatchAcceptanceCore:
         prepared: PreparedBatch,
         source_name: str,
     ) -> IngestResult:
-        return ingest_batch(db_path, prepared.batch, source_name)
+        return ingest_batch(db_path, prepared.batch, source_name, origin="direct")
 
     @staticmethod
     def commit_in_connection(
@@ -87,4 +87,6 @@ class BatchAcceptanceCore:
         prepared: PreparedBatch,
         source_name: str,
     ) -> TransactionalIngestResult:
-        return ingest_batch_in_connection(connection, prepared.batch, source_name)
+        return ingest_batch_in_connection(
+            connection, prepared.batch, source_name, origin="mailbox"
+        )

@@ -1509,6 +1509,134 @@ final class ReceiverClientTests: XCTestCase {
     }
 
     @MainActor
+    func testPersistedCancellationGeneration() throws {
+        for newer in [false, true] {
+            for withIntent in [false, true] {
+                let suite = "CancellationGeneration.\(UUID())"
+                let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+                defer { defaults.removePersistentDomain(forName: suite) }
+                let active = MemoryReceiverTokenStore()
+                let backup = MemoryReceiverTokenStore()
+                let marker = MemoryReceiverTokenStore()
+                let pending = MemoryReceiverTokenStore()
+                func state() -> ReceiverPairingStateStore {
+                    ReceiverPairingStateStore(
+                        pendingStore: pending, installationIDStore: MemoryReceiverTokenStore(),
+                        cancellationStore: marker
+                    )
+                }
+                let settings = ReceiverSettingsStore(
+                    userDefaults: defaults, tokenStore: active, preCutoverBackupStore: backup
+                )
+                for index in 1...7 {
+                    try settings.save(receiverURLString: "https://receiver.example/v1/batches",
+                                      bearerToken: "synthetic-\(index)")
+                }
+                XCTAssertEqual(settings.receiverSettingsGenerationToken, "g7")
+                let writer = ReceiverPairingCoordinator(client: makeClient(), stateStore: state(), settingsStore: settings)
+                XCTAssertThrowsError(try writer.beginPendingCancellation(expectedGeneration: "g6"))
+                XCTAssertEqual(marker.token, "")
+                XCTAssertNil(settings.terminalCancellationExpectedGeneration)
+                try writer.beginPendingCancellation(expectedGeneration: "g7")
+                XCTAssertEqual(marker.token, "generation:g7")
+                XCTAssertEqual(settings.terminalCancellationExpectedGeneration, "g7")
+                XCTAssertEqual(settings.receiverSettingsGenerationToken, "g7")
+
+                // Seed independently to avoid accepting a coordinated encoder/decoder change.
+                marker.token = "generation:g7"
+                if !withIntent { try settings.finishTerminalCancellationIntent() }
+                if newer {
+                    try settings.save(receiverURLString: "https://next.example/v1/batches", bearerToken: "synthetic-8")
+                }
+                let reopened = ReceiverSettingsStore(
+                    userDefaults: defaults, tokenStore: active, preCutoverBackupStore: backup
+                )
+                let reader = ReceiverPairingCoordinator(client: makeClient(), stateStore: state(), settingsStore: reopened)
+                XCTAssertEqual(try state().pendingCancellationExpectedGeneration(), "g7")
+                XCTAssertTrue(try reader.finishPendingCancellationIfNeeded())
+                XCTAssertEqual(try reopened.loadBearerToken(), newer ? "synthetic-8" : "")
+                XCTAssertEqual(reopened.receiverSettingsGenerationToken, "g8")
+                XCTAssertEqual(marker.token, "")
+                XCTAssertNil(reopened.terminalCancellationExpectedGeneration)
+
+                marker.token = "cancel-requested"
+                XCTAssertThrowsError(try reader.finishPendingCancellationIfNeeded()) { error in
+                    XCTAssertEqual(error as? ReceiverPairingStateError, .legacyCancellationRequiresRetry)
+                }
+                XCTAssertEqual(marker.token, "cancel-requested")
+                XCTAssertEqual(try reopened.loadBearerToken(), newer ? "synthetic-8" : "")
+            }
+        }
+    }
+
+    @MainActor
+    func testCancellationWriteOrderAcrossRestart() throws {
+        let order = ["intent", "marker", "active", "pending", "clear-marker", "clear-intent"]
+        for fault in order + ["none"] {
+            let suite = "CancellationOrder.\(UUID())"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let marker = MemoryReceiverTokenStore()
+            let active = MemoryReceiverTokenStore()
+            let backup = MemoryReceiverTokenStore()
+            let pending = MemoryReceiverTokenStore()
+            let installation = MemoryReceiverTokenStore()
+            func state() -> ReceiverPairingStateStore {
+                ReceiverPairingStateStore(
+                    pendingStore: pending, installationIDStore: installation, cancellationStore: marker,
+                    installationIDGenerator: { syntheticInstallationID },
+                    deviceCredentialGenerator: { syntheticDeviceCredential }
+                )
+            }
+            var writes: [String] = []
+            func write(_ step: String) throws {
+                writes.append(step)
+                if step == fault { throw SyntheticPairingStoreError.saveFailed }
+            }
+            var durableIntent: String?
+            let key = "receiverTerminalCancellationGeneration"
+            let settings = ReceiverSettingsStore(
+                userDefaults: defaults, tokenStore: active, preCutoverBackupStore: backup
+            ) {
+                let intent = defaults.string(forKey: key)
+                do { try write(intent == nil ? "clear-intent" : "intent") } catch { return false }
+                durableIntent = intent
+                return true
+            }
+            try settings.save(receiverURLString: "https://receiver.example/v1/batches", bearerToken: "synthetic")
+            _ = try state().stage(invitation: ReceiverPairingInvitation(jsonData: Data(validInvitationJSON.utf8)))
+            active.beforeSave = { _ in try write("active") }
+            pending.beforeSave = { _ in try write("pending") }
+            marker.beforeSave = { try write($0.isEmpty ? "clear-marker" : "marker") }
+            let writer = ReceiverPairingCoordinator(client: makeClient(), stateStore: state(), settingsStore: settings)
+            if fault == "active" {
+                XCTAssertThrowsError(try writer.cancelPendingPairing())
+                XCTAssertEqual(try settings.loadBearerToken(), "synthetic")
+                XCTAssertFalse(pending.token.isEmpty)
+            } else {
+                let outcome = try writer.cancelPendingPairing()
+                let interrupted = ["pending", "clear-marker", "clear-intent"].contains(fault)
+                XCTAssertEqual(outcome, interrupted ? .committedCleanupPending : .completed)
+            }
+            let stop = ["active", "pending", "clear-marker"].contains(fault) ? fault : "clear-intent"
+            let end = try XCTUnwrap(order.firstIndex(of: stop))
+            XCTAssertEqual(writes, order[...end].filter { fault != "marker" || $0 != "clear-marker" }, fault)
+            active.beforeSave = nil
+            pending.beforeSave = nil
+            marker.beforeSave = nil
+            defaults.set(durableIntent, forKey: key)
+            let reopened = ReceiverSettingsStore(
+                userDefaults: defaults, tokenStore: active, preCutoverBackupStore: backup
+            )
+            let reader = ReceiverPairingCoordinator(client: makeClient(), stateStore: state(), settingsStore: reopened)
+            _ = try reader.finishPendingCancellationIfNeeded()
+            XCTAssertEqual(try reopened.loadBearerToken(), "")
+            XCTAssertFalse(try reader.hasPendingPairing())
+            XCTAssertNil(reopened.terminalCancellationExpectedGeneration)
+        }
+    }
+
+    @MainActor
     func testPairingCoordinatorBeginsDurableCancellationWithoutClearingState() throws {
         let stateStore = ReceiverPairingStateStore(
             pendingStore: MemoryReceiverTokenStore(),
@@ -2290,7 +2418,7 @@ private struct MockURLProtocolResponse {
     var holdUntilCancelled: XCTestExpectation? = nil
 }
 
-private final class MockURLProtocol: URLProtocol, @unchecked Sendable {
+private final class MockURLProtocol: URLProtocol {
     nonisolated(unsafe) static var requestHandler: ((URLRequest) throws -> MockURLProtocolResponse)?
     private var held: XCTestExpectation?
 
@@ -2318,9 +2446,13 @@ private enum SyntheticPairingStoreError: Error {
 
 private final class MemoryReceiverTokenStore: ReceiverTokenStoring {
     var token = ""
+    var beforeSave: ((String) throws -> Void)?
 
     func loadToken() throws -> String { token }
-    func saveToken(_ token: String) throws { self.token = token }
+    func saveToken(_ token: String) throws {
+        try beforeSave?(token)
+        self.token = token
+    }
 }
 
 private final class ToggleFailingReceiverTokenStore: ReceiverTokenStoring {

@@ -16,8 +16,8 @@ public final class AutomaticSyncDiagnosticDraft {
 
     func noteSelection(_ plan: AutomaticReadPlan, highWater: Bool, held: Set<String>) {
         guard causalChain.opportunity != nil else { return }
-        let blocked = held.intersection(plan.ordered).count
-        causalChain.opportunity?.eligible = plan.ordered.count - blocked
+        let blocked = held.intersection(plan.types).count
+        causalChain.opportunity?.eligible = plan.types.count - blocked
         causalChain.opportunity?.dependency = blocked
         causalChain.opportunity?.waitingForCoverage = plan.waitingForCoverage.count
         for index in causalChain.lanes.indices {
@@ -25,8 +25,7 @@ public final class AutomaticSyncDiagnosticDraft {
                 causalChain.lanes[index].timing = AutomaticSyncStageTiming(stage: .waitingForCoverage)
             }
         }
-        causalChain.opportunity?.backpressure = highWater ? plan.deferredProbes : 0
-        causalChain.opportunity?.probeLimit = highWater ? 0 : plan.deferredProbes
+        causalChain.opportunity?.backpressure = highWater ? plan.types.count - blocked : 0
     }
 
     func noteLocked() {
@@ -191,6 +190,13 @@ public final class AutomaticSyncDiagnosticDraft {
         let canonical = GenericQuantityCoveragePolicy.canonicalTypeCode(for: typeCode)
         activeLaneIndex = causalChain.lanes.firstIndex {
             !$0.attempted && $0.typeCode == canonical
+        }
+        if activeLaneIndex == nil, causalChain.opportunity == nil {
+            // The compact summary has one lane per type. A no-change raw
+            // query has no file of its own to displace on daily collection.
+            activeLaneIndex = causalChain.lanes.firstIndex {
+                $0.typeCode == canonical && $0.query == .noRecords && $0.delivery == .notRun
+            }
         }
         if activeLaneIndex == nil, causalChain.opportunity != nil, causalChain.lanes.count < 128,
            let prior = causalChain.lanes.first(where: { $0.typeCode == canonical }) {

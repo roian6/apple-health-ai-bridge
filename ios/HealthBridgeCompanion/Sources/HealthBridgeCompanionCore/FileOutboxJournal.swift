@@ -3,6 +3,17 @@ import Foundation
 extension FileOutbox {
     private struct ManifestVersion: Decodable {
         let version: Int
+        let hasDetachedIndex: Bool
+
+        private enum CodingKeys: String, CodingKey { case version, projectionIndex, projectionIndexSeal }
+
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: CodingKeys.self)
+            version = try fields.decode(Int.self, forKey: .version)
+            // A damaged reference must not mask a Mailbox version hold.
+            hasDetachedIndex = fields.contains(.projectionIndex) || (fields.contains(.projectionIndexSeal)
+                && (try? fields.decode(String.self, forKey: .projectionIndexSeal)) != SequenceManifest.noIndex)
+        }
     }
 
     private struct OrphanPayload {
@@ -45,6 +56,9 @@ extension FileOutbox {
             manifest: prepared.manifest
         )
         #if !HEALTH_BRIDGE_MAILBOX_QA
+        #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+        observeSeal?()
+        #endif
         noteDiagnosticEnqueue(items, complete: true, types: direct?.types ?? [])
         #endif
         return items
@@ -142,7 +156,7 @@ extension FileOutbox {
         directory: URL,
         fileManager: FileManager = .default
     ) throws -> FileOutboxDowngradeReadiness {
-        let readiness = try mailboxArtifactReadiness(directory: directory, fileManager: fileManager)
+        let readiness = try mailboxArtifactReadiness(directory: directory, fileManager: fileManager, forDowngrade: true)
         guard readiness == .ready else { return readiness }
         let journalURL = directory.appendingPathComponent(enqueueTransactionFilename)
         guard fileManager.fileExists(atPath: journalURL.path) else { return .ready }
@@ -169,7 +183,8 @@ extension FileOutbox {
 
     static func mailboxArtifactReadiness(
         directory: URL,
-        fileManager: FileManager
+        fileManager: FileManager,
+        forDowngrade: Bool = false
     ) throws -> FileOutboxDowngradeReadiness {
         let manifestURL = directory.appendingPathComponent(sequenceFilename)
         if fileManager.fileExists(atPath: manifestURL.path) {
@@ -181,6 +196,10 @@ extension FileOutbox {
                header.version != SequenceManifest.nutritionDirectVersion {
                 return .hold(.v4Manifest)
             }
+            // A legacy v3 writer would silently discard the index reference.
+            if forDowngrade, header?.hasDetachedIndex == true {
+                return .hold(.projectionIndex)
+            }
         }
         if fileManager.fileExists(
             atPath: directory.appendingPathComponent(mailboxEnvelopeIntentFilename).path
@@ -191,6 +210,9 @@ extension FileOutbox {
             at: directory,
             includingPropertiesForKeys: nil
         )
+        if forDowngrade, children.contains(where: { $0.lastPathComponent.hasPrefix(indexPrefix) }) {
+            return .hold(.projectionIndex)
+        }
         if children.contains(where: { isEnvelopeArtifact($0) }) {
             return .hold(.envelopeArtifact)
         }
@@ -708,28 +730,25 @@ extension FileOutbox {
                             let batch = try JSONDecoder().decode(HealthBridgeBatchV1.self, from: bytes)
                             try applyCoverage(batch, receiverBindingID: binding, to: &manifest)
                             if entry.id == transaction.entries.last?.id, let ledger = transaction.direct {
-                                for member in ledger.members where member.type != "steps" && member.coverage == nil
-                                    && Self.projectsDailyActivity(member.type) {
-                                    guard let generation = member.generation,
-                                          batch.sync.cursors.contains(where: {
-                                              $0.cursorKind == DailyProjectionObservation.cursorPrefix + member.type
-                                          }) else { continue }
-                                    let turn = RawProjectionTurn(binding: binding, connection: ledger.connection, generation: generation)
-                                    manifest.dailyQuantityTurns = (manifest.dailyQuantityTurns ?? [:]).merging(
-                                        [member.type: turn], uniquingKeysWith: { _, next in next }
-                                    )
-                                }
-                            }
-                            // Intermediate raw pages have no anchor and must not
-                            // consume the pending daily turn as a statistics ACK.
-                            if entry.id == transaction.entries.last?.id, let ledger = transaction.direct,
-                               let generation = ledger.members.first(where: { $0.type == "steps" })?.generation {
-                                let turn = RawProjectionTurn(binding: binding, connection: ledger.connection, generation: generation)
-                                if batch.sync.cursors.contains(where: { $0.cursorKind == StepCountSyncBatchFactory.anchoredCursorKind }) {
-                                    if manifest.offeredDailyTurn != turn { manifest.rawStepsTurn = turn }
-                                } else {
-                                    if manifest.rawStepsTurn == turn { manifest.rawStepsTurn = nil }
-                                    if manifest.offeredDailyTurn == turn { manifest.offeredDailyTurn = nil }
+                                for member in ledger.members where Self.projectsDailyActivity(member.type) {
+                                    guard let generation = member.generation else { continue }
+                                    let proof = RawProjectionTurn(binding: binding, connection: ledger.connection, generation: generation)
+                                    if member.coverage != nil {
+                                        if manifest.dailyQuantityTurns?[member.type] == proof {
+                                            manifest.dailyQuantityTurns?[member.type] = nil
+                                        }
+                                        if member.type == "steps" {
+                                            if manifest.rawStepsTurn == proof { manifest.rawStepsTurn = nil }
+                                            manifest.offeredDailyTurn = nil
+                                        }
+                                    } else if batch.sync.cursors.contains(where: {
+                                        $0.cursorKind == DailyProjectionObservation.cursorPrefix + member.type
+                                            || (member.type == "steps" && $0.cursorKind == StepCountSyncBatchFactory.anchoredCursorKind)
+                                    }) {
+                                        if manifest.dailyQuantityTurns == nil { manifest.dailyQuantityTurns = [:] }
+                                        manifest.dailyQuantityTurns?[member.type] = proof
+                                        if member.type == "steps" { manifest.rawStepsTurn = nil }
+                                    }
                                 }
                             }
                             try persistManifest(manifest)
@@ -858,6 +877,9 @@ extension FileOutbox {
             return try loadManifest() ?? .empty
         }
         if requiresLegacyDirectDrain { throw FileOutboxCompatibilityError.unverifiedDirectLedger }
+        if let cleanQueue, let verifiedManifest, try uploadRevision() == cleanQueue.revision,
+           verifiedManifest.revision == cleanQueue.revision.manifest { return verifiedManifest.value }
+        cleanQueue = nil
         try recoverNutritionSplits()
         try recoverEnqueueTransactionsIfNeeded()
         let loadedManifest = try loadManifest()

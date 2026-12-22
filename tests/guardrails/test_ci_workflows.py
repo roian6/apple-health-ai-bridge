@@ -327,6 +327,7 @@ def test_native_push_gate_rejects_one_bad_worker_or_incomplete_attempt() -> None
             "SCOPE_RESULT": "success",
             "MODE": "full",
             "GITHUB_EVENT_NAME": "push",
+            "GITHUB_REF": "refs/heads/main",
             "GITHUB_RUN_ATTEMPT": "2",
             "SCOPE_ATTEMPT": "2",
             "ATTEMPTS": "2:2:2:2",
@@ -346,7 +347,14 @@ def test_native_push_gate_rejects_one_bad_worker_or_incomplete_attempt() -> None
             attempts = ["2"] * 4
             attempts[index] = stale
             assert not passed(ATTEMPTS=":".join(attempts))
-    assert not passed(MODE="maintenance", **dict.fromkeys(NATIVE_RESULTS, "skipped"))
+    skipped = dict.fromkeys(NATIVE_RESULTS, "skipped")
+    for mode in ("maintenance", "catalog"):
+        assert passed(MODE=mode, **skipped)
+        assert not passed(MODE=mode, SCOPE_ATTEMPT="1", **skipped)
+        assert not passed(MODE=mode, GITHUB_REF="refs/tags/ios-v1", **skipped)
+        assert not passed(MODE=mode, GITHUB_EVENT_NAME="schedule", **skipped)
+        assert not passed(MODE=mode, **{**skipped, "CORE": "failure"})
+    assert not passed(MODE="python", **skipped)
 
 
 def test_selection_keeps_full_events_and_uses_the_same_local_runner() -> None:
@@ -354,6 +362,10 @@ def test_selection_keeps_full_events_and_uses_the_same_local_runner() -> None:
     python = _workflow(PYTHON_WORKFLOW)
     native = _workflow(IOS_WORKFLOW)
     for workflow in (python, native):
+        scope = required_object(required_object(workflow["jobs"])["scope"])
+        checkout = required_object(required_list(scope["steps"])[0])
+        assert required_object(checkout["with"])["fetch-depth"] == 0
+        assert required_object(checkout["with"])["persist-credentials"] is False
         events = required_object(workflow["on"])
         assert required_object(events["pull_request"])["types"] == [
             "opened",
