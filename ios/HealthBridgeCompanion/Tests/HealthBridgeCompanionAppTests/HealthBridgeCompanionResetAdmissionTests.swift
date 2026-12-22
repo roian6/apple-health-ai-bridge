@@ -182,8 +182,8 @@ final class AutomaticReaderEvidenceAppTests: XCTestCase {
         struct Schedule: Decodable { let lastCheck: [String: Date] }
         let bytes = try XCTUnwrap(fixture.defaults.data(forKey: "healthBridge.backgroundSync.schedule"), context)
         let checks = try JSONDecoder().decode(Schedule.self, from: bytes)
-        // Daily shares a type with the earlier successful raw query.
-        XCTAssertEqual(checks.lastCheck[reader.type] != nil, !fails || reader == .daily, context)
+        // An executed raw query spends its turn even on failure. Daily shares the raw type.
+        XCTAssertEqual(Set(checks.lastCheck.keys), [reader.type], context)
     }
 }
 

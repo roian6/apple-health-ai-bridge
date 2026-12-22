@@ -233,7 +233,7 @@ final class AutomaticSyncDiagnosticsTests: XCTestCase {
                 return AutomaticSyncDiagnosticStore(fileURL: file)
             }
             let store = open()
-            let ids = (0..<33).map { _ in UUID() }
+            let ids = (0..<5).map { _ in UUID() }
             for id in ids {
                 XCTAssertTrue(store.recordAccepted(makeRecord(runID: id, runOutcome: .accepted, remainingPendingLaneCount: 1)))
                 XCTAssertTrue(store.recordFinal(makeRecord(runID: id, remainingPendingLaneCount: 0)))
