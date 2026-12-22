@@ -43,7 +43,7 @@ body:
     id: privacy-impact
     attributes:
       label: Data, privacy, and network impact
-      description: Explain affected HealthKit types or local records, new permissions, read-only boundaries, and any network, hosted, telemetry, analytics, advertising, or third-party AI path.
+      description: Describe the impact below. Mark unknowns explicitly.
       placeholder: |
         HealthKit types or local records:
         New permission required: yes/no/unknown
@@ -79,7 +79,7 @@ body:
       label: Alternatives considered
       description: What workaround exists today?
     validations:
-      required: true
+      required: false
 
   - type: checkboxes
     id: safety

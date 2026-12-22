@@ -113,9 +113,10 @@ def test_view_model_registers_and_syncs_unified_automatic_coverage() -> None:
     call = "".join(SwiftLexer(source).views().structure.split())
     assert (
         "syncBackgroundAutomaticQuantityMetrics("
-        "typeCodes:groupedDaily?retirementGenerations.keys.sorted():[typeCode],"
-        "historyDepth:groupedDaily?healthHistoryDepthStore.historyDepth:.lastDays(1),"
-        "pendingGenerationRetirements:retirementGenerations)"
+        "typeCodes:[typeCode],"
+        "historyDepth:usesDailyActivityProjection(typeCode)?"
+        "healthHistoryDepthStore.historyDepth:.lastDays(1),"
+        "pendingGenerationRetirements:exactGeneration)"
     ) in call
 
 
@@ -189,10 +190,13 @@ def test_grants_consume_their_own_queue_without_waiting_for_other_lookups() -> N
 
 def test_missed_observer_recovery_does_not_depend_on_submission_result() -> None:
     admission = _swift_body(AUTOMATIC_SYNC_RUNTIME, "observe")
-    assert (
-        admission.index("viewModel.admitAutomaticSyncObserver(")
-        < admission.index("viewModel.retryObserverRecoveryMarker(scope: scope)")
-        < admission.index("BackgroundRefreshScheduler.armObserverRetry(")
+    assert admission.index("viewModel.admitAutomaticSyncObserver(") < admission.index(
+        "viewModel.retryObserverRecoveryMarker(scope: scope)"
+    )
+    assert "BackgroundRefreshScheduler." not in admission
+    assert "scheduleRefresh(" not in admission
+    assert admission.index("armDeadline(") < admission.index(
+        "viewModel.admitAutomaticSyncObserver("
     )
 
 
@@ -245,8 +249,14 @@ def test_anchored_sleep_uses_receiver_bound_manifest_after_durable_delivery() ->
     assert "SleepSyncBatchFactory.manifestPlan(" in body
     assert "receiverSettingsGeneration: currentReceiverGeneration" in body
     assert "historyDepth: currentHistoryDepth" in body
-    assert "anchorCursorValue: manifestPlan.anchorCursorValue" in body
-    assert "historyStartDate: manifestPlan.historyStartDate" in body
+    header = body.index("sleepManifestStore.loadHeaderForSync")
+    query = body.index("HealthKitSleepReader().readAnchoredSleepChanges(")
+    materialize = body.index("sleepManifestStore.loadManifestForSync")
+    assert header < query < materialize
+    assert "anchorCursorValue: readAnchor" in body
+    assert "historyStartDate: readStart" in body
+    assert "manifestPlan.anchorCursorValue == readAnchor" in body
+    assert "manifestPlan.historyStartDate == readStart" in body
     assert "plan: manifestPlan" in body
     factory = (
         ROOT

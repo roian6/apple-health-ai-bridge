@@ -677,8 +677,8 @@ final class DirectBatchPackerTests: XCTestCase {
             ))
         }
         let reopened = try FileOutbox(directory: root)
-        XCTAssertTrue(try reopened.hasRawStepsTurn(binding: binding, connection: generation, generation: 4))
-        XCTAssertFalse(try reopened.hasRawStepsTurn(binding: binding, connection: generation, generation: 5))
+        XCTAssertEqual(try reopened.repairState(binding: binding, connection: generation).rawAcknowledged["steps"], 4)
+        XCTAssertNil(try reopened.repairState(binding: binding, connection: "other").rawAcknowledged["steps"])
         XCTAssertEqual(try window([held.id]), [daily, deletion])
     }
 }

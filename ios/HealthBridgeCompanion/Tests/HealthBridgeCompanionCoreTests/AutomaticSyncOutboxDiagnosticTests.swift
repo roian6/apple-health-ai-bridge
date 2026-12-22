@@ -24,9 +24,7 @@ final class AutomaticSyncOutboxDiagnosticTests: XCTestCase {
             app: .background, protectedDataAvailable: true, budgetSeconds: 20,
             queued: 4, inFlight: 1, oldestRead: .sixTo24Hours, oldestSealed: .underFifteenMinutes
         ))
-        let plan = AutomaticReadPlan(continuation: ["steps", "hydration", "nike_fuel"],
-                                     priorities: ["hydration": .waitingForCoverage, "nike_fuel": .probe],
-                                     highWater: true)
+        let plan = AutomaticReadPlan(raw: ["steps"], daily: ["hydration"], proven: ["steps"], waiting: ["hydration"])
         draft.noteSelection(plan, highWater: true, held: [])
         draft.noteAttempt(.steps)
         draft.noteQueryStarted()
