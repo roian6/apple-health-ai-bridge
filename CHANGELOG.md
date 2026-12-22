@@ -4,17 +4,35 @@
 
 Changes on `main` may be ahead of the published versions listed below.
 
-### iOS Companion 1.2.4 (59)
+### iOS Companion 1.2.4 (64)
 
-- Automatic Direct sync groups changes into fewer uploads and can continue
-  with independent uploads while another waits. When a HealthKit read is
-  inconclusive, the app waits before retrying. Local diagnostics show sync
-  timing ([#244](https://github.com/roian6/apple-health-ai-bridge/pull/244),
-  [#245](https://github.com/roian6/apple-health-ai-bridge/pull/245)).
-- Direct keeps each queued batch until it verifies the Receiver’s receipt.
-  The app also limits the size of Steps and Sleep batches before queuing them
-  ([#247](https://github.com/roian6/apple-health-ai-bridge/pull/247),
-  [#248](https://github.com/roian6/apple-health-ai-bridge/pull/248)).
+- Direct sync status stays steady between uploads and shows partial progress
+  when work remains. Settings loads optional sync timings in the background
+  and stops pending diagnostic updates on reset or disconnect
+  ([#244](https://github.com/roian6/apple-health-ai-bridge/pull/244),
+  [#258](https://github.com/roian6/apple-health-ai-bridge/pull/258),
+  [#272](https://github.com/roian6/apple-health-ai-bridge/pull/272)).
+- Automatic Sync combines bursts of Apple Health notifications, waits before
+  retrying inconclusive reads and resumes pending work after you unlock
+  your iPhone
+  ([#264](https://github.com/roian6/apple-health-ai-bridge/pull/264),
+  [#275](https://github.com/roian6/apple-health-ai-bridge/pull/275)).
+- Direct and Encrypted iCloud Mailbox use two priority tiers based on which
+  categories have synced records to your Receiver. New changes can keep
+  syncing even when a correction to a daily total has to wait
+  ([#270](https://github.com/roian6/apple-health-ai-bridge/pull/270),
+  [#276](https://github.com/roian6/apple-health-ai-bridge/pull/276)).
+- Direct saves changes before handing them off for background upload. It
+  groups them into fewer batches and keeps each until it verifies the Receiver’s
+  receipt. Independent uploads can continue while another waits
+  ([#245](https://github.com/roian6/apple-health-ai-bridge/pull/245),
+  [#247](https://github.com/roian6/apple-health-ai-bridge/pull/247),
+  [#263](https://github.com/roian6/apple-health-ai-bridge/pull/263)).
+- The app limits Steps and Sleep batch sizes. It can check the upload queue
+  without loading the full correction history and stores Sleep history
+  more compactly without losing stage details or older records
+  ([#248](https://github.com/roian6/apple-health-ai-bridge/pull/248),
+  [#277](https://github.com/roian6/apple-health-ai-bridge/pull/277)).
 - When Apple Health reports an addition and deletion for the same record
   together, the deletion takes precedence. Resetting private sync data
   preserves the order of changes
