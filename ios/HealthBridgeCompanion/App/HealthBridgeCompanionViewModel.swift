@@ -7337,7 +7337,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 calendar: utcCalendar()
             )
             let storedManifest = try await sleepManifestStore.loadHeaderForSync(validate: validate)
-            if let storedManifest { snapshot.storage = storedManifest.revision }
+            if let storedManifest { snapshot.value.storage = storedManifest.revision }
             let sourceMigrationRequired = storedManifest?.consistentSource == false || storedManifest?.sourceKey != sleepSourceKey
             try validate()
             let baselineReservationRequired = storedManifest == nil
@@ -8871,7 +8871,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         legacySleepEvidence = nil
         do {
             header = try await sleepManifestStore.loadHeaderForSync(validate: validate)
-            if let header { snapshot.storage = header.revision }
+            if let header { snapshot.value.storage = header.revision }
             try validate()
             loadedTransition = try await sleepManifestStore.loadPendingForSync(validate: validate)
             try validate()
@@ -8957,14 +8957,14 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             }
         }
 
-        if snapshot.storage.hasManifest, let header, header.sourceKey != sleepSourceKey || !header.consistentSource {
+        if snapshot.value.storage.hasManifest, let header, header.sourceKey != sleepSourceKey || !header.consistentSource {
             if let loadedTransition {
                 let owned = await backgroundOwnsSleepUpload(loadedTransition)
                 if try migrationMustWait(for: loadedTransition, backgroundOwned: owned) { return }
             }
             _ = try sleepResetEpochStore.reserveEpoch(after: header.baselineResetEpoch ?? 0)
             try sleepManifestStore.resetSynchronizationState()
-            snapshot.storage = try sleepManifestStore.revisionForSync()
+            snapshot.value.storage = try sleepManifestStore.revisionForSync()
         }
         try validate()
         privateStorageAdmissionReady = true
