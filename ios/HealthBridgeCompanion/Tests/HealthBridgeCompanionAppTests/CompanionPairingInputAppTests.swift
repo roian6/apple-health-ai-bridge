@@ -524,13 +524,13 @@ final class CompanionPairingInputAppTests: XCTestCase {
         let fixture = try NutritionFixture()
         defer { fixture.cleanup() }
         let originalBinding = try XCTUnwrap(fixture.settings.receiverBindingID)
-        var drainCanFinish = false
+        let drainCanFinish = MainActorBox(false)
         weak var observedViewModel: HealthBridgeCompanionViewModel?
         let viewModel = try await fixture.makeViewModel(terminalBackgroundPayloadDrain: {
-            if drainCanFinish {
+            if drainCanFinish.value {
                 XCTAssertNil(observedViewModel?.setupLinkReplacementFailure)
             }
-            return drainCanFinish
+            return drainCanFinish.value
         })
         observedViewModel = viewModel
         viewModel.pairingImportText = legacySetupMaterial
@@ -552,7 +552,7 @@ final class CompanionPairingInputAppTests: XCTestCase {
         XCTAssertEqual(viewModel.connectionCheckNotice?.isError, false)
         XCTAssertEqual(viewModel.setupLinkReplacementFailure, failure)
 
-        drainCanFinish = true
+        drainCanFinish.value = true
         await viewModel.importPairingText()
 
         XCTAssertNil(viewModel.setupLinkReplacementFailure)
@@ -573,8 +573,8 @@ final class CompanionPairingInputAppTests: XCTestCase {
     func testManualSaveClearsReplacementWarningOnlyAfterVerifiedBindingChange() async throws {
         let fixture = try NutritionFixture()
         defer { fixture.cleanup() }
-        var drainReady = false
-        let (model, warning) = try await makeReplacementWarning(fixture) { drainReady }
+        let drainReady = MainActorBox(false)
+        let (model, warning) = try await makeReplacementWarning(fixture) { drainReady.value }
         let original = try XCTUnwrap(fixture.settings.receiverBindingID)
         let oldURL = fixture.settings.receiverURLString
         let oldToken = try fixture.settings.loadBearerToken()
@@ -586,7 +586,7 @@ final class CompanionPairingInputAppTests: XCTestCase {
         XCTAssertEqual(fixture.settings.receiverBindingID, original)
         XCTAssertEqual(model.setupLinkReplacementFailure, warning)
 
-        drainReady = true
+        drainReady.value = true
         model.receiverURLString = oldURL
         model.bearerToken = oldToken
         await model.saveReceiverSettings()
@@ -609,13 +609,13 @@ final class CompanionPairingInputAppTests: XCTestCase {
     func testConfirmedPrivateResetClearsReplacementWarningAndKeepsSavedReceiver() async throws {
         let fixture = try NutritionFixture()
         defer { fixture.cleanup() }
-        var drainCanFinish = false
+        let drainCanFinish = MainActorBox(false)
         weak var observedViewModel: HealthBridgeCompanionViewModel?
         let (viewModel, warning) = try await makeReplacementWarning(fixture) {
-            if drainCanFinish {
+            if drainCanFinish.value {
                 XCTAssertNotNil(observedViewModel?.setupLinkReplacementFailure)
             }
-            return drainCanFinish
+            return drainCanFinish.value
         }
         observedViewModel = viewModel
         let binding = try XCTUnwrap(fixture.settings.receiverBindingID)
@@ -623,7 +623,7 @@ final class CompanionPairingInputAppTests: XCTestCase {
         let payload = try fixture.enqueueMixed()
         XCTAssertEqual(viewModel.setupLinkReplacementFailure, warning)
 
-        drainCanFinish = true
+        drainCanFinish.value = true
         await viewModel.clearPendingOutbox()
 
         XCTAssertFalse(viewModel.statusIsError)
@@ -679,8 +679,8 @@ final class CompanionPairingInputAppTests: XCTestCase {
     func testBootstrapFinishesDeferredResetAndClearsReplacementWarning() async throws {
         let fixture = try NutritionFixture()
         defer { fixture.cleanup() }
-        var drainCanFinish = false
-        let (viewModel, warning) = try await makeReplacementWarning(fixture) { drainCanFinish }
+        let drainCanFinish = MainActorBox(false)
+        let (viewModel, warning) = try await makeReplacementWarning(fixture) { drainCanFinish.value }
         let binding = try XCTUnwrap(fixture.settings.receiverBindingID)
         let generation = fixture.settings.receiverSettingsGenerationToken
         let payload = try fixture.enqueueMixed()
@@ -690,7 +690,7 @@ final class CompanionPairingInputAppTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: payload.fileURL.path))
         XCTAssertEqual(viewModel.setupLinkReplacementFailure, warning)
 
-        drainCanFinish = true
+        drainCanFinish.value = true
         await viewModel.retryPrivateStorage()
 
         XCTAssertFalse(viewModel.statusIsError)

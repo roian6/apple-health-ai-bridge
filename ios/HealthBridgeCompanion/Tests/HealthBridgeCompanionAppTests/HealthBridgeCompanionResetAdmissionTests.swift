@@ -2343,7 +2343,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
             let entered = expectation(description: "Completion reached the first collector")
             let premature = expectation(description: "Completion escaped the second collector")
             premature.isInverted = true
-            var released = false
+            let released = MainActorBox(false)
             var finalizations = 0
             let waiter = Task { @MainActor in
                 entered.fulfill()
@@ -2351,7 +2351,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
                     finalizations += 1
                     return .retired
                 }
-                if !released { premature.fulfill() }
+                if !released.value { premature.fulfill() }
                 return outcome
             }
             await fulfillment(of: [entered], timeout: 1)
@@ -2360,7 +2360,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
             await fulfillment(of: [premature], timeout: 0.1)
             XCTAssertTrue(barriers.active[1] === next)
             XCTAssertEqual(finalizations, 0)
-            released = true
+            released.value = true
             next.release()
             let outcome = await waiter.value
             XCTAssertEqual(outcome, persisted ? .retired : nil)
@@ -11296,7 +11296,7 @@ private final class DroppedRecoveryDefaults: UserDefaults {
     }
 }
 
-private final class RejectingStartMarkerDefaults: UserDefaults, @unchecked Sendable {
+private final class RejectingStartMarkerDefaults: UserDefaults {
     var reject = false
     var rejectedOutcome = "accepted"
     private(set) var succeededAtRejection: Bool?

@@ -2290,7 +2290,7 @@ private struct MockURLProtocolResponse {
     var holdUntilCancelled: XCTestExpectation? = nil
 }
 
-private final class MockURLProtocol: URLProtocol, @unchecked Sendable {
+private final class MockURLProtocol: URLProtocol {
     nonisolated(unsafe) static var requestHandler: ((URLRequest) throws -> MockURLProtocolResponse)?
     private var held: XCTestExpectation?
 

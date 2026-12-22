@@ -207,7 +207,7 @@ private enum AcceptanceFault: Error, Equatable {
     case unlink
 }
 
-private final class AcceptanceFaultFileManager: FileManager, @unchecked Sendable {
+private final class AcceptanceFaultFileManager: FileManager {
     private let payload: URL
     private let fault: AcceptanceFault
     private var payloadWasUnlinked = false

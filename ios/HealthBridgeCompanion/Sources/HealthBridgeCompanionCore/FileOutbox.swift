@@ -6288,6 +6288,16 @@ public struct SleepSyncStorageRevision: Codable, Equatable, Sendable {
     var hasManifest: Bool { files.first.map { $0 != .missing } ?? false }
 }
 
+// Each operation owns its box so validation closures see the latest successful write.
+@MainActor
+final class MainActorBox<Value> {
+    var value: Value
+
+    init(_ value: Value) {
+        self.value = value
+    }
+}
+
 // This is a rebuildable view, never the authority for an ACK. Both file
 // revisions travel with it so an interrupted journal update cannot hide work.
 public struct SleepSyncHeader: Codable, Sendable {
@@ -6792,13 +6802,13 @@ public enum SleepBaselineRejectionRecovery {
         epochStore: SleepResetEpochStore,
         validate: @escaping @MainActor () throws -> Void = {}
     ) async throws {
-        var revision = try manifestStore.revisionForSync()
+        let revision = MainActorBox(try manifestStore.revisionForSync())
         let items = try outbox.pendingItems()
         let check = { @MainActor in
             try Task.checkCancellation()
             try validate()
             try outbox.requireUploadAdmission()
-            guard try manifestStore.revisionForSync() == revision,
+            guard try manifestStore.revisionForSync() == revision.value,
                   try outbox.pendingItems() == items else { throw CancellationError() }
         }
         guard var pending = try await manifestStore.loadPendingForSync(validate: check) else {
@@ -6828,7 +6838,7 @@ public enum SleepBaselineRejectionRecovery {
         // Avoid journaling a rejection that cannot be recovered.
         _ = try epochStore.pendingRecoveryReservation(after: floor)
         let rejected = pending.markingRejected(minimumResetEpoch: floor)
-        revision = try await manifestStore.savePendingForSync(rejected, validate: check)
+        revision.value = try await manifestStore.savePendingForSync(rejected, validate: check)
         try check()
         matching = try await matchingOutboxItems(rejected, in: outbox, validate: check)
         // Recheck durable capacity after the last suspension, before deleting anything.
