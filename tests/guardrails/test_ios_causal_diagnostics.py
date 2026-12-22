@@ -11,14 +11,22 @@ def test_each_automatic_healthkit_query_has_typed_start_and_result_seams() -> No
     source = (IOS / "App/HealthBridgeCompanionViewModel.swift").read_text()
     for query in (
         "let changes: HealthKitAnchoredStepChanges",
-        "let aggregates: [HealthKitDailyActivityAggregate]",
+        "let aggregates = try await readDailyStatistics(",
         "let changes: HealthKitAnchoredWorkoutChanges",
         "let changes: HealthKitAnchoredSleepChanges",
         "let changes: HealthKitAnchoredQuantityChanges",
     ):
         start = source.index(query)
         assert "noteAutomaticSyncQueryStarted(" in source[start - 180 : start]
-        assert "noteAutomaticSyncQueryResult(" in source[start : start + 900]
+        result = source.index("noteAutomaticSyncQueryResult(", start)
+        assert "noteAutomaticSyncQueryStarted(" not in source[start:result]
+        assert "HealthKitQueryAttempt.current?.markExecuted()" in source[
+            start:result
+        ] or ("readDailyStatistics(" in query)
+    reader = (CORE / "HealthKitStepCountReader.swift").read_text()
+    assert reader.index("healthStore.execute(query)") < reader.index(
+        "HealthKitQueryAttempt.current?.markExecuted()"
+    )
 
 
 def test_local_outbox_evidence_is_not_payload_or_receiver_proof() -> None:

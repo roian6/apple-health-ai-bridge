@@ -543,7 +543,9 @@ public final class OutboxDeliveryCursorFinalizer: OutboxDeliveryCommitFinalizing
         } else {
             shouldWrite = current != checkpoint.cursorValue
         }
-        if shouldWrite {
+        if checkpoint.hasRawRecords == true, let fileStore = cursorStore as? FileSyncCursorStore {
+            try fileStore.savePackedAnchors([checkpoint])
+        } else if shouldWrite {
             try cursorStore.saveCursorValue(
                 checkpoint.cursorValue,
                 receiverBindingID: checkpoint.receiverIdentity,

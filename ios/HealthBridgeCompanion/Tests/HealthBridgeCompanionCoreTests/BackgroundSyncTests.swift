@@ -246,6 +246,38 @@ final class BackgroundSyncTests: XCTestCase {
         XCTAssertEqual(Array(try store.loadPendingObserverTypeCodeGenerations().keys), ["heart_rate"])
     }
 
+    func testRecoveryRetainsNewTimeoutAndRejectsRevokedRegistration() throws {
+        final class Journal: BackgroundObserverDirtinessStoring {
+            var pending: [String: Int] = [:]
+            var duringWrite: (() -> Void)?
+            func loadGenerations() -> [String: Int] { pending }
+            func saveGenerations(_ generations: [String: Int]) {
+                pending = generations
+                duringWrite?()
+            }
+        }
+        let name = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let journal = Journal()
+        let store = BackgroundSyncSettingsStore(userDefaults: defaults, observerDirtinessStore: journal)
+        let marker = store.observerRecovery
+        let ticket = marker.ticket(for: "first")
+        XCTAssertTrue(store.recordMissedObserver(scope: "first"))
+        journal.duringWrite = { XCTAssertTrue(marker.recordWithRetry(ticket)) }
+        try store.recoverMissedObserver(scope: "first", eligible: ["steps"])
+        XCTAssertTrue(store.needsObserverRecovery(scope: "first"))
+        journal.duringWrite = nil
+        try store.recoverMissedObserver(scope: "first", eligible: ["steps"])
+        XCTAssertEqual(journal.pending, ["steps": 2])
+        XCTAssertFalse(store.needsObserverRecovery(scope: "first"))
+
+        marker.revokeTickets()
+        XCTAssertTrue(store.recordMissedObserver(scope: "second"))
+        XCTAssertFalse(marker.recordWithRetry(ticket))
+        XCTAssertTrue(store.needsObserverRecovery(scope: "second"))
+    }
+
     func testPrimaryObserverGenerationsRespectDurableRetiredFloors() throws {
         let suite = "PrimaryObserverFloors.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

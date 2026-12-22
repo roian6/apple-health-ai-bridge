@@ -107,7 +107,49 @@ final class AutomaticSyncDiagnosticsTests: XCTestCase {
         )
     }
 
-    func testStageMeasurementsRequireOptInAndOnlyRecordCatalogLanes() throws {
+    @MainActor
+    func testCompactedMeasuredTailKeepsFinalTimingWhenFullDraftReturns() async throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let file = temporaryFileURL()
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: file.deletingLastPathComponent())
+        }
+        defaults.set(true, forKey: AutomaticSyncDiagnosticStore.timingPreference)
+        let store = AutomaticSyncDiagnosticStore(fileURL: file, preferences: defaults)
+        let draft = AutomaticSyncDiagnosticDraft(reason: .scheduledRefresh)
+        let types = HealthBridgeBackgroundSync.allKnownBackgroundDeliveryHealthTypes.map(\.typeCode)
+        draft.notePlan(typeCodes: Array(types.prefix(11)))
+        XCTAssertEqual(draft.record.causalChain?.lanes.count, 11)
+        let tail = try XCTUnwrap(draft.record.causalChain?.lanes.last?.typeCode)
+        draft.noteOpportunity(.init(app: .background, protectedDataAvailable: true, budgetSeconds: 20,
+                                    queued: 1, inFlight: 0, oldestRead: .unknown, oldestSealed: .unknown))
+        draft.noteAttempt(typeCode: tail)
+        draft.noteQueryStarted()
+        draft.noteQuery(.records, newestSampleAge: nil)
+        let id = UUID()
+        draft.noteQueued(itemIDs: [id], complete: true)
+        XCTAssertTrue(store.recordFinal(draft.record))
+        XCTAssertEqual(store.latestRecord?.causalChain?.lanes.count, 10)
+        XCTAssertEqual(store.latestRecord?.causalChain?.lanes.last?.typeCode, tail)
+        store.updateStage(id.uuidString) { $0.callback(status: 202, metrics: nil, now: Date()) }
+        store.noteFinalized(id.uuidString, callback: .now)
+        _ = await store.loadPresentation(timings: true)
+        XCTAssertEqual(store.latestRecord?.causalChain?.lanes.last?.timing?.stage, .finalized)
+        XCTAssertTrue(store.noteDelivery(itemID: id, outcome: .accepted))
+        XCTAssertTrue(store.recordFinal(draft.record))
+        let lanes = try XCTUnwrap(store.latestRecord?.causalChain?.lanes)
+        XCTAssertEqual(lanes.last?.typeCode, tail)
+        XCTAssertEqual(lanes.last?.timing?.stage, .finalized)
+        XCTAssertEqual(lanes.last?.timing?.response, .success)
+        XCTAssertEqual(lanes.last?.delivery, .accepted)
+        XCTAssertTrue(lanes.last?.pendingItems.isEmpty == true)
+        XCTAssertTrue(lanes.dropLast().allSatisfy { $0.timing == nil })
+    }
+
+    @MainActor
+    func testStageMeasurementsRequireOptInAndOnlyRecordCatalogLanes() async throws {
         let name = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
         let url = temporaryFileURL()
@@ -125,6 +167,7 @@ final class AutomaticSyncDiagnosticsTests: XCTestCase {
             store.measure(.pending, types: types, now: now.addingTimeInterval(tick),
                           ages: ["heart_rate": .oneToSixHours])
         }
+        _ = await store.loadPresentation(timings: true)
         let saved = try XCTUnwrap(store.measurement(.pending, type: "heart_rate"))
         XCTAssertEqual(saved.count, 2)
         XCTAssertEqual(saved.latest, now.addingTimeInterval(1))

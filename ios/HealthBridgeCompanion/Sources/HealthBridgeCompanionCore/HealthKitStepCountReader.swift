@@ -57,6 +57,16 @@ public enum HealthKitAnchorCursorCodec {
     }
 }
 
+// A reader can fail validation or be cancelled before HKHealthStore.execute.
+// Carry the attempt across executor hops without changing HealthKit callbacks.
+final class HealthKitQueryAttempt: @unchecked Sendable {
+    @TaskLocal static var current: HealthKitQueryAttempt?
+    private let lock = NSLock()
+    private var started = false
+    var executed: Bool { lock.withLock { started } }
+    func markExecuted() { lock.withLock { started = true } }
+}
+
 private final class HealthKitQueryContinuationState<Value>: @unchecked Sendable {
     private let lock = NSLock()
     private var continuation: CheckedContinuation<Value, Error>?
@@ -77,6 +87,7 @@ private final class HealthKitQueryContinuationState<Value>: @unchecked Sendable 
         self.continuation = continuation
         self.query = query
         healthStore.execute(query)
+        HealthKitQueryAttempt.current?.markExecuted()
         lock.unlock()
     }
 
