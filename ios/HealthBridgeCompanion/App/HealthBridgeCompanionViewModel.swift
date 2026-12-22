@@ -111,7 +111,58 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     @Published internal var backgroundActivity = (inFlight: 0, settling: false)
     var backgroundInFlightCount: Int { backgroundActivity.inFlight }
 
-    var automaticSyncTimingSummary: String { automaticSyncDiagnosticStore.timingSummary }
+    @Published private(set) var automaticSyncTimingSummary = ""
+    @Published private(set) var automaticSyncLaneDetails = ""
+    private var diagnosticsRevision: UInt64 = 0
+    private var showingTimings = false
+
+    @discardableResult
+    func showActivityDiagnostics(advanced: Bool, timings: Bool) -> Task<Void, Never>? {
+        diagnosticsRevision += 1
+        let revision = diagnosticsRevision
+        if !timings && !automaticSyncDiagnosticStore.timingEnabled {
+            automaticSyncDiagnosticStore.invalidateTimings(reset: false)
+        }
+        showingTimings = advanced && timings
+        if !showingTimings, !automaticSyncTimingSummary.isEmpty { automaticSyncTimingSummary = "" }
+        guard advanced, timings || automaticSyncLaneDetails.isEmpty else { return nil }
+        return Task { [weak self, automaticSyncDiagnosticStore] in
+            let presentation = await automaticSyncDiagnosticStore.loadPresentation(timings: timings)
+            guard let self, revision == diagnosticsRevision else { return }
+            if let lanes = presentation.lanes, backgroundSyncStore.lastRun?.outcome != .accepted {
+                publishLanes(lanes)
+            }
+            if automaticSyncTimingSummary != presentation.timing {
+                automaticSyncTimingSummary = presentation.timing
+            }
+        }
+    }
+
+    private func publishLanes(_ summary: String) {
+        let parts = summary.components(separatedBy: "; lanes=")
+        let details = parts.count > 1 ? parts[1] : ""
+        if automaticSyncLaneDetails != details { automaticSyncLaneDetails = details }
+        if automaticSyncLaneDiagnosticLine != parts[0] { automaticSyncLaneDiagnosticLine = parts[0] }
+    }
+
+    internal func publishDiagnostic(_ record: AutomaticSyncDiagnosticRecord) {
+        diagnosticsRevision += 1
+        publishLanes(record.latestLaneSummary)
+        if showingTimings, record.runOutcome != .accepted { showActivityDiagnostics(advanced: true, timings: true) }
+    }
+
+    // Reset and connection changes await tracked tasks with admission closed.
+    // Their cleanup must not start another checkpoint behind the revoked writer.
+    internal var automaticSyncDiagnosticsRevoked: Bool {
+        terminalRecoveryRequestIsActive || taskUIPublicationIsSuppressed
+    }
+
+    internal func invalidateActivityDiagnostics() {
+        diagnosticsRevision += 1
+        automaticSyncDiagnosticStore.invalidateTimings()
+        if !automaticSyncTimingSummary.isEmpty { automaticSyncTimingSummary = "" }
+        publishLanes("No automatic-sync lane diagnostic recorded.")
+    }
 
     internal var inFlightCount: Int {
         if usesMailboxTransport { return hasPublishedMailboxItem ? 1 : 0 }
@@ -311,14 +362,24 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
                 viewModel: self, expectedGeneration: owner.receiverGeneration
             )
         }
-        uploader.flightChanged = { [weak self] in
-            guard let self else { return }
+        var busyScope: String?
+        uploader.flightChanged = { [weak self, weak uploader] generation in
+            guard let self, let uploader, self.backgroundUploader === uploader else { return }
             let queue = try? self.outbox?.pendingQueueSnapshot()
             if let queue { self.pendingOutboxCount = queue.count }
             self.refreshBackgroundActivity(pendingItems: queue?.items, reportHold: true)
             self.manualUploadWaiter?.yield(())
+            let scope = self.automaticSyncConnectionGeneration
+            let settled = busyScope == scope
+            busyScope = self.backgroundActivity.inFlight > 0 || self.backgroundActivity.settling ? scope : nil
+            if settled, busyScope == nil, let generation, generation == uploader.refillGeneration,
+               uploader.automaticContinuationAdmissionIsOpen,
+               self.manualDirectForeground == nil, self.protectedDataAvailable() {
+                self.automaticSyncRuntime?.continueAfterUploads()
+            }
         }
         refreshBackgroundActivity()
+        if backgroundInFlightCount > 0 || backgroundActivity.settling { busyScope = automaticSyncConnectionGeneration }
     }
 
     enum DirectExecutionContext {
@@ -348,23 +409,23 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     #endif
     var inlineTimeLimit: TimeInterval = 25
     var directRetryNow: () -> Date = Date.init
-    internal var reservedDirectTurn: String?
+    internal var dailyCandidates = Set<String>()
+    internal var rawConfirmed: [String: Int] = [:]
+    internal var provenNutrition = Set<String>()
     internal var inlineDeadline: ContinuousClock.Instant?
     internal var inlineRemaining: Int?
     internal var retainedOwners = Set<String>()
     internal var directPacker: DirectBatchPacker?
     internal var sealedSequences = 0
     internal var sealedFiles = 0
+    internal var activeLaunch = false
     var canStartDirectRead: Bool {
-        guard canContinueManualDirect else { return false }
+        guard protectedDataAvailable(), canContinueManualDirect else { return false }
         guard let directPacker else { return true }
-        // Admit complete factory sequences. Never truncate a chunked
-        // transaction to fit the ordinary four-sequence collection budget.
-        // An overdue shared-anchor read needs two files. Leave its daily
-        // slot free until raw is acknowledged and the second pass begins.
-        let reserveDaily = reservedDirectTurn == "steps" && automaticDirectRawStepsGeneration != nil
-            && automaticDirectReentryTypes == nil
-        let limit = reserveDaily ? 3 : 4
+        // Active launches can drain successive windows as uploads retire.
+        // Never truncate a factory sequence to fit a collection budget.
+        if activeLaunch { return !requiresHandoff && (try? directHighWater()) == false }
+        let limit = requiresHandoff ? AutomaticReadPlan.fileLimit : 4
         #if os(iOS)
         if requiresHandoff {
             guard directApplicationState().remaining > 0.5, (try? directHighWater()) == false else { return false }
@@ -376,7 +437,6 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     internal var automaticDirectPendingTypes: Set<String>?
     internal var automaticDirectReentryTypes: Set<String>?
     internal var automaticDirectDeferredTypes: Set<String> = []
-    internal var automaticDirectRawStepsGeneration: Int?
     internal var bootstrapCompleted = false
     internal var backgroundSyncPreferenceGeneration: UInt64 = 0
     internal var automaticSyncPreferenceTask: Task<Void, Never>?
@@ -478,21 +538,27 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     internal lazy var manualSyncProcessor = ManualSyncProcessor(viewModel: self)
     internal weak var automaticSyncRuntime: AutomaticSyncRuntime?
     internal var backgroundAutomaticSyncFailure: AutomaticSyncDiagnosticFailure?
-    private(set) var automaticReadWasLocked = false
+    var protectedDataAvailable: () -> Bool = {
+        #if os(iOS)
+        UIApplication.shared.isProtectedDataAvailable
+        #else
+        true
+        #endif
+    }
+
+    // Scoped to the current collection only. No subsequent grant consults it.
+    internal enum AutomaticReadPhase { case idle, inaccessible }
+    internal var automaticReadPhase = AutomaticReadPhase.idle
+    internal var readInterruptedByProtection: Bool { automaticReadPhase == .inaccessible }
 
     internal var protectedDataUnlockedAt: Date?
-    internal var selectedProbes: Set<String>?
 
     func noteProtectedDataUnlock() {
         protectedDataUnlockedAt = Date()
     }
 
-    func resumeAutomaticReadsAfterUnlock() {
-        if automaticReadWasLocked { backgroundSyncStore.resumeDeferredReads() }
-        automaticReadWasLocked = false
-    }
-
     func stage(_ event: AutomaticSyncDiagnosticStore.Stage, _ lane: String, at time: Date? = nil) {
+        guard !automaticSyncDiagnosticsRevoked else { return }
         automaticSyncDiagnosticStore.measure(event, types: [lane], now: time ?? directRetryNow())
     }
 
@@ -509,7 +575,6 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     }
 
     internal var backgroundAutomaticSyncQuerySucceeded = false
-    internal var backgroundAutomaticSyncUnknownStatistics = false
     internal var lastOutboxNotice = ""
     #if canImport(HealthKit)
     internal var automaticSyncActiveObserverCount = 0
@@ -741,8 +806,7 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
             self.automaticSyncLaneDiagnosticLine =
                 "Previous automatic-sync run was interrupted after acceptance; final diagnostic unavailable."
         } else {
-            self.automaticSyncLaneDiagnosticLine = automaticSyncDiagnosticStore.latestRecord?
-                .latestLaneSummary ?? "No automatic-sync lane diagnostic recorded."
+            self.automaticSyncLaneDiagnosticLine = "No automatic-sync lane diagnostic recorded."
         }
         self.publishedPendingOutboxCount = (try? outbox?.pendingQueueSnapshot().count) ?? 0
         self.acceptedFinalizationHold = try? outbox?.acceptedFinalizationHold()
@@ -779,6 +843,9 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         do {
             #if os(iOS)
             if let outbox, try settingsStore.directUploadSnapshot() != nil {
+                let resumeDiagnostics = automaticSyncDiagnosticStore.suspendRecording()
+                defer { resumeDiagnostics() }
+                automaticSyncDiagnosticStore.invalidateTimings()
                 try await backgroundUploader.settleReceiptsBeforeDisconnect(in: outbox)
             }
             #endif
@@ -1142,6 +1209,10 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
     }
 
     internal var unconfirmedObserverRecovery: String?
+
+    func needsObserverRecovery(scope: String) -> Bool {
+        unconfirmedObserverRecovery == scope || backgroundSyncStore.needsObserverRecovery(scope: scope)
+    }
     #if os(iOS)
     #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
     var beforeDirectSchedulingSnapshot: (() -> Void)?
@@ -1159,9 +1230,9 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
         let underlyingError = storageFailure?.underlyingError ?? error
         #if canImport(HealthKit)
         if resolvedStage == .read, (underlyingError as? HKError)?.code == .errorDatabaseInaccessible {
-            automaticReadWasLocked = true
+            automaticReadPhase = .inaccessible
             outbox?.automaticSyncDiagnosticDraft?.noteLocked()
-            automaticSyncDiagnosticStore.noteEvent(.lockedRead)
+            if !automaticSyncDiagnosticsRevoked { automaticSyncDiagnosticStore.noteEvent(.lockedRead) }
         }
         #endif
         let failure = AutomaticSyncDiagnosticFailure.classified(

@@ -220,6 +220,7 @@ extension HealthBridgeCompanionViewModel {
             try noteAutomaticSyncQueryStarted(executionMode: executionMode)
             let changes: HealthKitAnchoredStepChanges
             if let readAnchoredStepChanges {
+                HealthKitQueryAttempt.current?.markExecuted()
                 changes = try await readAnchoredStepChanges(
                     anchorCursorValue, queryPlan.queryStart, now
                 )
@@ -297,7 +298,8 @@ extension HealthBridgeCompanionViewModel {
                     sourceKey: sourceKey,
                     cursorKind: checkpointKind,
                     cursorValue: changes.anchorCursorValue,
-                    coreLaneUploadProof: shouldPersistSharedProgress && uploadedRecords ? .steps : nil
+                    coreLaneUploadProof: shouldPersistSharedProgress && uploadedRecords ? .steps : nil,
+                    hasRawRecords: uploadedRecords
                 )
                 : nil
             try requireCurrentReceiverSyncProgressScope(progressScope)
@@ -319,16 +321,6 @@ extension HealthBridgeCompanionViewModel {
                     cursorKind: MailboxStepsProjectionTurn.cursorKind
                 )
             }
-            var canProjectBehindRaw = usesAutomaticFallback && target.route != .mailbox
-            #if os(iOS)
-            // A handed-off upload has no inline ACK pass. Start it immediately,
-            // then journal daily coverage behind raw while the collector still
-            // owns the FIFO. Only the daily ACK can retire this generation.
-            if executionMode == .automatic, target.route != .mailbox,
-               deliveryResult.directUpload == nil, await automaticDirectHandoff?() == true {
-                canProjectBehindRaw = true
-            }
-            #endif
             try requireCurrentReceiverSyncProgressScope(
                 progressScope,
                 deliveryGeneration: deliveryResult.connectionGeneration
@@ -346,10 +338,7 @@ extension HealthBridgeCompanionViewModel {
                 outboxNotice: outboxNotice
             )
             return deliveryResult.directUpload == nil
-                ? .queued(
-                    hasRecords: uploadedRecords,
-                    canProjectBehindRaw: canProjectBehindRaw
-                )
+                ? .queued(hasRecords: uploadedRecords)
                 : .accepted(hasRecords: uploadedRecords)
         } catch {
             noteBackgroundAutomaticSyncFailure(
@@ -394,6 +383,7 @@ extension HealthBridgeCompanionViewModel {
         typeCodes: [String], start: Date, end: Date, calendar: Calendar
     ) async throws -> [HealthKitDailyActivityAggregate] {
         if let readDailyActivityAggregates, manualDirectForeground == nil {
+            HealthKitQueryAttempt.current?.markExecuted()
             return try await readDailyActivityAggregates(typeCodes, start, end, calendar)
         }
         let reader = HealthKitGenericQuantityReader()
@@ -402,6 +392,7 @@ extension HealthBridgeCompanionViewModel {
         ) { entry in
             guard self.canContinueManualDirect else { throw CancellationError() }
             if let read = self.readDailyActivityAggregates {
+                HealthKitQueryAttempt.current?.markExecuted()
                 return try await read([entry.typeCode], start, end, calendar)
             }
             return try await reader.readDailyActivityAggregates(entry: entry, start: start, end: end, calendar: calendar)
@@ -475,13 +466,15 @@ extension HealthBridgeCompanionViewModel {
                 receiverBindingID: receiverBindingID, sourceKey: sourceKey, typeCodes: typeCodes
             )
             let start = min(replayStart, repairStart ?? replayStart)
-            if executionMode == .automatic, requiresHandoff, !canStartDirectRead { return .heldForProgress }
+            if executionMode == .automatic, requiresHandoff {
+                guard canStartDirectRead else { return .heldForProgress }
+            }
             let observationOrder = try outbox.reserveDailyProjectionObservation(
                 for: observationOwner(receiverBindingID), directTypes: target.route == .mailbox ? [] : typeCodes
             )
             failureStage = .read
             try noteAutomaticSyncQueryStarted(executionMode: executionMode)
-            let aggregates: [HealthKitDailyActivityAggregate] = try await readDailyStatistics(
+            let aggregates = try await readDailyStatistics(
                 typeCodes: typeCodes, start: start, end: end, calendar: calendar
             )
             guard canContinueManualDirect else { throw CancellationError() }
@@ -510,11 +503,10 @@ extension HealthBridgeCompanionViewModel {
             }
             let hasValues = !aggregateBatch.samples.isEmpty
             try validateDurableEnqueue()
-            if !hasValues, executionMode == .automatic { backgroundAutomaticSyncUnknownStatistics = true }
             try outbox.noteProjectionStatisticsWindow(
                 batch: aggregateBatch, order: observationOrder, receiverBindingID: receiverBindingID,
                 typeCodes: typeCodes, start: start, end: end, calendar: calendar,
-                directGenerations: target.route == .mailbox ? [:] : pendingGenerationRetirements,
+                directGenerations: pendingGenerationRetirements,
                 history: observedHistory
             )
             var batch = aggregateBatch
@@ -531,9 +523,6 @@ extension HealthBridgeCompanionViewModel {
                 pendingGenerationRetirements, batch: batch, order: observationOrder,
                 receiverBindingID: receiverBindingID
             )
-            if executionMode == .automatic, coveredRetirements.count < pendingGenerationRetirements.count {
-                backgroundAutomaticSyncUnknownStatistics = true
-            }
 
             statusMessage = target.uploadStatus("\(batch.samples.count) daily activity total(s)")
             failureStage = .encoding
@@ -809,6 +798,7 @@ extension HealthBridgeCompanionViewModel {
             let workoutReader = HealthKitWorkoutReader()
             let changes: HealthKitAnchoredWorkoutChanges
             if let readAnchoredWorkoutChanges {
+                HealthKitQueryAttempt.current?.markExecuted()
                 changes = try await readAnchoredWorkoutChanges(anchorCursorValue, queryPlan.queryStart, now)
             } else {
                 changes = try await workoutReader.readAnchoredWorkoutChanges(
@@ -897,19 +887,16 @@ extension HealthBridgeCompanionViewModel {
                     : "\(batch.workouts.count) workout add/update(s), \(batch.deletedRecords.count) workout deletion(s)"
             statusMessage = target.uploadStatus(uploadDescription)
             let anchorCountsAsUploaded = uploadedRecords || uploadedHistoricalWorkouts
-            let shouldPersistAnchorCursor = shouldPersistSharedProgress
-                && CoreLaneSyncCursorPolicy.shouldPersistCursor(
-                    uploadedRecords: anchorCountsAsUploaded,
-                    hasUploadedRecords: hasUploadedWorkoutRecords
-                )
+            let shouldPersistAnchorCursor = anchorCountsAsUploaded || (shouldPersistSharedProgress && hasUploadedWorkoutRecords)
             let cursorCheckpoint = shouldPersistAnchorCursor
                 ? FileOutboxCursorCheckpoint(
                     receiverIdentity: receiverBindingID,
                     sourceKey: sourceKey,
-                    cursorKind: WorkoutSyncBatchFactory.anchoredCursorKind,
+                    cursorKind: shouldPersistSharedProgress ? WorkoutSyncBatchFactory.anchoredCursorKind
+                        : GenericQuantitySyncBatchFactory.automaticAnchoredCursorKind(for: "workout"),
                     cursorValue: changes.anchorCursorValue,
-                    coreLaneUploadProof: anchorCountsAsUploaded ? .workouts : nil,
-                    workoutHistoryStart: acknowledgedCoverageCandidate
+                    coreLaneUploadProof: shouldPersistSharedProgress && anchorCountsAsUploaded ? .workouts : nil,
+                    workoutHistoryStart: acknowledgedCoverageCandidate, hasRawRecords: anchorCountsAsUploaded
                 )
                 : nil
             failureStage = .transport

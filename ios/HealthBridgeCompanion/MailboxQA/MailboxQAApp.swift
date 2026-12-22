@@ -26,7 +26,7 @@ struct HealthBridgeCompanionMailboxQAApp: App {
             )
             .task {
                 guard let url = launchInvocationURL else { return }
-                await invocation.handle(url)
+                _ = await invocation.handle(url)
             }
             .onOpenURL { url in
                 Task {

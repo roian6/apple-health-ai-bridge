@@ -307,7 +307,7 @@ extension HealthBridgeCompanionViewModel {
             return
         }
         let taskID = UUID()
-        let task = Task { @MainActor in
+        let task = automaticSyncDiagnosticStore.trackedTask {
             await automaticSyncRuntime.runManualSync()
         }
         trackedSyncTasks[taskID] = task
@@ -448,14 +448,12 @@ extension HealthBridgeCompanionViewModel {
 
     internal func collectAutomaticDirectTypes(
         _ processPendingTypes: @escaping AutomaticSyncEngine.ProcessPendingTypes,
-        reentryTypes: Set<String>?,
-        acknowledgedRawStepsGeneration: Int?
+        reentryTypes: Set<String>?
     ) async throws -> (
         processing: Result<Bool, Error>,
         deferredTypes: Set<String>,
         enqueuedPayloads: Bool,
-        handedOff: Bool,
-        rawStepsGeneration: Int?
+        handedOff: Bool
     ) {
         var handedOff = false
         #if os(iOS)
@@ -508,14 +506,12 @@ extension HealthBridgeCompanionViewModel {
             self.automaticDirectPendingTypes = pendingTypes.union(stagedTypes ?? Set(self.automaticSyncSelectedEligibleTypeCodes()))
             self.automaticDirectReentryTypes = reentryTypes
             self.automaticDirectDeferredTypes = []
-            self.automaticDirectRawStepsGeneration = acknowledgedRawStepsGeneration
             defer {
                 self.directPacker = nil
                 self.collectingGenerations = [:]
                 self.automaticDirectPendingTypes = nil
                 self.automaticDirectReentryTypes = nil
                 self.automaticDirectDeferredTypes = []
-                self.automaticDirectRawStepsGeneration = nil
             }
             #if os(iOS)
             defer {
@@ -551,12 +547,12 @@ extension HealthBridgeCompanionViewModel {
                     }
                 }
                 guard lastAttempt != self.sealedSequences,
-                      (self.trustedPendingOutboxCount() ?? 0) > 0 else { return handedOff }
+                      self.sealedSequences > 0 || !items.isEmpty else { return handedOff }
                 lastAttempt = self.sealedSequences
                 let publication = await self.publishAutomaticDirectUploads(outbox, to: target, barrier: barrier)
                 self.retainedOwners.formUnion(publication.resumed)
                 handedOff = !self.retainedOwners.isEmpty
-                self.refreshBackgroundActivity()
+                self.refreshPendingOutboxCount()
                 return handedOff
             }
             if !items.isEmpty { _ = await self.automaticDirectHandoff?() }
@@ -574,12 +570,11 @@ extension HealthBridgeCompanionViewModel {
                 #else
                 try self.sealStagedQuantities(into: outbox, target: target)
                 #endif
-                self.refreshPendingOutboxCount()
                 #if os(iOS)
                 _ = await self.automaticDirectHandoff?()
                 #endif
-                if handedOff, !self.requiresHandoff, reentryTypes == nil {
-                    // URLSession owns delivery and cannot resume HealthKit collection.
+                if !self.requiresHandoff { self.refreshPendingOutboxCount() }
+                if (handedOff || self.requiresHandoff), self.hasCapabilityBudget, reentryTypes == nil {
                     // Check receiver support once independent reads are safely queued.
                     // Same-lane progress still has to wait for its FIFO acknowledgment.
                     let independent = self.automaticDirectDeferredTypes
@@ -613,8 +608,7 @@ extension HealthBridgeCompanionViewModel {
                 processing.flatMap { processed in enqueuedPayloads.map { _ in processed } },
                 self.automaticDirectDeferredTypes,
                 (try? enqueuedPayloads.get()) == true,
-                handedOff,
-                self.automaticDirectRawStepsGeneration
+                handedOff
             )
         }
     }
@@ -633,15 +627,20 @@ extension HealthBridgeCompanionViewModel {
             guard let owner = self.automaticDirectOwner, self.trackedSyncTasks[owner]?.isCancelled == false else { return false }
             return self.directOutboxTransferRequestCount == 1
                 && self.automaticDirectPendingTypes != nil
-                && self.automaticSyncRuntimeIsReady && self.terminalPayloadActionAdmissionIsOpen
-                && self.outbox === outbox && (try? self.capturePayloadDeliveryTarget()) == target
-                && (try? self.settingsStore.directUploadSnapshot()) == scope
+                && self.localAutomaticSyncPrerequisitesReady && !self.hasPendingPairing && self.terminalPayloadActionAdmissionIsOpen
+                && self.backgroundSyncRequestedEnabled && self.backgroundSyncEnabled
+                && self.missingObservationOrder == nil && self.outbox === outbox
+                && URL(string: self.receiverURLString) == url
+                && self.connectionTerminalBarrier.allowsPostResponseMutation(
+                    capturedGeneration: target.generation, currentGeneration: scope.generation)
         }
         guard allowed() else { return DirectUploadPublication() }
         do {
             if let scheduleDirectBackgroundUploads {
                 let publication = try await scheduleDirectBackgroundUploads()
-                if allowed() { outbox.noteDirectHandoff(publication.resumed, generation: scope.generation) }
+                if allowed(), (try? settingsStore.directUploadSnapshot()) == scope {
+                    outbox.noteDirectHandoff(publication.resumed, generation: scope.generation)
+                }
                 return publication
             }
             return try await backgroundUploader.schedulePendingUploads(

@@ -108,7 +108,6 @@ extension HealthBridgeCompanionViewModel {
     }
 
     internal enum QuantityCollectionAdmission {
-        case directObservation(AutomaticSyncTypeResult)
         case attempted
         case enqueuedMailboxWork
         case heldForReceiverSupport
@@ -230,21 +229,6 @@ extension HealthBridgeCompanionViewModel {
                     try requireCurrentReceiverSyncProgressScope(progressScope)
                     try requireCurrentPayloadDeliveryTarget(target)
                     guard let outbox else { throw CompanionPrivateStorageError.outboxUnavailable }
-                    if mode == .background, automaticDirectPendingTypes != nil, usesDailyActivityProjection(typeCode),
-                       let pending = pendingGenerationRetirements[typeCode],
-                       let earned = try outbox.takeDailyQuantityTurn(
-                           type: typeCode, binding: receiverBindingID, connection: target.generation, pending: pending
-                       ) {
-                        collectingGenerations[typeCode] = earned
-                        let daily = await performDailyActivityAggregates(
-                            typeCodes: [typeCode], executionMode: .automatic,
-                            pendingGenerationRetirements: [typeCode: earned]
-                        )
-                        try requireCurrentReceiverSyncProgressScope(progressScope)
-                        try requireCurrentPayloadDeliveryTarget(target)
-                        if case .directObservation(let result, _) = daily { return .directObservation(result) }
-                        return .heldForProgress(typeCodes: [typeCode])
-                    }
                     let projectsMailboxRaw = mode == .background && target.route == .mailbox && usesDailyActivityProjection(typeCode)
                     let currentTurn = {
                         try outbox.mailboxDailyProjectionTurn(
@@ -257,28 +241,6 @@ extension HealthBridgeCompanionViewModel {
                         try self.requireCurrentPayloadDeliveryTarget(target)
                         try self.requireNoPendingAutomaticMailboxProgressHold(typeCode: typeCode, outbox: outbox)
                         if projectsMailboxRaw, try currentTurn() != turn { throw AutomaticSyncProgressHold() }
-                    }
-                    if let turn {
-                        let projection = await performDailyActivityAggregates(
-                            typeCodes: [typeCode], executionMode: mode.executionMode,
-                            pendingGenerationRetirements: pendingGenerationRetirements.filter {
-                                $0.key == typeCode && $0.value == turn.observerGeneration
-                            },
-                            projectionTurn: turn, validateDurableEnqueue: validateMailboxProgress
-                        )
-                        try requireCurrentReceiverSyncProgressScope(progressScope)
-                        try requireCurrentPayloadDeliveryTarget(target)
-                        switch projection {
-                        case .failed:
-                            progressHeldTypeCodes.insert(typeCode)
-                            try validateMailboxProgress()
-                        case .heldForProgress:
-                            progressHeldTypeCodes.insert(typeCode)
-                            continue
-                        case .noPayload, .accepted, .queued, .directObservation:
-                            admission = .enqueuedMailboxWork
-                            continue
-                        }
                     }
                     let sharedCursorValue = try cursorStore.cursorValue(
                         receiverBindingID: receiverBindingID,
@@ -341,6 +303,7 @@ extension HealthBridgeCompanionViewModel {
                     try noteAutomaticSyncQueryStarted(executionMode: mode.executionMode)
                     let changes: HealthKitAnchoredQuantityChanges
                     if let readAnchoredQuantityChanges {
+                        HealthKitQueryAttempt.current?.markExecuted()
                         changes = try await readAnchoredQuantityChanges(
                             queryPlan.canonicalTypeCode, cursorOwnership.cursorValue,
                             queryPlan.predicateStart, now
@@ -378,6 +341,11 @@ extension HealthBridgeCompanionViewModel {
                             activeSampleCount: changes.samples.count,
                             deletedSampleCount: changes.deletedSamples.count
                         )
+                    // A legacy cursor can represent only deletions. Advancing it
+                    // through an empty window cannot earn a speculative repair.
+                    if mode == .background, usesDailyActivityProjection(typeCode),
+                       !dailyCandidates.contains(typeCode), changes.samples.isEmpty,
+                       changes.deletedSamples.isEmpty { continue }
                     let rawBatches = GenericQuantitySyncBatchFactory.makeAnchoredQuantityBatches(
                         changes: changes,
                         generatedAt: now,
@@ -392,7 +360,7 @@ extension HealthBridgeCompanionViewModel {
                         end: now, calendar: .current
                     )
                     guard !batches.isEmpty else {
-                        if turn != nil { continue }
+                        guard mode == .foreground else { continue }
                         let projection = await reaggregateActivityIfNeeded(
                             typeCode: typeCode, executionMode: mode.executionMode,
                             retirements: pendingGenerationRetirements, validateDurableEnqueue: validateMailboxProgress
@@ -400,9 +368,6 @@ extension HealthBridgeCompanionViewModel {
                         if case .heldForProgress = projection { progressHeldTypeCodes.insert(typeCode) }
                         try requireCurrentReceiverSyncProgressScope(progressScope)
                         try requireCurrentPayloadDeliveryTarget(target)
-                        if case .directObservation(let result, _) = projection {
-                            return .directObservation(result)
-                        }
                         continue
                     }
 
@@ -418,7 +383,8 @@ extension HealthBridgeCompanionViewModel {
                             receiverIdentity: receiverBindingID,
                             sourceKey: sourceKey,
                             cursorKind: cursorOwnership.cursorKind,
-                            cursorValue: changes.anchorCursorValue
+                            cursorValue: changes.anchorCursorValue,
+                            hasRawRecords: batches.contains { !$0.samples.isEmpty }
                         )
                         : nil
                     failureStage = .transport
@@ -433,7 +399,7 @@ extension HealthBridgeCompanionViewModel {
                         // lifetime on HTTP before later selected lanes can journal.
                         // Daily activity retains its raw-before-projection acceptance.
                         deferDirectDelivery: mode == .background
-                            && !HealthBridgeBackgroundSync.dailyActivityTypeCodes.contains(typeCode),
+                            && !usesDailyActivityProjection(typeCode),
                         packQuantity: true,
                         validateDurableEnqueue: validateMailboxProgress,
                         // Nutrition has no separate daily-activity owner; its receipt retires this generation.
@@ -450,7 +416,7 @@ extension HealthBridgeCompanionViewModel {
                     try requireCurrentPayloadDeliveryTarget(target)
                     if projectsMailboxRaw {
                         admission = .enqueuedMailboxWork
-                    } else if automaticDirectPendingTypes == nil || deliveryResult.directUpload != nil {
+                    } else if mode == .foreground {
                         await reaggregateActivityIfNeeded(
                             typeCode: typeCode, executionMode: mode.executionMode,
                             retirements: pendingGenerationRetirements
@@ -514,6 +480,7 @@ extension HealthBridgeCompanionViewModel {
                         error: error,
                         executionMode: mode.executionMode
                     )
+                    if readInterruptedByProtection { return .attempted }
                     let name = displayNamesByTypeCode[typeCode] ?? typeCode
                     skippedMetricDescriptions.append("\(name) — \(supportedMetricSkipReason(error))")
                 }
@@ -699,6 +666,7 @@ extension HealthBridgeCompanionViewModel {
             }
             if typeCode == HealthBridgeHealthType.workouts.typeCode {
                 return pendingCursorKinds.contains(WorkoutSyncBatchFactory.anchoredCursorKind)
+                    || pendingCursorKinds.contains(GenericQuantitySyncBatchFactory.automaticAnchoredCursorKind(for: typeCode))
             }
             return pendingCursorKinds.contains(GenericQuantityForegroundSyncPolicy.cursorKind(for: typeCode))
                 || pendingCursorKinds.contains(GenericQuantitySyncBatchFactory.anchoredCursorKind(for: typeCode))
@@ -706,7 +674,7 @@ extension HealthBridgeCompanionViewModel {
         })
     }
 
-    private func requireNoPendingAutomaticMailboxProgressHold(
+    internal func requireNoPendingAutomaticMailboxProgressHold(
         typeCode: String, outbox: FileOutbox
     ) throws {
         if try automaticMailboxHeldTypeCodes([typeCode], in: outbox).contains(typeCode) {
@@ -803,9 +771,12 @@ extension HealthBridgeCompanionViewModel {
             mailboxDailyProjectionWork: mailboxDailyProjectionWork, direct: direct
         )
         try onDurableEnqueue()
-        let enqueuedItemIDs = Set(try outbox.pendingItems().map(\.id))
+        if collectingDirect {
+            let lanes = (direct?.types ?? []).union(pendingGenerationRetirements.keys)
+            automaticSyncRuntime?.resolveObservers(collectingGenerations.filter { lanes.contains($0.key) })
+        }
+        let enqueuedItemIDs = collectingDirect ? [] : Set(try outbox.pendingItems().map(\.id))
             .subtracting(initialItemIDs)
-        refreshPendingOutboxCount()
 
         if target.route == .mailbox {
             lastOutboxNotice = " Exact payload sequence is durably queued for encrypted iCloud mailbox publication."
@@ -958,7 +929,7 @@ extension HealthBridgeCompanionViewModel {
                 underlyingError: error
             )
         }
-        refreshPendingOutboxCount()
+        if directPacker == nil { refreshPendingOutboxCount() }
     }
 
     internal func utcCalendar() -> Calendar {

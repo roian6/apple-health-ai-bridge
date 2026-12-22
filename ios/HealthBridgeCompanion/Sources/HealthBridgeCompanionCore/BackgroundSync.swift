@@ -87,38 +87,60 @@ public enum AutomaticSyncTriggerPolicy {
     }
 }
 
-enum AutomaticReadPriority {
-    case changed, probe, waitingForCoverage
+public struct AutomaticReadJob: Hashable, Sendable {
+    let type: String
+    let daily: Bool
+
+    init(_ type: String, daily: Bool = false) {
+        self.type = type
+        self.daily = daily
+    }
+
+    var key: String { daily ? "daily." + type : type }
 }
 
 struct AutomaticReadPlan {
-    static let maximumProbes = 2
-    let ordered: [String]
-    let probes: Set<String>
+    static let fileLimit = 8
+    let jobs: [AutomaticReadJob]
     let waitingForCoverage: Set<String>
-    let deferredProbes: Int
+    var types: Set<String> { Set(jobs.map(\.type)) }
 
     static func highWater(files: Int, bytes: Int) -> Bool {
-        files >= 4 || bytes >= 8_000_000
+        files >= fileLimit || bytes >= 8_000_000
     }
 
-    init(continuation: [String], priorities: [String: AutomaticReadPriority], highWater: Bool) {
-        let changed = continuation.filter { priorities[$0, default: .changed] == .changed }
-        let candidates = continuation.filter { priorities[$0] == .probe }
-        let selected = candidates.prefix(highWater ? 0 : Self.maximumProbes)
-        ordered = changed + selected
-        probes = Set(selected)
-        waitingForCoverage = Set(continuation.filter { priorities[$0] == .waitingForCoverage })
-        deferredProbes = candidates.count - selected.count
+    // Stable partitions of the same queue. A repair never occupies a raw slot.
+    init(raw: [String], daily: [String], proven: Set<String>, unseen: Set<String> = [],
+         waiting: Set<String> = [], emptyFIFORepair: String? = nil) {
+        waitingForCoverage = waiting
+        let reads = raw.map { AutomaticReadJob($0) }
+        let due = daily.filter { !waiting.contains($0) }.map { AutomaticReadJob($0, daily: true) }
+        let repairs = due.filter { $0.type != emptyFIFORepair }
+        let discovery = reads.filter { !proven.contains($0.type) }
+        // A job requiring an empty FIFO loses eligibility on the first sibling seal.
+        jobs = due.filter { $0.type == emptyFIFORepair }
+            + reads.filter { proven.contains($0.type) }
+            + repairs.filter { proven.contains($0.type) }
+            + discovery.filter { unseen.contains($0.type) }
+            + discovery.filter { !unseen.contains($0.type) }
+            + repairs.filter { !proven.contains($0.type) }
     }
 }
 
 public struct AutomaticSyncTypeResult: Equatable, Sendable {
-    enum Query: Equatable, Sendable { case notRun, completed, ambiguous, failed }
+    enum Query: Equatable, Sendable { case notRun, completed, ambiguous, failed, interrupted }
     enum Upload: Equatable, Sendable { case none, sealed }
     enum Coverage: Equatable, Sendable { case unresolved, eligible, awaitingProof }
 
-    let query: Query
+    private(set) var query: Query
+
+    func recordingAttempt(_ started: Bool) -> Self {
+        var result = self
+        if !started { result.query = .notRun }
+        else if query == .notRun { result.query = .interrupted }
+        return result
+    }
+    fileprivate let inaccessible: Bool
     let upload: Upload
     let coverage: Coverage
     fileprivate enum Disposition: Equatable, Sendable {
@@ -138,8 +160,10 @@ public struct AutomaticSyncTypeResult: Equatable, Sendable {
         disposition: Disposition,
         coveredGenerations: [String: Int]? = nil,
         clearedGenerations: [String: Int]? = nil,
-        query: Query? = nil, upload: Upload? = nil, coverage: Coverage? = nil
+        query: Query? = nil, upload: Upload? = nil, coverage: Coverage? = nil,
+        inaccessible: Bool = false
     ) {
+        self.inaccessible = inaccessible
         self.query = query ?? {
             switch disposition {
             case .noPayload, .payloadEnqueued: return .completed
@@ -160,6 +184,8 @@ public struct AutomaticSyncTypeResult: Equatable, Sendable {
     public static let retryableReadFailure = Self(disposition: .retryableReadFailure)
     public static let payloadEnqueued = Self(disposition: .payloadEnqueued)
     public static let blocked = Self(disposition: .blocked)
+    static let interruptedRead = Self(disposition: .blocked, query: .interrupted)
+    static let protectedDataUnavailable = Self(disposition: .deferred, inaccessible: true)
 
     public static func noPayloadCovering(
         _ generations: [String: Int]
@@ -303,7 +329,7 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
 
     public typealias SelectReads = @MainActor @Sendable (
         _ continuation: [String], _ generations: [String: Int]
-    ) throws -> [String]
+    ) async throws -> [AutomaticReadJob]
 
     public typealias LocalBoundary = @MainActor @Sendable ([String: Int], AutomaticSyncTypeResult) -> Void
     private let localBoundary: LocalBoundary
@@ -311,11 +337,35 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
     private let canStartAutomaticRead: @MainActor @Sendable () -> Bool
     private let pendingStore: BackgroundSyncSettingsStore
     private let processType: ProcessType
+    private let processRepair: ProcessType?
     private let performOpportunity: PerformOpportunity
     private let startOwner: StartOwner
     @MainActor private var activeTask: Task<Result<Void, Error>, Never>?
-    @MainActor private(set) var activeReason: AutomaticSyncReason?
-    @MainActor private var trailingOpportunity: Opportunity?
+    // Keep each contribution until dispatch so cancelling a grant removes
+    // exactly its bootstrap, delivery requirement and diagnostic reason.
+    private typealias Request = (key: UUID, opportunity: Opportunity)
+    @MainActor private var current: [Request] = []
+    @MainActor private var trailing: [Request] = []
+    @MainActor private var grantWaiters: [UUID: FollowerResultWaiter] = [:]
+    @MainActor private var pass: Task<Void, Error>?
+    @MainActor private var executionRevoked = false
+
+    @MainActor
+    private func revokePass() {
+        executionRevoked = true
+        pass?.cancel()
+    }
+
+    @MainActor var isRunning: Bool { activeTask != nil }
+    @MainActor var activeReason: AutomaticSyncReason? { combined?.reason }
+    @MainActor var includesLaunch: Bool { current.contains { $0.opportunity.reason == .launchCatchUp } }
+    @MainActor var hasGrant: Bool { current.contains { grantWaiters[$0.key] != nil } }
+    @MainActor private var combined: Opportunity? {
+        guard let first = current.first else { return nil }
+        return current.dropFirst().reduce(first.opportunity) { $0.coalescing($1.opportunity) }
+    }
+    private let ownsExecution: @MainActor @Sendable () -> Bool
+    private let launchIsCurrent: @MainActor @Sendable () -> Bool
 
     @MainActor
     private final class OwnerCompletion {
@@ -386,17 +436,23 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
     public init(
         pendingStore: BackgroundSyncSettingsStore,
         processType: @escaping ProcessType,
+        processRepair: ProcessType? = nil,
         performOpportunity: PerformOpportunity? = nil,
         startOwner: StartOwner? = nil,
         selectReads: SelectReads? = nil,
         localBoundary: @escaping LocalBoundary = { _, _ in },
+        ownsExecution: @escaping @MainActor @Sendable () -> Bool = { true },
+        launchIsCurrent: @escaping @MainActor @Sendable () -> Bool = { true },
         canStartAutomaticRead: @escaping @MainActor @Sendable () -> Bool = { true }
     ) {
         self.canStartAutomaticRead = canStartAutomaticRead
         self.localBoundary = localBoundary
+        self.ownsExecution = ownsExecution
+        self.launchIsCurrent = launchIsCurrent
         self.selectReads = selectReads
         self.pendingStore = pendingStore
         self.processType = processType
+        self.processRepair = processRepair
         self.performOpportunity = performOpportunity ?? { _, processPendingTypes in
             _ = try await processPendingTypes()
         }
@@ -417,12 +473,28 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
         bootstrapBeforeRun: Bool = false,
         processingRequestID: UUID? = nil
     ) async throws {
-        let request = requestRunTask(for: Opportunity(
+        let grant = bootstrapBeforeRun || processingRequestID != nil
+        if grant || reason == .launchCatchUp { try Task.checkCancellation() }
+        if reason == .launchCatchUp, !launchIsCurrent() { throw CancellationError() }
+        // Diagnostic IDs are caller supplied and may be shared across requests.
+        let key = UUID()
+        if grant { grantWaiters[key] = FollowerResultWaiter() }
+        let request = requestRunTask(key: key, for: Opportunity(
             reason: reason,
             diagnosticRunID: diagnosticRunID,
             bootstrapBeforeRun: bootstrapBeforeRun,
             processingRequestIDs: processingRequestID.map { [$0] } ?? []
         ))
+        if let waiter = grantWaiters[key] {
+            let result = await withTaskCancellationHandler {
+                await waiter.wait()
+            } onCancel: {
+                Task { @MainActor in await self.cancelGrant(key) }
+            }
+            guard let result else { throw CancellationError() }
+            try result.get()
+            return
+        }
         guard request.ownsTask else {
             let waiter = FollowerResultWaiter()
             Task { @MainActor in
@@ -461,63 +533,102 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
     }
 
     @MainActor
+    private func cancelGrant(_ id: UUID) async {
+        guard let waiter = grantWaiters.removeValue(forKey: id) else { return }
+        trailing.removeAll { $0.key == id }
+        if let index = current.firstIndex(where: { $0.key == id }) {
+            current.remove(at: index)
+            if current.isEmpty || !ownsExecution() {
+                revokePass()
+                _ = await pass?.result
+            }
+        }
+        waiter.cancel()
+    }
+
+    @MainActor
+    func sceneLeftActive() {
+        trailing.removeAll { $0.opportunity.reason == .launchCatchUp }
+        current.removeAll { $0.opportunity.reason == .launchCatchUp }
+        if !ownsExecution() { revokePass() }
+    }
+
+    @MainActor
+    func expireAssertion() {
+        // The assertion's deadline cannot revoke a queued system grant.
+        trailing.removeAll { !$0.opportunity.reason.observerTypeCodes.isEmpty }
+        if pass == nil { current.removeAll { !$0.opportunity.reason.observerTypeCodes.isEmpty } }
+        if !hasGrant { revokePass() }
+    }
+
+    @MainActor
     public func cancelActiveOwner() {
-        trailingOpportunity = nil
+        trailing.removeAll()
         activeTask?.cancel()
     }
 
     @MainActor
     public func cancelAndWait() async {
-        trailingOpportunity = nil
-        guard let activeTask else { return }
-        activeTask.cancel()
-        _ = await activeTask.value
+        cancelActiveOwner()
+        _ = await activeTask?.value
     }
 
     @MainActor
     private func requestRunTask(
-        for opportunity: Opportunity
+        key: UUID = UUID(), for opportunity: Opportunity
     ) -> (task: Task<Result<Void, Error>, Never>, ownsTask: Bool) {
         if let activeTask {
-            trailingOpportunity = trailingOpportunity?.coalescing(opportunity) ?? opportunity
+            // Until dispatch, fold the whole burst into the same snapshot.
+            // Once dispatched only one trailing observer set is needed.
+            if !opportunity.observerIDs.isEmpty {
+                if pass == nil, let index = current.firstIndex(where: { !$0.opportunity.observerIDs.isEmpty }) {
+                    current[index].opportunity = current[index].opportunity.coalescing(opportunity)
+                    return (activeTask, false)
+                }
+                if let index = trailing.firstIndex(where: { !$0.opportunity.observerIDs.isEmpty }) {
+                    trailing[index].opportunity = trailing[index].opportunity.coalescing(opportunity)
+                    return (activeTask, false)
+                }
+            }
+            trailing.append((key, opportunity))
             return (activeTask, false)
         }
-        trailingOpportunity = nil
+        current = [(key, opportunity)]
         let ownerCompletion = OwnerCompletion()
-        let task = Task { @MainActor [weak self] () -> Result<Void, Error> in
+        let task = Task { @MainActor () -> Result<Void, Error> in
             defer { ownerCompletion.finish() }
-            guard let self else { return .success(()) }
-            let result: Result<Void, Error>
-            do {
-                try await self.performSingleOpportunity(opportunity)
-                while !Task.isCancelled, let trailingOpportunity = self.trailingOpportunity {
-                    self.trailingOpportunity = nil
-                    try await self.performSingleOpportunity(trailingOpportunity)
+            var result: Result<Void, Error> = .success(())
+            repeat {
+                let work = Task { @MainActor in
+                    guard let opportunity = self.combined else { return }
+                    guard self.ownsExecution() || Task.isCancelled else { throw CancellationError() }
+                    try await self.performOpportunity(opportunity) {
+                        try await self.processStableSnapshot(reason: opportunity.reason)
+                    }
                 }
-                result = .success(())
-            } catch {
-                result = .failure(error)
-            }
+                self.executionRevoked = false
+                self.pass = work
+                result = await withTaskCancellationHandler {
+                    await work.result
+                } onCancel: {
+                    work.cancel()
+                }
+                self.pass = nil
+                for request in self.current {
+                    self.grantWaiters.removeValue(forKey: request.key)?.complete(result)
+                }
+                self.current = self.trailing
+                self.trailing.removeAll()
+            } while !Task.isCancelled && !self.current.isEmpty
+            self.current.removeAll()
             self.activeTask = nil
-            self.activeReason = nil
-            self.trailingOpportunity = nil
+            for waiter in self.grantWaiters.values { waiter.cancel() }
+            self.grantWaiters.removeAll()
             return result
         }
         activeTask = task
-        activeReason = opportunity.reason
-        ownerCompletion.install(startOwner {
-            task.cancel()
-        })
+        ownerCompletion.install(startOwner { task.cancel() })
         return (task, true)
-    }
-
-    @MainActor
-    private func performSingleOpportunity(_ opportunity: Opportunity) async throws {
-        activeReason = opportunity.reason
-        try await performOpportunity(opportunity) { [weak self] in
-            guard let self else { return false }
-            return try await self.processStableSnapshot(reason: opportunity.reason)
-        }
     }
 
     @MainActor
@@ -529,32 +640,31 @@ public final class AutomaticSyncEngine: @unchecked Sendable {
             ? pending
             : pendingStore.readyGenerations(pending)
         let continuation = pendingStore.automaticSyncTypeCodesInContinuationOrder(Array(ready.keys))
-        let typeCodes = reason == .manualSync
-            ? ready.keys.sorted()
-            : try selectReads?(continuation, ready) ?? continuation
-        let selected = Set(typeCodes)
+        let jobs = try await selectReads?(continuation, ready)
+            ?? continuation.map { AutomaticReadJob($0) }
+        let selected = Set(jobs.map(\.type))
         let snapshot = ready.filter { selected.contains($0.key) }
-        var handled: Set<String> = []
+        var handled: Set<AutomaticReadJob> = []
         var allAvailable = ready.count == snapshot.count
-        for typeCode in typeCodes where !handled.contains(typeCode) {
+        for job in jobs where !handled.contains(job) {
+            let typeCode = job.type
             try Task.checkCancellation()
             guard let generation = snapshot[typeCode] else { continue }
             // Manual preflight can also lose foreground admission while suspended.
             guard canStartAutomaticRead() else { return false }
-            if reason != .manualSync {
-                // Retain this generation, but let the next opportunity reach
-                // other types if processing consumes the remaining lifetime.
-                try pendingStore.advanceAutomaticSyncContinuation(
-                    after: typeCode,
-                    in: typeCodes
-                )
+            guard let process = job.daily ? processRepair : processType else { continue }
+            let result = try await process(typeCode, snapshot)
+            guard activeTask?.isCancelled != true else { throw CancellationError() }
+            // Revocation rejects the result, but an accessible query spent its turn.
+            if !result.inaccessible, result.query != .notRun {
+                try pendingStore.recordAttempt(job, in: continuation)
             }
-            let result = try await processType(typeCode, snapshot)
+            guard !executionRevoked else { throw CancellationError() }
+            guard !result.inaccessible else { return false }
             let coveredGenerations = (result.coveredGenerations ?? [typeCode: generation])
                 .filter { snapshot[$0.key] == $0.value }
-            handled.formUnion(coveredGenerations.keys)
-            if reason != .manualSync {
-                if result.disposition != .deferred { pendingStore.finishDeferredTurn(typeCode) }
+            handled.formUnion(coveredGenerations.keys.map { AutomaticReadJob($0, daily: job.daily) })
+            if reason != .manualSync && !job.daily {
                 switch result.disposition {
                 case .retryableReadFailure, .unknownAvailability:
                     pendingStore.noteReadFailure(for: Array(coveredGenerations.keys))
@@ -850,6 +960,7 @@ public enum AutomaticSyncDisableCoordinator {
 
 public enum BackgroundSyncRunOutcome: String, Equatable, Sendable {
     case waitingForCoverage
+    case partial
     case accepted
     case skipped
     case interrupted
@@ -881,6 +992,8 @@ public struct BackgroundSyncLastRun: Equatable {
         switch outcome {
         case .waitingForCoverage:
             return "Waiting for a later check of incomplete daily coverage."
+        case .partial:
+            return succeeded ? "Last sync made progress. More data remains to sync." : "Last background sync was interrupted."
         case .accepted:
             return "Last background sync started but did not finish."
         case .skipped:
@@ -1024,7 +1137,6 @@ public final class FileBackgroundObserverDirtinessStore:
         let version: Int
         let generations: [String: Int]
         let retiredGenerations: [String: Int]?
-        var probes: [String: Int]?
         var pendingSince: [String: Date]?
         var sleepSuccessor: Bool?
     }
@@ -1082,7 +1194,7 @@ public final class FileBackgroundObserverDirtinessStore:
     }
 
     fileprivate func saveGenerations(
-        _ generations: [String: Int], retired: [String: Int], probes: Set<String> = [], now: Date = Date(),
+        _ generations: [String: Int], retired: [String: Int], now: Date = Date(),
         fullSleepPage: Bool = false
     ) throws {
         if generations.isEmpty && retired.isEmpty {
@@ -1093,17 +1205,14 @@ public final class FileBackgroundObserverDirtinessStore:
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let previous = try loadSnapshot()
-        var reserved = (previous.probes ?? [:]).filter { generations[$0.key] == $0.value }
-        for type in probes { reserved[type] = generations[type] }
         let sleep = HealthBridgeHealthType.sleepAnalysis.typeCode
         let successor = generations[sleep] != nil && (fullSleepPage || previous.sleepSuccessor == true)
-        if successor { reserved[sleep] = nil }
         let since = Dictionary(uniqueKeysWithValues: generations.keys.map {
             ($0, previous.pendingSince?[$0] ?? now)
         })
         let data = try encoder.encode(
             Snapshot(version: 1, generations: generations, retiredGenerations: retired.isEmpty ? nil : retired,
-                     probes: reserved.isEmpty ? nil : reserved, pendingSince: since,
+                     pendingSince: since,
                      sleepSuccessor: successor ? true : nil)
         )
         try writePrivateData(data, to: fileURL)
@@ -1234,6 +1343,7 @@ public final class BackgroundSyncSettingsStore {
     private let observerDirtinessUsesUserDefaults: Bool
     private let dateFormatter: ISO8601DateFormatter
     private let wakeEventRecorder: WakeEventRecorder
+    let observerRecovery: ObserverRecovery
 
     public convenience init() {
         self.init(
@@ -1250,6 +1360,7 @@ public final class BackgroundSyncSettingsStore {
     ) {
         self.userDefaults = userDefaults
         self.wakeEventRecorder = WakeEventRecorder(userDefaults: userDefaults)
+        self.observerRecovery = ObserverRecovery(userDefaults)
         self.disableIntentStore = disableIntentStore
             ?? EphemeralBackgroundSyncDisableIntentStore()
         if let observerDirtinessStore {
@@ -1426,60 +1537,102 @@ public final class BackgroundSyncSettingsStore {
     }
 
     public func markPendingObserverTypeCodes(_ typeCodes: [String]) throws {
-        try markPending(typeCodes, speculative: false, now: Date())
+        try markPending(typeCodes, now: Date())
     }
 
-    // The fallback lives outside the private journal. It records no sample data,
-    // only a request to reconcile the enabled scope after a failed write.
+    // The watchdog can only write the scope marker. Generation and schedule
+    // mutations stay with the admission owner, outside this short lock.
+    final class ObserverRecovery: @unchecked Sendable {
+        struct Ticket: Hashable, Sendable {
+            let scope: String
+            fileprivate let epoch: UInt64
+        }
+
+        private let defaults: UserDefaults
+        private let lock = NSLock()
+        private var epoch: UInt64 = 0
+        private var revision: UInt64 = 0
+
+        fileprivate init(_ defaults: UserDefaults) { self.defaults = defaults }
+
+        func ticket(for scope: String) -> Ticket {
+            lock.withLock { Ticket(scope: scope, epoch: epoch) }
+        }
+
+        func revokeTickets() {
+            lock.withLock { epoch &+= 1 }
+        }
+
+        func recordWithRetry(_ ticket: Ticket) -> Bool {
+            if record(ticket) { return true }
+            return record(ticket)
+        }
+
+        fileprivate func record(_ ticket: Ticket) -> Bool {
+            lock.withLock {
+                guard ticket.epoch == epoch else { return false }
+                revision &+= 1
+                defaults.set(ticket.scope, forKey: Key.missedObserver)
+                return defaults.synchronize() && defaults.string(forKey: Key.missedObserver) == ticket.scope
+            }
+        }
+
+        fileprivate func current(_ scope: String) -> UInt64? {
+            lock.withLock { defaults.string(forKey: Key.missedObserver) == scope ? revision : nil }
+        }
+
+        fileprivate func retire(_ scope: String, matching saved: UInt64) throws {
+            try lock.withLock {
+                // A new timeout during journal I/O needs its own recovery.
+                guard revision == saved, defaults.string(forKey: Key.missedObserver) == scope else { return }
+                defaults.removeObject(forKey: Key.missedObserver)
+                guard defaults.synchronize() else {
+                    defaults.set(scope, forKey: Key.missedObserver)
+                    throw BackgroundSyncSettingsStoreError.persistenceFailed
+                }
+            }
+        }
+    }
+
     @discardableResult
     func recordMissedObserver(scope: String) -> Bool {
-        userDefaults.set(scope, forKey: Key.missedObserver)
-        return userDefaults.synchronize() && needsObserverRecovery(scope: scope)
+        observerRecovery.record(observerRecovery.ticket(for: scope))
     }
 
     func needsObserverRecovery(scope: String) -> Bool {
-        userDefaults.string(forKey: Key.missedObserver) == scope
+        observerRecovery.current(scope) != nil
     }
 
     func recoverMissedObserver(scope: String, eligible: [String]) throws {
-        guard needsObserverRecovery(scope: scope), !eligible.isEmpty else { return }
+        guard !eligible.isEmpty, let saved = observerRecovery.current(scope) else { return }
         try markPendingObserverTypeCodes(eligible)
-        userDefaults.removeObject(forKey: Key.missedObserver)
-        guard userDefaults.synchronize() else {
-            userDefaults.set(scope, forKey: Key.missedObserver)
-            throw BackgroundSyncSettingsStoreError.persistenceFailed
-        }
+        try observerRecovery.retire(scope, matching: saved)
     }
 
     func admitObserver(_ type: String) throws -> Int {
         let code = GenericQuantityCoveragePolicy.canonicalTypeCode(for: type)
-        guard let generation = try markPending([code], speculative: false, now: Date())[code] else {
+        guard let generation = try markPending([code], now: Date())[code] else {
             throw BackgroundSyncSettingsStoreError.persistenceFailed
         }
         return generation
     }
 
     @discardableResult
-    private func markPending(_ typeCodes: [String], speculative: Bool, now: Date) throws -> [String: Int] {
+    private func markPending(_ typeCodes: [String], now: Date) throws -> [String: Int] {
         var state = try observerGenerationState()
-        let previous = Set(state.pending.keys)
         for typeCode in GenericQuantityCoveragePolicy.canonicalTypeCodes(for: typeCodes) {
             let current = max(state.pending[typeCode] ?? 0, state.retired[typeCode] ?? 0)
             guard current < Int.max else { throw BackgroundSyncSettingsStoreError.persistenceFailed }
             state.pending[typeCode] = current + 1
         }
-        try saveObserverGenerationState(state.pending, retired: state.retired,
-                                        probes: speculative ? Set(typeCodes) : [], now: now)
+        try saveObserverGenerationState(state.pending, retired: state.retired, now: now)
         var schedule = loadSchedule()
+        schedule.order = schedule.ordered(Set(schedule.order).union(state.pending.keys))
         for type in GenericQuantityCoveragePolicy.canonicalTypeCodes(for: typeCodes) {
             schedule.retryAfter[type] = nil
             schedule.lastFailure[type] = nil
-            if !observerDirtinessUsesUserDefaults { continue }
-            if schedule.probes == nil { schedule.probes = [:] }
-            schedule.probes?[type] = speculative ? state.pending[type] : nil
         }
-        schedule.order = schedule.ordered(previous) + Set(state.pending.keys).subtracting(previous).sorted()
-        saveSchedule(schedule)
+        try? saveSchedule(schedule)
         return state.pending
     }
 
@@ -1505,16 +1658,12 @@ public final class BackgroundSyncSettingsStore {
     // the durable observer generations or their retirement floors.
     private struct Schedule: Codable {
         static let cooldown: TimeInterval = 5 * 60
-        static let staleInterval: TimeInterval = 60 * 60
-        var probes: [String: Int]?
-        var deferredTurns: [String: Int]?
+        var missedDailyTurns: [String]?
         var order: [String] = []
         var lastCheck: [String: Date] = [:]
         var lastFailure: [String: Date] = [:]
         var retryAfter: [String: Date] = [:]
-        var firstWake: Date?
-        var lastSweep: Date?
-        var lastProbe: String?
+        var cursorVersion: Int?
 
         func ordered(_ pending: Set<String>) -> [String] {
             var remaining = pending
@@ -1534,17 +1683,25 @@ public final class BackgroundSyncSettingsStore {
         } else {
             data = userDefaults.data(forKey: Key.automaticSchedule)
         }
-        guard let data, var decoded = try? JSONDecoder().decode(Schedule.self, from: data) else {
-            return Schedule()
+        var decoded = data.flatMap { try? JSONDecoder().decode(Schedule.self, from: $0) } ?? Schedule()
+        if decoded.cursorVersion == nil {
+            // 58 stored a next lane. 62 stored an ordered queue plus missed
+            // statistics slots. Neither is evidence of an acknowledged read.
+            if let next = userDefaults.string(forKey: Key.automaticSyncContinuationTypeCode),
+               !next.isEmpty {
+                decoded.order = [next] + decoded.order.filter { $0 != next }
+            }
+            decoded.order += (decoded.missedDailyTurns ?? []).map { AutomaticReadJob($0, daily: true).key }
+            decoded.missedDailyTurns = nil
+            decoded.cursorVersion = 1
         }
-        decoded.deferredTurns = decoded.deferredTurns?.filter { (0...100).contains($0.value) }
         return decoded
     }
 
-    private func saveSchedule(_ schedule: Schedule) {
-        guard let data = try? JSONEncoder().encode(schedule) else { return }
+    private func saveSchedule(_ schedule: Schedule) throws {
+        let data = try JSONEncoder().encode(schedule)
         if let file = observerDirtinessStore as? FileBackgroundObserverDirtinessStore, let scheduleURL {
-            try? file.writePrivateData(data, to: scheduleURL)
+            try file.writePrivateData(data, to: scheduleURL)
         } else {
             userDefaults.set(data, forKey: Key.automaticSchedule)
         }
@@ -1554,34 +1711,38 @@ public final class BackgroundSyncSettingsStore {
         loadSchedule().ordered(Set(GenericQuantityCoveragePolicy.canonicalTypeCodes(for: typeCodes)))
     }
 
-    // A speculative lane or dependency normally runs after changed data.
-    // After two missed opportunities reserve the first read for the oldest one.
-    func reserveDeferredTurn(_ ordered: [String], eligible: Set<String>) -> String? {
-        var schedule = loadSchedule()
-        var waits = (schedule.deferredTurns ?? [:]).filter { eligible.contains($0.key) }
-        let reserved = ordered.filter { waits[$0, default: 0] >= 2 }
-            .max { waits[$0, default: 0] < waits[$1, default: 0] }
-        for type in eligible {
-            waits[type] = min(99, max(0, waits[type, default: 0])) + 1
+    func readyRepairProofs(_ proofs: [String: Int], pending: [String: Int]) -> [String: Int] {
+        guard !proofs.isEmpty else { return [:] }
+        let order = loadSchedule().order
+        return proofs.filter { type, generation in
+            guard let current = pending[type], generation <= current else { return false }
+            if generation == current { return true }
+            // Allow an older ACK one repair attempt under continuous changes.
+            // After that attempt the cursor favors newer raw work, even on failure.
+            let repair = AutomaticReadJob(type, daily: true).key
+            return order.last { $0 == type || $0 == repair } == type
         }
-        schedule.deferredTurns = waits
-        saveSchedule(schedule)
-        return reserved
     }
 
-    func finishDeferredTurn(_ type: String) {
-        var schedule = loadSchedule()
-        guard schedule.deferredTurns?.removeValue(forKey: type) != nil else { return }
-        saveSchedule(schedule)
+    func readPlan(raw: [String], daily: Set<String>, proven: Set<String>,
+                  waiting: Set<String> = [], emptyFIFORepair: String? = nil) -> AutomaticReadPlan {
+        let schedule = loadSchedule()
+        let keys = Set(daily.map { AutomaticReadJob($0, daily: true).key })
+        let repairs = schedule.ordered(keys).map { String($0.dropFirst("daily.".count)) }
+        return AutomaticReadPlan(raw: raw, daily: repairs, proven: proven,
+                                 unseen: Set(raw.filter { schedule.lastCheck[$0] == nil }),
+                                 waiting: waiting, emptyFIFORepair: emptyFIFORepair)
     }
 
-    func advanceAutomaticSyncContinuation(after typeCode: String, in typeCodes: [String]) throws {
+    func recordAttempt(_ job: AutomaticReadJob, in types: [String]) throws {
         var schedule = loadSchedule()
-        var order = schedule.ordered(Set(typeCodes).union(schedule.order))
-        guard let index = order.firstIndex(of: typeCode) else { return }
-        order.remove(at: index)
-        schedule.order = order + [typeCode]
-        saveSchedule(schedule)
+        // Initialize both positions together. Only the executed job moves to the tail.
+        let keys = types.flatMap { [$0, AutomaticReadJob($0, daily: true).key] }
+        let all = Set(schedule.order).union(keys)
+        schedule.order = schedule.ordered(all).filter { $0 != job.key } + [job.key]
+        if !job.daily { schedule.lastCheck[job.type] = Date() }
+        try saveSchedule(schedule)
+        userDefaults.removeObject(forKey: Key.automaticSyncContinuationTypeCode)
     }
 
     func readyGenerations(_ pending: [String: Int], now: Date = Date()) -> [String: Int] {
@@ -1612,8 +1773,7 @@ public final class BackgroundSyncSettingsStore {
         var hints = loadSchedule()
         hints.retryAfter[sleep] = nil
         hints.lastFailure[sleep] = nil
-        hints.probes?[sleep] = nil
-        saveSchedule(hints)
+        try? saveSchedule(hints)
     }
 
     func hasSleepSuccessor() throws -> Bool {
@@ -1633,7 +1793,7 @@ public final class BackgroundSyncSettingsStore {
             }
             schedule.lastFailure[type] = now
         }
-        saveSchedule(schedule)
+        try? saveSchedule(schedule)
     }
 
     func clearReadFailures(for types: [String]) {
@@ -1643,13 +1803,13 @@ public final class BackgroundSyncSettingsStore {
             schedule.lastFailure[type] = nil
             schedule.retryAfter[type] = nil
         }
-        saveSchedule(schedule)
+        try? saveSchedule(schedule)
     }
 
     func resumeDeferredReads() {
         var schedule = loadSchedule()
         schedule.retryAfter.removeAll()
-        saveSchedule(schedule)
+        try? saveSchedule(schedule)
     }
 
     func noteSuccessfulCheck(for types: [String], now: Date = Date()) {
@@ -1657,53 +1817,24 @@ public final class BackgroundSyncSettingsStore {
         for type in types {
             schedule.lastCheck[type] = now
         }
-        saveSchedule(schedule)
+        try? saveSchedule(schedule)
     }
 
-    // Reserve before reading. Interrupted probes stay in the ordinary pending
-    // journal and cannot be admitted a second time by the sweep.
-    func admitStaleTypes(
-        for reason: AutomaticSyncReason, eligible: [String], pending: [String: Int], now: Date = Date()
-    ) throws {
-        guard reason != .manualSync else { return }
-        var schedule = loadSchedule()
-        if (schedule.firstWake ?? .distantFuture) > now {
-            schedule.firstWake = now
-            saveSchedule(schedule)
+    // Idle reconciliation uses the same continuation as dirty reads. Never
+    // replace an outstanding observer generation or sweep on an observer wake.
+    func discovery(for reason: AutomaticSyncReason, eligible: [String], pending: Set<String>, now: Date) -> [String] {
+        guard reason.observerTypeCodes.isEmpty, reason != .manualSync else { return [] }
+        let schedule = loadSchedule()
+        let idle = schedule.ordered(Set(eligible).subtracting(pending)).filter {
+            guard let checked = schedule.lastCheck[$0] else { return true }
+            return checked > now || now.timeIntervalSince(checked) >= 3600
         }
-        if let last = schedule.lastSweep, last <= now, now.timeIntervalSince(last) < Schedule.cooldown { return }
-        let candidates = AutomaticSyncTriggerPolicy.selectedTypeCodes(
-            for: reason, selectedEligibleTypeCodes: eligible, pendingGenerations: pending
-        ).filter {
-            guard pending[$0] == nil else { return false }
-            guard let checked = schedule.lastCheck[$0] else {
-                // A new installation can reconcile immediately on launch or refresh.
-                // Avoid turning the first observer burst into an exhaustive sweep.
-                return reason.observerTypeCodes.isEmpty || now.timeIntervalSince(schedule.firstWake ?? now) >= Schedule.staleInterval
-            }
-            return checked > now || now.timeIntervalSince(checked) >= Schedule.staleInterval
-        }
-        let ordered = candidates.sorted { lhs, rhs in
-            let left = schedule.lastCheck[lhs] ?? .distantPast
-            let right = schedule.lastCheck[rhs] ?? .distantPast
-            if left != right { return left < right }
-            if let last = schedule.lastProbe, (lhs > last) != (rhs > last) { return lhs > last }
-            return lhs < rhs
-        }
-        let probes = Array(ordered.prefix(AutomaticReadPlan.maximumProbes))
-        guard let last = probes.last else { return }
-        try markPending(probes, speculative: true, now: now)
-        schedule = loadSchedule()
-        schedule.order = schedule.ordered(Set(pending.keys)) + probes
-        schedule.lastSweep = now
-        schedule.lastProbe = last
-        saveSchedule(schedule)
+        return Array(idle.prefix(AutomaticReadPlan.fileLimit))
     }
 
-    func speculativeReads(_ pending: [String: Int]) throws -> [String: AutomaticReadPriority] {
-        let file = observerDirtinessStore as? FileBackgroundObserverDirtinessStore
-        let probes = try file.map { try $0.loadSnapshot().probes ?? [:] } ?? loadSchedule().probes ?? [:]
-        return pending.filter { probes[$0.key] == $0.value }.mapValues { _ in .probe }
+    func reconcile(_ types: [String], now: Date = Date()) throws {
+        let idle = Set(types).subtracting(try loadPendingObserverTypeCodeGenerations().keys)
+        if !idle.isEmpty { try markPending(Array(idle), now: now) }
     }
 
     func pendingReadDates() throws -> [String: Date] {
@@ -1716,11 +1847,11 @@ public final class BackgroundSyncSettingsStore {
     }
 
     private func saveObserverGenerationState(
-        _ pending: [String: Int], retired: [String: Int], probes: Set<String> = [], now: Date = Date(),
+        _ pending: [String: Int], retired: [String: Int], now: Date = Date(),
         fullSleepPage: Bool = false
     ) throws {
         if let file = observerDirtinessStore as? FileBackgroundObserverDirtinessStore {
-            try file.saveGenerations(pending, retired: retired, probes: probes, now: now, fullSleepPage: fullSleepPage)
+            try file.saveGenerations(pending, retired: retired, now: now, fullSleepPage: fullSleepPage)
             userDefaults.removeObject(forKey: Key.retiredObserverGenerations)
         } else {
             if !retired.isEmpty {
@@ -1746,6 +1877,7 @@ public final class BackgroundSyncSettingsStore {
         if let scheduleURL, FileManager.default.fileExists(atPath: scheduleURL.path) {
             try FileManager.default.removeItem(at: scheduleURL)
         }
+        observerRecovery.revokeTickets()
         userDefaults.removeObject(forKey: Key.missedObserver)
         userDefaults.removeObject(forKey: Key.automaticSchedule)
         userDefaults.removeObject(forKey: Key.automaticSyncContinuationTypeCode)
@@ -1810,6 +1942,12 @@ public final class BackgroundSyncSettingsStore {
             }
             return
         }
+        // Defaults expose pending writes immediately. Keep success false until
+        // the terminal fields have synchronized, and restore the accepted
+        // marker if either write is rejected.
+        let success = (outcome == .completed || outcome == .partial) && succeeded
+        let previous = success ? lastRun : nil
+        userDefaults.set(false, forKey: Key.lastSucceeded)
         userDefaults.set(dateFormatter.string(from: startedAt), forKey: Key.lastStartedAt)
         if let finishedAt {
             userDefaults.set(
@@ -1820,14 +1958,26 @@ public final class BackgroundSyncSettingsStore {
             userDefaults.removeObject(forKey: Key.lastFinishedAt)
         }
         userDefaults.set(outcome.rawValue, forKey: Key.lastOutcome)
-        userDefaults.set(
-            outcome == .completed && succeeded,
-            forKey: Key.lastSucceeded
-        )
         userDefaults.set(summary, forKey: Key.lastSummary)
-        guard userDefaults.synchronize() else {
-            throw BackgroundSyncSettingsStoreError.persistenceFailed
+        if userDefaults.synchronize() {
+            guard success else { return }
+            userDefaults.set(true, forKey: Key.lastSucceeded)
+            if userDefaults.synchronize() { return }
         }
+        if success {
+            userDefaults.set(false, forKey: Key.lastSucceeded)
+            if let previous, previous.outcome == .accepted {
+                userDefaults.set(previous.startedAt, forKey: Key.lastStartedAt)
+                userDefaults.removeObject(forKey: Key.lastFinishedAt)
+                userDefaults.set(previous.outcome.rawValue, forKey: Key.lastOutcome)
+                userDefaults.set(previous.summary, forKey: Key.lastSummary)
+            } else {
+                userDefaults.set(BackgroundSyncRunOutcome.interrupted.rawValue, forKey: Key.lastOutcome)
+                userDefaults.set("Background refresh could not persist its outcome.", forKey: Key.lastSummary)
+            }
+            _ = userDefaults.synchronize()
+        }
+        throw BackgroundSyncSettingsStoreError.persistenceFailed
     }
 
     public func recordRun(startedAt: Date, finishedAt: Date, succeeded: Bool, summary: String) {

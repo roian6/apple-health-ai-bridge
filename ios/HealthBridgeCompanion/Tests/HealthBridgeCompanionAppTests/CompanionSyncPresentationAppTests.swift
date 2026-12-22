@@ -1,9 +1,135 @@
+import Combine
 import Foundation
 import HealthKit
 import os
 import SwiftUI
 import XCTest
 @testable import HealthBridgeCompanion
+
+@MainActor
+final class CompanionDurabilityAppTests: XCTestCase {
+    func testCheckpointSynchronizationAndRestart() throws {
+        let suite = "CheckpointRestart.\(UUID())"
+        let defaults = try XCTUnwrap(ScanCheckpointRejectingDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = BackgroundSyncSettingsStore(userDefaults: defaults)
+        try store.persistMailboxAckScanCheckpoint("first", receiverGeneration: "g1")
+        XCTAssertEqual(defaults.operations, ["position", "generation", "synchronize"])
+        defaults.storeRejectedCheckpoint = true
+        defaults.rejectScanCheckpoint = true
+        XCTAssertThrowsError(try store.persistMailboxAckScanCheckpoint("second", receiverGeneration: "g2"))
+        XCTAssertEqual(defaults.operations.suffix(3), ["position", "generation", "synchronize"])
+        XCTAssertEqual(store.mailboxAckScanCheckpoint(receiverGeneration: "g2"), "second")
+
+        // Reopen a distinct domain using only what crossed the synchronization boundary.
+        let recovered = suite + ".recovered"
+        let restored = try XCTUnwrap(UserDefaults(suiteName: recovered))
+        defer { restored.removePersistentDomain(forName: recovered) }
+        restored.setPersistentDomain(defaults.durableCheckpoint, forName: recovered)
+        let reopened = BackgroundSyncSettingsStore(userDefaults: restored)
+        XCTAssertEqual(reopened.mailboxAckScanCheckpoint(receiverGeneration: "g1"), "first")
+        XCTAssertNil(reopened.mailboxAckScanCheckpoint(receiverGeneration: "g2"))
+    }
+
+    func testExactACKHydrationAndStaleWindow() async throws {
+        let fixture = try NutritionMailboxFixture(nativePairing: true)
+        defer { fixture.base.cleanup() }
+        try fixture.writeCapabilities()
+        let item = try fixture.base.enqueueMixed()
+        _ = try await fixture.delivery().publishPendingFIFOHead()
+        let lane = try XCTUnwrap(fixture.locator.lanes[.acks])
+        let head = try XCTUnwrap(fixture.base.outbox.pendingItem(id: item.id))
+        _ = try fixture.receiveAndAcknowledge(head)
+        let name = try XCTUnwrap(FileManager.default.contentsOfDirectory(atPath: lane.path).first)
+        let bytes = try Data(contentsOf: lane.appendingPathComponent(name))
+        for index in 1...8 {
+            try Data([0]).write(to: lane.appendingPathComponent(String(format: "%032x.hba", index)))
+        }
+        let scanner = fixture.components().scanner
+        let initial = try scanner.candidateWindow(
+            maximumEntries: 2, afterCheckpoint: nil, strategy: .forceAttributeUnsupported
+        )
+        XCTAssertEqual(initial.inspectedEntryCount, 2)
+        let checkpoint = try XCTUnwrap(initial.nextCheckpoint)
+        let next = try scanner.candidateWindow(maximumEntries: 2, afterCheckpoint: checkpoint)
+        XCTAssertEqual(next.inspectedEntryCount, 2)
+        XCTAssertTrue(Set(initial.fileNames).isDisjoint(with: next.fileNames))
+        try Data([0]).write(to: lane.appendingPathComponent(String(repeating: "e", count: 32) + ".hba"))
+        let restarted = try scanner.candidateWindow(maximumEntries: 2, afterCheckpoint: checkpoint)
+        let fresh = try scanner.candidateWindow(maximumEntries: 2, afterCheckpoint: nil, strategy: .bulkOnly)
+        XCTAssertEqual(restarted.fileNames, fresh.fileNames)
+        XCTAssertEqual(restarted.nextCheckpoint, fresh.nextCheckpoint)
+
+        let opened = OSAllocatedUnfairLock(initialState: [String]())
+        fixture.prepareAckCandidate = { url in
+            opened.withLock { $0.append(url.lastPathComponent) }
+            return MailboxAckScanner.prepareCandidateForBoundedRead(url)
+        }
+        let result = try await fixture.delivery().reconcilePendingFIFOHeadAcknowledgment(
+            afterAcknowledgmentCheckpoint: checkpoint, maximumAcknowledgmentFiles: 2
+        )
+        XCTAssertEqual(opened.withLock { $0 }, [name])
+        XCTAssertEqual(result.hydration.eligibleCandidateCount, 1)
+        XCTAssertEqual(result.hydration.skippedUnverifiableIdentityCount, 0)
+        XCTAssertEqual(result.inspectedAcknowledgmentEntryCount, 0)
+        XCTAssertEqual(result.scannedFinalCount, 1)
+        XCTAssertEqual(result.scannedByteCount, Int64(bytes.count))
+        XCTAssertEqual(result.finalizedItemIDs, [head.id])
+        XCTAssertEqual(try Data(contentsOf: lane.appendingPathComponent(name)), bytes)
+    }
+
+    func testQueuedSleepCannotComplete() async throws {
+        enum Scenario: CaseIterable { case automatic, behind, retry, conflict, accepted }
+        for scenario in Scenario.allCases {
+            let fixture = try NutritionFixture()
+            defer { fixture.cleanup() }
+            try BackgroundSyncSettingsStore(userDefaults: fixture.defaults).setEnabledDurably(scenario == .automatic)
+            let epoch = NutritionTokenStore()
+            let vm = try await fixture.makeViewModel(sleepEpochToken: epoch, readAnchoredSleepChanges: { _, _, now in
+                .init(addedSamples: [
+                    .init(uuid: UUID(), stage: "core", start: now.addingTimeInterval(-3600), end: now)
+                ], deletedSamples: [], anchorCursorValue: fixture.anchor, receivedAt: now)
+            })
+            if scenario == .behind { _ = try fixture.enqueueMixed() }
+            if scenario == .retry { fixture.receiver.status = 503 }
+            if scenario == .conflict { fixture.receiver.status = 409 }
+            let result = await vm.syncRecentSleepSessions(executionMode: scenario == .automatic ? .automatic : .foreground)
+            let file = fixture.root.appendingPathComponent("sleep.json")
+            let store = try FileSleepSyncManifestStore(fileURL: file)
+            let reopened = try FileOutbox(directory: fixture.outbox.directoryURL)
+            let queue = try reopened.pendingItems()
+            XCTAssertEqual(result, scenario == .accepted, vm.statusMessage)
+            if scenario == .conflict {
+                XCTAssertEqual(fixture.receiver.batches.count, 1)
+                XCTAssertTrue(vm.statusIsError)
+                XCTAssertTrue(vm.statusMessage.contains("newer Sleep reset epoch"), vm.statusMessage)
+                XCTAssertEqual(try epoch.loadToken(), "3")
+                XCTAssertNil(try store.loadPendingTransition())
+                XCTAssertNil(try store.loadManifest())
+                XCTAssertTrue(queue.isEmpty)
+                continue
+            }
+            if scenario == .accepted {
+                XCTAssertNil(try store.loadPendingTransition())
+                XCTAssertEqual(try store.loadManifest()?.anchorCursorValue, fixture.anchor)
+                XCTAssertTrue(queue.isEmpty)
+                continue
+            }
+            let pending = try XCTUnwrap(store.loadPendingTransition(), vm.statusMessage)
+            XCTAssertEqual(pending.receiverBindingID, fixture.settings.receiverBindingID)
+            XCTAssertEqual(pending.connectionGeneration, fixture.settings.receiverSettingsGenerationToken)
+            XCTAssertEqual(pending.manifest.anchorCursorValue, fixture.anchor)
+            XCTAssertNotEqual(try store.loadManifest()?.anchorCursorValue, fixture.anchor)
+            XCTAssertEqual(queue.count, scenario == .behind ? 2 : 1)
+            XCTAssertEqual(queue.last?.id, pending.outboxItemID)
+            XCTAssertEqual(try Data(contentsOf: XCTUnwrap(queue.last).fileURL), pending.payload)
+            XCTAssertEqual(vm.pendingOutboxCount, queue.count)
+            XCTAssertTrue(vm.hasPendingSleepTransition)
+            XCTAssertTrue(vm.statusMessage.contains("Pending outbox"), vm.statusMessage)
+            XCTAssertEqual(fixture.receiver.batches.count, scenario == .retry ? 1 : 0)
+        }
+    }
+}
 
 @MainActor
 final class CompanionSyncPresentationAppTests: XCTestCase {
@@ -1374,21 +1500,40 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
         let acceptance = try XCTUnwrap(viewModel.lastAcceptedTransferObservation)
         XCTAssertEqual(acceptance.evidenceKind, .mailboxCommit)
 
+        var failures: [String?] = []
+        let timeline = viewModel.objectWillChange.sink {
+            failures.append(viewModel.activityMailboxFailureMessage)
+            XCTAssertEqual(viewModel.lastAcceptedTransferObservation, acceptance)
+        }
+        defer { timeline.cancel() }
         fullScanOpened = false
+        var boundedEntries = 0
+        fixture.beforeDeliveryComponents = { boundedEntries += 1 }
+        viewModel.noteSceneLeftActive()
+        viewModel.runForegroundMailboxReconciliationIfNeeded()
+        await viewModel.waitForBootstrapAndForegroundWork()
+        fixture.beforeDeliveryComponents = nil
+        XCTAssertGreaterThan(boundedEntries, 0)
+        XCTAssertFalse(fullScanOpened)
+        XCTAssertEqual(viewModel.activityMailboxFailureMessage, failure)
         let runtime = AutomaticSyncRuntime(
             viewModel: viewModel, platform: .init(beginBackgroundOwner: { _ in {} })
         )
         await runtime.runAutomaticSync(reason: .scheduledRefresh)
         XCTAssertFalse(fullScanOpened, "The successful exact-head ACK is not a full scan retry")
+        XCTAssertFalse(failures.isEmpty)
+        XCTAssertTrue(failures.allSatisfy { $0 == failure })
         XCTAssertEqual(viewModel.activityMailboxFailureMessage, failure)
         XCTAssertTrue(try fixture.base.outbox.pendingItems().isEmpty)
         XCTAssertEqual(viewModel.lastAcceptedTransferObservation, acceptance)
 
         rejectFullScan = false
+        failures.removeAll()
         await viewModel.performManualSyncOpportunity(processPendingTypes: { false })
         await viewModel.waitForBootstrapAndForegroundWork()
 
         XCTAssertTrue(fullScanOpened, "Retry must execute the full scan even with an empty FIFO")
+        XCTAssertTrue(failures.drop(while: { $0 == failure }).allSatisfy { $0 == nil })
         XCTAssertNil(viewModel.activityMailboxFailureMessage)
         XCTAssertEqual(viewModel.lastAcceptedTransferObservation, acceptance)
         XCTAssertTrue(try fixture.base.outbox.pendingItems().isEmpty)
@@ -1544,6 +1689,24 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
         defaults.rejectScanCheckpoint = false
         fixture.prepareAckCandidate = MailboxAckScanner.prepareCandidateForBoundedRead
 
+        // A second failed attempt must not clear the prior diagnostic, even for
+        // one publication before the catch block restores it.
+        func rejectRetry(_ retry: () async -> Void) async {
+            var states: [String?] = []
+            let changes = vm.objectWillChange.sink { states.append(vm.activityMailboxFailureMessage) }
+            defer { changes.cancel() }
+            defaults.rejectScanCheckpoint = true
+            defaults.onCheckpointWrite = { states.append(vm.activityMailboxFailureMessage) }
+            defer {
+                defaults.onCheckpointWrite = nil
+                defaults.rejectScanCheckpoint = false
+            }
+            await retry()
+            states.append(vm.activityMailboxFailureMessage)
+            XCTAssertEqual(defaults.rejectedSynchronizations, 2)
+            XCTAssertTrue(states.allSatisfy { $0 == failure }, "Lost failure before a durable retry")
+        }
+
         switch recovery {
         case .freshScan:
             let waiting = try fixture.base.enqueueMixed(workoutEnergy: 20)
@@ -1567,8 +1730,9 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
             XCTAssertEqual(try outbox.pendingItems().map(\.id), [waiting.id])
         case .noNewToken:
             // With no FIFO head the reconciliation returns no new scan token.
+            await rejectRetry(reconcile)
             await reconcile()
-            XCTAssertEqual(defaults.checkpointWrites, [b, b])
+            XCTAssertEqual(defaults.checkpointWrites, [b, b, b])
             XCTAssertEqual(background.mailboxAckScanCheckpoint(receiverGeneration: generation), b)
             XCTAssertNil(vm.activityMailboxFailureMessage)
         case .conflictingPosition:
@@ -1615,6 +1779,11 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
                 if boundary == .laneOpened { fullScans += 1 }
             }
 
+            if recovery == .manualRetry {
+                await rejectRetry { await vm.syncAllNow() }
+                XCTAssertEqual(fullScans, 1)
+                fullScans = 0
+            }
             await vm.syncAllNow()
 
             XCTAssertEqual(fullScans, 1, "Manual Sync Now must reconcile even without a FIFO head")
@@ -1626,7 +1795,7 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
                 XCTAssertEqual(background.mailboxAckScanCheckpoint(receiverGeneration: generation), competing)
                 XCTAssertEqual(vm.activityMailboxFailureMessage, failure, "An unrelated scan cannot earn checkpoint credit")
             } else {
-                XCTAssertEqual(defaults.checkpointWrites, [b, b])
+                XCTAssertEqual(defaults.checkpointWrites, [b, b, b])
                 XCTAssertEqual(background.mailboxAckScanCheckpoint(receiverGeneration: generation), b)
                 XCTAssertNil(vm.activityMailboxFailureMessage)
             }
@@ -1958,7 +2127,7 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
         var retainedItemID: String?
         var retainedGeneration: String?
         var retainedBindingID: String?
-        var changeFIFO: (() throws -> Void)?
+        let changeFIFO = MainActorBox<(() throws -> Void)?>(nil)
         let vm = try await fixture.makeViewModel(
             readAnchoredSleepChanges: { _, _, now in
                 HealthKitAnchoredSleepChanges(
@@ -1970,7 +2139,7 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
                 retainedItemID = itemID
                 retainedGeneration = generation
                 retainedBindingID = bindingID
-                if let changeFIFO {
+                if let changeFIFO = changeFIFO.value {
                     do {
                         try changeFIFO()
                     } catch {
@@ -2012,7 +2181,7 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
         XCTAssertEqual(try store.loadPendingTransition(), pending)
 
         var tail: FileOutboxItem?
-        changeFIFO = {
+        changeFIFO.value = {
             tail = try fixture.outbox.enqueue(
                 HealthBridgeBatchEncoder().encode(ConnectionTestBatchFactory.make()),
                 receiverIdentity: pending.receiverBindingID
@@ -2410,6 +2579,30 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
         try await checkLargeDirectSleepJournalBeforeEnqueue()
     }
 
+    func testReceiverBoundSleepCompletion() async throws {
+        for matching in [false, true] {
+            let fixture = try NutritionFixture()
+            defer { fixture.cleanup() }
+            let (store, pending) = try seedDirectSleepJournal(fixture, childCount: 2)
+            XCTAssertNil(pending.outboxItemID)
+            let different = pending.payload + Data([32])
+            let decoy = try fixture.outbox.enqueue(different, receiverIdentity: pending.receiverBindingID)
+            let expected = matching ? try fixture.outbox.enqueue(
+                pending.payload, receiverIdentity: pending.receiverBindingID
+            ) : nil
+            let vm = try await fixture.makeViewModel(reopenStorage: true)
+            let saved = try XCTUnwrap(store.loadPendingTransition())
+            XCTAssertEqual(saved.id, pending.id)
+            XCTAssertEqual(saved.outboxItemID, expected?.id)
+            XCTAssertNotEqual(saved.outboxItemID, decoy.id)
+            XCTAssertEqual(saved.receiverBindingID, fixture.settings.receiverBindingID)
+            XCTAssertEqual(saved.connectionGeneration, fixture.settings.receiverSettingsGenerationToken)
+            XCTAssertTrue(vm.hasPendingSleepTransition)
+            XCTAssertNotEqual(try store.loadManifest()?.anchorCursorValue, pending.manifest.anchorCursorValue)
+            XCTAssertTrue(fixture.receiver.batches.isEmpty)
+        }
+    }
+
     private func seedDirectSleepJournal(
         _ fixture: NutritionFixture, childCount: Int
     ) throws -> (FileSleepSyncManifestStore, SleepSyncPendingTransition) {
@@ -2775,7 +2968,7 @@ private enum ManualMailboxFullScan: Equatable {
     case verifiedHeadHydrationFailure, verifiedHeadStaleBeforeHydration, unverifiedHeadHydrationFailure
 }
 
-private final class ForegroundSleepCommitDefaults: UserDefaults, @unchecked Sendable {
+private final class ForegroundSleepCommitDefaults: UserDefaults {
     var afterCommit: (() -> Void)?
     private(set) var commitWrites = 0
 
@@ -2903,7 +3096,7 @@ private final class ForegroundSleepCompletionFiles: FileManager, @unchecked Send
 
 // UserDefaults.set has no error/acknowledgment channel. Model an unavailable
 // metadata destination at that existing injected boundary, not in the VM.
-private final class UnavailableObservationDefaults: UserDefaults, @unchecked Sendable {
+private final class UnavailableObservationDefaults: UserDefaults {
     private(set) var rejectedWrites = 0
 
     override func set(_ value: Any?, forKey defaultName: String) {
@@ -2945,8 +3138,12 @@ private final class MailboxEnvelopeRemovalFailure: FileManager, @unchecked Senda
     }
 }
 
-private final class ScanCheckpointRejectingDefaults: UserDefaults, @unchecked Sendable {
+private final class ScanCheckpointRejectingDefaults: UserDefaults {
     static let checkpointKey = "healthBridge.backgroundSync.mailboxAckScanCheckpoint"
+    private static let generationKey = checkpointKey + "Generation"
+    private(set) var operations: [String] = []
+    private(set) var durableCheckpoint: [String: String] = [:]
+    var onCheckpointWrite: (() -> Void)?
     var rejectScanCheckpoint = false
     var storeRejectedCheckpoint = false
     private var hasRejectedCheckpointWrite = false
@@ -2956,10 +3153,13 @@ private final class ScanCheckpointRejectingDefaults: UserDefaults, @unchecked Se
     private(set) var commitWrites = 0
 
     override func set(_ value: Any?, forKey defaultName: String) {
+        if defaultName == Self.generationKey { operations.append("generation") }
         if defaultName == "healthBridge.lastAcceptedTransferObservation" {
             commitWrites += 1
         }
         if defaultName == Self.checkpointKey, let checkpoint = value as? String {
+            operations.append("position")
+            onCheckpointWrite?()
             checkpointWrites.append(checkpoint)
             if rejectScanCheckpoint {
                 hasRejectedCheckpointWrite = true
@@ -2971,12 +3171,16 @@ private final class ScanCheckpointRejectingDefaults: UserDefaults, @unchecked Se
     }
 
     override func synchronize() -> Bool {
+        operations.append("synchronize")
         if hasRejectedCheckpointWrite {
             hasRejectedCheckpointWrite = false
             rejectedSynchronizations += 1
             return false
         }
-        return super.synchronize()
+        guard super.synchronize() else { return false }
+        durableCheckpoint[Self.checkpointKey] = string(forKey: Self.checkpointKey)
+        durableCheckpoint[Self.generationKey] = string(forKey: Self.generationKey)
+        return true
     }
 }
 

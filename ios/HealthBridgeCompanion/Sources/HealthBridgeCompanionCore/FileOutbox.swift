@@ -4,6 +4,50 @@ import Foundation
 import Security
 #endif
 
+// Apply protection before writing any sensitive bytes or making the file visible.
+private enum ProtectedSidecar {
+    static func replace(
+        _ url: URL, with bytes: Data, fileManager: FileManager,
+        completeProtection: Bool = true, onRename: () -> Void = {}
+    ) throws {
+        let staged = url.appendingPathExtension("pending-write")
+        if fileManager.fileExists(atPath: staged.path) { try fileManager.removeItem(at: staged) }
+        let descriptor = open(staged.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard descriptor >= 0 else {
+            let code = POSIXErrorCode(rawValue: errno) ?? .EIO
+            if code == .EACCES || code == .EPERM {
+                throw CocoaError(.fileWriteNoPermission, userInfo: [NSFilePathErrorKey: url.path])
+            }
+            throw POSIXError(code)
+        }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? fileManager.removeItem(at: staged) }
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        var target = staged
+        try target.setResourceValues(values)
+        #if os(iOS)
+        let protection: FileProtectionType = completeProtection ? .complete : .completeUntilFirstUserAuthentication
+        try fileManager.setAttributes([.protectionKey: protection], ofItemAtPath: staged.path)
+        #endif
+        try handle.write(contentsOf: bytes)
+        guard fsync(handle.fileDescriptor) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        try handle.close()
+        guard rename(staged.path, url.path) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        onRename()
+        try syncDirectory(url.deletingLastPathComponent())
+    }
+
+    static func syncDirectory(_ url: URL) throws {
+        let directory = open(url.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard directory >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { close(directory) }
+        guard fsync(directory) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    }
+}
+
 public actor AsyncExclusiveAccessGate {
     private struct Waiter {
         let id: UUID
@@ -329,6 +373,7 @@ public enum FileOutboxDowngradeHoldReason: String, Codable, Equatable, Sendable 
     case finalizationIntent
     case envelopeArtifact
     case incompatibleEnqueueJournal
+    case projectionIndex
 }
 
 public enum FileOutboxDowngradeReadiness: Equatable, Sendable {
@@ -370,6 +415,8 @@ public struct FileOutboxCursorCheckpoint: Codable, Equatable, Sendable {
     public let cursorKind: String
     public let cursorValue: String
     public let coreLaneUploadProof: FileOutboxCoreLaneUploadProof?
+    // Nil on legacy, cursor-only and deletion-only transactions.
+    let hasRawRecords: Bool?
     /// Coverage associated with this workout anchor, earned by the same transaction.
     public let workoutHistoryStart: Date?
 
@@ -379,7 +426,8 @@ public struct FileOutboxCursorCheckpoint: Codable, Equatable, Sendable {
         cursorKind: String,
         cursorValue: String,
         coreLaneUploadProof: FileOutboxCoreLaneUploadProof? = nil,
-        workoutHistoryStart: Date? = nil
+        workoutHistoryStart: Date? = nil,
+        hasRawRecords: Bool = false
     ) {
         self.receiverIdentity = receiverIdentity
         self.sourceKey = sourceKey
@@ -387,6 +435,7 @@ public struct FileOutboxCursorCheckpoint: Codable, Equatable, Sendable {
         self.cursorValue = cursorValue
         self.coreLaneUploadProof = coreLaneUploadProof
         self.workoutHistoryStart = workoutHistoryStart
+        self.hasRawRecords = hasRawRecords ? true : nil
     }
 }
 
@@ -782,6 +831,22 @@ public final class FileOutbox {
         var entries: [SequenceEntry]
         var observationNamespace: String? = nil
         var observationOwner: ObservationOwner?
+        // Inline intervals are read only during upgrade. The digest commits the
+        // immutable sidecar and the corresponding repair set in one FIFO rename.
+        var projectionIndex: String?
+        // An independent witness distinguishes a lost JSON key from a FIFO
+        // that never published an index or explicitly retired it.
+        var projectionIndexSeal: String?
+        static let noIndex = "unindexed-v1"
+
+        var validIndexReference: Bool {
+            if let projectionIndex {
+                return projectionIntervals == nil && FileOutbox.isSHA256(projectionIndex)
+                    && projectionIndexSeal == FileOutbox.sha256(Data(projectionIndex.utf8))
+            }
+            return projectionIndexSeal == nil || (projectionIndexSeal == Self.noIndex && projectionIntervals == nil)
+        }
+
         var projectionIntervals: [String: ProjectionInterval]? = nil
         var projectionRepairs: [String: [ProjectionRepair]]? = nil
         var projectionHistory: [String: Date]? = nil
@@ -852,6 +917,17 @@ public final class FileOutbox {
 
     private struct ManifestVersion: Decodable {
         let version: Int
+        let hasDetachedIndex: Bool
+
+        private enum CodingKeys: String, CodingKey { case version, projectionIndex, projectionIndexSeal }
+
+        init(from decoder: Decoder) throws {
+            let fields = try decoder.container(keyedBy: CodingKeys.self)
+            version = try fields.decode(Int.self, forKey: .version)
+            // A damaged reference must not mask a Mailbox version hold.
+            hasDetachedIndex = fields.contains(.projectionIndex) || (fields.contains(.projectionIndexSeal)
+                && (try? fields.decode(String.self, forKey: .projectionIndexSeal)) != SequenceManifest.noIndex)
+        }
     }
 
     private struct EnqueueTransaction: Codable, Equatable {
@@ -1043,9 +1119,19 @@ public final class FileOutbox {
     // untagged recovery against the live binding when it becomes available.
     weak var recoverySettingsStore: ReceiverSettingsStore?
     #endif
+    #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+    var observeManifestRead: ((Int) -> Void)?
+    var observeSeal: (() -> Void)?
+    #endif
     var observeDirectPayloadHash: (Int) -> Void = { _ in }
     private var decodedJournal: (bytes: Data, transactions: [EnqueueTransaction])?
-    private var decodedManifest: (bytes: Data, value: SequenceManifest)?
+    // A write hook can replace the file. The first read must compare the
+    // bytes before pinning a revision, then release the encoded copy.
+    private var decodedManifest: (bytes: Data, value: SequenceManifest)? {
+        didSet { if decodedManifest != nil { verifiedManifest = nil } }
+    }
+    private var verifiedManifest: (revision: NutritionPayloadRevision, value: SequenceManifest)?
+    private var cleanQueue: (revision: UploadRevision, items: [FileOutboxItem])?
     var observeNutritionCodec: @Sendable () -> Void = {}
     var preparedNutritionPayloads: [String: PreparedNutritionPayload] = [:]
     var lastNutritionSelection: (binding: String, generation: String, itemIDs: Set<String>, support: NutritionSupport)?
@@ -1226,7 +1312,8 @@ public final class FileOutbox {
         do {
             _ = try loadEnqueueTransactions()
             try recoverMailboxEnvelopeFinalizationIfNeeded()
-            _ = try reconciledManifest()
+            let manifest = try reconciledManifest()
+            if manifest.projectionIndexSeal == SequenceManifest.noIndex { try retireProjectionIndexes(except: nil) }
         } catch FileOutboxCompatibilityError.unverifiedDirectLedger {
             // Keep the original queue intact for a verified drain on its writer.
             requiresLegacyDirectDrain = true
@@ -1322,6 +1409,8 @@ public final class FileOutbox {
             manifest.observationOwner = nil
             manifest.observationNamespace = nil
             manifest.projectionIntervals = nil
+            manifest.projectionIndex = nil
+            manifest.projectionIndexSeal = SequenceManifest.noIndex
             manifest.projectionRepairs = nil
             manifest.projectionHistory = nil
             manifest.projectionCompleted = nil
@@ -1334,6 +1423,7 @@ public final class FileOutbox {
             if owner != nil { try validateLegacyOrder(manifest, owner: nil, namespace: nil) }
             try detachObservationOrder()
             try persistManifest(manifest)
+            try retireProjectionIndexes(except: nil)
             if let owner {
                 let initial = ObservationCheckpoint(owner: owner, namespace: UUID().uuidString.lowercased(),
                                                     nextSequence: manifest.nextSequence, issued: false)
@@ -1371,7 +1461,7 @@ public final class FileOutbox {
         func verifySequence(_ sequence: UInt64) throws {
             guard sequence > 0, sequence < manifest.nextSequence else { throw SequenceError.invalidManifest }
         }
-        for (key, _) in manifest.projectionIntervals ?? [:] { try verifyKey(key, components: 4) }
+        for key in try projectionIntervals(in: manifest).keys { try verifyKey(key, components: 4) }
         for (key, _) in manifest.projectionHistory ?? [:] { try verifyKey(key) }
         for table in [manifest.projectionRepairs, manifest.projectionCompleted] {
             for (key, intervals) in table ?? [:] {
@@ -1493,7 +1583,8 @@ public final class FileOutbox {
                 guard let table else { return true }
                 return freshInstallation && table.isEmpty
             }
-            guard absent(manifest.projectionIntervals), absent(manifest.projectionRepairs),
+            guard try absent(manifest.projectionIndex == nil ? manifest.projectionIntervals : projectionIntervals(in: manifest)),
+                  absent(manifest.projectionRepairs),
                   absent(manifest.projectionHistory), absent(manifest.projectionCompleted)
             else { throw SequenceError.invalidManifest }
             #if !HEALTH_BRIDGE_MAILBOX_QA
@@ -1582,7 +1673,11 @@ public final class FileOutbox {
         let source = batches.first?.sources.first?.sourceKey ?? HealthBridgeAppleHealthSource.phone.sourceKey
         let key = receiverBindingID + "\n" + source + "\n" + typeCode
         let tracksDaily = typeCode == "steps" || Self.projectsDailyActivity(typeCode)
-        var index = manifest.projectionIntervals ?? [:]
+        let needsIndex = tracksDaily && batches.contains {
+            !$0.samples.isEmpty || !$0.supersededSampleIntervals.isEmpty || $0.deletedRecords.contains { $0.recordFamily == "sample" }
+        }
+        var index = try needsIndex ? projectionIntervals(in: manifest) : [:]
+        var indexChanged = false
         var repairs = manifest.projectionRepairs ?? [:]
         var evidence: [String: DailyProjectionObservation.RawInterval] = [:]
         let today = calendar.startOfDay(for: end)
@@ -1612,7 +1707,10 @@ public final class FileOutbox {
             if let previous = index[identity] { note(previous) }
             let interval = ProjectionInterval(start: start, end: end)
             note(interval)
-            if tracksDaily { index[identity] = interval }
+            if tracksDaily, index[identity] != interval {
+                index[identity] = interval
+                indexChanged = true
+            }
             evidence[id] = .init(clientRecordID: id, startTime: startTime, endTime: endTime)
             return interval
         }
@@ -1660,9 +1758,18 @@ public final class FileOutbox {
                 }
             }
         }
-        manifest.projectionIntervals = index
+        // Before the first detached generation, record that there was no
+        // previous one. A crash while staging can then replay the old FIFO.
+        if indexChanged, manifest.projectionIndexSeal == nil {
+            manifest.projectionIndexSeal = SequenceManifest.noIndex
+            try persistManifest(manifest)
+        }
         manifest.projectionRepairs = repairs
-        try persistManifest(manifest)
+        if indexChanged {
+            try publishProjectionIndex(index, in: &manifest)
+        } else {
+            try persistManifest(manifest)
+        }
         return try batches.map { batch in
             let ids = Set(batch.samples.map(\.clientRecordID) + batch.deletedRecords.map(\.clientRecordID))
             return try DailyProjectionObservation(
@@ -1750,13 +1857,14 @@ public final class FileOutbox {
         var acknowledged: ProjectionProbe?
     }
 
-    func projectionProbePriorities(
+    enum DailyCoverage { case changed, due, waitingForCoverage }
+
+    func dailyCoverage(
         receiverBindingID: String, sourceKey: String, pending: [String: Int],
-        history: HealthHistoryDepth, now: Date, calendar: Calendar, unlockedAt: Date?,
-        onWaiting: (String, Date) -> Void = { _, _ in }
-    ) throws -> [String: AutomaticReadPriority] {
+        history: HealthHistoryDepth, now: Date, calendar: Calendar, unlockedAt: Date?
+    ) throws -> [String: DailyCoverage] {
         let manifest = try loadManifest()
-        var result: [String: AutomaticReadPriority] = [:]
+        var result: [String: DailyCoverage] = [:]
         for (type, generation) in pending {
             let key = receiverBindingID + "\n" + sourceKey + "\n" + type
             guard let scope = manifest?.projectionProbes?[key]?.acknowledged,
@@ -1770,8 +1878,7 @@ public final class FileOutbox {
                 result[type] = .changed
                 continue
             }
-            if due > now { onWaiting(type, due) }
-            result[type] = due <= now ? .probe : .waitingForCoverage
+            result[type] = due <= now ? .due : .waitingForCoverage
         }
         return result
     }
@@ -1897,6 +2004,10 @@ public final class FileOutbox {
                 if let attempt = state.outstanding, attempt.sequence == observation.sequence {
                     state.acknowledged = attempt
                     state.outstanding = nil
+                    if let proof = manifest.dailyQuantityTurns?[observation.typeCode],
+                       proof.binding == receiverBindingID, proof.generation == attempt.generation {
+                        manifest.dailyQuantityTurns?[observation.typeCode] = nil
+                    }
                 } else {
                     // A newer foreground observation supersedes the old scope.
                     state.acknowledged = nil
@@ -1961,6 +2072,9 @@ public final class FileOutbox {
             manifest: prepared.manifest
         )
         #if !HEALTH_BRIDGE_MAILBOX_QA
+        #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+        observeSeal?()
+        #endif
         noteDiagnosticEnqueue(items, complete: true, types: direct?.types ?? [])
         #endif
         return items
@@ -2059,8 +2173,92 @@ public final class FileOutbox {
         try validatedFIFOHeadSnapshot(snapshot).item
     }
 
+    // The worker only examines immutable input. Recovery writes, if needed,
+    // still belong to the existing gated outbox. Never create a second writer.
+    private actor QueueReader {
+        static let shared = QueueReader()
+
+        func read(_ directory: URL, cached: SequenceManifest?,
+                  written: (bytes: Data, value: SequenceManifest)?) throws -> (SequenceManifest, [FileOutboxItem])? {
+            let reader = FileOutbox(reading: directory)
+            let manifest: SequenceManifest
+            if let cached {
+                manifest = cached
+            } else {
+                let bytes = try Data(contentsOf: reader.sequenceURL)
+                if let written, written.bytes == bytes {
+                    manifest = written.value
+                } else {
+                    manifest = try JSONDecoder().decode(SequenceManifest.self, from: bytes)
+                    try FileOutbox.validate(manifest)
+                }
+            }
+            guard manifest.projectionIntervals == nil,
+                  manifest.version == SequenceManifest.directOnlyVersion, manifest.entries.count <= 64,
+                  manifest.nutritionSplits?.isEmpty != false,
+                  manifest.entries.allSatisfy({ $0.directPayloadSHA256 != nil }) else { return nil }
+            let transactions = try reader.loadEnqueueTransactions()
+            guard transactions.allSatisfy({ $0.direct != nil && $0.directAcknowledgedIDs.isEmpty
+                && $0.invalidatedSleepDigest == nil && $0.directSleepCleanupIntent == nil }) else { return nil }
+            let entries = transactions.flatMap(\.entries).sorted { $0.sequence < $1.sequence }
+            let ids = Set(entries.map(\.id))
+            guard entries == manifest.entries.sorted(by: { $0.sequence < $1.sequence }),
+                  manifest.directRetries?.keys.allSatisfy(ids.contains) != false,
+                  manifest.probeDeferrals?.keys.allSatisfy(ids.contains) != false else { return nil }
+            let files = try reader.fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            if manifest.projectionIndexSeal == nil, files.contains(where: { $0.lastPathComponent.hasPrefix(FileOutbox.indexPrefix) }) {
+                throw SequenceError.invalidManifest
+            }
+            guard files.allSatisfy({ !FileOutbox.isEnvelopeArtifact($0) && $0.pathExtension != "staged" }),
+                  Set(files.filter { $0.pathExtension == "json" }.map(reader.payloadID)) == ids else { return nil }
+            return (manifest, try reader.pendingItems(in: manifest))
+        }
+    }
+
+    private init(reading directory: URL) {
+        self.directory = directory
+        fileManager = .default
+    }
+
+    @MainActor
+    func prepareDirectQueue() async throws {
+        guard fileManager === FileManager.default, !hasStagedSizeHold else { return }
+        let revision = try uploadRevision()
+        guard let file = revision.manifest, revision != cleanQueue?.revision else { return }
+        let cached = verifiedManifest.flatMap { $0.revision == file ? $0.value : nil }
+        let result = try await QueueReader.shared.read(directory, cached: cached, written: decodedManifest)
+        try Task.checkCancellation()
+        guard try uploadRevision() == revision else { throw CancellationError() }
+        #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+        if cached == nil { observeManifestRead?(Int(file.size)) }
+        #endif
+        guard let (manifest, items) = result else { return }
+        if cached == nil { try Self.applySensitiveFileAttributes(to: sequenceURL, fileManager: fileManager) }
+        guard try uploadRevision() == revision else { return }
+        decodedManifest = nil
+        verifiedManifest = (file, manifest)
+        cleanQueue = (revision, items)
+    }
+
     public func pendingItems() throws -> [FileOutboxItem] {
-        try pendingItems(in: reconciledManifest())
+        if let cleanQueue, !destructiveRecoveryIsRequested,
+           try uploadRevision() == cleanQueue.revision { return cleanQueue.items }
+        cleanQueue = nil
+        let start = try? uploadRevision()
+        let manifest = try reconciledManifest()
+        let items = try pendingItems(in: manifest)
+        // Only settled, immutable Direct entries can reuse a directory listing.
+        // ACKs, splits, Mailbox and incomplete publication always replay recovery.
+        if let start, fileManager === FileManager.default, !manifest.isMailbox, !destructiveRecoveryIsRequested,
+           try uploadRevision() == start,
+           items.count <= 64, items.count == manifest.entries.count, oversizedEnqueue.isEmpty,
+           manifest.nutritionSplits?.isEmpty != false,
+           manifest.entries.allSatisfy({ $0.directPayloadSHA256 != nil }),
+           try loadEnqueueTransactions().allSatisfy({ $0.direct != nil && $0.directAcknowledgedIDs.isEmpty
+               && $0.invalidatedSleepDigest == nil && $0.directSleepCleanupIntent == nil }) {
+            cleanQueue = (start, items)
+        }
+        return items
     }
 
     // Staged files cannot be leased, but still count as pending work for
@@ -2787,33 +2985,49 @@ public final class FileOutbox {
         return true
     }
 
-    // Only the raw ACK earns a statistics read. Offer it once, even when
-    // another observer has arrived. A failed read still leaves dirty work
-    // and the next accepted raw sequence can earn another turn.
-    func takeDailyQuantityTurn(type: String, binding: String, connection: String, pending: Int) throws -> Int? {
-        var manifest = try reconciledManifest()
-        guard let turn = manifest.dailyQuantityTurns?[type], turn.binding == binding,
-              turn.connection == connection, turn.generation <= pending else { return nil }
-        manifest.dailyQuantityTurns?[type] = nil
-        try persistManifest(manifest)
-        return turn.generation
+    #if !HEALTH_BRIDGE_MAILBOX_QA
+    // Keep reading v3 keys in place. A failed attempt cannot consume an ACK.
+    // An offered Steps turn alone does not prove a successful raw upload.
+    struct RepairState {
+        var rawAcknowledged: [String: Int] = [:]
+        var outstanding = Set<String>()
     }
 
-    func hasRawStepsTurn(binding: String, connection: String, generation: Int) throws -> Bool {
-        try reconciledManifest().rawStepsTurn == RawProjectionTurn(
-            binding: binding, connection: connection, generation: generation
-        )
-    }
-
-    // A failed daily read yields to raw again. Fallback can offer daily
-    // before the raw callback, so remember the offer across that callback.
-    func offerDailyStepsTurn(binding: String, connection: String, generation: Int) throws {
+    // The same v3 map holds ACKed changes and conclusive no-change reads.
+    // Persist before the next budget check so a single-query grant can make progress.
+    func confirmUnchangedRaw(type: String, binding: String, connection: String, generation: Int) throws {
         var manifest = try reconciledManifest()
-        let turn = RawProjectionTurn(binding: binding, connection: connection, generation: generation)
-        if manifest.rawStepsTurn == turn { manifest.rawStepsTurn = nil }
-        manifest.offeredDailyTurn = turn
+        let proof = RawProjectionTurn(binding: binding, connection: connection, generation: generation)
+        if manifest.dailyQuantityTurns == nil { manifest.dailyQuantityTurns = [:] }
+        manifest.dailyQuantityTurns?[type] = proof
         try persistManifest(manifest)
     }
+
+    func repairState(binding: String, connection: String) throws -> RepairState {
+        var result = RepairState()
+        guard let manifest = try loadManifest() else { return result }
+        let prefix = binding + "\n" + HealthBridgeAppleHealthSource.phone.sourceKey + "\n"
+        for (key, intervals) in manifest.projectionRepairs ?? [:] where key.hasPrefix(prefix) && !intervals.isEmpty {
+            result.outstanding.insert(String(key.dropFirst(prefix.count)))
+        }
+        var proofs = manifest.dailyQuantityTurns ?? [:]
+        if let legacy = manifest.rawStepsTurn, proofs["steps"] == nil { proofs["steps"] = legacy }
+        if let offer = manifest.offeredDailyTurn, offer.binding == binding, offer.connection == connection {
+            result.outstanding.insert("steps")
+        }
+        for (type, proof) in proofs where proof.binding == binding && proof.connection == connection && proof.generation > 0 {
+            result.rawAcknowledged[type] = proof.generation
+            result.outstanding.insert(type)
+        }
+        for proof in manifest.mailboxDailyProjectionTurns ?? [] where proof.receiverIdentity == binding
+            && proof.connectionGeneration == connection {
+            result.rawAcknowledged[proof.typeCode] = proof.observerGeneration
+            result.outstanding.insert(proof.typeCode)
+        }
+        return result
+    }
+
+    #endif
 
     // Keep immutable bytes after rejection. A manual retry can prove a
     // corrected receiver. Auth failures apply to this entire connection.
@@ -2911,6 +3125,7 @@ public final class FileOutbox {
                 guard let batch = try? JSONDecoder().decode(HealthBridgeBatchV1.self, from: Data(contentsOf: url)),
                       let inventory = PreparedNutritionPayload.blockedKeys(batch),
                       try NutritionPayloadRevision(url) == revision else { return nil }
+                if stagedDependencies.count >= 64 { stagedDependencies.removeAll() }
                 stagedDependencies[entry.id] = (revision, inventory)
                 keys.formUnion(inventory)
             }
@@ -3969,7 +4184,13 @@ public final class FileOutbox {
             sequenceURL,
             maximumBytes: 64 * 1024 * 1024
         )
-        let manifest = try JSONDecoder().decode(SequenceManifest.self, from: bytes)
+        let manifest: SequenceManifest
+        if let decodedManifest, decodedManifest.bytes == bytes {
+            manifest = decodedManifest.value
+        } else {
+            manifest = try JSONDecoder().decode(SequenceManifest.self, from: bytes)
+        }
+        decodedManifest = nil
         try Self.validate(manifest)
         return manifest.entries
             .sorted { $0.sequence < $1.sequence }
@@ -3993,7 +4214,7 @@ public final class FileOutbox {
         directory: URL,
         fileManager: FileManager = .default
     ) throws -> FileOutboxDowngradeReadiness {
-        let readiness = try mailboxArtifactReadiness(directory: directory, fileManager: fileManager)
+        let readiness = try mailboxArtifactReadiness(directory: directory, fileManager: fileManager, forDowngrade: true)
         guard readiness == .ready else { return readiness }
         let journalURL = directory.appendingPathComponent(enqueueTransactionFilename)
         guard fileManager.fileExists(atPath: journalURL.path) else { return .ready }
@@ -4020,7 +4241,8 @@ public final class FileOutbox {
 
     private static func mailboxArtifactReadiness(
         directory: URL,
-        fileManager: FileManager
+        fileManager: FileManager,
+        forDowngrade: Bool = false
     ) throws -> FileOutboxDowngradeReadiness {
         let manifestURL = directory.appendingPathComponent(sequenceFilename)
         if fileManager.fileExists(atPath: manifestURL.path) {
@@ -4032,6 +4254,10 @@ public final class FileOutbox {
                header.version != SequenceManifest.nutritionDirectVersion {
                 return .hold(.v4Manifest)
             }
+            // A legacy v3 writer would silently discard the index reference.
+            if forDowngrade, header?.hasDetachedIndex == true {
+                return .hold(.projectionIndex)
+            }
         }
         if fileManager.fileExists(
             atPath: directory.appendingPathComponent(mailboxEnvelopeIntentFilename).path
@@ -4042,6 +4268,9 @@ public final class FileOutbox {
             at: directory,
             includingPropertiesForKeys: nil
         )
+        if forDowngrade, children.contains(where: { $0.lastPathComponent.hasPrefix(indexPrefix) }) {
+            return .hold(.projectionIndex)
+        }
         if children.contains(where: { isEnvelopeArtifact($0) }) {
             return .hold(.envelopeArtifact)
         }
@@ -4952,28 +5181,25 @@ public final class FileOutbox {
                             let batch = try JSONDecoder().decode(HealthBridgeBatchV1.self, from: bytes)
                             try applyCoverage(batch, receiverBindingID: binding, to: &manifest)
                             if entry.id == transaction.entries.last?.id, let ledger = transaction.direct {
-                                for member in ledger.members where member.type != "steps" && member.coverage == nil
-                                    && Self.projectsDailyActivity(member.type) {
-                                    guard let generation = member.generation,
-                                          batch.sync.cursors.contains(where: {
-                                              $0.cursorKind == DailyProjectionObservation.cursorPrefix + member.type
-                                          }) else { continue }
-                                    let turn = RawProjectionTurn(binding: binding, connection: ledger.connection, generation: generation)
-                                    manifest.dailyQuantityTurns = (manifest.dailyQuantityTurns ?? [:]).merging(
-                                        [member.type: turn], uniquingKeysWith: { _, next in next }
-                                    )
-                                }
-                            }
-                            // Intermediate raw pages have no anchor and must not
-                            // consume the pending daily turn as a statistics ACK.
-                            if entry.id == transaction.entries.last?.id, let ledger = transaction.direct,
-                               let generation = ledger.members.first(where: { $0.type == "steps" })?.generation {
-                                let turn = RawProjectionTurn(binding: binding, connection: ledger.connection, generation: generation)
-                                if batch.sync.cursors.contains(where: { $0.cursorKind == StepCountSyncBatchFactory.anchoredCursorKind }) {
-                                    if manifest.offeredDailyTurn != turn { manifest.rawStepsTurn = turn }
-                                } else {
-                                    if manifest.rawStepsTurn == turn { manifest.rawStepsTurn = nil }
-                                    if manifest.offeredDailyTurn == turn { manifest.offeredDailyTurn = nil }
+                                for member in ledger.members where Self.projectsDailyActivity(member.type) {
+                                    guard let generation = member.generation else { continue }
+                                    let proof = RawProjectionTurn(binding: binding, connection: ledger.connection, generation: generation)
+                                    if member.coverage != nil {
+                                        if manifest.dailyQuantityTurns?[member.type] == proof {
+                                            manifest.dailyQuantityTurns?[member.type] = nil
+                                        }
+                                        if member.type == "steps" {
+                                            if manifest.rawStepsTurn == proof { manifest.rawStepsTurn = nil }
+                                            manifest.offeredDailyTurn = nil
+                                        }
+                                    } else if batch.sync.cursors.contains(where: {
+                                        $0.cursorKind == DailyProjectionObservation.cursorPrefix + member.type
+                                            || (member.type == "steps" && $0.cursorKind == StepCountSyncBatchFactory.anchoredCursorKind)
+                                    }) {
+                                        if manifest.dailyQuantityTurns == nil { manifest.dailyQuantityTurns = [:] }
+                                        manifest.dailyQuantityTurns?[member.type] = proof
+                                        if member.type == "steps" { manifest.rawStepsTurn = nil }
+                                    }
                                 }
                             }
                             try persistManifest(manifest)
@@ -5294,6 +5520,9 @@ public final class FileOutbox {
             return try loadManifest() ?? .empty
         }
         if requiresLegacyDirectDrain { throw FileOutboxCompatibilityError.unverifiedDirectLedger }
+        if let cleanQueue, let verifiedManifest, try uploadRevision() == cleanQueue.revision,
+           verifiedManifest.revision == cleanQueue.revision.manifest { return verifiedManifest.value }
+        cleanQueue = nil
         try recoverNutritionSplits()
         try recoverEnqueueTransactionsIfNeeded()
         let loadedManifest = try loadManifest()
@@ -5399,18 +5628,115 @@ public final class FileOutbox {
         return manifest
     }
 
-    private func loadManifest() throws -> SequenceManifest? {
-        guard fileManager.fileExists(atPath: sequenceURL.path) else { return nil }
-        let bytes = try Data(contentsOf: sequenceURL)
-        let manifest: SequenceManifest
-        if let decodedManifest, decodedManifest.bytes == bytes {
-            manifest = decodedManifest.value
-        } else {
-            manifest = try JSONDecoder().decode(SequenceManifest.self, from: bytes)
+    struct UploadRevision: Equatable, Sendable {
+        let directory: NutritionPayloadRevision
+        let manifest: NutritionPayloadRevision?
+        let journal: NutritionPayloadRevision?
+    }
+
+    func uploadRevision() throws -> UploadRevision {
+        try requireUploadAdmission()
+        return try UploadRevision(
+            directory: NutritionPayloadRevision(directory),
+            manifest: fileManager.fileExists(atPath: sequenceURL.path) ? NutritionPayloadRevision(sequenceURL) : nil,
+            journal: fileManager.fileExists(atPath: enqueueTransactionURL.path) ? NutritionPayloadRevision(enqueueTransactionURL) : nil
+        )
+    }
+
+    private static let indexPrefix = ".projection-intervals-"
+
+    private func projectionIntervals(in manifest: SequenceManifest) throws -> [String: ProjectionInterval] {
+        guard let digest = manifest.projectionIndex else { return manifest.projectionIntervals ?? [:] }
+        let url = directory.appendingPathComponent(Self.indexPrefix + digest)
+        let bytes = try Data(contentsOf: url)
+        guard Self.sha256(bytes) == digest else { throw SequenceError.invalidManifest }
+        let intervals = try JSONDecoder().decode([String: ProjectionInterval].self, from: bytes)
+        // Only a verified generation can supersede other indexed files.
+        try retireProjectionIndexes(except: digest)
+        return intervals
+    }
+
+    private func publishProjectionIndex(
+        _ intervals: [String: ProjectionInterval], in manifest: inout SequenceManifest
+    ) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let bytes = try encoder.encode(intervals)
+        let digest = Self.sha256(bytes)
+        let url = directory.appendingPathComponent(Self.indexPrefix + digest)
+        try ProtectedSidecar.replace(url, with: bytes, fileManager: fileManager)
+        manifest.projectionIntervals = nil
+        manifest.projectionIndex = digest
+        manifest.projectionIndexSeal = Self.sha256(Data(digest.utf8))
+        try persistManifest(manifest)
+        try retireProjectionIndexes(except: digest)
+    }
+
+    // A crash on either side of the FIFO rename can leave an unreferenced
+    // generation. Only the authoritative FIFO determines which one survives.
+    private func retireProjectionIndexes(except current: String?) throws {
+        let names = try fileManager.contentsOfDirectory(atPath: directory.path)
+        if let current, !names.contains(Self.indexPrefix + current) { throw SequenceError.invalidManifest }
+        var synced = false
+        for name in names where name.hasPrefix(Self.indexPrefix) {
+            let url = directory.appendingPathComponent(name)
+            let basename = url.deletingPathExtension().lastPathComponent
+            let digest = String(basename.dropFirst(Self.indexPrefix.count))
+            guard Self.isSHA256(digest) else { continue }
+            if url.pathExtension == "pending-write" || (url.pathExtension.isEmpty && digest != current) {
+                // Also cover reopening after a failed directory sync.
+                if !synced {
+                    try ProtectedSidecar.syncDirectory(directory)
+                    synced = true
+                }
+                try fileManager.removeItem(at: url)
+            }
         }
+    }
+
+    private func loadManifest() throws -> SequenceManifest? {
+        guard fileManager.fileExists(atPath: sequenceURL.path) else {
+            verifiedManifest = nil
+            // Never mistake a lost order file for first launch and retire its history.
+            if try fileManager.contentsOfDirectory(atPath: directory.path).contains(where: { $0.hasPrefix(Self.indexPrefix) }) {
+                throw SequenceError.invalidManifest
+            }
+            return nil
+        }
+        var revision = try NutritionPayloadRevision(sequenceURL)
+        if let verifiedManifest, verifiedManifest.revision == revision { return verifiedManifest.value }
+        let bytes = try Data(contentsOf: sequenceURL)
+        #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+        observeManifestRead?(bytes.count)
+        #endif
+        var manifest = try JSONDecoder().decode(SequenceManifest.self, from: bytes)
         try Self.validate(manifest)
+        let current = try NutritionPayloadRevision(sequenceURL)
+        if current != revision {
+            // Darwin can update only ctime just after a synced rename. Accept
+            // that change only after a second identical read under a stable
+            // revision. Replacements and content changes still cancel.
+            guard current.device == revision.device, current.inode == revision.inode,
+                  current.modifiedSeconds == revision.modifiedSeconds,
+                  current.modifiedNanoseconds == revision.modifiedNanoseconds,
+                  current.size == revision.size else { throw CancellationError() }
+            let reread = try Data(contentsOf: sequenceURL)
+            #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+            observeManifestRead?(reread.count)
+            #endif
+            guard reread == bytes, try NutritionPayloadRevision(sequenceURL) == current else { throw CancellationError() }
+            revision = current
+        }
+        if manifest.projectionIndexSeal == nil, manifest.projectionIntervals == nil,
+           try fileManager.contentsOfDirectory(atPath: directory.path).contains(where: { $0.hasPrefix(Self.indexPrefix) }) {
+            throw SequenceError.invalidManifest
+        }
+        if let intervals = manifest.projectionIntervals, !destructiveRecoveryIsRequested {
+            try publishProjectionIndex(intervals, in: &manifest)
+            return manifest
+        }
         try Self.applySensitiveFileAttributes(to: sequenceURL, fileManager: fileManager)
-        decodedManifest = (bytes, manifest)
+        verifiedManifest = (revision, manifest)
         return manifest
     }
 
@@ -5421,9 +5747,12 @@ public final class FileOutbox {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let bytes = try encoder.encode(manifest)
-        try bytes.write(to: sequenceURL, options: [.atomic])
-        // The replacement is visible on disk even if hardening the new file fails.
-        onAtomicWrite()
+        // Preserve the existing visibility callback even on a directory sync
+        // failure. Do not retire prior generations until the rename is durable.
+        try ProtectedSidecar.replace(sequenceURL, with: bytes, fileManager: fileManager,
+                                     completeProtection: false, onRename: onAtomicWrite)
+        // Keep post-publication verification in the enqueue transaction. A
+        // protection failure here must still surface even if a later flush succeeds.
         try Self.applySensitiveFileAttributes(to: sequenceURL, fileManager: fileManager)
         decodedManifest = (bytes, manifest)
     }
@@ -5433,7 +5762,8 @@ public final class FileOutbox {
         let sequences = manifest.entries.map(\.sequence)
         let mailboxBindings = manifest.entries.compactMap(\.mailboxBinding)
         let deliveryStates = manifest.entries.compactMap(\.deliveryState)
-        guard (1 ... SequenceManifest.nutritionMailboxVersion).contains(manifest.version),
+        guard manifest.validIndexReference,
+              (1 ... SequenceManifest.nutritionMailboxVersion).contains(manifest.version),
               manifest.nextSequence > 0,
               ids.allSatisfy(isSafeItemID),
               Set(ids).count == ids.count,
@@ -5791,11 +6121,29 @@ public final class FileSyncCursorStore: SyncCursorStoring {
         try persist(cursors)
     }
 
+    func provenActivity(_ types: [String], binding: String, source: String) throws -> Set<String> {
+        let cursors = try loadAll()
+        func hasProof(_ kind: String) -> Bool {
+            func value(_ kind: String) -> String? {
+                cursors[Self.key(receiverBindingID: binding, sourceKey: source, cursorKind: kind)]
+            }
+            return value("acknowledged_raw." + kind) == "1" && HealthKitAnchoredCursorPolicy.hasUsableCursorValue(value(kind))
+        }
+        return Set(types.filter {
+            hasProof(GenericQuantitySyncBatchFactory.anchoredCursorKind(for: $0))
+                || hasProof(GenericQuantitySyncBatchFactory.automaticAnchoredCursorKind(for: $0))
+        })
+    }
+
     func savePackedAnchors(_ checkpoints: [FileOutboxCursorCheckpoint]) throws {
         var cursors = try loadAll()
         for checkpoint in checkpoints {
             cursors[Self.key(receiverBindingID: checkpoint.receiverIdentity,
                              sourceKey: checkpoint.sourceKey, cursorKind: checkpoint.cursorKind)] = checkpoint.cursorValue
+            if checkpoint.hasRawRecords == true {
+                cursors[Self.key(receiverBindingID: checkpoint.receiverIdentity, sourceKey: checkpoint.sourceKey,
+                                 cursorKind: "acknowledged_raw." + checkpoint.cursorKind)] = "1"
+            }
         }
         try persist(cursors)
     }
@@ -5924,14 +6272,14 @@ public struct SleepSyncPendingTransition: Codable, Equatable, Sendable {
     }
 }
 
-fileprivate struct SleepSyncFileRevision: Equatable, Sendable {
+fileprivate struct SleepSyncFileRevision: Codable, Equatable, Sendable {
     let number: UInt64?
     let size: UInt64?
     let modified: Date?
     static let missing = SleepSyncFileRevision(number: nil, size: nil, modified: nil)
 }
 
-public struct SleepSyncStorageRevision: Equatable, Sendable {
+public struct SleepSyncStorageRevision: Codable, Equatable, Sendable {
     fileprivate let files: [SleepSyncFileRevision]
 
     // Metadata only. The asynchronous read validates scope and decodes the
@@ -5940,13 +6288,59 @@ public struct SleepSyncStorageRevision: Equatable, Sendable {
     var hasManifest: Bool { files.first.map { $0 != .missing } ?? false }
 }
 
+// Each operation owns its box so validation closures see the latest successful write.
+@MainActor
+final class MainActorBox<Value> {
+    var value: Value
+
+    init(_ value: Value) {
+        self.value = value
+    }
+}
+
+// This is a rebuildable view, never the authority for an ACK. Both file
+// revisions travel with it so an interrupted journal update cannot hide work.
+public struct SleepSyncHeader: Codable, Sendable {
+    public let schemaVersion: Int
+    public let receiverSettingsGeneration: String
+    public let historyDepth: HealthHistoryDepth
+    public let historyStartDate: Date?
+    public let sourceKey: String?
+    public let baselineResetEpoch: UInt64?
+    public let identityNamespace: UUID
+    public let nextRevisionSequence: UInt64
+    public let anchorCursorValue: String?
+    public let baselineResetPending: Bool?
+    public let hasCommittedSleepActivity: Bool
+    let consistentSource: Bool
+    fileprivate(set) var revision: SleepSyncStorageRevision
+
+    fileprivate init(_ manifest: SleepSyncManifest, revision: SleepSyncStorageRevision) {
+        schemaVersion = manifest.schemaVersion
+        receiverSettingsGeneration = manifest.receiverSettingsGeneration
+        historyDepth = manifest.historyDepth
+        historyStartDate = manifest.historyStartDate
+        sourceKey = manifest.sourceKey
+        baselineResetEpoch = manifest.baselineResetEpoch
+        identityNamespace = manifest.identityNamespace
+        nextRevisionSequence = manifest.nextRevisionSequence
+        anchorCursorValue = manifest.anchorCursorValue
+        baselineResetPending = manifest.baselineResetPending
+        hasCommittedSleepActivity = !manifest.activeChildSamples.isEmpty || !manifest.publishedSessions.isEmpty
+        consistentSource = manifest.publishedSessions.allSatisfy { $0.sourceKey == manifest.sourceKey }
+        self.revision = revision
+    }
+}
+
 public protocol SleepSyncManifestStoring: AnyObject {
+    @MainActor func loadHeaderForSync(validate: @MainActor () throws -> Void) async throws -> SleepSyncHeader?
     func loadManifest() throws -> SleepSyncManifest?
     func saveManifest(_ manifest: SleepSyncManifest) throws
     func loadPendingTransition() throws -> SleepSyncPendingTransition?
     func savePendingTransition(_ transition: SleepSyncPendingTransition) throws
     func clearPendingTransition(id: String) throws
     func resetSynchronizationState() throws
+    func retireHeaderForDisconnect() throws
     var recoveryMayBeNeeded: Bool { get }
     func revisionForSync() throws -> SleepSyncStorageRevision
     @MainActor func loadManifestForSync(validate: @MainActor () throws -> Void) async throws -> SleepSyncManifest?
@@ -5986,6 +6380,7 @@ public final class FileSleepSyncManifestStore: SleepSyncManifestStoring {
     }
 
     private let fileURL: URL
+    private var headerURL: URL { fileURL.appendingPathExtension("header") }
     private let pendingTransitionFileURL: URL
     private let fileManager: FileManager
     private var observeCodec: @Sendable (CodecOperation) -> Void = { _ in }
@@ -6015,6 +6410,8 @@ public final class FileSleepSyncManifestStore: SleepSyncManifestStoring {
     }
 
     public func revisionForSync() throws -> SleepSyncStorageRevision {
+        // A stat-only fence, also used to validate the cached header. Never
+        // depend on the header alone to discover a newly committed journal.
         try SleepSyncStorageRevision(files: revisions())
     }
 
@@ -6031,6 +6428,83 @@ public final class FileSleepSyncManifestStore: SleepSyncManifestStoring {
         guard try revisions() == snapshot else { throw CancellationError() }
     }
 
+    private func readHeader(for current: SleepSyncStorageRevision) throws -> SleepSyncHeader? {
+        guard let size = try revision(headerURL).size, size < 2048 else { return nil }
+        let bytes = try Data(contentsOf: headerURL)
+        let json = bytes.dropFirst(SHA256.Digest.byteCount)
+        guard bytes.prefix(SHA256.Digest.byteCount).elementsEqual(SHA256.hash(data: json)),
+              var header = try? JSONDecoder().decode(SleepSyncHeader.self, from: json),
+              header.revision.files.first == current.files.first else { return nil }
+        // Journal existence is authoritative even after a crash between writes.
+        if header.revision != current {
+            header.revision = current
+            try writeHeader(header)
+        }
+        return header
+    }
+
+    private func writeHeader(_ header: SleepSyncHeader) throws {
+        let json = try JSONEncoder().encode(header)
+        try ProtectedSidecar.replace(headerURL, with: Data(SHA256.hash(data: json)) + json, fileManager: fileManager)
+    }
+
+    private func refreshJournalRevision() throws {
+        let current = try revisionForSync()
+        if current.hasManifest { _ = try readHeader(for: current) }
+    }
+
+    private static func encodeArchive(_ manifest: SleepSyncManifest) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return try encoder.encode(SleepSyncManifest.Archive(manifest))
+    }
+
+    private func publishManifest(_ bytes: Data, header: SleepSyncHeader) throws -> SleepSyncHeader {
+        try ProtectedSidecar.replace(fileURL, with: bytes, fileManager: fileManager)
+        var committed = header
+        committed.revision = try revisionForSync()
+        try writeHeader(committed)
+        return committed
+    }
+
+    @MainActor
+    public func loadHeaderForSync(validate: @MainActor () throws -> Void) async throws -> SleepSyncHeader? {
+        let current = try revisionForSync()
+        try validateSnapshot(current.files, validate: validate)
+        guard current.hasManifest else {
+            guard try revision(headerURL) == .missing else { throw CocoaError(.fileReadCorruptFile) }
+            validatedManifest = .missing
+            return nil
+        }
+        if let header = try readHeader(for: current) {
+            try validateSnapshot(current.files, validate: validate)
+            validatedManifest = current.files[0]
+            return header
+        }
+
+        // Never synthesize progress from a broken header. Read and transform the
+        // authoritative snapshot off actor, then recheck the writer and both
+        // file identities before publishing anything.
+        let observer = observeCodec
+        let url = fileURL
+        let (rebuilt, replacement) = try await SleepSyncValueWork.run {
+            observer(.decodeManifest)
+            let archive = try JSONDecoder().decode(SleepSyncManifest.Archive.self, from: Data(contentsOf: url))
+            let replacement = archive.isLegacy ? try Self.encodeArchive(archive.manifest) : nil
+            return (SleepSyncHeader(archive.manifest, revision: current), replacement)
+        }
+        try validateSnapshot(current.files, validate: validate)
+        let header: SleepSyncHeader
+        if let replacement {
+            header = try publishManifest(replacement, header: rebuilt)
+        } else {
+            header = rebuilt
+            try writeHeader(header)
+        }
+        validatedManifest = header.revision.files[0]
+        return header
+    }
+
     @MainActor
     public func loadManifestForSync(validate: @MainActor () throws -> Void) async throws -> SleepSyncManifest? {
         let snapshot = try revisions()
@@ -6039,11 +6513,11 @@ public final class FileSleepSyncManifestStore: SleepSyncManifestStoring {
             validatedManifest = .missing
             return nil
         }
-        let bytes = try Data(contentsOf: fileURL)
+        let url = fileURL
         let observer = observeCodec
         let value = try await SleepSyncValueWork.run {
             observer(.decodeManifest)
-            return Result { try JSONDecoder().decode(SleepSyncManifest.self, from: bytes) }
+            return Result { try JSONDecoder().decode(SleepSyncManifest.self, from: Data(contentsOf: url)) }
         }
         try validateSnapshot(snapshot, validate: validate)
         let decoded = try value.get()
@@ -6059,11 +6533,11 @@ public final class FileSleepSyncManifestStore: SleepSyncManifestStoring {
             validatedPending = .missing
             return nil
         }
-        let bytes = try Data(contentsOf: pendingTransitionFileURL)
+        let url = pendingTransitionFileURL
         let observer = observeCodec
         let value = try await SleepSyncValueWork.run {
             observer(.decodePending)
-            return Result { try JSONDecoder().decode(SleepSyncPendingTransition.self, from: bytes) }
+            return Result { try JSONDecoder().decode(SleepSyncPendingTransition.self, from: Data(contentsOf: url)) }
         }
         try validateSnapshot(snapshot, validate: validate)
         let decoded = try value.get()
@@ -6076,17 +6550,16 @@ public final class FileSleepSyncManifestStore: SleepSyncManifestStoring {
         let snapshot = try revisions()
         let observer = observeCodec
         let encoded = try await SleepSyncValueWork.run {
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.sortedKeys]
             observer(.encodeManifest)
-            return Result { try encoder.encode(manifest) }
+            return Result {
+                try (Self.encodeArchive(manifest), SleepSyncHeader(manifest, revision: SleepSyncStorageRevision(files: snapshot)))
+            }
         }
         try validateSnapshot(snapshot, validate: validate)
-        let bytes = try encoded.get()
-        try bytes.write(to: fileURL, options: [.atomic])
-        try Self.applySensitiveFileAttributes(to: fileURL, permissions: 0o600, fileManager: fileManager)
-        validatedManifest = try revision(fileURL)
-        return try revisionForSync()
+        let (bytes, metadata) = try encoded.get()
+        let header = try publishManifest(bytes, header: metadata)
+        validatedManifest = header.revision.files[0]
+        return header.revision
     }
 
     @MainActor
@@ -6101,8 +6574,8 @@ public final class FileSleepSyncManifestStore: SleepSyncManifestStoring {
         }
         try validateSnapshot(snapshot, validate: validate)
         let bytes = try encoded.get()
-        try bytes.write(to: pendingTransitionFileURL, options: [.atomic])
-        try Self.applySensitiveFileAttributes(to: pendingTransitionFileURL, permissions: 0o600, fileManager: fileManager)
+        try ProtectedSidecar.replace(pendingTransitionFileURL, with: bytes, fileManager: fileManager)
+        try refreshJournalRevision()
         validatedPending = try revision(pendingTransitionFileURL)
         return try revisionForSync()
     }
@@ -6113,6 +6586,7 @@ public final class FileSleepSyncManifestStore: SleepSyncManifestStoring {
         guard pending.id == id else { throw CocoaError(.fileWriteFileExists) }
         try validate()
         try fileManager.removeItem(at: pendingTransitionFileURL)
+        try refreshJournalRevision()
         validatedPending = .missing
         return try revisionForSync()
     }
@@ -6154,6 +6628,8 @@ public final class FileSleepSyncManifestStore: SleepSyncManifestStoring {
     }
 
     public func loadManifest() throws -> SleepSyncManifest? {
+        // Synchronous receipt inspection is read-only. Upgrade only under
+        // the revision and ownership checks in loadHeaderForSync.
         guard try revision(fileURL) != .missing else { return nil }
         let data = try Data(contentsOf: fileURL)
         observeCodec(.decodeManifest)
@@ -6161,16 +6637,8 @@ public final class FileSleepSyncManifestStore: SleepSyncManifestStoring {
     }
 
     public func saveManifest(_ manifest: SleepSyncManifest) throws {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
         observeCodec(.encodeManifest)
-        let data = try encoder.encode(manifest)
-        try data.write(to: fileURL, options: [.atomic])
-        try Self.applySensitiveFileAttributes(
-            to: fileURL,
-            permissions: 0o600,
-            fileManager: fileManager
-        )
+        _ = try publishManifest(Self.encodeArchive(manifest), header: SleepSyncHeader(manifest, revision: revisionForSync()))
     }
 
     public func loadPendingTransition() throws -> SleepSyncPendingTransition? {
@@ -6185,12 +6653,8 @@ public final class FileSleepSyncManifestStore: SleepSyncManifestStoring {
         encoder.outputFormatting = [.sortedKeys]
         observeCodec(.encodePending(tracked: transition.outboxItemID != nil))
         let data = try encoder.encode(transition)
-        try data.write(to: pendingTransitionFileURL, options: [.atomic])
-        try Self.applySensitiveFileAttributes(
-            to: pendingTransitionFileURL,
-            permissions: 0o600,
-            fileManager: fileManager
-        )
+        try ProtectedSidecar.replace(pendingTransitionFileURL, with: data, fileManager: fileManager)
+        try refreshJournalRevision()
     }
 
     public func clearPendingTransition(id: String) throws {
@@ -6199,13 +6663,32 @@ public final class FileSleepSyncManifestStore: SleepSyncManifestStoring {
             throw CocoaError(.fileWriteFileExists)
         }
         try fileManager.removeItem(at: pendingTransitionFileURL)
+        try refreshJournalRevision()
+    }
+
+    private func removeFiles(_ urls: [URL]) throws {
+        var removed = false
+        for url in urls where try revision(url) != .missing {
+            try fileManager.removeItem(at: url)
+            removed = true
+        }
+        if removed { try ProtectedSidecar.syncDirectory(fileURL.deletingLastPathComponent()) }
+    }
+
+    public func retireHeaderForDisconnect() throws {
+        // Disconnect revokes the derived view. The committed baseline and any
+        // pending transition still belong to the existing ACK/reset protocol.
+        try removeFiles([headerURL.appendingPathExtension("pending-write"), headerURL])
+        let snapshot = try revisions()
+        validatedManifest = snapshot[0]
+        validatedPending = snapshot[1] == .missing ? .missing : nil
     }
 
     public func resetSynchronizationState() throws {
         defer { validatedManifest = nil; validatedPending = nil }
-        let snapshot = try revisions()
-        if snapshot[0] != .missing { try fileManager.removeItem(at: fileURL) }
-        if snapshot[1] != .missing { try fileManager.removeItem(at: pendingTransitionFileURL) }
+        try removeFiles([headerURL, fileURL, pendingTransitionFileURL].flatMap {
+            [$0.appendingPathExtension("pending-write"), $0]
+        })
     }
 
     private static func applySensitiveFileAttributes(
@@ -6223,10 +6706,8 @@ public final class FileSleepSyncManifestStore: SleepSyncManifestStoring {
         )
 
         #if os(iOS)
-        try fileManager.setAttributes(
-            [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
-            ofItemAtPath: url.path
-        )
+        let protection: FileProtectionType = permissions == 0o700 ? .completeUntilFirstUserAuthentication : .complete
+        try fileManager.setAttributes([.protectionKey: protection], ofItemAtPath: url.path)
         #endif
     }
 }
@@ -6321,13 +6802,13 @@ public enum SleepBaselineRejectionRecovery {
         epochStore: SleepResetEpochStore,
         validate: @escaping @MainActor () throws -> Void = {}
     ) async throws {
-        var revision = try manifestStore.revisionForSync()
+        let revision = MainActorBox(try manifestStore.revisionForSync())
         let items = try outbox.pendingItems()
         let check = { @MainActor in
             try Task.checkCancellation()
             try validate()
             try outbox.requireUploadAdmission()
-            guard try manifestStore.revisionForSync() == revision,
+            guard try manifestStore.revisionForSync() == revision.value,
                   try outbox.pendingItems() == items else { throw CancellationError() }
         }
         guard var pending = try await manifestStore.loadPendingForSync(validate: check) else {
@@ -6357,7 +6838,7 @@ public enum SleepBaselineRejectionRecovery {
         // Avoid journaling a rejection that cannot be recovered.
         _ = try epochStore.pendingRecoveryReservation(after: floor)
         let rejected = pending.markingRejected(minimumResetEpoch: floor)
-        revision = try await manifestStore.savePendingForSync(rejected, validate: check)
+        revision.value = try await manifestStore.savePendingForSync(rejected, validate: check)
         try check()
         matching = try await matchingOutboxItems(rejected, in: outbox, validate: check)
         // Recheck durable capacity after the last suspension, before deleting anything.

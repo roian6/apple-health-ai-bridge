@@ -106,14 +106,18 @@ extension HealthBridgeCompanionViewModel {
     }
 
     internal var automaticSyncEnablePrerequisitesReady: Bool {
-        bootstrapCompleted
+        localAutomaticSyncPrerequisitesReady
+            && !hasPendingPairing
             && committedReceiverSettingsAreComplete
             && settingsStore.healthUploadBindingID != nil
+    }
+
+    internal var localAutomaticSyncPrerequisitesReady: Bool {
+        bootstrapCompleted
             && healthPermissionsRequested
             && outboxIdentityMigrationReady
             && privateStorageAdmissionReady
             && !(outbox?.destructiveRecoveryIsRequested ?? false)
-            && !hasPendingPairing
             && connectionTerminalBarrier.admissionIsOpen
     }
 
@@ -206,6 +210,15 @@ extension HealthBridgeCompanionViewModel {
         return snapshot.work == .pending && snapshot.transferHold == nil && (snapshot.sealed || snapshot.accepted)
     }
 
+    var grantWillReconcileFallback: Bool { automaticSyncRuntime?.isPreparingProcessingGrant == true }
+
+    func prepareRetrySummary() async {
+        guard protectedDataAvailable(), canRevalidateBackgroundWork, privateStorageAdmissionReady else { return }
+        // A miss or an interrupted transaction is classified by the same
+        // recovery-aware snapshot below, never treated as an empty outbox.
+        try? await outbox?.prepareDirectQueue()
+    }
+
     func directProcessingSnapshot() -> ProcessingSnapshot {
         var snapshot = ProcessingSnapshot(work: .empty)
         guard canRevalidateBackgroundWork else { return snapshot }
@@ -272,25 +285,18 @@ extension HealthBridgeCompanionViewModel {
             } != nil
         }
         snapshot.sleepSuccessor = try backgroundSyncStore.hasSleepSuccessor()
-        let locked = automaticReadWasLocked
-        snapshot.orphanSleep = journal && !blocked.contains(sleep) && !locked
-        snapshot.recovery = unconfirmedObserverRecovery == scope.generation
-            || backgroundSyncStore.needsObserverRecovery(scope: scope.generation)
+        snapshot.orphanSleep = journal && !blocked.contains(sleep)
+        snapshot.recovery = needsObserverRecovery(scope: scope.generation)
         snapshot.sealed = !items.isEmpty
         snapshot.accepted = try outbox.directFinalizationRecordReady(receiverIdentity: scope.binding) { record, unchecked, intent in
             intent != nil || !record.isDirectSleepRecord || unchecked.isEmpty
         } != nil
-        var deadlines = backgroundSyncStore.readDeadlines(pending, now: now)
-        _ = try outbox.projectionProbePriorities(
-            receiverBindingID: scope.binding, sourceKey: HealthBridgeAppleHealthSource.phone.sourceKey,
-            pending: pending, history: healthHistoryDepthStore.historyDepth, now: now,
-            calendar: .current, unlockedAt: protectedDataUnlockedAt
-        ) { type, date in deadlines[type] = max(date, deadlines[type] ?? date) }
+        let deadlines = backgroundSyncStore.readDeadlines(pending, now: now)
         snapshot.pending = Set(pending.keys)
         if journal || snapshot.sleepSuccessor { snapshot.pending.insert(sleep) }
         let independent = snapshot.pending.subtracting(blocked)
         snapshot.pending.formUnion(files.leased)
-        if !locked { snapshot.ready = independent.subtracting(deadlines.keys) }
+        snapshot.ready = independent.subtracting(deadlines.keys)
         var hold = try outbox.directHold(items, generation: scope.generation, receiptIDs: heldReceiptIDs(binding: scope.binding))
         if proofMissing && items.isEmpty && !snapshot.revalidateSleep { hold = hold ?? .legacyReceipt }
         snapshot.transferHold = snapshot.accepted ? nil : hold
@@ -305,7 +311,6 @@ extension HealthBridgeCompanionViewModel {
         if !canRead && !snapshot.accepted && (!transferable || files.due != nil) {
             var future = independent.compactMap { deadlines[$0] }
             if transferable, let due = files.due { future.append(due) }
-            if locked && !independent.isEmpty { future.append(now.addingTimeInterval(HealthBridgeBackgroundSync.defaultMinimumInterval)) }
             snapshot.nextDue = future.min()
         }
         if unreadableSleep && !canRead && !snapshot.accepted && !transferable {
@@ -552,6 +557,7 @@ extension HealthBridgeCompanionViewModel {
     func setHealthHistoryDepthOption(_ optionID: String) {
         guard canChangeHealthHistoryDepth else { return }
         let selected = HealthHistoryDepthPresentation.historyDepth(forOptionID: optionID)
+        if selected != healthHistoryDepth { invalidateActivityDiagnostics() }
         healthHistoryDepthStore.saveHistoryDepth(selected)
         healthHistoryDepth = healthHistoryDepthStore.historyDepth
         statusIsError = false
@@ -727,7 +733,7 @@ extension HealthBridgeCompanionViewModel {
     func checkConnection() async {
         guard terminalPayloadActionAdmissionIsOpen else { return }
         let taskID = UUID()
-        let task = Task { @MainActor [weak self] in
+        let task = automaticSyncDiagnosticStore.trackedTask { [weak self] in
             guard let self else { return }
             await self.performCheckConnection()
         }
@@ -791,7 +797,11 @@ extension HealthBridgeCompanionViewModel {
             return
         }
         terminalRecoveryRequestIsActive = true
+        let resumeDiagnostics = automaticSyncDiagnosticStore.suspendRecording()
+        invalidateActivityDiagnostics()
         defer {
+            invalidateActivityDiagnostics()
+            resumeDiagnostics()
             terminalRecoveryRequestIsActive = false
             activateAutomaticSyncIfReady()
         }

@@ -125,6 +125,7 @@ extension HealthBridgeCompanionViewModel {
     }
 
     func publishAutomaticSyncForegroundCatchUpStarted() {
+        guard !Task.isCancelled, automaticSyncRuntime?.launchIsCurrent != false else { return }
         backgroundSyncStatus = "Catching up after Health Bridge opened..."
     }
 
@@ -262,8 +263,7 @@ extension HealthBridgeCompanionViewModel {
                 "Automatic-sync diagnostic completion could not be persisted."
             return
         }
-        automaticSyncLaneDiagnosticLine = automaticSyncDiagnosticStore.latestRecord?
-            .latestLaneSummary ?? "No automatic-sync lane diagnostic recorded."
+        publishDiagnostic(diagnostic.record)
     }
 
     func schedulePendingBackgroundOutboxUploadsIfAllowed() {
@@ -747,7 +747,8 @@ extension HealthBridgeCompanionViewModel {
         #if os(iOS)
         directOpportunity = opportunity
         leftForeground = requiresHandoff
-        defer { directOpportunity = nil; leftForeground = false }
+        activeLaunch = opportunity.reason == .launchCatchUp && !leftForeground
+        defer { directOpportunity = nil; leftForeground = false; activeLaunch = false }
         #endif
         backgroundSyncStatus = "Processing durable Apple Health changes."
         if case .observer(let typeCode) = opportunity.reason {
@@ -787,7 +788,7 @@ extension HealthBridgeCompanionViewModel {
         diagnostic.noteObserverAcknowledged()
         let expectedGeneration = settingsStore.receiverSettingsGenerationToken
         let taskID = UUID()
-        let task = Task { @MainActor [weak self] in
+        let task = automaticSyncDiagnosticStore.trackedTask { [weak self] in
             guard let self else { return }
             #if os(iOS)
             self.automaticDirectOwner = taskID
@@ -810,7 +811,9 @@ extension HealthBridgeCompanionViewModel {
         trackedSyncTasks.removeValue(forKey: taskID)
         // The transfer gate is released. Even a failed run can leave an ACK
         // journal with no payload or a retained file with no new enqueue.
-        BackgroundRefreshScheduler.scheduleDirectProcessingIfNeeded(viewModel: self, expectedGeneration: expectedGeneration)
+        if !bootstrapBeforeRun && reason != .directProcessing {
+            BackgroundRefreshScheduler.scheduleDirectProcessingIfNeeded(viewModel: self, expectedGeneration: expectedGeneration)
+        }
         return diagnostic
     }
 
@@ -836,8 +839,7 @@ extension HealthBridgeCompanionViewModel {
                     "Automatic-sync diagnostic state is unavailable; sync remains fail-open."
                 return diagnostic
             }
-            automaticSyncLaneDiagnosticLine = automaticSyncDiagnosticStore.latestRecord?
-                .latestLaneSummary ?? "No automatic-sync lane diagnostic recorded."
+            publishDiagnostic(diagnostic.record)
         }
         return diagnostic
     }
@@ -885,8 +887,7 @@ extension HealthBridgeCompanionViewModel {
                 "Automatic-sync diagnostic checkpoint is unavailable; sync continued."
             return
         }
-        automaticSyncLaneDiagnosticLine = automaticSyncDiagnosticStore.latestRecord?
-            .latestLaneSummary ?? "No automatic-sync lane diagnostic recorded."
+        publishDiagnostic(diagnostic.record)
     }
 
     @discardableResult

@@ -1137,8 +1137,13 @@ private final class SecondPendingReadFaultStore: SleepSyncManifestStoring {
     }
     func clearPendingTransition(id: String) throws { try wrapped.clearPendingTransition(id: id) }
     func resetSynchronizationState() throws { try wrapped.resetSynchronizationState() }
+    func retireHeaderForDisconnect() throws { try wrapped.retireHeaderForDisconnect() }
     var recoveryMayBeNeeded: Bool { wrapped.recoveryMayBeNeeded }
     func revisionForSync() throws -> SleepSyncStorageRevision { try wrapped.revisionForSync() }
+    @MainActor
+    func loadHeaderForSync(validate: @MainActor () throws -> Void) async throws -> SleepSyncHeader? {
+        return try await wrapped.loadHeaderForSync(validate: validate)
+    }
     func loadManifestForSync(validate: @MainActor () throws -> Void) async throws -> SleepSyncManifest? {
         try await wrapped.loadManifestForSync(validate: validate)
     }

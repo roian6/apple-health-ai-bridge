@@ -84,11 +84,11 @@ extension HealthBridgeCompanionViewModel {
                 throw KeychainReceiverTokenStoreError.unavailable
             }
             try outbox.requireUploadAdmission()
-            var snapshot = try sleepOperationSnapshot(
+            let snapshot = MainActorBox(try sleepOperationSnapshot(
                 store: sleepManifestStore, outbox: outbox, automatic: executionMode == .automatic
-            )
+            ))
             let validateSnapshot = { @MainActor in
-                try self.validateSleepOperation(snapshot, store: sleepManifestStore, outbox: outbox)
+                try self.validateSleepOperation(snapshot.value, store: sleepManifestStore, outbox: outbox)
             }
             let pending: SleepSyncPendingTransition?
             do {
@@ -151,8 +151,8 @@ extension HealthBridgeCompanionViewModel {
                     _ = try sleepResetEpochStore.reserveEpoch(
                         after: pendingTransition.manifest.baselineResetEpoch ?? 0
                     )
-                    snapshot.storage = try sleepManifestStore.revisionForSync()
-                    snapshot.fifo = try outbox.pendingItems()
+                    snapshot.value.storage = try sleepManifestStore.revisionForSync()
+                    snapshot.value.fifo = try outbox.pendingItems()
                     refreshPendingOutboxCount()
                 } else {
                     if matchesCurrentConnection {
@@ -172,8 +172,8 @@ extension HealthBridgeCompanionViewModel {
                             return delivered
                         }
                         failureStage = .store
-                        snapshot.storage = try sleepManifestStore.revisionForSync()
-                        snapshot.fifo = try outbox.pendingItems()
+                        snapshot.value.storage = try sleepManifestStore.revisionForSync()
+                        snapshot.value.fifo = try outbox.pendingItems()
                         let remaining = try await sleepManifestStore.loadPendingForSync(validate: validateSnapshot)
                         try validateSnapshot()
                         if remaining != nil {
@@ -191,7 +191,7 @@ extension HealthBridgeCompanionViewModel {
                         }
                         try validateSnapshot()
                         try sleepManifestStore.resetSynchronizationState()
-                        snapshot.storage = try sleepManifestStore.revisionForSync()
+                        snapshot.value.storage = try sleepManifestStore.revisionForSync()
                         refreshPendingOutboxCount()
                     }
                 }
@@ -222,15 +222,9 @@ extension HealthBridgeCompanionViewModel {
                 now: now,
                 calendar: utcCalendar()
             )
-            var storedManifest = try await sleepManifestStore.loadManifestForSync(validate: validate)
-            let manifestSnapshot = storedManifest
-            let sourceMigrationRequired = try await SleepSyncValueWork.run {
-                manifestSnapshot.map {
-                    SleepSyncBatchFactory.requiresInstallationSourceMigration(
-                        manifest: $0, pendingBatch: nil, expectedSourceKey: sleepSourceKey
-                    )
-                } ?? false
-            }
+            let storedManifest = try await sleepManifestStore.loadHeaderForSync(validate: validate)
+            if let storedManifest { snapshot.value.storage = storedManifest.revision }
+            let sourceMigrationRequired = storedManifest?.consistentSource == false || storedManifest?.sourceKey != sleepSourceKey
             try validate()
             let baselineReservationRequired = storedManifest == nil
                 || storedManifest?.receiverSettingsGeneration != currentReceiverGeneration
@@ -238,13 +232,14 @@ extension HealthBridgeCompanionViewModel {
                 || storedManifest?.sourceKey != sleepSourceKey
                 || storedManifest?.baselineResetEpoch == nil
                 || sourceMigrationRequired
+            let reservation: SleepSyncManifest?
             if baselineReservationRequired {
                 let resetEpoch = try sleepResetEpochStore.plannedEpoch(
                     after: storedManifest?.baselineResetEpoch ?? 0
                 )
                 let canRetainIdentity = !sourceMigrationRequired
                     && storedManifest?.sourceKey == sleepSourceKey
-                let reservation = SleepSyncBatchFactory.makeManifestReservation(
+                reservation = SleepSyncBatchFactory.makeManifestReservation(
                     receiverSettingsGeneration: currentReceiverGeneration,
                     historyDepth: currentHistoryDepth,
                     historyStartDate: requestedHistoryStartDate,
@@ -260,32 +255,28 @@ extension HealthBridgeCompanionViewModel {
                 guard terminalPayloadActionAdmissionIsOpen, !Task.isCancelled else {
                     throw CancellationError()
                 }
-                storedManifest = reservation
+            } else {
+                reservation = nil
             }
-            let plannedManifest = storedManifest
-            let manifestPlan = try await SleepSyncValueWork.run {
-                SleepSyncBatchFactory.manifestPlan(
-                    plannedManifest,
-                    receiverSettingsGeneration: currentReceiverGeneration,
-                    historyDepth: currentHistoryDepth,
-                    requestedHistoryStartDate: requestedHistoryStartDate
-                )
-            }
+            let readAnchor = baselineReservationRequired || storedManifest?.baselineResetPending == true
+                ? nil : storedManifest?.anchorCursorValue
+            let readStart = baselineReservationRequired ? requestedHistoryStartDate : storedManifest?.historyStartDate
             try validate()
             failureStage = .read
             try noteAutomaticSyncQueryStarted(executionMode: executionMode)
             let changes: HealthKitAnchoredSleepChanges
             if let readAnchoredSleepChanges {
-                changes = try await readAnchoredSleepChanges(manifestPlan.anchorCursorValue, manifestPlan.historyStartDate, now)
+                HealthKitQueryAttempt.current?.markExecuted()
+                changes = try await readAnchoredSleepChanges(readAnchor, readStart, now)
             } else {
                 changes = try await HealthKitSleepReader().readAnchoredSleepChanges(
-                    anchorCursorValue: manifestPlan.anchorCursorValue,
-                    historyStartDate: manifestPlan.historyStartDate,
+                    anchorCursorValue: readAnchor,
+                    historyStartDate: readStart,
                     receivedAt: now
                 )
             }
             try validate()
-            try HealthKitSleepReader.validatePage(changes, after: manifestPlan.anchorCursorValue)
+            try HealthKitSleepReader.validatePage(changes, after: readAnchor)
             let newestSampleEnd = try await SleepSyncValueWork.run { changes.addedSamples.map(\.end).max() }
             try validate()
             noteAutomaticSyncQueryResult(
@@ -301,6 +292,22 @@ extension HealthBridgeCompanionViewModel {
                 throw CancellationError()
             }
             failureStage = .encoding
+            let plannedManifest: SleepSyncManifest?
+            if let reservation {
+                plannedManifest = reservation
+            } else {
+                plannedManifest = try await sleepManifestStore.loadManifestForSync(validate: validate)
+                try validate()
+            }
+            let manifestPlan = SleepSyncBatchFactory.manifestPlan(
+                plannedManifest,
+                receiverSettingsGeneration: currentReceiverGeneration,
+                historyDepth: currentHistoryDepth,
+                requestedHistoryStartDate: requestedHistoryStartDate
+            )
+            guard manifestPlan.anchorCursorValue == readAnchor, manifestPlan.historyStartDate == readStart else {
+                throw CancellationError()
+            }
             let preparation = try await sleepSyncPreparer.prepare(
                 plan: manifestPlan,
                 changes: changes,
@@ -346,10 +353,10 @@ extension HealthBridgeCompanionViewModel {
                     throw SleepResetEpochStoreError.invalidStoredEpoch
                 }
                 try sleepResetEpochStore.reservePlannedEpoch(epoch)
-                snapshot.storage = try await sleepManifestStore.saveManifestForSync(reservation, validate: validate)
+                snapshot.value.storage = try await sleepManifestStore.saveManifestForSync(reservation, validate: validate)
                 try validate()
             }
-            snapshot.storage = try await sleepManifestStore.savePendingForSync(pendingTransition, validate: validate)
+            snapshot.value.storage = try await sleepManifestStore.savePendingForSync(pendingTransition, validate: validate)
             try validate()
             refreshPendingOutboxCount()
             failureStage = .transport
@@ -768,17 +775,26 @@ extension HealthBridgeCompanionViewModel {
         // may already match on retry, so refresh the source on every admission.
         let installationID = try pairingStateStore.loadOrCreateInstallationID()
         let sleepSourceKey = "apple_health.phone.\(installationID.lowercased())"
-        self.sleepSourceKey = sleepSourceKey
         try outbox.requireUploadAdmission()
+        let binding = try settingsStore.ensureAtomicConnectionRecord()
+        self.sleepSourceKey = binding == nil ? nil : sleepSourceKey
+        if binding == nil { try sleepManifestStore.retireHeaderForDisconnect() }
         do {
-            try pairingStateStore.prepareObservationOrder(in: outbox, binding: settingsStore.ensureAtomicConnectionRecord())
+            try pairingStateStore.prepareObservationOrder(in: outbox, binding: binding)
             missingObservationOrder = nil
         } catch let error as FileOutbox.MissingObservationOrder {
             missingObservationOrder = error
             throw error
         }
-        if settingsStore.activeTransport == .directHTTP,
-           let receiverBindingID = settingsStore.receiverBindingID {
+        // The installation identifier survives disconnect and cannot alone
+        // authorize rebuilding the previous receiver's Sleep header.
+        guard let receiverBindingID = binding else {
+            legacySleepEvidence = nil
+            privateStorageAdmissionReady = true
+            refreshPendingOutboxCount()
+            return
+        }
+        if settingsStore.activeTransport == .directHTTP {
             let recovery = try sleepOperationSnapshot(store: sleepManifestStore, outbox: outbox)
             let finalizer = OutboxDeliveryCursorFinalizer(
                 outbox: outbox,
@@ -796,9 +812,9 @@ extension HealthBridgeCompanionViewModel {
             }
         }
 
-        var snapshot = try sleepOperationSnapshot(store: sleepManifestStore, outbox: outbox)
+        let snapshot = MainActorBox(try sleepOperationSnapshot(store: sleepManifestStore, outbox: outbox))
         let validate = { @MainActor in
-            try self.validateSleepOperation(snapshot, store: sleepManifestStore, outbox: outbox)
+            try self.validateSleepOperation(snapshot.value, store: sleepManifestStore, outbox: outbox)
         }
         @MainActor func migrationMustWait(for transition: SleepSyncPendingTransition, backgroundOwned: Bool) throws -> Bool {
             try validate()
@@ -813,30 +829,34 @@ extension HealthBridgeCompanionViewModel {
             return false
         }
         var loadedTransition: SleepSyncPendingTransition?
+        var header: SleepSyncHeader?
         legacySleepEvidence = nil
         do {
-            let manifest = try await sleepManifestStore.loadManifestForSync(validate: validate)
+            header = try await sleepManifestStore.loadHeaderForSync(validate: validate)
+            if let header { snapshot.value.storage = header.revision }
             try validate()
             loadedTransition = try await sleepManifestStore.loadPendingForSync(validate: validate)
             try validate()
             if try outbox.acceptedFinalizationHold()?.reason == .proofMissing {
+                // Only the interrupted legacy ACK requires exact publication equality.
+                let manifest = try await sleepManifestStore.loadManifestForSync(validate: validate)
                 var evidence = LegacySleepEvidence.mismatch
                 if let pending = loadedTransition, let id = pending.outboxItemID,
-                   pending.receiverBindingID == snapshot.binding, pending.connectionGeneration == snapshot.generation,
-                   pending.manifest.receiverSettingsGeneration == snapshot.generation,
+                   pending.receiverBindingID == snapshot.value.binding, pending.connectionGeneration == snapshot.value.generation,
+                   pending.manifest.receiverSettingsGeneration == snapshot.value.generation,
                    pending.rejectedMinimumResetEpoch == nil,
                    try await SleepSyncValueWork.run({ manifest == pending.manifest }) {
                     evidence = .candidate(id)
                 }
                 try validate()
-                legacySleepEvidence = (snapshot.storage, snapshot.binding, snapshot.generation, evidence)
+                legacySleepEvidence = (snapshot.value.storage, snapshot.value.binding, snapshot.value.generation, evidence)
             }
         } catch is CancellationError {
             throw CancellationError()
         } catch {
             try validate()
             guard try sleepFinalizationHold(in: outbox)?.reason == .proofMissing else { throw error }
-            legacySleepEvidence = (snapshot.storage, snapshot.binding, snapshot.generation, .unreadable)
+            legacySleepEvidence = (snapshot.value.storage, snapshot.value.binding, snapshot.value.generation, .unreadable)
             loadedTransition = nil
         }
         try validate()
@@ -850,7 +870,7 @@ extension HealthBridgeCompanionViewModel {
                let item = try await matchingPendingSleepOutboxItems(pendingTransition, in: outbox).first {
                 try validate()
                 pendingTransition = pendingTransition.assigningOutboxItemID(item.id)
-                snapshot.storage = try await withSleepStorageOrigin {
+                snapshot.value.storage = try await withSleepStorageOrigin {
                     try await sleepManifestStore.savePendingForSync(pendingTransition, validate: validate)
                 }
                 try validate()
@@ -866,7 +886,7 @@ extension HealthBridgeCompanionViewModel {
                         minimumResetEpoch: rejectedFloor
                     )
                 )
-                try validateSleepOperationContext(snapshot, store: sleepManifestStore, outbox: outbox)
+                try validateSleepOperationContext(snapshot.value, store: sleepManifestStore, outbox: outbox)
                 privateStorageAdmissionReady = true
                 return
             }
@@ -894,27 +914,19 @@ extension HealthBridgeCompanionViewModel {
                     outbox.noteDiagnosticDelivery(itemID: item.id, outcome: .retired)
                 }
                 try sleepManifestStore.resetSynchronizationState()
-                snapshot.storage = try sleepManifestStore.revisionForSync()
-                snapshot.fifo = try outbox.pendingItems()
+                snapshot.value.storage = try sleepManifestStore.revisionForSync()
+                snapshot.value.fifo = try outbox.pendingItems()
             }
         }
 
-        if let manifest = try await sleepManifestStore.loadManifestForSync(validate: validate) {
-            let needsMigration = try await SleepSyncValueWork.run {
-                SleepSyncBatchFactory.requiresInstallationSourceMigration(
-                    manifest: manifest, pendingBatch: nil, expectedSourceKey: sleepSourceKey
-                )
+        if snapshot.value.storage.hasManifest, let header, header.sourceKey != sleepSourceKey || !header.consistentSource {
+            if let loadedTransition {
+                let owned = await backgroundOwnsSleepUpload(loadedTransition)
+                if try migrationMustWait(for: loadedTransition, backgroundOwned: owned) { return }
             }
-            try validate()
-            if needsMigration {
-                if let loadedTransition {
-                    let owned = await backgroundOwnsSleepUpload(loadedTransition)
-                    if try migrationMustWait(for: loadedTransition, backgroundOwned: owned) { return }
-                }
-                _ = try sleepResetEpochStore.reserveEpoch(after: manifest.baselineResetEpoch ?? 0)
-                try sleepManifestStore.resetSynchronizationState()
-                snapshot.storage = try sleepManifestStore.revisionForSync()
-            }
+            _ = try sleepResetEpochStore.reserveEpoch(after: header.baselineResetEpoch ?? 0)
+            try sleepManifestStore.resetSynchronizationState()
+            snapshot.value.storage = try sleepManifestStore.revisionForSync()
         }
         try validate()
         privateStorageAdmissionReady = true

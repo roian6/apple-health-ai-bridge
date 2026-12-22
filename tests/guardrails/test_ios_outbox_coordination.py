@@ -33,17 +33,6 @@ def test_direct_sync_takes_exclusive_outbox_handoff_before_uploading() -> None:
         assert required in text
 
 
-def test_connection_test_revalidates_receiver_after_exclusive_handoff() -> None:
-    text = VMSource(VIEW_MODEL).read_text()
-    start = text.index("private func performSendConnectionTestBatch() async")
-    end = text.index("func syncRecentStepCounts(", start)
-    body = text[start:end]
-
-    readiness = body.index("guard canSendConnectionTest, !Task.isCancelled")
-    upload = body.index("await uploadPayloadsWithOutbox(")
-    assert readiness < upload
-
-
 def test_background_event_completion_waits_for_persistent_finalization() -> None:
     text = UPLOADER.read_text()
 

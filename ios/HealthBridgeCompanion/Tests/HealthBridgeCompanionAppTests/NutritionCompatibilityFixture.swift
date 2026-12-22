@@ -97,6 +97,10 @@ final class NutritionReceiver: @unchecked Sendable {
             if capabilityValue != .supported && NutritionCompatibility.containsNutrition(batch) {
                 return (422, Data())
             }
+            if statusValue == 409 {
+                let conflict = #"{"error":"sleep_baseline_reset_epoch_conflict","minimum_reset_epoch":2}"#
+                return (409, Data(conflict.utf8))
+            }
             if statusValue == 202 {
                 for sample in batch.samples { recordsValue[sample.clientRecordID] = sample }
                 for workout in batch.workouts {
@@ -177,6 +181,8 @@ final class NutritionFixture {
     let anchor: String
     var values: [String: Double] = ["weight": 70, "dietary_protein": 12]
     var reads: [String] = []
+    var beforeQuantityRead: ((String, String?, Date?, Date) throws -> Void)?
+    var duringDirectHandoff: (() -> Void)?
     var acceptedTransferResetEpochURL: URL {
         root.appendingPathComponent("accepted-transfer").appendingPathComponent("reset-epoch")
     }
@@ -207,6 +213,8 @@ final class NutritionFixture {
     }
 
     func makeViewModel(
+        bootstrap: Bool = true,
+        sleepEpochToken: NutritionTokenStore = NutritionTokenStore(),
         mailbox: NutritionMailboxFixture? = nil,
         pairingOverride: ReceiverPairingStateStore? = nil,
         backgroundSyncStore: BackgroundSyncSettingsStore? = nil,
@@ -242,7 +250,9 @@ final class NutritionFixture {
             receiverClient: client, settingsStore: settings,
             pairingStateStore: pairingOverride ?? pairing,
             backgroundSyncStore: backgroundSyncStore,
-            automaticSyncDiagnosticStore: AutomaticSyncDiagnosticStore(fileURL: root.appendingPathComponent("diagnostics.json")),
+            automaticSyncDiagnosticStore: AutomaticSyncDiagnosticStore(
+                fileURL: root.appendingPathComponent("diagnostics.json"), preferences: defaults
+            ),
             healthPermissionRequestStore: CompanionHealthPermissionRequestStore(userDefaults: defaults),
             healthHistoryDepthStore: HealthHistoryDepthSelectionStore(userDefaults: defaults),
             historicalBackfillStateStore: HealthHistoricalBackfillStateStore(userDefaults: defaults),
@@ -253,7 +263,7 @@ final class NutritionFixture {
             cursorStore: deliveryCursors, cursorStoreFileURL: cursors.fileURL,
             sleepManifestStore: sleepStore,
             sleepManifestFileURL: root.appendingPathComponent("sleep.json"),
-            sleepResetEpochStore: SleepResetEpochStore(tokenStore: NutritionTokenStore(), epochFloorProvider: { 1 }),
+            sleepResetEpochStore: SleepResetEpochStore(tokenStore: sleepEpochToken, epochFloorProvider: { 1 }),
             mailboxKeyStore: mailbox?.keys ?? MailboxKeyStore(service: suite, keychain: NutritionKeychain()),
             readAnchoredSleepChanges: readAnchoredSleepChanges,
             // Manual sync can enter Steps after a Mailbox ACK. Keep fixtures
@@ -271,7 +281,10 @@ final class NutritionFixture {
                 BackgroundUploadCancellationResult(cancelledCount: 0, fullyFinalized: true)
             },
             terminalBackgroundPayloadDrain: terminalBackgroundPayloadDrain,
-            platformBackgroundPayloadDrain: { true },
+            platformBackgroundPayloadDrain: { [weak self] in
+                self?.duringDirectHandoff?()
+                return true
+            },
             productionMailboxDelivery: mailbox.map { fixture in
                 { @MainActor in
                     fixture.delivery(outbox: deliveryOutbox, cursorStore: deliveryCursors,
@@ -280,6 +293,7 @@ final class NutritionFixture {
             },
             readAnchoredQuantityChanges: { [self] type, previous, start, now in
                 reads.append(type)
+                try beforeQuantityRead?(type, previous, start, now)
                 if ids[type] == nil { ids[type] = UUID() }
                 let samples: [HealthKitQuantitySampleSummary]
                 if let value = values[type], previous != anchor {
@@ -296,7 +310,7 @@ final class NutritionFixture {
             },
             requestProjectionReadAuthorization: requestReadAuthorization
         )
-        await vm.bootstrap()
+        if bootstrap { await vm.bootstrap() }
         return vm
     }
 

@@ -52,8 +52,7 @@ final class AutomaticSyncContinuationTests: XCTestCase {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let initial = BackgroundSyncSettingsStore(userDefaults: defaults)
         try initial.markPendingObserverTypeCodes(Array(lanes.prefix(4)))
-        try initial.admitStaleTypes(for: .scheduledRefresh, eligible: Array(lanes.suffix(2)),
-                                   pending: initial.pendingObserverTypeCodeGenerations, now: now)
+        try initial.markPendingObserverTypeCodes(Array(lanes.suffix(2)))
         var reads: [String] = []
         for minute in [0, 5, 15, 60, 360, 361, 362, 363, 364] {
             let store = BackgroundSyncSettingsStore(userDefaults: defaults)
@@ -68,13 +67,7 @@ final class AutomaticSyncContinuationTests: XCTestCase {
             let engine = AutomaticSyncEngine(pendingStore: store, processType: { lane, pending in
                 reads.append(lane)
                 budget -= 1
-                store.finishDeferredTurn(lane)
-                return .deferredCovering(pending.filter { $0.key == lane })
-            }, selectReads: { order, pending in
-                let plan = AutomaticReadPlan(continuation: order, priorities: try store.speculativeReads(pending),
-                    highWater: AutomaticReadPlan.highWater(files: minute == 0 ? 4 : 0, bytes: 0))
-                let reserved = store.reserveDeferredTurn(plan.ordered, eligible: Set(plan.ordered))
-                return reserved.map { first in [first] + plan.ordered.filter { $0 != first } } ?? plan.ordered
+                return .retryableReadFailureCovering(pending.filter { $0.key == lane })
             }, canStartAutomaticRead: { budget > 0 })
             try await engine.requestRun(reason: .directProcessing)
             XCTAssertEqual(budget, 0)
@@ -136,47 +129,31 @@ final class AutomaticSyncContinuationTests: XCTestCase {
     }
 
     @MainActor
-    func testHighWaterSuppressesReservedProbesAndChangedGenerationOvertakesDebt() async throws {
+    func testRawAndRepairRotationSurvivesIndependentAttemptsAndHighWater() throws {
         let name = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(name)
-        defer {
-            defaults.removePersistentDomain(forName: name)
-            try? FileManager.default.removeItem(at: root)
+        defer { defaults.removePersistentDomain(forName: name) }
+        let active = ["steps", "energy"]
+        let rare = ["distance_downhill_snow_sports", "nike_fuel"]
+        let types = active + rare
+        let store = BackgroundSyncSettingsStore(userDefaults: defaults)
+        try store.markPendingObserverTypeCodes(types)
+        func plan() -> [AutomaticReadJob] {
+            let owner = BackgroundSyncSettingsStore(userDefaults: defaults)
+            return owner.readPlan(raw: owner.automaticSyncTypeCodesInContinuationOrder(types),
+                                  daily: Set(types), proven: Set(active)).jobs
         }
-        func reopen() -> BackgroundSyncSettingsStore {
-            BackgroundSyncSettingsStore(userDefaults: defaults, observerDirtinessStore:
-                FileBackgroundObserverDirtinessStore(fileURL: root.appendingPathComponent("pending")))
-        }
-        let store = reopen()
-        try store.admitStaleTypes(for: .launchCatchUp, eligible: ["hydration", "flights_climbed"], pending: [:])
-        try store.markPendingObserverTypeCodes(["sleep_analysis", "steps", "heart_rate"])
-        let changed = ["heart_rate", "sleep_analysis", "steps"]
-        for (files, bytes) in [(4, 0), (1, 8_000_000)] {
-            let owner = reopen()
-            var reads: [String] = []
-            let engine = AutomaticSyncEngine(pendingStore: owner, processType: { type, _ in
-                reads.append(type)
-                return .deferredCovering([type: 1])
-            }, selectReads: { order, pending in
-                AutomaticReadPlan(continuation: order, priorities: try owner.speculativeReads(pending),
-                                  highWater: AutomaticReadPlan.highWater(files: files, bytes: bytes)).ordered
-            })
-            try await engine.requestRun(reason: .scheduledRefresh)
-            XCTAssertEqual(reads, changed)
-            XCTAssertEqual(try owner.loadPendingObserverTypeCodeGenerations().count, 5)
-            await engine.cancelAndWait()
-        }
-        try store.markPendingObserverTypeCodes(["hydration"])
-        let pending = try store.loadPendingObserverTypeCodeGenerations()
-        var priorities = try reopen().speculativeReads(pending)
-        XCTAssertEqual(Set(priorities.keys), ["flights_climbed"])
-        priorities["distance_swimming"] = .probe
-        priorities["nike_fuel"] = .probe
-        let plan = AutomaticReadPlan(continuation: ["flights_climbed", "distance_swimming", "nike_fuel", "hydration"],
-                                     priorities: priorities, highWater: AutomaticReadPlan.highWater(files: 3, bytes: 7_999_999))
-        XCTAssertEqual(plan.ordered, ["hydration", "flights_climbed", "distance_swimming"])
-        XCTAssertEqual(plan.deferredProbes, 1)
+        let initial = plan()
+        XCTAssertEqual(initial.map(\.type), ["energy", "steps", "energy", "steps"] + rare + rare)
+        XCTAssertEqual(initial.map(\.daily), [false, false, true, true, false, false, true, true])
+        XCTAssertTrue(AutomaticReadPlan.highWater(files: 8, bytes: 0))
+        XCTAssertTrue(AutomaticReadPlan.highWater(files: 1, bytes: 8_000_000))
+        try store.recordAttempt(initial[2], in: types)
+        XCTAssertEqual(Array(plan().prefix(2)), Array(initial.prefix(2)))
+        XCTAssertEqual(plan()[2], initial[3])
+        try store.recordAttempt(initial[0], in: types)
+        XCTAssertEqual(plan().first, initial[1])
+        XCTAssertEqual(plan()[2], initial[3])
     }
 
     @MainActor
@@ -204,7 +181,7 @@ final class AutomaticSyncContinuationTests: XCTestCase {
                     withUnsafeCurrentTask { $0?.cancel() }
                     // The early lane cannot prove progress. Other lanes can finish
                     // their current operation but get no time for another type.
-                    return typeCode == "basal_energy" ? .blocked : .noPayload
+                    return typeCode == "basal_energy" ? .interruptedRead : .noPayload
                 }
             )
             try await engine.requestRun(reason: .scheduledRefresh)
@@ -232,6 +209,66 @@ final class AutomaticSyncContinuationTests: XCTestCase {
                 : ["basal_energy", "heart_rate", "sleep_analysis", "workouts"]
             XCTAssertEqual(mixedAttempts, expectedAttempts, "Observer retired saved successor: \(retireSuccessor)")
             XCTAssertEqual(try dirtiness.loadGenerations(), ["basal_energy": 1])
+        }
+    }
+    @MainActor
+    func testDeviceReplaySeparatesProvenRawFromLegacyMissedStatistics() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = BackgroundSyncSettingsStore(userDefaults: defaults)
+        let catalog = HealthBridgeBackgroundSync.supportedUnifiedReadTypeCodes
+        let front = ["steps", "stand_time", "heart_rate", "energy", "basal_energy", "sleep_analysis"]
+        let rare = ["inhaler_usage", "flights_climbed", "hydration", "nike_fuel"]
+        let others = catalog.filter { !front.contains($0) && !rare.contains($0) }
+        let proven = Set(front + others.prefix(23))
+        let dirty = front + Array(others.prefix(14)) + rare + Array(others.dropFirst(23).prefix(29))
+        XCTAssertEqual(catalog.count, 72)
+        XCTAssertEqual(proven.count, 29)
+        XCTAssertEqual(Set(dirty).intersection(proven).count, 20)
+        XCTAssertEqual(Set(dirty).subtracting(proven).count, 33)
+        try store.markPendingObserverTypeCodes(Array(dirty))
+        let key = "healthBridge.backgroundSync.schedule"
+        var hints = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(defaults.data(forKey: key))) as? [String: Any])
+        let order = rare + Array(others.prefix(24)) + front + Array(others.dropFirst(24))
+        let missed = Array(order.reversed().filter(FileOutbox.projectsDailyActivity).prefix(16))
+        XCTAssertEqual(missed.count, 16)
+        hints.removeValue(forKey: "cursorVersion")
+        hints["order"] = order
+        hints["missedDailyTurns"] = missed
+        hints["deferredTurns"] = Dictionary(uniqueKeysWithValues: order.prefix(52).map { ($0, 2) })
+        defaults.set(try JSONSerialization.data(withJSONObject: hints), forKey: key)
+        let pending = try store.loadPendingObserverTypeCodeGenerations()
+        let lanes = store.automaticSyncTypeCodesInContinuationOrder(Array(pending.keys))
+        let plan = store.readPlan(raw: lanes, daily: Set(missed), proven: proven)
+        let raw = plan.jobs.filter { !$0.daily }.map(\.type)
+        XCTAssertEqual(Array(plan.jobs.prefix(20)).map(\.type), lanes.filter(proven.contains))
+        XCTAssertEqual(Array(raw.prefix(20)), lanes.filter(proven.contains))
+        XCTAssertTrue(Set(front).isSubset(of: raw.prefix(20)))
+        try store.recordAttempt(AutomaticReadJob("steps"), in: lanes)
+        let migrated = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(defaults.data(forKey: key))) as? [String: Any])
+        XCTAssertNil(migrated["deferredTurns"])
+        XCTAssertNil(migrated["missedDailyTurns"])
+        let resumed = store.readPlan(raw: [], daily: Set(missed), proven: proven)
+        XCTAssertEqual(resumed.jobs.map(\.type), missed.filter(proven.contains) + missed.filter { !proven.contains($0) })
+        XCTAssertEqual(try store.loadPendingObserverTypeCodeGenerations(), pending)
+    }
+
+    @MainActor
+    func testPreflightAndLockDoNotSpendAnAttempt() async throws {
+        for result in [AutomaticSyncTypeResult.blocked, .protectedDataUnavailable, .interruptedRead] {
+            let suite = UUID().uuidString
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let store = BackgroundSyncSettingsStore(userDefaults: defaults)
+            let lanes = ["heart_rate", "weight"]
+            try store.markPendingObserverTypeCodes(lanes)
+            let engine = AutomaticSyncEngine(pendingStore: store, processType: { _, _ in result })
+            try await engine.requestRun(reason: .scheduledRefresh)
+            let reopened = BackgroundSyncSettingsStore(userDefaults: defaults)
+            XCTAssertEqual(reopened.automaticSyncTypeCodesInContinuationOrder(lanes).first,
+                           result == .interruptedRead ? "weight" : "heart_rate")
+            XCTAssertEqual(try reopened.loadPendingObserverTypeCodeGenerations(), ["heart_rate": 1, "weight": 1])
         }
     }
 }

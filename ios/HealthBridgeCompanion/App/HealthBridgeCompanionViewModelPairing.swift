@@ -623,6 +623,9 @@ extension HealthBridgeCompanionViewModel {
             }
             throw error
         }
+        let resumeDiagnostics = automaticSyncDiagnosticStore.suspendRecording()
+        defer { resumeDiagnostics() }
+        invalidateActivityDiagnostics()
         beginTerminalTaskUIPublicationSuppression()
         if cancelPairingOperation {
             await cancelPairingOperationIfNeeded()
@@ -697,7 +700,14 @@ extension HealthBridgeCompanionViewModel {
                     expectedGeneration = originalGeneration
                 }
                 let result = try await commit(expectedGeneration)
+                self.invalidateActivityDiagnostics()
                 let committedBindingID = self.settingsStore.receiverBindingID
+                if committedBindingID == nil {
+                    // Credentials are already gone. Admission below retries any
+                    // interrupted cleanup without reopening the previous scope.
+                    do { try self.sleepManifestStore?.retireHeaderForDisconnect() }
+                    catch { self.privateStorageAdmissionReady = false }
+                }
                 if committedBindingID != previousBindingID {
                     self.sleepSourceKey = nil
                     do {

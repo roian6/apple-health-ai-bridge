@@ -39,17 +39,13 @@ uv run health-bridge status --db .tmp/quickstart.sqlite --markdown
 uv run health-bridge mcp smoke --db .tmp/quickstart.sqlite
 ```
 
-Before release-facing changes:
+## Before opening a PR
 
-```bash
-uv run python scripts/public-release-audit.py --strict
-git diff --check
-uv run ruff format --check .
-uv run ruff check .
-uv run basedpyright
-uv run bandit -r src -q
-uv run pip-audit --local --skip-editable
-uv run pytest -q
-```
+Follow [Before Opening a PR](.github/CONTRIBUTING.md#before-opening-a-pr).
+Refresh the base with `git fetch origin main`, then run `bash scripts/run-checks.sh local origin/main`.
+Use `bash scripts/run-checks.sh full` for release-facing changes or uncertain impact.
+Both include the strict public-release audit.
 
-For iOS work, run Swift/Xcode gates on a Mac when app source, entitlements, assets, privacy manifests, or project settings change.
+Run selected Swift/Xcode checks on a Mac. Report unavailable checks as blocked.
+In Swift tests, name the app binding `runtime` or `companion`. With `app`, two
+chained member accesses can look like a bundle ID to the audit.

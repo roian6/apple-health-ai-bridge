@@ -237,10 +237,13 @@ extension DirectUploadLedger {
 
     private func validateCheckpoints(in last: HealthBridgeBatchV1) throws {
         for checkpoint in checkpoints {
-            // The automatic Steps fallback stores the same wire anchor in a private lane.
-            let fallback = types == ["steps"] && checkpoint.cursorKind ==
-                GenericQuantitySyncBatchFactory.automaticAnchoredCursorKind(for: "steps")
-            let kind = fallback ? StepCountSyncBatchFactory.anchoredCursorKind : checkpoint.cursorKind
+            // Dedicated automatic fallbacks share a wire anchor, never foreground progress.
+            var kind = checkpoint.cursorKind
+            if let type = types.first, types.count == 1,
+               kind == GenericQuantitySyncBatchFactory.automaticAnchoredCursorKind(for: type) {
+                if type == "steps" { kind = StepCountSyncBatchFactory.anchoredCursorKind }
+                if type == "workout" { kind = WorkoutSyncBatchFactory.anchoredCursorKind }
+            }
             guard last.sync.cursors.contains(where: {
                 $0.sourceKey == checkpoint.sourceKey && $0.cursorKind == kind && $0.cursorValue == checkpoint.cursorValue
             }) else { throw FileOutboxCursorCheckpointError.checkpointMismatch }

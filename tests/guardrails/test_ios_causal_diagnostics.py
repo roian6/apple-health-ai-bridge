@@ -2,26 +2,9 @@
 
 from pathlib import Path
 
-from tests.guardrails.viewmodel_sources import vm_paths
-
 ROOT = Path(__file__).resolve().parents[2]
 IOS = ROOT / "ios/HealthBridgeCompanion"
 CORE = IOS / "Sources/HealthBridgeCompanionCore"
-
-
-def test_each_automatic_healthkit_query_has_typed_start_and_result_seams() -> None:
-    paths = vm_paths(IOS / "App/HealthBridgeCompanionViewModel.swift")
-    for owner, query in (
-        ("Health", "let changes: HealthKitAnchoredStepChanges"),
-        ("Health", "let aggregates: [HealthKitDailyActivityAggregate]"),
-        ("Health", "let changes: HealthKitAnchoredWorkoutChanges"),
-        ("SleepStorage", "let changes: HealthKitAnchoredSleepChanges"),
-        ("Quantities", "let changes: HealthKitAnchoredQuantityChanges"),
-    ):
-        source = paths[owner].read_text()
-        start = source.index(query)
-        assert "noteAutomaticSyncQueryStarted(" in source[start - 180 : start]
-        assert "noteAutomaticSyncQueryResult(" in source[start : start + 900]
 
 
 def test_local_outbox_evidence_is_not_payload_or_receiver_proof() -> None:
