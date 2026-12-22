@@ -628,7 +628,7 @@ def test_journal_does_not_signal_replay_or_uncommitted_write(before: str) -> Non
     "before",
     [
         pytest.param(
-            "try bytes.write(to: sequenceURL, options: [.atomic])",
+            "try ProtectedSidecar.replace(sequenceURL,",
             id="signal-before-possible-write-failure",
         ),
         pytest.param(
@@ -645,13 +645,33 @@ def test_journal_signals_between_atomic_write_and_hardening(before: str) -> None
     start = source.index("private func persistManifest(")
     end = source.index("private static func validate(", start)
     persist = source[start:end]
-    callback = "        onAtomicWrite()\n"
+    callback = ", onRename: onAtomicWrite"
     assert persist.count(before) == 1
     assert persist.count(callback) == 1
     mutant = persist.replace(callback, "", 1).replace(
         before, f"onAtomicWrite()\n        {before}", 1
     )
 
+    with pytest.raises(AssertionError, match="after the atomic manifest write"):
+        assert_mailbox_journal_finalization_contract(
+            coordinator, source[:start] + mutant + source[end:]
+        )
+
+
+@pytest.mark.parametrize(
+    "before",
+    ["guard rename(staged.path", "try syncDirectory(url.", "try handle.close()"],
+)
+def test_rename_signal_cannot_move_or_duplicate(before: str) -> None:
+    coordinator = (_CORE / "OutboxDeliveryCoordinatorAck.swift").read_text()
+    source = (_CORE / "FileOutbox.swift").read_text()
+    start = source.index("private enum ProtectedSidecar {")
+    end = source.index("static func syncDirectory(", start)
+    helper = source[start:end]
+    if before.startswith("guard rename"):
+        helper = helper.replace("        onRename()\n", "", 1)
+    assert helper.count(before) == 1
+    mutant = helper.replace(before, f"onRename()\n        {before}", 1)
     with pytest.raises(AssertionError, match="after the atomic manifest write"):
         assert_mailbox_journal_finalization_contract(
             coordinator, source[:start] + mutant + source[end:]
@@ -705,8 +725,14 @@ def test_automatic_quantity_rechecks_lane_hold_atomically_with_enqueue() -> None
     assert "validateDurableEnqueue:" in quantity
     assert "case heldForProgress" in source
     assert "return .deferredCovering(" in source
-    assert "handledRetirementGenerations" in source
-    assert "clearing: generationsClearedWithoutCollection" in source
+    collection = source.split("private func collectAutomaticSyncType(", 1)[1].split(
+        "private func confirmUnchangedRaw(", 1
+    )[0]
+    assert "let exactGeneration = [typeCode: generation]" in collection
+    assert collection.index(
+        "try automaticMailboxHeldTypeCodes([typeCode], in: outbox)"
+    ) < collection.index("guard isRuntimeEligible else")
+    assert "return .deferredCovering(exactGeneration)" in collection
     assert "receiverIdentity: settingsStore.receiverBindingID" in source
 
     app_tests = (

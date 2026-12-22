@@ -31,7 +31,9 @@ Candidate download, staging and publication repeat qualification. Stop if the re
 
 Merge the release PR, then wait for the required push checks on its exact merge SHA. Use an independent, clean checkout at that SHA. Follow-up source commits need their own review/check receipts; an already prepared component version need not change simply because its Git parent changed.
 
-On main and component tag pushes, **Select native checks** selects the full profile. The **Swift tests and unsigned app builds** gate requires both simulator shards, the SwiftPM, helper, Darwin and SwiftLint job, and the unsigned Shipping and PublicDocumentsQA builds for both SDKs. All four jobs use fresh runners and must finish their required steps in the same attempt. Rerun the entire workflow after a failure. A partial rerun cannot qualify the source.
+Signed iOS and Receiver releases require the `full` profile in both Python and iOS CI on the exact main push. A verified push limited to allowlisted documentation, templates or assets can pass the required checks in `maintenance` or `catalog` mode without running fuzzing or macOS jobs. Such a commit cannot qualify for release. Component tag pushes always run the full profile.
+
+In the full profile, the **Swift tests and unsigned app builds** gate requires both simulator shards, the SwiftPM, helper, Darwin and SwiftLint job, and the unsigned Shipping and PublicDocumentsQA builds for both SDKs. All four jobs use fresh runners and must finish their required steps in the same attempt. Rerun the entire workflow after a failure. A partial rerun cannot qualify the source.
 
 Each simulator shard boots its own disposable iPhone. The second shard runs the remaining suites after excluding the first shard and the three HTTP decoding cases in `ReceiverCapabilitiesTests`. SwiftPM verifies those cases. The runner checks each simulator suite count and the bundle total. Update the counts in [the check runner](../scripts/run-checks.sh) when the test inventory changes.
 
