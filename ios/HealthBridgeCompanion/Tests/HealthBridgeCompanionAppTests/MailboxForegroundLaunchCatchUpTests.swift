@@ -4,6 +4,7 @@ import CryptoKit
 import Darwin
 import Foundation
 import HealthKit
+import os
 import UIKit
 import XCTest
 @testable import HealthBridgeCompanion
@@ -1517,6 +1518,71 @@ final class MailboxForegroundLaunchCatchUpTests: XCTestCase {
         }
     }
 
+    func testActiveSceneACKAdmission() async throws {
+        let (fixture, runtime) = try makeFixture(representation: .raw)
+        await runtime.bootstrap()
+        await fixture.join(runtime)
+        try await fixture.arm(runtime)
+        let item = try fixture.enqueueWaitingSteps()
+        _ = try await fixture.delivery().publishPendingFIFOHead()
+        let pending = try fixture.pending()
+        for _ in 0..<2 {
+            let owners = fixture.ownersStarted
+            let calls = fixture.deliveryConstructions
+            runtime.runForegroundCatchUpIfNeeded()
+            runtime.runForegroundCatchUpIfNeeded()
+            await fixture.join(runtime)
+            let after = fixture.deliveryConstructions
+            XCTAssertGreaterThan(after, calls)
+            XCTAssertEqual(fixture.ownersStarted, owners + 1)
+            runtime.runForegroundCatchUpIfNeeded()
+            await fixture.join(runtime)
+            XCTAssertEqual(fixture.ownersFinished, owners + 1)
+            XCTAssertEqual(fixture.deliveryConstructions, after)
+            XCTAssertTrue(fixture.reads.isEmpty)
+            XCTAssertEqual(try fixture.pending(), pending)
+            XCTAssertEqual(try fixture.outbox.pendingItems().map(\.id), [item.id])
+            runtime.noteSceneLeftActive()
+            await fixture.join(runtime)
+            XCTAssertEqual(fixture.deliveryConstructions, after)
+        }
+    }
+
+    func testBootstrapWaitersAndGrantCancellation() async throws {
+        let started = expectation(description: "Shared cleanup began")
+        let cancelled = expectation(description: "Last waiter cancelled cleanup")
+        let cancellationCount = OSAllocatedUnfairLock(initialState: 0)
+        let gate = BlockingBootstrapCleanup(
+            releaseOnCancellation: false, onStart: { started.fulfill() }, onCancel: {
+                cancellationCount.withLock { $0 += 1 }
+                cancelled.fulfill()
+            }
+        )
+        let (fixture, runtime) = try makeFixture(representation: .raw, cleanup: gate)
+        let first = Task { @MainActor in await runtime.bootstrap() }
+        await fulfillment(of: [started], timeout: 5)
+        let joined = expectation(description: "Second waiter entered on the main actor")
+        let second = Task { @MainActor in
+            joined.fulfill()
+            await runtime.bootstrap()
+        }
+        await fulfillment(of: [joined], timeout: 5)
+        first.cancel()
+        await first.value
+        XCTAssertEqual(cancellationCount.withLock { $0 }, 0)
+        XCTAssertFalse(runtime.viewModel.automaticSyncRuntimeIsReady)
+        XCTAssertEqual(fixture.ownersStarted, 0)
+        second.cancel()
+        await second.value
+        await fulfillment(of: [cancelled], timeout: 5)
+        XCTAssertEqual(cancellationCount.withLock { $0 }, 1)
+        gate.release()
+        await fixture.join(runtime)
+        XCTAssertFalse(runtime.viewModel.automaticSyncRuntimeIsReady)
+        XCTAssertEqual(fixture.ownersStarted, 0)
+        XCTAssertTrue(fixture.reads.isEmpty)
+    }
+
     func testForegroundMailboxWaitingHeadDoesNotCollectNewData() async throws {
         let (fixture, runtime) = try makeFixture(representation: .raw)
         await runtime.bootstrap()
@@ -1673,6 +1739,9 @@ final class MailboxForegroundLaunchCatchUpTests: XCTestCase {
         let expected = try XCTUnwrap(foregroundItem)
         XCTAssertEqual(try fixture.outbox.pendingItems().map(\.id), [expected.id])
         XCTAssertEqual(try fixture.pending(), pendingBefore)
+        XCTAssertTrue(try fixture.outbox.pendingProgressHolds(
+            intersecting: ["heart_rate"], receiverIdentity: "synthetic-unrelated-receiver"
+        ).cursorCheckpoints.isEmpty)
         XCTAssertEqual(
             try fixture.outbox.pendingProgressHolds(intersecting: ["heart_rate"])
                 .cursorCheckpoints.map(\.cursorKind),
@@ -1719,13 +1788,14 @@ final class MailboxForegroundLaunchCatchUpTests: XCTestCase {
         await runtime.viewModel.bootstrap()
         await fixture.join(runtime)
         try fixture.background.markPendingObserverTypeCodes([heldType, ineligibleType])
+        let admitted = try fixture.pending()
 
         runtime.viewModel.requestBackgroundSyncEnabled(true)
         await runtime.viewModel.waitForAutomaticSyncPreferenceWorkForTesting()
         await fixture.join(runtime)
 
         XCTAssertNotNil(foregroundItem)
-        XCTAssertEqual(Set(try fixture.pending().keys), [heldType])
+        XCTAssertEqual(try fixture.pending(), [heldType: try XCTUnwrap(admitted[heldType])])
         XCTAssertNil(try fixture.cursors.cursorValue(
             receiverBindingID: fixture.identity.opaqueBinding,
             sourceKey: HealthBridgeAppleHealthSource.phone.sourceKey,

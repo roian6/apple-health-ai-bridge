@@ -1,6 +1,21 @@
 import XCTest
 @testable import HealthBridgeCompanionCore
 
+private final class DiagnosticReplacementFailure: FileManager {
+    private(set) var interrupted = false
+
+    override func attributesOfItem(atPath path: String) throws -> [FileAttributeKey: Any] {
+        let attributes = try super.attributesOfItem(atPath: path)
+        let url = URL(fileURLWithPath: path)
+        if url.lastPathComponent.hasPrefix("diagnostic-write-"), !interrupted {
+            // Remove the candidate after metadata lookup, before installation.
+            try super.removeItem(at: url)
+            interrupted = true
+        }
+        return attributes
+    }
+}
+
 final class AutomaticSyncDiagnosticsTests: XCTestCase {
     @MainActor
     func testObserverAcknowledgesAtLocalBoundaryBeforeDiagnosticPersistence() async {
@@ -203,6 +218,56 @@ final class AutomaticSyncDiagnosticsTests: XCTestCase {
         XCTAssertEqual(counters.count, events.count * 2)
         for counter in counters.compactMap({ $0 as? [String: Int] }) {
             XCTAssertEqual(counter, ["count": 2, "latestQuarterHour": 2])
+        }
+    }
+
+    func testDefaultStoreCapAndAtomicRecovery() throws {
+        XCTAssertEqual(AutomaticSyncDiagnosticStore().fileURL.lastPathComponent, "automatic-sync-diagnostics.json")
+        for useOverride in [false, true] {
+            let file = temporaryFileURL()
+            let directory = file.deletingLastPathComponent()
+            let files = FileManager.default
+            defer { try? files.removeItem(at: directory) }
+            func open() -> AutomaticSyncDiagnosticStore {
+                if useOverride { return AutomaticSyncDiagnosticStore(fileURL: file, maximumRecordCount: 100) }
+                return AutomaticSyncDiagnosticStore(fileURL: file)
+            }
+            let store = open()
+            let ids = (0..<5).map { _ in UUID() }
+            for id in ids {
+                XCTAssertTrue(store.recordAccepted(makeRecord(runID: id, runOutcome: .accepted, remainingPendingLaneCount: 1)))
+                XCTAssertTrue(store.recordFinal(makeRecord(runID: id, remainingPendingLaneCount: 0)))
+            }
+            let history = open().history
+            XCTAssertEqual(history.map(\.runID), Array(ids.dropFirst()))
+            XCTAssertTrue(history.allSatisfy { $0.runOutcome == .completed })
+            for (url, mode) in [(directory, 0o700), (file, 0o600)] {
+                let attributes = try files.attributesOfItem(atPath: url.path)
+                XCTAssertEqual(attributes[.posixPermissions] as? Int, mode)
+                XCTAssertEqual(try url.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
+            }
+            XCTAssertEqual(try files.contentsOfDirectory(atPath: directory.path), ["state.json"])
+            let prior = try FileHandle(forReadingFrom: file)
+            defer { try? prior.close() }
+            let bytes = try Data(contentsOf: file)
+            XCTAssertTrue(store.record(makeRecord(remainingPendingLaneCount: 1)))
+            XCTAssertEqual(try prior.readToEnd(), bytes, "Replacement must not rewrite the previous inode")
+            // Trailing whitespace leaves valid JSON so a decoder error cannot mask an absent size bound.
+            for damaged in [bytes + Data(repeating: 32, count: 512 * 1024 + 1 - bytes.count), Data("{".utf8)] {
+                try damaged.write(to: file)
+                XCTAssertTrue(open().history.isEmpty)
+                XCTAssertTrue(open().record(makeRecord(remainingPendingLaneCount: 1)))
+                XCTAssertEqual(open().history.count, 1)
+            }
+            let fault = DiagnosticReplacementFailure()
+            let interrupted = AutomaticSyncDiagnosticStore(fileURL: file, fileManager: fault)
+            let failed = makeRecord(remainingPendingLaneCount: 1)
+            XCTAssertFalse(interrupted.record(failed))
+            XCTAssertTrue(fault.interrupted)
+            XCTAssertFalse(open().history.contains { $0.runID == failed.runID })
+            XCTAssertFalse(try files.contentsOfDirectory(atPath: directory.path).contains { $0.hasSuffix(".tmp") })
+            XCTAssertTrue(open().record(failed))
+            XCTAssertEqual(open().latestRecord?.runID, failed.runID)
         }
     }
 

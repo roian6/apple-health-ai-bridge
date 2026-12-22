@@ -361,20 +361,6 @@ def test_pairing_docs_describe_terminal_boundary_without_remote_retraction() -> 
     assert "oldest mismatched or unknown item stays quarantined" in pairing
 
 
-def test_stale_cancellation_is_rejected_before_durable_marker_write() -> None:
-    source = RECEIVER_CLIENT.read_text()
-    start = source.index("public func beginPendingCancellation(")
-    end = source.index("public func cancelPendingPairing(", start)
-    body = source[start:end]
-
-    assert body.index(
-        "receiverSettingsGenerationToken == expectedGeneration"
-    ) < body.index("stateStore.beginPendingCancellation(")
-    state_store = FILE_OUTBOX.read_text()
-    assert 'cancellationGenerationPrefix = "generation:"' in state_store
-    assert "pendingCancellationExpectedGeneration()" in source
-
-
 def test_disconnect_failure_preserves_the_committed_connection_ui() -> None:
     source = VIEW_MODEL.read_text()
     start = source.index("func disconnectReceiver() async")

@@ -5,6 +5,49 @@ import XCTest
 
 @MainActor
 final class CompanionPairingInputAppTests: XCTestCase {
+    func testColdLinkAdmission() async throws {
+        let fixture = try NutritionFixture(directPairing: false)
+        defer { fixture.cleanup() }
+        func invitation(_ secret: String) -> Data {
+            Data("""
+            {
+              "schema_id": "health_bridge.receiver_pairing_invitation.v2",
+              "schema_version": "2.0.0",
+              "label": "Synthetic receiver",
+              "receiver_url": "http://127.0.0.1:8766/v1/batches",
+              "redeem_url": "http://127.0.0.1:8766/v1/pairing/redeem",
+              "invitation_secret": "synthetic-\(secret)",
+              "expires_at": "2099-01-01T00:00:00Z"
+            }
+            """.utf8)
+        }
+        func link(_ name: String) throws -> URL {
+            let payload = invitation(name).base64EncodedString()
+                .replacingOccurrences(of: "+", with: "-")
+                .replacingOccurrences(of: "/", with: "_")
+                .replacingOccurrences(of: "=", with: "")
+            return try XCTUnwrap(URL(string: "healthbridge://pair?payload=\(payload)"))
+        }
+        let pending = try fixture.pairing.stage(invitation: ReceiverPairingInvitation(jsonData: invitation("one")))
+        let vm = try await fixture.makeViewModel(bootstrap: false)
+        let generation = fixture.settings.receiverSettingsGenerationToken
+        await vm.importPairingURL(try link("two"))
+        XCTAssertTrue(vm.statusMessage.contains("A different pairing is already pending"))
+        XCTAssertFalse(vm.canSendConnectionTest)
+        XCTAssertFalse(vm.automaticSyncRuntimeIsReady)
+        XCTAssertEqual(fixture.settings.receiverSettingsGenerationToken, generation)
+        XCTAssertEqual(try fixture.pairing.loadPending(), pending)
+        XCTAssertTrue(fixture.receiver.routes.isEmpty)
+
+        await vm.importPairingURL(try link("one"))
+        await vm.waitForBootstrapAndForegroundWork()
+        XCTAssertEqual(fixture.receiver.routes, ["POST /v1/pairing/redeem"])
+        XCTAssertEqual(try fixture.settings.loadBearerToken(), pending.deviceCredential)
+        XCTAssertNil(try fixture.pairing.loadPending())
+        XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty)
+        XCTAssertTrue(fixture.reads.isEmpty)
+    }
+
     func testManualAddressSurvivesUnavailableRedeemWithoutTryingAnotherPath() async throws {
         for prefix in ["", "/a%2Fb/c%20d"] {
             let fixture = try NutritionFixture(directPairing: false)

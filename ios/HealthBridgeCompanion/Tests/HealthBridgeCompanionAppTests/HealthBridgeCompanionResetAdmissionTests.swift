@@ -52,6 +52,145 @@ final class AppTestRow {
     }
 }
 
+private final class DiagnosticProtectionProbe: FileManager {
+    private(set) var protectedPaths: [String] = []
+    private(set) var protectedFileNumber: NSNumber?
+
+    override func setAttributes(_ attributes: [FileAttributeKey: Any], ofItemAtPath path: String) throws {
+        try super.setAttributes(attributes, ofItemAtPath: path)
+        if let protection = attributes[.protectionKey] as? FileProtectionType {
+            XCTAssertEqual(protection, .completeUntilFirstUserAuthentication)
+            protectedPaths.append(path)
+            if path.hasSuffix(".tmp") {
+                protectedFileNumber = try attributesOfItem(atPath: path)[.systemFileNumber] as? NSNumber
+            }
+        }
+    }
+}
+
+@MainActor
+final class AutomaticReaderEvidenceAppTests: XCTestCase {
+    private enum Reader: CaseIterable {
+        case steps, daily, workouts, sleep, quantity
+
+        var type: String {
+            switch self {
+            case .steps, .daily: "steps"
+            case .workouts: HealthBridgeHealthType.workouts.typeCode
+            case .sleep: HealthBridgeHealthType.sleepAnalysis.typeCode
+            case .quantity: "weight"
+            }
+        }
+    }
+
+    func testQueryEvidenceAtEveryReaderBoundary() async throws {
+        for reader in Reader.allCases {
+            for fails in [false, true] {
+                try await checkReader(reader, fails: fails)
+            }
+        }
+    }
+
+    private func checkReader(_ reader: Reader, fails: Bool) async throws {
+        let fixture = try NutritionFixture()
+        defer { fixture.cleanup() }
+        let background = BackgroundSyncSettingsStore(userDefaults: fixture.defaults)
+        try background.setEnabledDurably(true)
+        fixture.defaults.set(true, forKey: AutomaticSyncDiagnosticStore.timingPreference)
+        CompanionHealthPermissionRequestStore(userDefaults: fixture.defaults).recordCompletedRequest(
+            runtimeTypeCodes: HealthKitReadTypeCatalog.availableTypeCodes(
+                forTypeCodes: HealthBridgeBackgroundSync.supportedUnifiedReadTypeCodes
+            )
+        )
+        let run = UUID()
+        let context = "\(reader) failure=\(fails)"
+        if !fails {
+            for kind in [AnchoredStepSyncPolicy.bootstrapStartCursorKind, AnchoredWorkoutSyncPolicy.bootstrapStartCursorKind] {
+                try fixture.cursors.saveCursorValue(
+                    "2000-01-01T00:00:00Z", receiverBindingID: XCTUnwrap(fixture.settings.receiverBindingID),
+                    sourceKey: HealthBridgeAppleHealthSource.phone.sourceKey, cursorKind: kind
+                )
+            }
+        }
+        func checkFallback(_ start: Date?, now: Date) {
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = .gmt
+            let midnight = calendar.startOfDay(for: now)
+            XCTAssertEqual(start, calendar.date(byAdding: .day, value: -1, to: midnight), context)
+        }
+        var entries: [Reader] = []
+        func enter(_ current: Reader) throws {
+            entries.append(current)
+            let draft: AutomaticSyncDiagnosticDraft = try XCTUnwrap(fixture.outbox.automaticSyncDiagnosticDraft, context)
+            XCTAssertEqual(draft.runID, run, context)
+            let chain: AutomaticSyncCausalChain = try XCTUnwrap(draft.record.causalChain, context)
+            XCTAssertTrue(chain.lanes.contains {
+                $0.typeCode == current.type && $0.attempted && $0.timing?.stage == .querying
+            }, "\(current) in \(context)")
+            if current == reader && fails { throw CocoaError(.fileReadUnknown) }
+        }
+        fixture.beforeQuantityRead = { type, anchor, start, now in
+            XCTAssertEqual(type, reader.type)
+            XCTAssertNil(anchor)
+            checkFallback(start, now: now)
+            try enter(.quantity)
+        }
+        defer { fixture.beforeQuantityRead = nil }
+        let vm = try await fixture.makeViewModel(
+            backgroundSyncStore: background, eligibleTypeCodes: [reader.type],
+            readDailyActivityAggregates: { types, _, end, calendar in
+                XCTAssertEqual(types, ["steps"])
+                try enter(.daily)
+                let midnight = calendar.startOfDay(for: end)
+                let start = try XCTUnwrap(calendar.date(byAdding: .day, value: -1, to: midnight))
+                return [.init(typeCode: "steps", dayStart: start, dayEnd: midnight, value: 6)]
+            },
+            readAnchoredStepChanges: { anchor, start, now in
+                XCTAssertNil(anchor)
+                checkFallback(start, now: now)
+                try enter(.steps)
+                return .init(stepSamples: [.init(uuid: UUID(), start: now.addingTimeInterval(-60), end: now, count: 1)],
+                             deletedStepSamples: [], anchorCursorValue: fixture.anchor,
+                             windowStart: start ?? now, windowEnd: now)
+            },
+            readAnchoredWorkoutChanges: { anchor, start, now in
+                XCTAssertNil(anchor)
+                checkFallback(start, now: now)
+                try enter(.workouts)
+                return .init(workouts: [], deletedWorkouts: [], anchorCursorValue: fixture.anchor,
+                             windowStart: start ?? now, windowEnd: now)
+            },
+            readAnchoredSleepChanges: { _, _, now in
+                try enter(.sleep)
+                return .init(addedSamples: [], deletedSamples: [], anchorCursorValue: fixture.anchor, receivedAt: now)
+            },
+            requestReadAuthorization: { _ in XCTFail("Automatic reads must not request authorization") }
+        )
+        #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+        vm.directExecutionContext = { _, _ in .activeForeground }
+        #endif
+        try background.markPendingObserverTypeCodes([reader.type])
+        let runtime = AutomaticSyncRuntime(viewModel: vm, platform: .init(beginBackgroundOwner: { _ in {} }))
+        await runtime.runAutomaticSync(reason: .launchCatchUp, diagnosticRunID: run)
+        await runtime.cancelAndWait()
+        XCTAssertTrue(entries.contains(reader), context)
+        let store = AutomaticSyncDiagnosticStore(fileURL: fixture.root.appendingPathComponent("diagnostics.json"))
+        let record: AutomaticSyncDiagnosticRecord = try XCTUnwrap(store.history.first { $0.runID == run }, context)
+        let lanes = try XCTUnwrap(record.causalChain, context).lanes.filter { $0.typeCode == reader.type && $0.attempted }
+        let lane = try XCTUnwrap(reader == .daily ? lanes.last : lanes.first, context)
+        let empty = reader == .sleep || reader == .workouts
+        XCTAssertEqual(lane.query, fails ? .failed : (empty ? .noRecords : .records), context)
+        XCTAssertNotNil(lane.queryTimeBucket, context)
+        if reader == .steps && !fails { XCTAssertEqual(lane.newestSampleAge, .underFifteenMinutes) }
+        if empty || reader == .daily || fails { XCTAssertEqual(lane.newestSampleAge, .unknown, context) }
+        struct Schedule: Decodable { let lastCheck: [String: Date] }
+        let bytes = try XCTUnwrap(fixture.defaults.data(forKey: "healthBridge.backgroundSync.schedule"), context)
+        let checks = try JSONDecoder().decode(Schedule.self, from: bytes)
+        // An executed raw query spends its turn even on failure. Daily shares the raw type.
+        XCTAssertEqual(Set(checks.lastCheck.keys), [reader.type], context)
+    }
+}
+
 @MainActor
 final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
     func testManualQueuedRetryWithAutomaticSyncDisabledRetiresPlainAndSleepPayloads() async throws {
@@ -4179,6 +4318,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
             let finished = expectation(description: "Wake finishes independently of the fourth upload")
             finished.assertForOverFulfill = true
             uploader.setBackgroundCompletionHandler(forSessionIdentifier: BackgroundURLSessionOutboxUploader.sessionIdentifier) {
+                XCTAssertTrue(removal.verificationFailed, "Wake completed before durable owner removal")
                 finished.fulfill()
             }
             uploader.setAutomaticContinuationAdmissionOpen(true)
@@ -4205,7 +4345,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
                 await fulfillment(of: [deferred], timeout: 30)
                 uploader.urlSessionDidFinishEvents(forBackgroundURLSession: URLSession.shared)
             }
-            await fulfillment(of: [finished, fourth], timeout: 30)
+            await fulfillment(of: [finished, fourth], timeout: 30, enforceOrder: true)
             XCTAssertFalse(uploader.refillAfterEvents)
             let live = try ownership.records().map(\.itemID)
             XCTAssertTrue(removal.verificationFailed)
@@ -5132,6 +5272,82 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         await joinedBootstrap.value
     }
 
+    func testExpiredGrantsCancelColdBootstrapAndRearm() async throws {
+        for processing in [false, true] {
+            let fixture = try NutritionFixture()
+            defer { fixture.cleanup() }
+            let background = BackgroundSyncSettingsStore(userDefaults: fixture.defaults)
+            try background.setEnabledDurably(true)
+            try background.markPendingObserverTypeCodes(["steps"])
+            let pending = try background.loadPendingObserverTypeCodeGenerations()
+            CompanionHealthPermissionRequestStore(userDefaults: fixture.defaults).recordCompletedRequest(
+                runtimeTypeCodes: HealthKitReadTypeCatalog.availableTypeCodes(
+                    forTypeCodes: HealthBridgeBackgroundSync.supportedUnifiedReadTypeCodes
+                )
+            )
+            let entered = expectation(description: "Grant reached inherited upload cleanup")
+            let cancelled = expectation(description: "Expiration reached the bootstrap owner")
+            let gate = BlockingBootstrapCleanup(onStart: { entered.fulfill() }, onCancel: { cancelled.fulfill() })
+            defer { gate.release() }
+            let vm = try makeViewModel(
+                root: fixture.root, defaults: fixture.defaults, settingsStore: fixture.settings,
+                pairingStateStore: fixture.pairing, outbox: fixture.outbox, receiverClient: fixture.client,
+                automaticSyncDiagnosticStore: AutomaticSyncDiagnosticStore(
+                    fileURL: fixture.root.appendingPathComponent("diagnostics.json")
+                ),
+                readAnchoredStepChanges: { _, _, _ in
+                    XCTFail("An expired grant must never start a read")
+                    throw CancellationError()
+                },
+                automaticSyncEligibleTypeCodesForTesting: ["steps"],
+                cancelInheritedLegacyUploads: { await gate.wait() }, platformBackgroundPayloadDrain: { true }
+            )
+            var schedules = 0
+            var grants = 0
+            let runtime = HealthBridgeCompanionApplicationRuntime(viewModel: vm, automaticSyncPlatform: .init(
+                scheduleRefresh: { _ in schedules += 1 }, cancelRefresh: {}, consumeRefresh: { grants += 1 },
+                setUploadAdmission: { _ in }, beginBackgroundOwner: { _ in {} }, healthDataAvailable: { false }
+            ))
+            let task = Task { @MainActor in
+                if processing {
+                    let success = await runtime.automaticSyncRuntime.handleDirectProcessing()
+                    XCTAssertFalse(success)
+                } else {
+                    await runtime.handleBackgroundRefresh()
+                }
+            }
+            await fulfillment(of: [entered], timeout: 5)
+            XCTAssertEqual(schedules, processing ? 0 : 1)
+            #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+            // Expiration rearms through the shared retry scheduler after bootstrap exits.
+            BackgroundRefreshScheduler.simulateColdLaunch()
+            var retries = 0
+            BackgroundRefreshScheduler.submitRefreshForTesting = { _ in retries += 1 }
+            BackgroundRefreshScheduler.submitProcessingForTesting = { _ in retries += 1 }
+            defer {
+                BackgroundRefreshScheduler.submitRefreshForTesting = nil
+                BackgroundRefreshScheduler.submitProcessingForTesting = nil
+                BackgroundRefreshScheduler.simulateColdLaunch()
+            }
+            #endif
+            task.cancel()
+            await fulfillment(of: [cancelled], timeout: 5)
+            gate.release()
+            await task.value
+            await vm.waitForBootstrapAndForegroundWork()
+            #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+            await BackgroundRefreshScheduler.finishSubmissions()
+            XCTAssertEqual(retries, 1)
+            #endif
+            XCTAssertEqual(grants, processing ? 0 : 1)
+            XCTAssertFalse(vm.automaticSyncRuntimeIsReady)
+            XCTAssertFalse(vm.automaticSyncOwnerIsActive)
+            XCTAssertTrue(fixture.receiver.routes.isEmpty)
+            XCTAssertEqual(try background.loadPendingObserverTypeCodeGenerations(), pending)
+            await runtime.automaticSyncRuntime.cancelAndWait()
+        }
+    }
+
     func testApplicationRuntimeCoalescesBackgroundAndVisibleBootstrapOnOneViewModel() async throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("ApplicationRuntimeTests", isDirectory: true)
@@ -5447,8 +5663,9 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
                 .appendingPathComponent("HealthBridgeCompanionAppTests", isDirectory: true)
                 .appendingPathComponent(UUID().uuidString, isDirectory: true)
             defer { try? manager.removeItem(at: root) }
+            let probe = DiagnosticProtectionProbe()
             let store = AutomaticSyncDiagnosticStore(
-                fileURL: root.appendingPathComponent("diagnostics.json")
+                fileURL: root.appendingPathComponent("diagnostics.json"), fileManager: probe
             )
             let draft = AutomaticSyncDiagnosticDraft(reason: .scheduledRefresh)
             draft.noteFailure(.classified(stage: .unknown, isCancellation: true))
@@ -5456,6 +5673,13 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
 
             XCTAssertTrue(store.recordFinal(draft.record), label)
             XCTAssertEqual(store.latestRecord?.failure?.category, .cancellation, label)
+            XCTAssertEqual(probe.protectedPaths.first, root.path)
+            XCTAssertEqual(probe.protectedPaths.count, 2)
+            // Publication moves the already protected temporary file into place.
+            let published = try manager.attributesOfItem(atPath: store.fileURL.path)
+            XCTAssertEqual(published[.systemFileNumber] as? NSNumber, try XCTUnwrap(probe.protectedFileNumber))
+            XCTAssertEqual(published[.posixPermissions] as? Int, 0o600)
+            XCTAssertEqual(try store.fileURL.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
         }
     }
 

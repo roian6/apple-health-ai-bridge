@@ -7,6 +7,46 @@ struct MailboxLocatorV1Tests {
     private let receiver = "0123456789abcdef0123456789abcdef"
     private let device = "fedcba9876543210fedcba9876543210"
 
+    @Test("revalidates directory identity and atomically repairs private locator metadata")
+    func recoverAndRevalidateReplacedDirectory() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let manager = LocatorFileManager(fixture: fixture)
+        func resolve() throws -> MailboxResolvedLocatorV1 {
+            try MailboxLocatorV1.resolve(receiverComponent: receiver, deviceComponent: device, fileManager: manager)
+        }
+        let record = fixture.localRecord
+        let directory = record.deletingLastPathComponent()
+        let first = try resolve()
+        let original = try Data(contentsOf: record)
+        let object = try #require(JSONSerialization.jsonObject(with: original) as? [String: Any])
+        #expect(object["relative_device_path"] as? String == "HealthBridgeMailbox/v1/\(receiver)/\(device)")
+        #expect(try permissions(of: directory) == 0o700)
+        #expect(try permissions(of: record) == 0o600)
+
+        let lane = try #require(first.lanes[.acks])
+        try manager.moveItem(at: lane, to: fixture.root.appending(path: "old-acks"))
+        try manager.createDirectory(at: lane, withIntermediateDirectories: false)
+        #expect(throws: MailboxLocatorError.pathReplaced) { try MailboxLocatorV1.revalidate(first) }
+
+        let corrupt = Data("broken".utf8)
+        try corrupt.write(to: record)
+        let prior = try FileHandle(forReadingFrom: record)
+        defer { try? prior.close() }
+        let repaired = try resolve()
+        try MailboxLocatorV1.revalidate(repaired)
+        #expect(try prior.readToEnd() == corrupt)
+        #expect(try Data(contentsOf: record) == original)
+        #expect(try permissions(of: lane) == 0o700)
+
+        // Deny creation of a replacement while the old file remains writable.
+        manager.rejectReplacement = true
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path) }
+        #expect(throws: MailboxLocatorError.storageFailure) { try resolve() }
+        #expect(try Data(contentsOf: record) == original)
+        #expect(try manager.contentsOfDirectory(atPath: directory.path) == ["mailbox-locator-v1.json"])
+    }
+
     @Test("creates only the app-owned topology and a private local record")
     func resolveWhenProviderIsAvailable() throws {
         let fixture = try Fixture()
@@ -46,6 +86,24 @@ struct MailboxLocatorV1Tests {
                 localRecordURL: fixture.localRecord
             )
         }
+    }
+
+    @Test("rejects a regular file at a lane before changing its permissions")
+    func resolveWhenLaneIsRegularFile() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let manager = LocatorFileManager(fixture: fixture)
+        func resolve() throws -> MailboxResolvedLocatorV1 {
+            try MailboxLocatorV1.resolve(receiverComponent: receiver, deviceComponent: device, fileManager: manager)
+        }
+        let lane = try #require(resolve().lanes[.acks])
+        try manager.removeItem(at: lane)
+        let file = URL(fileURLWithPath: lane.path, isDirectory: false)
+        try Data("synthetic".utf8).write(to: file)
+        try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+
+        #expect(throws: MailboxLocatorError.pathNotDirectory) { try resolve() }
+        #expect(try permissions(of: file) == 0o600)
     }
 
     @Test("detects a lane replaced by a symlink after resolution")
@@ -99,6 +157,32 @@ struct MailboxLocatorV1Tests {
     }
 }
 
+private final class LocatorFileManager: FileManager {
+    let fixture: Fixture
+    var rejectReplacement = false
+
+    init(fixture: Fixture) {
+        self.fixture = fixture
+        super.init()
+    }
+
+    override func urls(for directory: SearchPathDirectory, in domainMask: SearchPathDomainMask) -> [URL] {
+        guard directory == .applicationSupportDirectory, domainMask == .userDomainMask else { return [] }
+        return [fixture.root]
+    }
+
+    override func url(forUbiquityContainerIdentifier identifier: String?) -> URL? {
+        fixture.providerRoot
+    }
+
+    override func setAttributes(_ attributes: [FileAttributeKey: Any], ofItemAtPath path: String) throws {
+        try super.setAttributes(attributes, ofItemAtPath: path)
+        if rejectReplacement, path == fixture.localRecord.deletingLastPathComponent().path {
+            try super.setAttributes([.posixPermissions: 0o500], ofItemAtPath: path)
+        }
+    }
+}
+
 private struct Fixture {
     let root: URL
     let providerRoot: URL
@@ -109,7 +193,7 @@ private struct Fixture {
             .appending(path: UUID().uuidString, directoryHint: .isDirectory)
         providerRoot = root.appending(path: "provider", directoryHint: .isDirectory)
         localRecord = root
-            .appending(path: "Application Support", directoryHint: .isDirectory)
+            .appending(path: "HealthBridgeCompanion", directoryHint: .isDirectory)
             .appending(path: "mailbox-locator-v1.json", directoryHint: .notDirectory)
         try FileManager.default.createDirectory(at: providerRoot, withIntermediateDirectories: true)
     }
