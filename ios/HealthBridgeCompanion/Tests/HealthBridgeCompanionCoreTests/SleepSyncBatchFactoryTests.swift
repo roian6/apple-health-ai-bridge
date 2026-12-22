@@ -647,6 +647,131 @@ final class SleepSyncBatchFactoryTests: XCTestCase {
         )
     }
 
+    @MainActor
+    func testLargeLegacySnapshotMigratesOnceAndHeaderRecoversWithoutAdvancingProgress() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("sleep-sync-manifest-v1.json")
+        let headerURL = url.appendingPathExtension("header")
+        let store = try FileSleepSyncManifestStore(fileURL: url)
+        let origin = Date(timeIntervalSinceReferenceDate: 700_000_000.123456)
+        var children: [HealthKitSleepChildSample] = []
+        for day in 0..<398 {
+            for index in 0..<(day < 194 ? 24 : 23) {
+                let start = origin.addingTimeInterval(Double(day * 86_400 + index * 900))
+                children.append(.init(uuid: UUID(), stage: index.isMultiple(of: 2) ? "deep" : "awake",
+                                      start: start, end: start.addingTimeInterval(900)))
+            }
+        }
+        let seed = SleepSyncBatchFactory.makeManifestReservation(
+            receiverSettingsGeneration: "synthetic-generation", historyDepth: .allAvailable, historyStartDate: nil,
+            sourceKey: "apple_health.phone." + UUID().uuidString, baselineResetEpoch: 17)
+        let transition = try XCTUnwrap(makeAnchoredSleepTransition(previousManifest: seed, changes: .init(
+            addedSamples: children, deletedSamples: [], anchorCursorValue: String(repeating: "a", count: 556),
+            receivedAt: origin.addingTimeInterval(400 * 86_400)), receiverSettingsGeneration: seed.receiverSettingsGeneration))
+        let original = transition.manifest
+        XCTAssertEqual(original.schemaVersion, 6)
+        XCTAssertEqual(original.activeChildSamples.count, 9_348)
+        XCTAssertEqual(original.publishedSessions.count, 398)
+        let pending = SleepSyncPendingTransition(payload: Data("synthetic".utf8), manifest: seed,
+            receiverBindingID: "synthetic", connectionGeneration: seed.receiverSettingsGeneration,
+            outboxItemID: "queued", mayHaveMoreChanges: true)
+        try store.savePendingTransition(pending)
+        let journal = try Data(contentsOf: url.appendingPathExtension("pending"))
+        let legacy = try JSONEncoder().encode(original)
+        try legacy.write(to: url, options: .atomic)
+        let migrated = try await store.loadHeaderForSync(validate: {})
+        XCTAssertEqual(migrated?.hasCommittedSleepActivity, true)
+        XCTAssertEqual(migrated?.revision.hasPendingJournal, true)
+        XCTAssertEqual(migrated?.anchorCursorValue, original.anchorCursorValue)
+        XCTAssertEqual(migrated?.nextRevisionSequence, original.nextRevisionSequence)
+        XCTAssertEqual(migrated?.baselineResetEpoch, 17)
+        XCTAssertEqual(migrated?.identityNamespace, original.identityNamespace)
+        let compact = try Data(contentsOf: url)
+        XCTAssertLessThan(compact.count, legacy.count * 7 / 10)
+        XCTAssertTrue(try store.loadManifest() == original)
+        let header = try Data(contentsOf: headerURL)
+        XCTAssertLessThan(header.count, 2048)
+        XCTAssertEqual(try headerURL.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
+        let reopened = try FileSleepSyncManifestStore(fileURL: url, observeCodec: { _ in XCTFail("Unexpected full decode") })
+        let cached = try await reopened.loadHeaderForSync(validate: {})
+        XCTAssertEqual(cached?.revision, try reopened.revisionForSync())
+        XCTAssertEqual(cached?.hasCommittedSleepActivity, true)
+        try FileManager.default.removeItem(at: headerURL)
+        let rebuilt = try await store.loadHeaderForSync(validate: {})
+        XCTAssertEqual(rebuilt?.revision, migrated?.revision)
+        try Data("corrupt".utf8).write(to: headerURL)
+        let repaired = try await store.loadHeaderForSync(validate: {})
+        XCTAssertEqual(repaired?.anchorCursorValue, original.anchorCursorValue)
+        XCTAssertEqual(try Data(contentsOf: url), compact)
+        // Restore a valid but stale header after the next full-file rename.
+        try store.saveManifest(seed)
+        try header.write(to: headerURL, options: .atomic)
+        let recovered = try await store.loadHeaderForSync(validate: {})
+        XCTAssertEqual(recovered?.hasCommittedSleepActivity, false)
+        XCTAssertNil(recovered?.anchorCursorValue)
+        XCTAssertEqual(recovered?.revision.hasPendingJournal, true)
+        XCTAssertEqual(try store.loadPendingTransition(), pending)
+        XCTAssertEqual(try Data(contentsOf: url.appendingPathExtension("pending")), journal)
+        // A stale owner must not publish its migration or overwrite a reset.
+        try legacy.write(to: url, options: .atomic)
+        var validations = 0
+        do {
+            _ = try await store.loadHeaderForSync {
+                validations += 1
+                if validations == 2 { try store.saveManifest(seed) }
+            }
+            XCTFail("The replacement must fence migration")
+        } catch is CancellationError {}
+        XCTAssertEqual(try store.loadManifest(), seed)
+        try Data("broken".utf8).write(to: url, options: .atomic)
+        do {
+            _ = try await store.loadHeaderForSync(validate: {})
+            XCTFail("A stale header must not replace missing progress")
+        } catch is DecodingError {}
+        XCTAssertEqual(try store.loadPendingTransition(), pending)
+        try store.resetSynchronizationState()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: headerURL.path))
+    }
+
+    func testCompactedSleepSplitsMergesAndUnmatchedHistoryPreserveWireBytes() throws {
+        let origin = Date(timeIntervalSinceReferenceDate: 700_000_000.123456)
+        let children = [0, 1, 2].map { index in
+            let start = origin.addingTimeInterval(Double(index * 3600))
+            return HealthKitSleepChildSample(uuid: UUID(), stage: "rem", start: start, end: start.addingTimeInterval(3600))
+        }
+        let now = origin.addingTimeInterval(86_400)
+        let encoder = HealthBridgeBatchEncoder()
+        var prior = SleepSyncBatchFactory.makeManifestReservation(receiverSettingsGeneration: "g-test",
+            historyDepth: .allAvailable, historyStartDate: nil)
+        for (added, deleted, published, retired) in [
+            (children, [UUID](), 1, 0), ([], [children[1].uuid], 2, 1), ([children[1]], [], 1, 2),
+            ([], children.map(\.uuid), 0, 1)
+        ] {
+            let changes = HealthKitAnchoredSleepChanges(addedSamples: added, deletedSamples: deleted.map {
+                .init(uuid: $0, deletedAt: now)
+            }, anchorCursorValue: UUID().uuidString, receivedAt: now)
+            let archive = try JSONEncoder().encode(SleepSyncManifest.Archive(prior))
+            let reopened = try JSONDecoder().decode(SleepSyncManifest.self, from: archive)
+            XCTAssertEqual(reopened, prior)
+            let control = try XCTUnwrap(makeAnchoredSleepTransition(previousManifest: prior, changes: changes, generatedAt: now))
+            let replay = try XCTUnwrap(makeAnchoredSleepTransition(previousManifest: reopened, changes: changes, generatedAt: now))
+            XCTAssertEqual(try encoder.encode(control.batch), try encoder.encode(replay.batch))
+            XCTAssertEqual(control.batch.sleepSessions.count, published)
+            XCTAssertEqual(control.batch.deletedRecords.count, retired)
+            prior = control.manifest
+            if retired == 2 {
+                let plan = SleepSyncBatchFactory.manifestPlan(prior, receiverSettingsGeneration: "g-test",
+                    historyDepth: .lastDays(7), requestedHistoryStartDate: origin)
+                let unmatched = try XCTUnwrap(plan.previousManifest)
+                XCTAssertTrue(unmatched.activeChildSamples.isEmpty)
+                XCTAssertFalse(unmatched.publishedSessions.isEmpty)
+                let data = try JSONEncoder().encode(SleepSyncManifest.Archive(unmatched))
+                XCTAssertEqual(try JSONDecoder().decode(SleepSyncManifest.self, from: data), unmatched)
+            }
+        }
+    }
+
     func testFileSleepManifestStoreRoundTripsDurablePrivateState() throws {
         let child = try sleepChild(
             uuid: "60000000-0000-0000-0000-000000000001",

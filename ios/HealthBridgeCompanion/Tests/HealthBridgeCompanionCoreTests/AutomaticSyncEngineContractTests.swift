@@ -48,18 +48,18 @@ final class AutomaticSyncEngineContractTests: XCTestCase {
     }
 
     @MainActor
-    func testOverdueReadGetsFirstTurnEvenAfterRotation() throws {
-        let fixture = try PendingGenerationFixture()
-        defer { fixture.remove() }
-        let store = fixture.store
-        try store.admitStaleTypes(for: .scheduledRefresh, eligible: ["weight"], pending: [:],
-                                  now: Date().addingTimeInterval(-4 * 86_400))
-        try store.markPendingObserverTypeCodes(["heart_rate", "weight"])
+    func testLegacyLanePreferenceMigratesWithoutReplacingDirtyGenerations() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = BackgroundSyncSettingsStore(userDefaults: defaults)
+        defaults.set("weight", forKey: "healthBridge.backgroundSync.nextScheduledWorkLaneID")
         let lanes = ["heart_rate", "weight"]
-        try store.advanceAutomaticSyncContinuation(after: "weight", in: lanes)
+        try store.markPendingObserverTypeCodes(lanes)
+        XCTAssertEqual(store.automaticSyncTypeCodesInContinuationOrder(lanes).first, "weight")
+        try store.recordAttempt(AutomaticReadJob("weight"), in: lanes)
         XCTAssertEqual(store.automaticSyncTypeCodesInContinuationOrder(lanes), lanes)
-        XCTAssertEqual(fixture.reopen().reserveDeferredTurn(lanes, eligible: Set(lanes)), "weight")
-        XCTAssertEqual(store.pendingObserverTypeCodeGenerations, ["heart_rate": 1, "weight": 2])
+        XCTAssertEqual(store.pendingObserverTypeCodeGenerations, ["heart_rate": 1, "weight": 1])
     }
 
     @MainActor
@@ -107,8 +107,69 @@ final class AutomaticSyncEngineContractTests: XCTestCase {
         var hints = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(defaults.data(forKey: key))) as? [String: Any])
         hints["deferredTurns"] = ["steps": Int.max]
         defaults.set(try JSONSerialization.data(withJSONObject: hints), forKey: key)
-        XCTAssertNil(store.reserveDeferredTurn(["steps"], eligible: ["steps"]))
+        XCTAssertEqual(store.automaticSyncTypeCodesInContinuationOrder(["steps"]), ["steps"])
         XCTAssertEqual(try store.loadPendingObserverTypeCodeGenerations(), generations)
+    }
+
+    @MainActor
+    func testExpiredObserverRotatesOnlyAnAttemptedAccessibleRead() async throws {
+        let lanes = ["heart_rate", "weight"]
+        for lateResult in [AutomaticSyncTypeResult.noPayload, .protectedDataUnavailable, .blocked] {
+            let fixture = try PendingGenerationFixture()
+            defer { fixture.remove() }
+            try fixture.store.markPendingObserverTypeCodes(lanes)
+            let entered = BoundedAsyncValueLatch<Void>()
+            let release = BoundedAsyncValueLatch<Void>()
+            var attempts: [String] = []
+            let engine = AutomaticSyncEngine(pendingStore: fixture.store, processType: { type, _ in
+                attempts.append(type)
+                entered.resolve(())
+                _ = await release.wait(timeout: 2)
+                return lateResult
+            }, localBoundary: { _, _ in XCTFail("An expired result reached local settlement") })
+            let reason = AutomaticSyncReason.observer(typeCode: lanes[0])
+            let work = Task { @MainActor in try await engine.requestRun(reason: reason) }
+            guard await entered.wait(timeout: 2) != nil else { work.cancel(); return XCTFail("No lane selected") }
+            engine.expireAssertion()
+            release.resolve(())
+            guard case .failure(let error) = await work.result, error is CancellationError else {
+                return XCTFail("The expired pass must reject its late result")
+            }
+
+            let reopened = fixture.reopen()
+            XCTAssertEqual(try reopened.loadPendingObserverTypeCodeGenerations(), ["heart_rate": 1, "weight": 1])
+            let next = AutomaticSyncEngine(pendingStore: reopened, processType: { type, _ in
+                attempts.append(type)
+                return .blocked
+            })
+            try await next.requestRun(reason: reason)
+            XCTAssertEqual(attempts, ["heart_rate", lateResult == .noPayload ? "weight" : "heart_rate"])
+        }
+    }
+
+    @MainActor
+    func testExpiredAssertionRejectsLateNoChangeUnlessGrantStillOwnsRead() async throws {
+        for grant in [false, true] {
+            let fixture = try PendingGenerationFixture()
+            defer { fixture.remove() }
+            try fixture.store.markPendingObserverTypeCodes(["weight"])
+            let entered = BoundedAsyncValueLatch<Void>()
+            let release = BoundedAsyncValueLatch<Void>()
+            let engine = AutomaticSyncEngine(pendingStore: fixture.store, processType: { _, _ in
+                entered.resolve(())
+                _ = await release.wait(timeout: 2)
+                return .noPayload
+            })
+            let work = Task { @MainActor in
+                try await engine.requestRun(reason: grant ? .scheduledRefresh : .observer(typeCode: "weight"),
+                                            bootstrapBeforeRun: grant)
+            }
+            guard await entered.wait(timeout: 2) != nil else { work.cancel(); return XCTFail("No read") }
+            engine.expireAssertion()
+            release.resolve(())
+            _ = await work.result
+            XCTAssertEqual(try fixture.reopen().loadPendingObserverTypeCodeGenerations(), grant ? [:] : ["weight": 1])
+        }
     }
 
     @MainActor
@@ -149,8 +210,10 @@ final class AutomaticSyncEngineContractTests: XCTestCase {
             XCTAssertEqual(result.upload, .sealed)
             XCTAssertEqual(result.coverage, .unresolved)
             return result
-        }, selectReads: { _, _ in [] })
-        try await engine.requestRun(reason: .scheduledRefresh)
+        })
+        fixture.store.noteReadFailure(for: ["steps"])
+        fixture.store.noteReadFailure(for: ["steps"])
+        try await engine.requestRun(reason: .observer(typeCode: "steps"))
         XCTAssertEqual(reads, 0)
         try await engine.requestRun(reason: .manualSync)
         try await engine.requestRun(reason: .manualSync)
@@ -407,7 +470,7 @@ final class AutomaticSyncEngineContractTests: XCTestCase {
     }
 
     @MainActor
-    func testObserverRotationSurvivesBlockedHeadAndRepeatedGeneration() async throws {
+    func testObserverRotationSurvivesInterruptedReadAndRepeatedGeneration() async throws {
         let fixture = try PendingGenerationFixture()
         defer { fixture.remove() }
         let store = fixture.store
@@ -416,7 +479,7 @@ final class AutomaticSyncEngineContractTests: XCTestCase {
         var attempts: [String] = []
         let engine = AutomaticSyncEngine(pendingStore: store, processType: { type, _ in
             attempts.append(type)
-            return .blocked
+            return .interruptedRead
         })
         for _ in 0..<3 {
             try store.markPendingObserverTypeCodes(["heart_rate"])
@@ -447,11 +510,11 @@ final class AutomaticSyncEngineContractTests: XCTestCase {
     }
 
     @MainActor
-    func testSilentLanesAreProbedOldestFirstWithPersistedCooldownAndNoEmptyReadLoop() async throws {
+    func testIdleDiscoveryRespectsRecentChecksAndSkipsObserverBursts() async throws {
         let fixture = try PendingGenerationFixture()
         defer { fixture.remove() }
         let store = fixture.store
-        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let now = Date()
         let eligible = ["weight", "steps", "workouts", "heart_rate", "basal_energy"]
         store.noteSuccessfulCheck(for: ["weight"], now: now.addingTimeInterval(-7200))
         store.noteSuccessfulCheck(for: ["workouts", "heart_rate"], now: now.addingTimeInterval(-3601))
@@ -460,20 +523,16 @@ final class AutomaticSyncEngineContractTests: XCTestCase {
         var reads: [String] = []
         let engine = AutomaticSyncEngine(pendingStore: store, processType: { type, _ in
             reads.append(type)
-            store.noteSuccessfulCheck(for: [type], now: now)
             return .noPayload
         })
-        for offset in [0.0, 299, 300, 600] {
-            let reopened = fixture.reopen()
-            let reason = AutomaticSyncReason.observer(typeCode: "basal_energy")
-            try reopened.admitStaleTypes(
-                for: reason, eligible: eligible,
-                pending: reopened.pendingObserverTypeCodeGenerations, now: now.addingTimeInterval(offset)
-            )
-            try await engine.requestRun(reason: reason)
-            XCTAssertEqual(reads.count, offset < 300 ? 3 : 4)
-        }
-        XCTAssertEqual(reads, ["basal_energy", "weight", "heart_rate", "workouts"])
+        let reopened = fixture.reopen()
+        XCTAssertTrue(reopened.discovery(for: .observer(typeCode: "basal_energy"), eligible: eligible,
+                                         pending: ["basal_energy"], now: now).isEmpty)
+        let idle = reopened.discovery(for: .launchCatchUp, eligible: eligible, pending: ["basal_energy"], now: now)
+        try reopened.reconcile(idle, now: now)
+        try await engine.requestRun(reason: .launchCatchUp)
+        XCTAssertEqual(reads, ["basal_energy", "heart_rate", "weight", "workouts"])
+        XCTAssertTrue(reopened.discovery(for: .scheduledRefresh, eligible: eligible, pending: [], now: Date()).isEmpty)
         XCTAssertTrue(store.pendingObserverTypeCodes.isEmpty)
     }
 
@@ -530,7 +589,7 @@ final class AutomaticSyncEngineContractTests: XCTestCase {
                 await observed.append(typeCode)
                 if typeCode == "basal_energy" {
                     withUnsafeCurrentTask { $0?.cancel() }
-                    return .blocked
+                    return .interruptedRead
                 }
                 return .noPayload
             }

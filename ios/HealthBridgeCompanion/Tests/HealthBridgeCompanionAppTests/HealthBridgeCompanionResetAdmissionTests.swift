@@ -1200,7 +1200,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         await runtime.automaticSyncRuntime.cancelAndWait()
 
         XCTAssertTrue(barrier.observation().actionBeforeRelease)
-        XCTAssertEqual(result, .blocked)
+        XCTAssertEqual(result, .interruptedRead)
         XCTAssertEqual(recordedSleepFailure(runtime.viewModel)?.category, .cancellation)
         XCTAssertTrue(runtime.viewModel.statusIsError)
         XCTAssertEqual(try fixture.sleep.loadManifest(), fixture.initialManifest)
@@ -1275,6 +1275,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         XCTAssertEqual(try fixture.pending(), original, "The unfulfilled daily obligation must survive reopening private stores.")
         let accepted = fixture.recorder.acceptedPayloads.count
         let independent = try HealthBridgeBatchEncoder().encode(ConnectionTestBatchFactory.make(now: Date()))
+        let originalRawCount = fixture.rawAnchors.count
         let reasons: [AutomaticSyncReason] = [.observer(typeCode: "weight"), .scheduledRefresh, .launchCatchUp]
         for reopen in [false, true] {
             if reopen {
@@ -1296,6 +1297,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         }
         XCTAssertEqual(fixture.dailyRequests.count, 1)
         XCTAssertEqual(fixture.recorder.acceptedPayloads.count, accepted)
+        XCTAssertGreaterThan(fixture.rawAnchors.count, originalRawCount, "Daily backoff cannot block raw reconciliation")
         XCTAssertEqual(runtime?.viewModel.automaticSyncSettingsStore.lastRun?.outcome, .waitingForCoverage)
         XCTAssertEqual(try fixture.pending(), original)
         let changed = try fixture.admit(["steps"])
@@ -1385,8 +1387,36 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         let second = try queue.reserveDailyProjectionObservation()
         XCTAssertEqual(first.namespace, second.namespace)
         XCTAssertGreaterThan(second.sequence, first.sequence)
+        let sleepURL = fixture.root.appendingPathComponent("sleep.json")
+        let header = sleepURL.appendingPathExtension("header")
+        let staged = header.appendingPathExtension("pending-write")
+        let sleep = try FileSleepSyncManifestStore(fileURL: sleepURL)
+        let installation = try fixture.installationStore.loadToken()
+        let committed = SleepSyncBatchFactory.makeManifestReservation(
+            receiverSettingsGeneration: model.automaticSyncConnectionGeneration, historyDepth: .allAvailable,
+            historyStartDate: nil, sourceKey: "apple_health.phone." + installation.lowercased(), baselineResetEpoch: 17)
+        try sleep.saveManifest(committed)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: header.path))
+        try Data(contentsOf: header).write(to: staged)
         _ = await model.disconnectReceiver()
         XCTAssertFalse(model.statusIsError, model.statusMessage)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: header.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staged.path))
+        // Recover a crash after credential removal but before header cleanup.
+        let pending = SleepSyncPendingTransition(payload: Data("synthetic".utf8), manifest: committed,
+            receiverBindingID: fixture.receiverBindingID, connectionGeneration: committed.receiverSettingsGeneration)
+        try sleep.savePendingTransition(pending)
+        try sleep.saveManifest(committed)
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: fixture.suiteName))
+        let unpaired = try makeViewModel(root: fixture.root, defaults: defaults,
+            settingsStore: fixture.makeSettingsStore(defaults: defaults),
+            pairingStateStore: ReceiverPairingStateStore(pendingStore: fixture.pairingPendingStore,
+                installationIDStore: fixture.installationStore, cancellationStore: fixture.pairingCancellationStore),
+            outbox: try FileOutbox(directory: queue.directoryURL))
+        await unpaired.bootstrap()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: header.path))
+        XCTAssertEqual(try sleep.loadPendingTransition(), pending)
+        XCTAssertEqual(try sleep.loadManifest(), committed)
         XCTAssertThrowsError(try queue.reserveDailyProjectionObservation())
         let manifest = try JSONDecoder().decode(Issue63OutboxOrderSnapshot.self,
             from: Data(contentsOf: queue.directoryURL.appendingPathComponent(".fifo-sequence")))
@@ -1587,8 +1617,10 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         XCTAssertFalse(succeeded)
         XCTAssertTrue(runtime.viewModel.statusIsError)
         XCTAssertEqual(try queue.pendingItems(), [item])
+        await BackgroundRefreshScheduler.finishSubmissions()
         XCTAssertEqual(submissions, [1])
         BackgroundRefreshScheduler.scheduleDirectProcessingIfNeeded(viewModel: runtime.viewModel)
+        await BackgroundRefreshScheduler.finishSubmissions()
         XCTAssertEqual(submissions, [1], "A duplicate request must not push back the retry")
         let diagnostics = AutomaticSyncDiagnosticStore(fileURL: fixture.root.appendingPathComponent("diagnostics.json"))
         XCTAssertEqual(diagnostics.latestRecord?.wakeSource.rawValue, "bg_direct_processing")
@@ -1608,6 +1640,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         let completed = await expiring.value
         XCTAssertFalse(completed)
         XCTAssertEqual(try queue.pendingItems(), [item])
+        await BackgroundRefreshScheduler.finishSubmissions()
         XCTAssertEqual(submissions, [1, 2])
         XCTAssertEqual(fixture.recorder.payloads, [payload, payload])
 
@@ -1616,6 +1649,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         expired.cancel()
         let ran = await expired.value
         XCTAssertFalse(ran)
+        await BackgroundRefreshScheduler.finishSubmissions()
         XCTAssertEqual(submissions, [1, 2, 2])
 
         fixture.recorder.setHeldResponseHandler { _ in false }
@@ -1623,6 +1657,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         let drained = await runtime.automaticSyncRuntime.handleDirectProcessing()
         XCTAssertTrue(drained)
         XCTAssertTrue(try queue.pendingItems().isEmpty)
+        await BackgroundRefreshScheduler.finishSubmissions()
         XCTAssertEqual(submissions, [1, 2, 2], "No replacement after acceptance")
         #endif
     }
@@ -1787,7 +1822,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         XCTAssertTrue(try fixture.pending().isEmpty)
         let original = try fixture.admit(eligibleTypeCodes)
         // Resume at Steps using the production fairness API, before the later daily lane.
-        try settings.advanceAutomaticSyncContinuation(after: eligibleTypeCodes[0], in: eligibleTypeCodes)
+        try settings.recordAttempt(AutomaticReadJob(eligibleTypeCodes[0]), in: eligibleTypeCodes)
         let expectedOrder = ["steps"] + eligibleTypeCodes.filter { $0 != "steps" }
         XCTAssertEqual(settings.automaticSyncTypeCodesInContinuationOrder(eligibleTypeCodes), expectedOrder)
         fixture.inspectBeforeACK(eligible: eligibleTypeCodes, admitted: original, acceptedBefore: 0, opportunity: 1)
@@ -1895,6 +1930,9 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
     }
 
     func testBackgroundEngineUnlockAndForegroundCoalesceAfterLockedRead() async throws {
+        #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+        try await checkProtectedGrantAndInaccessibleReadPreserveTurn()
+        #endif
         let fixture = try AutomaticStepsFaultFixture()
         defer { fixture.cleanUp() }
         let runtime = try await makeStepsFaultRuntime(
@@ -1943,7 +1981,6 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         runtime.viewModel.automaticSyncSettingsStore.noteReadFailure(for: ["steps"])
         runtime.runForegroundCatchUpIfNeeded()
         await fulfillment(of: [entered], timeout: 2)
-        XCTAssertFalse(runtime.viewModel.automaticReadWasLocked)
         runtime.automaticSyncRuntime.protectedDataDidBecomeAvailable()
         runtime.automaticSyncRuntime.protectedDataDidBecomeAvailable()
         runtime.runForegroundCatchUpIfNeeded()
@@ -1951,14 +1988,165 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         signal.finish()
         await runtime.automaticSyncRuntime.waitForForegroundCatchUp()
         XCTAssertEqual(attempts, 2)
-        XCTAssertFalse(runtime.viewModel.automaticReadWasLocked)
         let diagnostics = AutomaticSyncDiagnosticStore(fileURL: fixture.root.appendingPathComponent("diagnostics.json"))
         XCTAssertEqual(diagnostics.counter(for: .lockedRead)?.count, 1)
         XCTAssertEqual(diagnostics.counter(for: .trigger)?.count, 2)
         try assertStepsFaultCompletion(fixture)
     }
 
-    func testBackgroundEngineObserverProbesSilentQuantityOnlyOnce() async throws {
+    private final class SidecarFiles: FileManager, @unchecked Sendable {
+        private let lock = NSLock()
+        private var protectedFiles = Set<UInt64>()
+
+        override func setAttributes(_ attributes: [FileAttributeKey: Any], ofItemAtPath path: String) throws {
+            try super.setAttributes(attributes, ofItemAtPath: path)
+            if path.hasSuffix("/sleep.json") || path.hasSuffix("/sleep.json.pending"),
+               let protection = attributes[.protectionKey] as? FileProtectionType {
+                XCTAssertEqual(protection, .complete, "Reopening must not downgrade Sleep protection")
+            }
+            guard path.hasSuffix(".pending-write"), attributes[.protectionKey] as? FileProtectionType == .complete else { return }
+            let staged = try attributesOfItem(atPath: path)
+            XCTAssertEqual((staged[.size] as? NSNumber)?.intValue, 0)
+            XCTAssertEqual((staged[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+            XCTAssertEqual(try URL(fileURLWithPath: path).resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
+            let number = try XCTUnwrap(staged[.systemFileNumber] as? NSNumber)
+            lock.withLock { _ = protectedFiles.insert(number.uint64Value) }
+        }
+
+        func assertProtected(_ url: URL) throws {
+            let attributes = try attributesOfItem(atPath: url.path)
+            // Simulator does not report a protection class. Verify the inode
+            // protected before the first write survived the atomic rename.
+            let number = try XCTUnwrap(attributes[.systemFileNumber] as? NSNumber)
+            XCTAssertTrue(lock.withLock { protectedFiles.contains(number.uint64Value) })
+            #if !targetEnvironment(simulator)
+            XCTAssertEqual(attributes[.protectionKey] as? FileProtectionType, .complete)
+            #endif
+            XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o600)
+            XCTAssertEqual(try url.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
+        }
+    }
+
+    private func checkScopedEvidence() async throws {
+        let fixture = try Issue63StreamFixture()
+        let base = fixture.base
+        defer { base.cleanUp() }
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: base.suiteName))
+        CoreLaneUploadProofStore(userDefaults: defaults).resetAll()
+        let lanes = ["steps", "workout", "sleep_analysis", "inhaler_usage", "nike_fuel", "distance_swimming"]
+        let sleepURL = base.root.appendingPathComponent("sleep.json")
+        let files = SidecarFiles()
+        let store = try FileSleepSyncManifestStore(fileURL: sleepURL, fileManager: files, observeCodec: { operation in
+            if operation == .decodeManifest { XCTFail("Tier selection must not load committed history") }
+        })
+        fixture.sleepStore = FaultingSleepManifestStore(base: store, point: .pendingSave)
+        let application = try await makeIssue63StreamRuntime(fixture, eligible: lanes, foreground: false)
+        let model = application.viewModel
+        let installation = try base.installationStore.loadToken()
+        func saveSleep(_ generation: String, children: [HealthKitSleepChildSample]) throws {
+            try store.saveManifest(.init(receiverSettingsGeneration: generation, historyDepth: .allAvailable,
+                historyStartDate: nil, sourceKey: "apple_health.phone." + installation.lowercased(), baselineResetEpoch: 1,
+                identityNamespace: UUID(), nextRevisionSequence: 1, anchorCursorValue: base.previousAnchor,
+                activeChildSamples: children, publishedSessions: []))
+        }
+        try saveSleep(model.automaticSyncConnectionGeneration, children: [])
+        QuantityObservationStore(userDefaults: defaults).markObserved(typeCodes: lanes)
+        let cursors = try FileSyncCursorStore(fileURL: base.root.appendingPathComponent("cursors.json"))
+        let source = HealthBridgeAppleHealthSource.phone.sourceKey
+        try cursors.savePackedAnchors([
+            .init(receiverIdentity: "other", sourceKey: source,
+                  cursorKind: GenericQuantitySyncBatchFactory.anchoredCursorKind(for: "nike_fuel"),
+                  cursorValue: base.previousAnchor, hasRawRecords: true),
+            .init(receiverIdentity: base.receiverBindingID, sourceKey: source,
+                  cursorKind: GenericQuantitySyncBatchFactory.anchoredCursorKind(for: "inhaler_usage"),
+                  cursorValue: base.previousAnchor)
+        ])
+        let initial = try await model.provenActivity(lanes)
+        XCTAssertTrue(initial.isEmpty)
+        let child = HealthKitSleepChildSample(uuid: UUID(), stage: "core", start: base.sampleStart,
+                                             end: base.sampleStart.addingTimeInterval(60))
+        try saveSleep("other", children: [child])
+        let stale = try await model.provenActivity(lanes)
+        XCTAssertTrue(stale.isEmpty)
+        try saveSleep(model.automaticSyncConnectionGeneration, children: [child])
+        let active = try await model.provenActivity(lanes)
+        XCTAssertEqual(active, ["sleep_analysis"])
+        try files.assertProtected(sleepURL)
+        try files.assertProtected(sleepURL.appendingPathExtension("header"))
+        let reservation = SleepSyncBatchFactory.makeManifestReservation(
+            receiverSettingsGeneration: model.automaticSyncConnectionGeneration,
+            historyDepth: .allAvailable, historyStartDate: nil)
+        let pending = SleepSyncPendingTransition(payload: Data("synthetic".utf8), manifest: reservation,
+            receiverBindingID: base.receiverBindingID, connectionGeneration: reservation.receiverSettingsGeneration)
+        try store.savePendingTransition(pending)
+        try files.assertProtected(sleepURL.appendingPathExtension("pending"))
+        _ = try FileSleepSyncManifestStore(fileURL: sleepURL, fileManager: files)
+        try files.assertProtected(sleepURL)
+        try store.clearPendingTransition(id: pending.id)
+        let directory = base.root.appendingPathComponent("legacy")
+        try files.createDirectory(at: directory, withIntermediateDirectories: true)
+        let legacy = #"{"version":3,"nextSequence":2,"entries":[],"projectionIntervals":{"synthetic":{"start":1,"end":2}}}"#
+        try Data(legacy.utf8).write(to: directory.appendingPathComponent(".fifo-sequence"))
+        _ = try FileOutbox(directory: directory, fileManager: files)
+        let migrated = try files.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        try files.assertProtected(XCTUnwrap(migrated.first { $0.lastPathComponent.hasPrefix(".projection-intervals-") }))
+        fixture.deleteQuantities = true
+        let queue = try FileOutbox(directory: base.root.appendingPathComponent("outbox"))
+        fixture.schedule = { .init(resumed: Set(try queue.pendingItems().map(\.id))) }
+        _ = try base.admit(["distance_swimming"])
+        await application.automaticSyncRuntime.runAutomaticSync(reason: .observer(typeCode: "distance_swimming"))
+        XCTAssertEqual(fixture.readOrder, ["distance_swimming"])
+        try acceptDirectFiles(base, in: queue)
+        let corrected = try await model.provenActivity(lanes)
+        XCTAssertEqual(corrected, ["sleep_analysis"])
+        XCTAssertEqual(try queue.repairState(binding: base.receiverBindingID,
+            connection: model.automaticSyncConnectionGeneration).rawAcknowledged["distance_swimming"], 1)
+    }
+
+    private func checkColdBurstPromotion() async throws {
+        let fixture = try Issue63StreamFixture()
+        defer { fixture.base.cleanUp() }
+        let lanes = ["blood_glucose", "inhaler_usage", "nike_fuel"]
+        fixture.inactiveTypes = Set(lanes)
+        let application = try await makeIssue63StreamRuntime(fixture, eligible: lanes, foreground: false)
+        let queue = try FileOutbox(directory: fixture.base.root.appendingPathComponent("outbox"))
+        fixture.schedule = { .init(resumed: Set(try queue.pendingItems().map(\.id))) }
+        func burst() async throws {
+            fixture.readOrder.removeAll()
+            _ = try fixture.base.admit(lanes)
+            await application.automaticSyncRuntime.runAutomaticSync(reason: .observerBatch(typeCodes: lanes))
+        }
+        try await burst()
+        XCTAssertEqual(fixture.readOrder, lanes)
+        XCTAssertTrue(fixture.inactiveReads.isEmpty)
+        XCTAssertTrue(try queue.pendingItems().isEmpty)
+        fixture.inactiveTypes.remove("blood_glucose")
+        try await burst()
+        XCTAssertEqual(fixture.readOrder, lanes)
+        let first = try XCTUnwrap(queue.pendingItems().first)
+        let batch = try JSONDecoder().decode(HealthBridgeBatchV1.self, from: Data(contentsOf: first.fileURL))
+        XCTAssertEqual(batch.samples.map(\.typeCode), ["blood_glucose"])
+        let cursors = try FileSyncCursorStore(fileURL: fixture.base.root.appendingPathComponent("cursors.json"))
+        func proof(_ type: String) throws -> String? {
+            try cursors.cursorValue(receiverBindingID: fixture.base.receiverBindingID,
+                sourceKey: HealthBridgeAppleHealthSource.phone.sourceKey,
+                cursorKind: "acknowledged_raw." + GenericQuantitySyncBatchFactory.automaticAnchoredCursorKind(for: type))
+        }
+        XCTAssertNil(try proof("blood_glucose"))
+        let settings = application.viewModel.automaticSyncSettingsStore
+        try settings.recordAttempt(AutomaticReadJob("blood_glucose"), in: lanes)
+        try acceptDirectFiles(fixture.base, in: queue)
+        XCTAssertNotNil(try proof("blood_glucose"))
+        XCTAssertNil(try proof("inhaler_usage"))
+        XCTAssertNil(try proof("nike_fuel"))
+        try await burst()
+        XCTAssertEqual(fixture.readOrder.first, "blood_glucose")
+        XCTAssertTrue(fixture.inactiveReads.isEmpty)
+    }
+
+    func testBackgroundEngineColdBurstPromotesOnACKAndOnlyDiscoversIdleTypesOnLaunch() async throws {
+        try await checkScopedEvidence()
+        try await checkColdBurstPromotion()
         try await exerciseProbeBackpressure()
         let fixture = try AutomaticStepsFaultFixture()
         defer { fixture.cleanUp() }
@@ -1972,6 +2160,8 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
             await runtime.automaticSyncRuntime.runAutomaticSync(reason: .observer(typeCode: "steps"))
             XCTAssertTrue(try fixture.pending().isEmpty)
         }
+        XCTAssertTrue(fixture.quantityReadAnchors.isEmpty)
+        await runtime.automaticSyncRuntime.runAutomaticSync(reason: .launchCatchUp)
         XCTAssertEqual(fixture.quantityReadAnchors.count, 1)
         XCTAssertEqual(fixture.rawAnchors, [fixture.previousAnchor, fixture.currentAnchor])
         XCTAssertEqual(try fixture.acceptedSamples(kind: "raw_quantity").count, 1)
@@ -1984,7 +2174,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
             fixture, eligibleTypeCodes: ["steps", "weight"], platformBackgroundPayloadDrain: { true }
         )
         let store = runtime.viewModel.automaticSyncSettingsStore
-        try store.admitStaleTypes(for: .launchCatchUp, eligible: ["weight"], pending: [:])
+        try store.reconcile(["weight"])
         try store.markPendingObserverTypeCodes(["steps"])
         XCTAssertEqual(try fixture.pending().keys.sorted(), ["steps", "weight"])
         let outbox = try FileOutbox(directory: fixture.root.appendingPathComponent("outbox"))
@@ -2049,7 +2239,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
                 fixture, eligibleTypeCodes: ["steps"], platformBackgroundPayloadDrain: { true }
             )
             let pending = try fixture.admit(["steps"])
-                fixture.acceptBackgroundHandoff = true
+            fixture.acceptBackgroundHandoff = true
             var handoffs = 0
             fixture.beforeBackgroundSchedule = { [weak fixture] in
                 handoffs += 1
@@ -2063,12 +2253,12 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
             let batches = try items.map {
                 try JSONDecoder().decode(HealthBridgeBatchV1.self, from: Data(contentsOf: $0.fileURL))
             }
-            XCTAssertEqual(handoffs, 2)
+            XCTAssertEqual(handoffs, 1)
             XCTAssertEqual(fixture.rawAnchors, [fixture.previousAnchor])
-            XCTAssertEqual(fixture.dailyRequests, [["steps"]])
+            XCTAssertTrue(fixture.dailyRequests.isEmpty)
             XCTAssertEqual(batches.flatMap(\.samples).compactMap { $0.metadata["sample_kind"] },
-                           paged ? ["raw_quantity", "raw_quantity", "daily_aggregate"] : ["raw_quantity", "daily_aggregate"])
-            XCTAssertTrue(try outbox.hasPendingGenerationRetirements(pending))
+                           Array(repeating: "raw_quantity", count: paged ? 2 : 1))
+            XCTAssertFalse(try outbox.hasPendingGenerationRetirements(pending))
             XCTAssertEqual(try fixture.stepCursor(), fixture.previousAnchor)
             XCTAssertTrue(fixture.recorder.payloads.isEmpty)
 
@@ -2079,7 +2269,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
                 pendingGenerationStore: BackgroundSyncSettingsStore(userDefaults: defaults)
             )
             if paged {
-                XCTAssertEqual(items.count, 3)
+                XCTAssertEqual(items.count, 2)
                 XCTAssertFalse(try finalizer.recordDirectReceiverAcceptance(
                     itemID: XCTUnwrap(items.first).id, receiverBindingID: fixture.receiverBindingID
                 ))
@@ -2092,6 +2282,12 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
             ))
             XCTAssertEqual(try fixture.stepCursor(), fixture.currentAnchor)
             XCTAssertEqual(try fixture.pending(), pending)
+            XCTAssertTrue(try outbox.pendingItems().isEmpty)
+            await runtime.automaticSyncRuntime.runAutomaticSync(reason: .scheduledRefresh)
+            XCTAssertEqual(fixture.dailyRequests, [["steps"]])
+            XCTAssertGreaterThanOrEqual(handoffs, 2)
+            XCTAssertEqual(try outbox.pendingItems().count, 1)
+            XCTAssertTrue(try outbox.hasPendingGenerationRetirements(pending))
             let daily = try XCTUnwrap(outbox.pendingItems().first)
             let expected = newerObserver ? try fixture.admit(["steps"]) : [:]
             XCTAssertTrue(try finalizer.recordDirectReceiverAcceptance(
@@ -3019,6 +3215,9 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
     }
 
     func testRoundThreeSchedulingNeverPublishesToStaleMirror() async throws {
+        #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+        try await checkDirectPickupRejectsRevokedOwner()
+        #endif
         let fixture = try Issue63StreamFixture()
         let base = fixture.base
         defer { base.cleanUp() }
@@ -3470,12 +3669,13 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
             defer { base.cleanUp() }
             let runtime = try await makeIssue63StreamRuntime(fixture, eligible: [type], foreground: false)
             let cursor = try FileSyncCursorStore(fileURL: base.root.appendingPathComponent("cursors.json"))
-            try cursor.saveCursorValue(
-                type == "steps" ? base.currentAnchor : HealthKitAnchorCursorCodec.encode(HKQueryAnchor(fromValue: 99)),
-                receiverBindingID: base.receiverBindingID, sourceKey: HealthBridgeAppleHealthSource.phone.sourceKey,
+            try cursor.savePackedAnchors([.init(
+                receiverIdentity: base.receiverBindingID, sourceKey: HealthBridgeAppleHealthSource.phone.sourceKey,
                 cursorKind: type == "steps" ? StepCountSyncBatchFactory.anchoredCursorKind
-                    : GenericQuantitySyncBatchFactory.anchoredCursorKind(for: type)
-            )
+                    : GenericQuantitySyncBatchFactory.anchoredCursorKind(for: type),
+                cursorValue: type == "steps" ? base.currentAnchor : try HealthKitAnchorCursorCodec.encode(HKQueryAnchor(fromValue: 99)),
+                hasRawRecords: true
+            )])
             var remaining = 30.0
             runtime.viewModel.directApplicationState = { (false, remaining) }
             fixture.beforeQuantity = { _ in remaining = 0 }
@@ -3485,6 +3685,10 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
             XCTAssertEqual(remaining, 0)
             XCTAssertTrue(base.dailyRequests.isEmpty, type)
             XCTAssertEqual(try base.pending(), pending)
+            remaining = 30
+            await runtime.automaticSyncRuntime.runAutomaticSync(reason: .scheduledRefresh)
+            XCTAssertEqual(remaining, 30, "A resumed repair must not repeat an unchanged raw read.")
+            XCTAssertEqual(base.dailyRequests, [[type]])
         }
     }
 
@@ -3518,13 +3722,11 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         let type = "heart_rate"
         let runtime = try await makeIssue63StreamRuntime(fixture, eligible: [type], foreground: false)
         let live = try LiveUploads(base)
-        let generation = try XCTUnwrap(base.admit([type])[type])
+        _ = try XCTUnwrap(base.admit([type])[type])
         await runtime.automaticSyncRuntime.runAutomaticSync(reason: .scheduledRefresh)
         XCTAssertEqual(try live.queue.pendingItems().count, 1)
         try acceptDirectFiles(base, in: live.queue)
-        XCTAssertNil(try live.queue.takeDailyQuantityTurn(
-            type: type, binding: live.binding, connection: live.generation, pending: generation
-        ))
+        XCTAssertNil(try live.queue.repairState(binding: live.binding, connection: live.generation).rawAcknowledged[type])
     }
 
     func testRoundTwoLimitedProcessingRefillsFourthFileAfterCallback() async throws {
@@ -3569,8 +3771,8 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
             XCTAssertFalse(vm.automaticSyncRuntimeIsReady)
             _ = await runtime.observe("heart_rate", id: UUID(), scope: vm.automaticSyncConnectionGeneration,
                                       completion: BackgroundObserverAcknowledgement {})
-            XCTAssertGreaterThan(refreshes, 0)
-            XCTAssertGreaterThan(processing, 0)
+            await BackgroundRefreshScheduler.finishSubmissions()
+            XCTAssertEqual(refreshes + processing, 0)
         }
         #endif
         _ = try live.enqueue("body_mass_index")
@@ -3588,6 +3790,9 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         let succeeded = await runtime.handleDirectProcessing()
         XCTAssertTrue(succeeded)
         #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+        await BackgroundRefreshScheduler.finishSubmissions()
+        XCTAssertEqual(refreshes, 0)
+        XCTAssertEqual(processing, 1)
         XCTAssertTrue(observed)
         XCTAssertFalse(admission.contains(false))
         #endif
@@ -4188,7 +4393,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         }
     }
 
-    func testCursorlessAutomaticStepsQueuesBothRepresentationsAndRetriesTheSamePayloads() async throws {
+    func testCursorlessAutomaticStepsRetriesIdenticalRawBytesBeforeDailyRepair() async throws {
         let fixture = try AutomaticStepsFaultFixture(hasInitialAnchor: false)
         defer { fixture.cleanUp() }
         fixture.projectRawSampleDay = true
@@ -4204,8 +4409,8 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         let queued = try outbox.pendingItems().map { try Data(contentsOf: $0.fileURL) }
         let batches = try queued.map { try JSONDecoder().decode(HealthBridgeBatchV1.self, from: $0) }
         XCTAssertEqual(batches.flatMap(\.samples).compactMap { $0.metadata["sample_kind"] },
-            ["raw_quantity", "daily_aggregate"])
-        XCTAssertEqual(fixture.dailyRequests, [["steps"]])
+            ["raw_quantity"])
+        XCTAssertTrue(fixture.dailyRequests.isEmpty)
         XCTAssertTrue(fixture.recorder.acceptedPayloads.isEmpty)
         XCTAssertEqual(try fixture.pending(), pending)
         let repairStart = try outbox.projectionRepairStart(
@@ -4213,8 +4418,8 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
             sourceKey: HealthBridgeAppleHealthSource.phone.sourceKey,
             typeCodes: ["steps"]
         )
-        XCTAssertTrue(try outbox.hasPendingGenerationRetirements(pending),
-            "The retained daily transaction must own retirement before retry. Repair start: \(String(describing: repairStart)).")
+        XCTAssertNotNil(repairStart)
+        XCTAssertFalse(try outbox.hasPendingGenerationRetirements(pending))
         XCTAssertNil(try fixture.stepCursor(kind: automaticCursorKind), "Enqueue alone cannot advance the anchor.")
         XCTAssertNil(try fixture.stepCursor())
         await runtime.automaticSyncRuntime.cancelAndWait()
@@ -4224,13 +4429,11 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         runtime = try await makeStepsFaultRuntime(fixture, inlineControl: true, platformBackgroundPayloadDrain: { true })
         runtime.viewModel.directRetryNow = { Date().addingTimeInterval(60) }
         XCTAssertEqual(try fixture.pending(), pending, "Relaunch must preserve the exact dirty generation.")
-        XCTAssertTrue(try outbox.hasPendingGenerationRetirements(pending),
-            "Relaunch must preserve the daily transaction's retirement marker.")
+        XCTAssertFalse(try outbox.hasPendingGenerationRetirements(pending))
         await runtime.automaticSyncRuntime.runAutomaticSync(reason: reason)
 
-        XCTAssertEqual(fixture.recorder.acceptedPayloads, queued, "Retry must drain the original FIFO bytes.")
-        XCTAssertEqual(fixture.recorder.payloads, [try XCTUnwrap(queued.first)] + queued,
-            "Only the initial rejected raw request may be repeated.")
+        XCTAssertEqual(Array(fixture.recorder.acceptedPayloads.prefix(queued.count)), queued)
+        XCTAssertEqual(fixture.recorder.payloads, [try XCTUnwrap(queued.first)] + fixture.recorder.acceptedPayloads)
         XCTAssertEqual(try fixture.acceptedSamples(kind: "raw_quantity").map(\.value), [17])
         XCTAssertEqual(try fixture.acceptedSamples(kind: "daily_aggregate").map(\.value), [4_321])
         XCTAssertEqual(fixture.rawReadStarts.count, 1)
@@ -4269,7 +4472,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         runtime = try await makeStepsFaultRuntime(fixture, inlineControl: true, platformBackgroundPayloadDrain: { true })
         await runtime.automaticSyncRuntime.runAutomaticSync(reason: reason)
 
-        XCTAssertEqual(fixture.rawAnchors, [fixture.currentAnchor])
+        XCTAssertEqual(fixture.rawReadStarts.count, 1)
         XCTAssertEqual(fixture.dailyRequests, [["steps"], ["steps"]])
         XCTAssertEqual(try fixture.acceptedSamples(kind: "raw_quantity").map(\.value), [17])
         XCTAssertEqual(try fixture.acceptedSamples(kind: "daily_aggregate").map(\.value), [4_321])
@@ -4308,8 +4511,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
             reason: .observerBatch(typeCodes: try fixture.pending().keys.sorted())
         )
 
-        XCTAssertEqual(fixture.rawAnchors.count, rawReadsBeforeRetry + 1)
-        XCTAssertEqual(fixture.rawAnchors.last, fixture.currentAnchor)
+        XCTAssertEqual(fixture.rawAnchors.count, rawReadsBeforeRetry, "The accepted raw proof survives a failed repair.")
         try assertStepsFaultCompletion(fixture)
     }
 
@@ -4523,6 +4725,15 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
             fixture.sampleStart = yesterday.addingTimeInterval(3_600)
         }
         let defaults = try XCTUnwrap(UserDefaults(suiteName: fixture.suiteName))
+        // These scenarios model an active companion quantity with no new raw changes.
+        if eligibleTypeCodes?.contains("basal_energy") != false {
+            let cursors = try FileSyncCursorStore(fileURL: fixture.root.appendingPathComponent("cursors.json"))
+            try cursors.savePackedAnchors([.init(
+                receiverIdentity: fixture.receiverBindingID, sourceKey: HealthBridgeAppleHealthSource.phone.sourceKey,
+                cursorKind: GenericQuantitySyncBatchFactory.anchoredCursorKind(for: "basal_energy"),
+                cursorValue: try HealthKitAnchorCursorCodec.encode(HKQueryAnchor(fromValue: 41)), hasRawRecords: true
+            )])
+        }
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [PayloadFenceURLProtocol.self]
         let session = URLSession(configuration: configuration)
@@ -4572,7 +4783,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
                 fixture.quantityReadAnchors.append(anchor)
                 return HealthKitAnchoredQuantityChanges(
                     typeCode: typeCode, samples: [], deletedSamples: [],
-                    anchorCursorValue: try HealthKitAnchorCursorCodec.encode(HKQueryAnchor(fromValue: 0)),
+                    anchorCursorValue: try anchor ?? HealthKitAnchorCursorCodec.encode(HKQueryAnchor(fromValue: 0)),
                     windowStart: start ?? now, windowEnd: now
                 )
             },
@@ -5183,8 +5394,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         try backgroundSyncStore.markPendingObserverTypeCodes(["sleep_analysis", "steps"])
         // The failed lane is normally oldest. Explicitly put recovery first
         // to exercise the subsequent read within the same snapshot.
-        try backgroundSyncStore.advanceAutomaticSyncContinuation(
-            after: "steps", in: backgroundSyncStore.pendingObserverTypeCodes
+        try backgroundSyncStore.recordAttempt(AutomaticReadJob("steps"), in: backgroundSyncStore.pendingObserverTypeCodes
         )
         var processedTypeCodes: [String] = []
         let engine = AutomaticSyncEngine(
@@ -5944,7 +6154,9 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
             pendingGenerations: retainedGenerations
         )
 
-        XCTAssertEqual(protectedResult, .payloadEnqueued)
+        XCTAssertEqual(protectedResult.query, .notRun)
+        XCTAssertEqual(protectedResult.upload, .sealed)
+        XCTAssertEqual(protectedResult.coverage, .awaitingProof)
         XCTAssertEqual(
             try background.loadPendingObserverTypeCodeGenerations(),
             retainedGenerations
@@ -7535,7 +7747,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         if controlProbeBacklog {
             XCTAssertEqual(quantityReadCount, 1)
             XCTAssertEqual(stepReadCount, 1)
-            XCTAssertEqual(stepDailyReadCount, 1)
+            XCTAssertEqual(stepDailyReadCount, 0)
         }
         XCTAssertEqual(try fixture.sleep.loadManifest(), fixture.initialManifest)
         let pending = try XCTUnwrap(fixture.sleep.loadPendingTransition())
@@ -7551,8 +7763,8 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         if controlProbeBacklog {
             let queuedStepSamples = queuedBatches.flatMap(\.samples).filter { $0.typeCode == "steps" }
             XCTAssertEqual(queuedStepSamples.map { $0.metadata["sample_kind"] ?? "" },
-                ["raw_quantity", "daily_aggregate"], "The bounded projection must queue behind raw Steps.")
-            XCTAssertEqual(queuedStepSamples.map(\.value), [17, 123])
+                ["raw_quantity"], "Daily collection must wait for raw acceptance.")
+            XCTAssertEqual(queuedStepSamples.map(\.value), [17])
 
             let cursors = try FileSyncCursorStore(fileURL: fixture.root.appendingPathComponent("cursors.json"))
             let binding = try XCTUnwrap(fixture.settings.receiverBindingID)
@@ -7572,7 +7784,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
             if !controlProbeBacklog {
                 XCTAssertEqual(quantityReadCount, 0, "A retained cursor blocks its own lane, not unrelated Sleep.")
             }
-            XCTAssertEqual(items.count, controlProbeBacklog ? 5 : 2,
+            XCTAssertEqual(items.count, controlProbeBacklog ? 4 : 2,
                 "Repeated failed delivery must not duplicate any payload.")
             XCTAssertEqual(try Data(contentsOf: XCTUnwrap(items.first).fileURL), retainedPayload)
             XCTAssertTrue(fixture.recorder.acceptedPayloads.isEmpty)
@@ -7856,7 +8068,9 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         try await engine.requestRun(reason: .manualSync)
 
         XCTAssertEqual(readCount, 1)
-        XCTAssertEqual(sleepResult, .deferredCovering(fixture.generations))
+        XCTAssertEqual(sleepResult?.query, .interrupted)
+        XCTAssertEqual(sleepResult?.coverage, .unresolved)
+        XCTAssertEqual(sleepResult?.upload, AutomaticSyncTypeResult.Upload.none)
         XCTAssertEqual(visitedTypes, ["sleep_analysis", "steps", "workouts"])
         XCTAssertEqual(try fixture.background.loadPendingObserverTypeCodeGenerations(), fixture.generations)
         XCTAssertEqual(try fixture.outbox.acceptedFinalizationHold()?.reason, .proofMissing)
@@ -10142,8 +10356,14 @@ private final class FaultingSleepManifestStore: SleepSyncManifestStoring, @unche
 
     func loadManifest() throws -> SleepSyncManifest? { try base.loadManifest() }
     func loadPendingTransition() throws -> SleepSyncPendingTransition? { try base.loadPendingTransition() }
+    func retireHeaderForDisconnect() throws { try base.retireHeaderForDisconnect() }
     var recoveryMayBeNeeded: Bool { base.recoveryMayBeNeeded }
     func revisionForSync() throws -> SleepSyncStorageRevision { try base.revisionForSync() }
+    @MainActor
+    func loadHeaderForSync(validate: @MainActor () throws -> Void) async throws -> SleepSyncHeader? {
+        await pauseManifest?()
+        return try await base.loadHeaderForSync(validate: validate)
+    }
 
     @MainActor
     func loadManifestForSync(validate: @MainActor () throws -> Void) async throws -> SleepSyncManifest? {
@@ -10982,6 +11202,7 @@ final class BlockingBootstrapCleanup: @unchecked Sendable {
 }
 
 final class MemoryReceiverTokenStore: ReceiverTokenStoring {
+    var loads = 0
     private var token = ""
     var rejectNextEmptySave = false
     var locked = false
@@ -10990,6 +11211,7 @@ final class MemoryReceiverTokenStore: ReceiverTokenStoring {
     var invalidData = false
 
     func loadToken() throws -> String {
+        loads += 1
         if failNextLoad {
             failNextLoad = false
             throw CocoaError(.fileReadNoPermission)
@@ -11049,11 +11271,15 @@ final class MemoryMailboxKeychain: MailboxKeychainClient {
 private final class DroppedRecoveryDefaults: UserDefaults {
     private(set) var attempts = 0
     private var dropSync = false
+    var failEveryMarkerSync = false
 
     override func set(_ value: Any?, forKey defaultName: String) {
         if defaultName == "healthBridge.backgroundSync.missedObserver", value != nil {
             attempts += 1
-            if attempts == 1 {
+            if failEveryMarkerSync {
+                // A visible defaults value is not proof of a successful sync.
+                dropSync = true
+            } else if attempts == 1 {
                 dropSync = true
                 return
             }
@@ -11282,7 +11508,42 @@ extension HealthBridgeCompanionResetAdmissionTests {
         }
     }
 
+    private func checkNewRawAfterFailedRepair() async throws {
+        let fixture = try Issue63StreamFixture()
+        let base = fixture.base
+        defer { base.cleanUp() }
+        fixture.advancingSteps = true
+        base.failStepsDailyRead = true
+        let queue = try FileOutbox(directory: base.root.appendingPathComponent("outbox"))
+        fixture.schedule = { .init(resumed: Set(try queue.pendingItems().map(\.id))) }
+        let runtime = try await makeIssue63StreamRuntime(fixture, foreground: false)
+        let pending = try base.admit(["steps"])
+        await runtime.automaticSyncRuntime.runAutomaticSync(reason: .scheduledRefresh)
+        try acceptDirectFiles(base, in: queue)
+        await runtime.automaticSyncRuntime.runAutomaticSync(reason: .scheduledRefresh)
+        XCTAssertEqual(base.dailyRequests, [["steps"]])
+        XCTAssertTrue(try queue.pendingItems().isEmpty)
+        XCTAssertEqual(try base.pending(), pending)
+        await runtime.automaticSyncRuntime.cancelAndWait()
+
+        let resumed = try await makeIssue63StreamRuntime(fixture, foreground: false)
+        let newer = try base.admit(["steps"])
+        await resumed.automaticSyncRuntime.runAutomaticSync(reason: .observer(typeCode: "steps"))
+        XCTAssertEqual(fixture.rawTurns, 2, "A failed repair cannot spend the next generation's raw turn.")
+        XCTAssertEqual(try queue.pendingItems().count, 1)
+        XCTAssertEqual(try base.pending(), newer)
+        try acceptDirectFiles(base, in: queue)
+        XCTAssertEqual(try base.pending(), newer)
+        base.failStepsDailyRead = false
+        await resumed.automaticSyncRuntime.runAutomaticSync(reason: .scheduledRefresh)
+        XCTAssertTrue(try queue.hasPendingGenerationRetirements(newer))
+        try acceptDirectFiles(base, in: queue)
+        XCTAssertTrue(try base.pending().isEmpty)
+        await resumed.automaticSyncRuntime.cancelAndWait()
+    }
+
     func testDailyTurnsRotateAcrossOverdueStepsAndEnergyAfterACKs() async throws {
+        try await checkNewRawAfterFailedRepair()
         try await checkDailyRotation(failingBasal: false)
         try await checkDailyRotation(failingBasal: true)
     }
@@ -11307,15 +11568,12 @@ extension HealthBridgeCompanionResetAdmissionTests {
         fixture.advancingEnergy = true
         let queue = try FileOutbox(directory: base.root.appendingPathComponent("outbox"))
         fixture.schedule = { .init(resumed: Set(try queue.pendingItems().map(\.id))) }
-        for (index, lane) in lanes.enumerated() {
-            try store.admitStaleTypes(for: .scheduledRefresh, eligible: [lane], pending: store.pendingObserverTypeCodeGenerations,
-                                      now: Date().addingTimeInterval(Double(index - lanes.count - 3) * 86_400))
-        }
+
         try store.markPendingObserverTypeCodes(lanes)
         for _ in 0..<6 {
             let count = base.dailyRequests.count
             await application.automaticSyncRuntime.runAutomaticSync(reason: .scheduledRefresh)
-            XCTAssertLessThanOrEqual(base.dailyRequests.count - count, 1)
+            XCTAssertEqual(base.dailyRequests.count - count, Set(base.dailyRequests.dropFirst(count)).count)
             try store.markPendingObserverTypeCodes(lanes)
             let newer = try store.loadPendingObserverTypeCodeGenerations()
             try acceptDirectFiles(base, in: queue, pending: store)
@@ -11421,7 +11679,75 @@ extension HealthBridgeCompanionResetAdmissionTests {
          "blood_glucose", "heart_rate_variability_sdnn", "oxygen_saturation", "height"]
     }
 
+    private func checkProvenNutritionUnderFullGrants(multiFileSibling: Bool) async throws {
+        let fixture = try Issue63StreamFixture()
+        let base = fixture.base
+        defer { base.cleanUp() }
+        let nutrition = "dietary_protein"
+        let busy = multiFileSibling ? ["heart_rate"] : Array(independentQuantities.prefix(8))
+        let types = [nutrition] + busy
+        fixture.advancingEnergy = true
+        if multiFileSibling {
+            fixture.beforeQuantity = { [weak fixture] type in
+                fixture?.quantityCount = type == "heart_rate" ? 3_501 : 1
+            }
+        }
+        base.recorder.setCapabilitySupport(true)
+        let queue = try FileOutbox(directory: base.root.appendingPathComponent("outbox"))
+        fixture.schedule = { .init(resumed: Set(try queue.pendingItems().map(\.id))) }
+        let runtime = try await makeIssue63StreamRuntime(fixture, eligible: types, foreground: false)
+        runtime.viewModel.directApplicationState = { (false, 30) }
+        let cursors = try FileSyncCursorStore(fileURL: base.root.appendingPathComponent("cursors.json"))
+        try cursors.savePackedAnchors(types.map { type in
+            .init(receiverIdentity: base.receiverBindingID, sourceKey: HealthBridgeAppleHealthSource.phone.sourceKey,
+                  cursorKind: GenericQuantitySyncBatchFactory.automaticAnchoredCursorKind(for: type),
+                  cursorValue: base.previousAnchor, hasRawRecords: true)
+        })
+        let store = runtime.viewModel.automaticSyncSettingsStore
+        try store.markPendingObserverTypeCodes([nutrition])
+        for grant in 0..<2 {
+            try store.markPendingObserverTypeCodes(busy)
+            await runtime.automaticSyncRuntime.runAutomaticSync(reason: .scheduledRefresh)
+            let items = try queue.pendingItems()
+            if multiFileSibling {
+                // The limit controls starting another query. A started sequence must seal in full.
+                let batches = try items.map { try JSONDecoder().decode(HealthBridgeBatchV1.self, from: Data(contentsOf: $0.fileURL)) }
+                let heart = batches.filter { $0.healthTypes.first?.typeCode == "heart_rate" }
+                XCTAssertEqual(heart.count, 8)
+                XCTAssertEqual(heart.reduce(0) { $0 + $1.samples.count }, 3_501)
+                if grant == 0 {
+                    XCTAssertEqual(fixture.readOrder.first, nutrition)
+                    XCTAssertTrue(try queue.hasPendingGenerationRetirements([nutrition: 1]))
+                }
+            } else {
+                XCTAssertEqual(items.count, 8)
+            }
+            try acceptDirectFiles(base, in: queue)
+        }
+        XCTAssertEqual(fixture.readOrder.filter { $0 == nutrition }.count, 1)
+        XCTAssertEqual(Set(fixture.readOrder), Set(types))
+        XCTAssertNil(try base.pending()[nutrition])
+        XCTAssertEqual(base.recorder.capabilityRequestCount, 1)
+
+        if multiFileSibling {
+            // The earlier raw ACK proves activity, never current receiver support.
+            fixture.beforeQuantity = nil
+            fixture.quantityCount = 1
+            fixture.readOrder.removeAll()
+            base.recorder.setCapabilitySupport(false)
+            let pending = try base.admit(types)
+            await runtime.automaticSyncRuntime.runAutomaticSync(reason: .scheduledRefresh)
+            XCTAssertEqual(base.recorder.capabilityRequestCount, 2)
+            XCTAssertEqual(fixture.readOrder, busy)
+            try acceptDirectFiles(base, in: queue)
+            XCTAssertEqual(try base.pending(), pending.filter { $0.key == nutrition })
+        }
+        await runtime.automaticSyncRuntime.cancelAndWait()
+    }
+
     func testLimitedPassLeavesNinthFilePendingAndAdmitsEight() async throws {
+        try await checkProvenNutritionUnderFullGrants(multiFileSibling: true)
+        try await checkProvenNutritionUnderFullGrants(multiFileSibling: false)
         let fixture = try Issue63StreamFixture()
         defer { fixture.base.cleanUp() }
         let application = try await makeIssue63StreamRuntime(fixture, eligible: independentQuantities, foreground: false)
@@ -11434,7 +11760,7 @@ extension HealthBridgeCompanionResetAdmissionTests {
         XCTAssertTrue(fixture.base.recorder.payloads.isEmpty)
     }
 
-    func testLimitedPassCapsEarnedReplaysBehindFreshQuantities() async throws {
+    func testProvenRepairsPrecedeUnprovenDiscoveryWithoutPermutingRawTurns() async throws {
         let fixture = try Issue63StreamFixture()
         defer { fixture.base.cleanUp() }
         let projections = ["basal_energy", "energy", "exercise_time"]
@@ -11451,8 +11777,7 @@ extension HealthBridgeCompanionResetAdmissionTests {
         fixture.dailyStatistics = { _ in events.append("daily") }
         try store.markPendingObserverTypeCodes(fresh)
         await application.automaticSyncRuntime.runAutomaticSync(reason: .scheduledRefresh)
-        XCTAssertEqual(Set(events.prefix(2)), Set(fresh))
-        XCTAssertEqual(events.filter { $0 == "daily" }.count, 1)
+        XCTAssertEqual(events, Array(repeating: "daily", count: projections.count) + fresh.sorted())
         XCTAssertTrue(Set(try fixture.base.pending().keys).isSuperset(of: projections))
     }
 
@@ -11701,7 +12026,333 @@ extension HealthBridgeCompanionResetAdmissionTests {
         }
     }
 
+    #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+    private func checkDeadlineDuringQuantityRead(locked: Bool) async throws {
+        let fixture = try Issue63StreamFixture()
+        defer { fixture.base.cleanUp() }
+        let lanes = ["heart_rate", "weight"]
+        let application = try await makeIssue63StreamRuntime(fixture, eligible: lanes, foreground: false)
+        let vm = application.viewModel
+        vm.directApplicationState = { (false, 15) }
+        var fire: (@MainActor () -> Void)?
+        var platform = AutomaticSyncRuntime.Platform(scheduleRefresh: { _ in }, cancelRefresh: {},
+            setUploadAdmission: { _ in }, beginBackgroundOwner: { _ in {} }, healthDataAvailable: { false })
+        var now = 100.0
+        platform.monotonic = { now }
+        platform.scheduleDeadline = { delay, expire in
+            XCTAssertEqual(delay, 4.5)
+            fire = expire
+            return Task {}
+        }
+        let runtime = AutomaticSyncRuntime(viewModel: vm, platform: platform)
+        vm.installAutomaticSyncRuntime(runtime)
+        _ = try fixture.base.admit(lanes)
+        var attempts: [String] = []
+        fixture.beforeQuantity = { type in
+            attempts.append(type)
+            now += 4.5
+            try XCTUnwrap(fire)()
+            if locked { throw HKError(.errorDatabaseInaccessible) }
+        }
+        var completions = 0
+        for wake in 1...2 {
+            _ = await runtime.observe("heart_rate", id: UUID(), scope: vm.automaticSyncConnectionGeneration,
+                completion: BackgroundObserverAcknowledgement { completions += 1 })
+            let limit = ContinuousClock.now.advanced(by: .seconds(5))
+            while vm.automaticSyncOwnerIsActive && ContinuousClock.now < limit { await Task.yield() }
+            XCTAssertFalse(vm.automaticSyncOwnerIsActive)
+            XCTAssertEqual(completions, wake)
+            XCTAssertEqual(try fixture.base.pending(), ["heart_rate": wake + 1, "weight": 1])
+        }
+        XCTAssertEqual(attempts, ["heart_rate", locked ? "heart_rate" : "weight"])
+        let queue = try FileOutbox(directory: fixture.base.root.appendingPathComponent("outbox"))
+        XCTAssertTrue(try queue.pendingItems().isEmpty)
+        XCTAssertTrue(fixture.base.recorder.payloads.isEmpty)
+    }
+
+    private func checkExpiredAdmissionRequestsFallback() async throws {
+        let fixture = try Issue63StreamFixture()
+        defer { fixture.base.cleanUp() }
+        let application = try await makeIssue63StreamRuntime(fixture, eligible: ["heart_rate"], foreground: false)
+        let vm = application.viewModel
+        vm.directApplicationState = { (false, 10) }
+        var ends = 0
+        var completions = 0
+        var platform = AutomaticSyncRuntime.Platform(scheduleRefresh: { _ in }, cancelRefresh: {},
+            setUploadAdmission: { _ in }, beginBackgroundOwner: { _ in { ends += 1 } }, healthDataAvailable: { false })
+        platform.monotonic = { 100 }
+        platform.scheduleDeadline = { _, _ in XCTFail("Deadline already elapsed"); return Task {} }
+        let runtime = AutomaticSyncRuntime(viewModel: vm, platform: platform)
+        vm.installAutomaticSyncRuntime(runtime)
+        let fallback = expectation(description: "Expired callback gets one deferred refresh")
+        BackgroundRefreshScheduler.simulateColdLaunch()
+        BackgroundRefreshScheduler.submitRefreshForTesting = { _ in
+            XCTAssertEqual(completions, 1)
+            fallback.fulfill()
+        }
+        defer {
+            runtime.stopAdmission()
+            BackgroundRefreshScheduler.submitRefreshForTesting = nil
+            BackgroundRefreshScheduler.simulateColdLaunch()
+        }
+        _ = await runtime.observe("heart_rate", id: UUID(), scope: vm.automaticSyncConnectionGeneration,
+            enteredAt: 90, completion: BackgroundObserverAcknowledgement { completions += 1 })
+        await fulfillment(of: [fallback], timeout: 2)
+        await BackgroundRefreshScheduler.finishSubmissions()
+        XCTAssertEqual(try fixture.base.pending(), ["heart_rate": 1])
+        XCTAssertEqual(completions, 1)
+        XCTAssertEqual(ends, 1)
+        XCTAssertTrue(fixture.readOrder.isEmpty)
+    }
+
+    private func checkUnconfirmedAdmissionWithholdsAcknowledgement() async throws {
+        let fixture = try Issue63StreamFixture()
+        defer { fixture.base.cleanUp() }
+        let defaults = try XCTUnwrap(DroppedRecoveryDefaults(suiteName: fixture.base.suiteName))
+        let application = try await makeIssue63StreamRuntime(
+            fixture, eligible: ["heart_rate"], foreground: false, runDefaults: defaults, cold: true
+        )
+        let vm = application.viewModel
+        let coordinator = HealthKitBackgroundDeliveryCoordinator(healthDataAvailable: { true },
+            executeQuery: { _ in }, stopQuery: { _ in }, enableDelivery: { _, _ in }, disableDelivery: { _ in })
+        var ends = 0
+        let runtime = AutomaticSyncRuntime(viewModel: vm, platform: .init(
+            scheduleRefresh: { _ in }, cancelRefresh: {}, setUploadAdmission: { _ in },
+            beginBackgroundOwner: { _ in { ends += 1 } }, healthDataAvailable: { true }, backgroundDeliveryCoordinator: coordinator
+        ))
+        vm.installAutomaticSyncRuntime(runtime)
+        runtime.prepareForBackgroundLaunch()
+        let enter = try XCTUnwrap(coordinator.willDeliverForTesting)
+        let deliver = try XCTUnwrap(coordinator.deliverForTesting)
+        let scope = vm.automaticSyncConnectionGeneration
+        defaults.set("unreadable", forKey: "healthBridge.backgroundSync.pendingObserverTypeCodeGenerations")
+        defaults.failEveryMarkerSync = true
+        var completions = 0
+        _ = await runtime.observe("heart_rate", id: UUID(), scope: scope,
+            completion: BackgroundObserverAcknowledgement { completions += 1 })
+        XCTAssertEqual(completions, 0)
+        let id = UUID()
+        let entry = ProcessInfo.processInfo.systemUptime
+        let completion = enter(id, entry, BackgroundObserverAcknowledgement { completions += 1 })
+        await deliver("heart_rate", id, Date(), entry, false, completion)
+        runtime.stopAdmission()
+        XCTAssertEqual(completions, 0)
+        XCTAssertEqual(ends, 2)
+        XCTAssertGreaterThanOrEqual(defaults.attempts, 4)
+        XCTAssertTrue(vm.needsObserverRecovery(scope: scope))
+        XCTAssertTrue(fixture.readOrder.isEmpty)
+    }
+
+    private func checkWatchdogBeforeMainActorAdmission() async throws {
+        let fixture = try Issue63StreamFixture()
+        defer { fixture.base.cleanUp() }
+        let defaults = try XCTUnwrap(DroppedRecoveryDefaults(suiteName: fixture.base.suiteName))
+        let application = try await makeIssue63StreamRuntime(
+            fixture, eligible: ["heart_rate"], foreground: false, runDefaults: defaults
+        )
+        let vm = application.viewModel
+        let coordinator = HealthKitBackgroundDeliveryCoordinator(healthDataAvailable: { true },
+            executeQuery: { _ in }, stopQuery: { _ in }, enableDelivery: { _, done in done(true, nil) },
+            disableDelivery: { _ in })
+        let runtime = AutomaticSyncRuntime(viewModel: vm, platform: .init(
+            scheduleRefresh: { _ in }, cancelRefresh: {}, setUploadAdmission: { _ in },
+            beginBackgroundOwner: { _ in {} }, healthDataAvailable: { true }, backgroundDeliveryCoordinator: coordinator
+        ))
+        vm.installAutomaticSyncRuntime(runtime)
+        runtime.prepareForBackgroundLaunch()
+        defer { runtime.stopAdmission() }
+        let enter = try XCTUnwrap(coordinator.willDeliverForTesting)
+        let scope = vm.automaticSyncConnectionGeneration
+        let suite = fixture.base.suiteName
+        let finished = DispatchSemaphore(value: 0)
+        let now = ProcessInfo.processInfo.systemUptime
+        let first = enter(UUID(), now - 4.2, BackgroundObserverAcknowledgement {})
+        let late = enter(UUID(), now, BackgroundObserverAcknowledgement {
+            defer { finished.signal() }
+            guard let defaults = UserDefaults(suiteName: suite) else { return XCTFail("No defaults") }
+            let reopened = BackgroundSyncSettingsStore(userDefaults: defaults)
+            XCTAssertTrue(reopened.needsObserverRecovery(scope: scope))
+            XCTAssertFalse(reopened.needsObserverRecovery(scope: scope + "-other"))
+        })
+        // Deliberately prevent MainActor admission until the shared deadline.
+        XCTAssertEqual(finished.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(defaults.attempts, 2, "One burst marker, including the failed first write")
+        first.call()
+        late.call()
+        XCTAssertEqual(finished.wait(timeout: .now()), .timedOut)
+        XCTAssertTrue(try fixture.base.pending().isEmpty)
+        try vm.automaticSyncSettingsStore.recoverMissedObserver(scope: scope, eligible: ["heart_rate"])
+        XCTAssertEqual(try fixture.base.pending(), ["heart_rate": 1])
+    }
+
+    private func checkConcurrentObserverAdmissionsShareOnePass() async throws {
+        let fixture = try Issue63StreamFixture()
+        defer { fixture.base.cleanUp() }
+        let live = try LiveUploads(fixture.base)
+        fixture.preparedOutbox = live.queue
+        let application = try await makeIssue63StreamRuntime(fixture, eligible: ["heart_rate"], foreground: false)
+        let vm = application.viewModel
+        vm.directApplicationState = { (false, 15) }
+        var deadlines = 0
+        var submissions = 0
+        var platform = AutomaticSyncRuntime.Platform(scheduleRefresh: { _ in }, setUploadAdmission: { _ in },
+            beginBackgroundOwner: { _ in {} }, healthDataAvailable: { false })
+        platform.scheduleDeadline = { _, _ in deadlines += 1; return Task {} }
+        let runtime = AutomaticSyncRuntime(viewModel: vm, platform: platform)
+        vm.installAutomaticSyncRuntime(runtime)
+        let diagnostics = AutomaticSyncDiagnosticStore(fileURL: fixture.base.root.appendingPathComponent("diagnostics.json"))
+        let initial = diagnostics.counter(for: .trigger)?.count ?? 0
+        BackgroundRefreshScheduler.simulateColdLaunch()
+        BackgroundRefreshScheduler.submitRefreshForTesting = { _ in submissions += 1 }
+        BackgroundRefreshScheduler.submitProcessingForTesting = { _ in submissions += 1 }
+        defer {
+            BackgroundRefreshScheduler.submitRefreshForTesting = nil
+            BackgroundRefreshScheduler.submitProcessingForTesting = nil
+            BackgroundRefreshScheduler.simulateColdLaunch()
+        }
+        var reads = 0
+        live.queue.observeManifestRead = { _ in reads += 1 }
+        var completions = [Int](repeating: 0, count: 21)
+        fixture.beforePublication = {
+            XCTAssertEqual(completions, Array(repeating: 1, count: 21))
+            XCTAssertEqual(submissions, 0)
+        }
+        let tasks = completions.indices.map { index in
+            Task { @MainActor in
+                _ = await runtime.observe("heart_rate", id: UUID(), scope: live.generation,
+                    completion: BackgroundObserverAcknowledgement { completions[index] += 1 })
+            }
+        }
+        for task in tasks { await task.value }
+        let limit = ContinuousClock.now.advanced(by: .seconds(5))
+        while vm.automaticSyncOwnerIsActive && ContinuousClock.now < limit { await Task.yield() }
+        XCTAssertFalse(vm.automaticSyncOwnerIsActive)
+        fixture.beforePublication = nil
+        await BackgroundRefreshScheduler.finishSubmissions()
+        XCTAssertEqual(completions, Array(repeating: 1, count: 21))
+        XCTAssertEqual(deadlines, 1)
+        XCTAssertEqual((diagnostics.counter(for: .trigger)?.count ?? 0) - initial, 1)
+        XCTAssertEqual(try fixture.base.pending()["heart_rate"], 21)
+        XCTAssertEqual(fixture.readOrder, ["heart_rate"])
+        XCTAssertLessThanOrEqual(submissions, 1)
+        XCTAssertLessThan(reads, 10)
+    }
+
+    private func checkProtectedGrantAndInaccessibleReadPreserveTurn() async throws {
+        let fixture = try Issue63StreamFixture()
+        defer { fixture.base.cleanUp() }
+        let types = ["heart_rate", "weight"]
+        let application = try await makeIssue63StreamRuntime(fixture, eligible: types, foreground: false)
+        let vm = application.viewModel
+        let runtime = application.automaticSyncRuntime
+        vm.directApplicationState = { (false, 15) }
+        var unlocked = false
+        vm.protectedDataAvailable = { unlocked }
+        var completed = 0
+        var attempted = [String]()
+        fixture.beforeQuantity = { type in
+            attempted.append(type)
+            throw HKError(.errorDatabaseInaccessible)
+        }
+        _ = try fixture.base.admit(types)
+        _ = await runtime.observe("heart_rate", id: UUID(), scope: vm.automaticSyncConnectionGeneration,
+            completion: BackgroundObserverAcknowledgement { completed += 1 })
+        await runtime.handleBackgroundRefresh()
+        _ = await runtime.handleDirectProcessing()
+        XCTAssertEqual(completed, 1)
+        XCTAssertTrue(attempted.isEmpty)
+        let store = vm.automaticSyncSettingsStore
+        let order = store.automaticSyncTypeCodesInContinuationOrder(types)
+        unlocked = true
+        _ = await runtime.handleDirectProcessing()
+        XCTAssertEqual(attempted, Array(order.prefix(1)))
+        XCTAssertEqual(store.automaticSyncTypeCodesInContinuationOrder(types), order)
+        XCTAssertEqual(try fixture.base.pending().count, 2)
+        fixture.beforeQuantity = nil
+        _ = await runtime.handleDirectProcessing()
+        XCTAssertEqual(fixture.readOrder.first, order.first)
+    }
+
+    private func checkDirectPickup(admissions: Int) async throws {
+        let fixture = try Issue63StreamFixture()
+        let base = fixture.base
+        defer { base.cleanUp() }
+        let live = try LiveUploads(base)
+        fixture.preparedOutbox = live.queue
+        let application = try await makeIssue63StreamRuntime(fixture, foreground: false, realUploads: true)
+        let vm = application.viewModel
+        vm.observeBackgroundUploads(live.uploader)
+        vm.directApplicationState = { (false, 15) }
+        _ = try base.admit(["steps"])
+        var reads = 0
+        var loads = 0
+        var measured = false
+        live.queue.observeManifestRead = { _ in reads += 1 }
+        live.queue.observeSeal = {
+            reads = 0
+            loads = base.tokenStore.loads
+            for _ in 0..<admissions {
+                _ = vm.admitAutomaticSyncObserver(typeCode: "steps", diagnosticRunID: UUID())
+            }
+        }
+        defer { live.queue.observeSeal = nil; live.uploader.beforeResume = nil }
+        live.uploader.beforeResume = {
+            if !measured {
+                measured = true
+                XCTAssertLessThan(reads, 10)
+                XCTAssertLessThan(base.tokenStore.loads - loads, 10)
+            }
+            throw CancellationError()
+        }
+        await application.automaticSyncRuntime.runAutomaticSync(reason: .scheduledRefresh)
+        XCTAssertTrue(measured)
+        XCTAssertTrue(base.recorder.payloads.isEmpty)
+    }
+
+    private func checkDirectPickupRejectsRevokedOwner() async throws {
+        enum Change: CaseIterable { case binding, reset, revoked, revision }
+        for change in Change.allCases {
+            let base = try AutomaticStepsFaultFixture()
+            defer { base.cleanUp() }
+            let live = try LiveUploads(base)
+            let item = try live.enqueue("heart_rate")
+            var allowed = true
+            var crossed = false
+            live.uploader.afterEnumeration = {
+                await Task.yield()
+                crossed = true
+                switch change {
+                case .binding:
+                    try live.settings.save(receiverURLString: live.settings.receiverURLString,
+                                           bearerToken: "synthetic-replacement", rotateBindingID: true)
+                case .reset: try FileOutbox.beginTerminalResetRequest(directory: live.queue.directoryURL)
+                case .revoked: allowed = false
+                case .revision:
+                    let url = live.queue.directoryURL.appendingPathComponent(".fifo-sequence")
+                    try Data(contentsOf: url).write(to: url, options: .atomic)
+                }
+            }
+            defer { live.uploader.afterEnumeration = nil }
+            live.uploader.beforeResume = { XCTFail("Stale publication"); throw CancellationError() }
+            _ = try? await live.uploader.schedulePendingUploads(
+                outbox: live.queue, receiverURL: XCTUnwrap(URL(string: live.settings.receiverURLString)),
+                bearerToken: live.settings.loadBearerToken(), receiverGeneration: live.generation,
+                receiverBindingID: live.binding, isUploadAllowed: { allowed })
+            XCTAssertTrue(crossed)
+            XCTAssertTrue(try live.owners.records().isEmpty)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: item.fileURL.path))
+        }
+    }
+    #endif
+
     func testObserverSettlementBeforeTrailingReadAndDeadlineRace() async throws {
+        #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+        try await checkDeadlineDuringQuantityRead(locked: false)
+        try await checkDeadlineDuringQuantityRead(locked: true)
+        try await checkExpiredAdmissionRequestsFallback()
+        try await checkWatchdogBeforeMainActorAdmission()
+        try await checkConcurrentObserverAdmissionsShareOnePass()
+        #endif
         for expires in [false, true] {
             let fixture = try Issue63StreamFixture()
             defer { fixture.base.cleanUp() }
@@ -11738,7 +12389,7 @@ extension HealthBridgeCompanionResetAdmissionTests {
                 return now
             }
             platform.scheduleDeadline = { delay, callback in
-                XCTAssertEqual(delay, 7)
+                XCTAssertEqual(delay, 4.5)
                 fire = callback
                 return Task {}
             }
@@ -11785,7 +12436,7 @@ extension HealthBridgeCompanionResetAdmissionTests {
                 await first.value
                 await follower.value
                 XCTAssertEqual(ends, 1)
-                XCTAssertGreaterThan(retries, 0)
+                XCTAssertEqual(retries, 0)
                 XCTAssertEqual(try fixture.base.pending().count, 2)
                 release.signal()
             } else {
@@ -11845,7 +12496,7 @@ extension HealthBridgeCompanionResetAdmissionTests {
         }
         await runtime.cancelAndWait()
         XCTAssertEqual(starts, 2)
-        XCTAssertGreaterThanOrEqual(retries, 2)
+        XCTAssertEqual(retries, 0)
         let pending = try fixture.base.pending()
         XCTAssertEqual(pending, ["heart_rate": 1])
         _ = await runtime.observe("weight", id: UUID(), scope: scope + "-old", completion: BackgroundObserverAcknowledgement {})
@@ -11936,92 +12587,48 @@ extension HealthBridgeCompanionResetAdmissionTests {
         }
     }
 
-    func testColdRetryConfirmationRejectionDeadlineAndStop() async throws {
+    func testAdmissionFailureAcknowledgesBeforeAnyFallbackLookup() async throws {
         #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
-        enum Outcome: CaseIterable { case earlier, submit, reject, deadline, expire, stop }
-        for outcome in Outcome.allCases {
-            let fixture = try Issue63StreamFixture()
-            defer {
-                BackgroundRefreshScheduler.pendingForTesting = nil
-                BackgroundRefreshScheduler.submitRefreshForTesting = nil
-                BackgroundRefreshScheduler.submitProcessingForTesting = nil
-                BackgroundRefreshScheduler.simulateColdLaunch()
-                fixture.base.cleanUp()
-            }
-            let application = try await makeIssue63StreamRuntime(fixture, eligible: ["heart_rate"], foreground: false, cold: true)
-            let vm = application.viewModel
-            vm.directApplicationState = { (false, 8) }
-            let scope = vm.automaticSyncConnectionGeneration
-            let defaults = try XCTUnwrap(UserDefaults(suiteName: fixture.base.suiteName))
-            defaults.set("bad", forKey: "healthBridge.backgroundSync.pendingObserverTypeCodeGenerations")
-            var events: [String] = []
-            var deadline: (@MainActor () -> Void)?
-            var expire: AutomaticSyncEngine.CancelOwner?
-            var platform = AutomaticSyncRuntime.Platform(scheduleRefresh: { _ in }, setUploadAdmission: { _ in },
-                beginBackgroundOwner: { callback in
-                    expire = callback
-                    events.append("begin")
-                    return { events.append("end") }
-                }, healthDataAvailable: { false })
-            platform.monotonic = { 100 }
-            platform.scheduleDeadline = { _, fire in deadline = fire; return Task {} }
-            let runtime = AutomaticSyncRuntime(viewModel: vm, platform: platform)
-            vm.installAutomaticSyncRuntime(runtime)
-            let pending = ObserverGate()
-            let refresh = ObserverGate()
-            let processing = ObserverGate()
+        let fixture = try Issue63StreamFixture()
+        defer {
+            BackgroundRefreshScheduler.pendingForTesting = nil
+            BackgroundRefreshScheduler.submitRefreshForTesting = nil
             BackgroundRefreshScheduler.simulateColdLaunch()
-            BackgroundRefreshScheduler.pendingForTesting = { identifier in
-                pending.signal()
-                if identifier.hasSuffix(".direct-processing") { await processing.wait() }
-                else { await refresh.wait() }
-                return (outcome == .earlier ? .distantPast : nil, false)
-            }
-            BackgroundRefreshScheduler.submitRefreshForTesting = { _ in
-                events.append("submit")
-                if outcome == .reject { throw CocoaError(.fileWriteUnknown) }
-            }
-            BackgroundRefreshScheduler.submitProcessingForTesting = { request in
-                XCTAssertFalse(request.requiresNetworkConnectivity)
-                if outcome == .reject { events.append("reject"); throw CocoaError(.fileWriteUnknown) }
-            }
-            let callback = Task { @MainActor in
-                await runtime.observe("heart_rate", id: UUID(), scope: scope,
-                    completion: BackgroundObserverAcknowledgement { events.append("complete") })
-            }
-            await pending.wait()
-            XCTAssertEqual(events, ["begin"])
-            switch outcome {
-            case .deadline: deadline?()
-            case .expire: expire?()
-            case .stop: runtime.stopAdmission()
-            case .earlier, .submit, .reject: break
-            }
-            if outcome == .deadline || outcome == .expire || outcome == .stop {
-                XCTAssertEqual(events, ["begin", "complete", "end"])
-            }
-            refresh.signal()
-            if outcome == .reject { processing.signal() }
-            _ = await callback.value
-            let callbackEvents = events.filter { $0 == "complete" || $0 == "end" }
-            XCTAssertEqual(callbackEvents, ["complete", "end"])
-            XCTAssertTrue(vm.automaticSyncSettingsStore.needsObserverRecovery(scope: scope))
-            if outcome == .submit { XCTAssertEqual(events, ["begin", "submit", "complete", "end"]) }
-            if outcome == .earlier { XCTAssertFalse(events.contains("submit")) }
-            if outcome == .reject { XCTAssertTrue(events.contains("reject")) }
-            processing.signal()
-            await BackgroundRefreshScheduler.finishSubmissions()
-            deadline?()
-            expire?()
-            XCTAssertEqual(events.filter { $0 == "complete" }.count, 1)
-            XCTAssertEqual(events.filter { $0 == "end" }.count, 1)
-            if outcome == .stop { XCTAssertFalse(events.contains("submit")) }
+            fixture.base.cleanUp()
         }
+        let application = try await makeIssue63StreamRuntime(fixture, eligible: ["heart_rate"], foreground: false, cold: true)
+        let vm = application.viewModel
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: fixture.base.suiteName))
+        defaults.set("bad", forKey: "healthBridge.backgroundSync.pendingObserverTypeCodeGenerations")
+        var events: [String] = []
+        var deadline: (@MainActor () -> Void)?
+        var expire: AutomaticSyncEngine.CancelOwner?
+        var platform = AutomaticSyncRuntime.Platform(scheduleRefresh: { _ in }, cancelRefresh: {}, setUploadAdmission: { _ in },
+            beginBackgroundOwner: { callback in
+                expire = callback
+                events.append("begin")
+                return { events.append("end") }
+            }, healthDataAvailable: { false })
+        platform.scheduleDeadline = { _, fire in deadline = fire; return Task {} }
+        let runtime = AutomaticSyncRuntime(viewModel: vm, platform: platform)
+        vm.installAutomaticSyncRuntime(runtime)
+        BackgroundRefreshScheduler.simulateColdLaunch()
+        BackgroundRefreshScheduler.pendingForTesting = { _ in events.append("lookup"); return (nil, false) }
+        BackgroundRefreshScheduler.submitRefreshForTesting = { _ in events.append("submit") }
+        let scope = vm.automaticSyncConnectionGeneration
+        _ = await runtime.observe("heart_rate", id: UUID(), scope: scope,
+            completion: BackgroundObserverAcknowledgement { events.append("complete") })
+        deadline?()
+        expire?()
+        runtime.stopAdmission()
+        XCTAssertEqual(events, ["begin", "complete", "end"])
+        XCTAssertTrue(vm.automaticSyncSettingsStore.needsObserverRecovery(scope: scope))
         #endif
     }
 
-    func testConfirmedRetryPersistsRecoveryAfterFirstSyncFails() async throws {
+    func testObserverPersistsRecoveryAfterFirstSyncFails() async throws {
         #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+        try await checkUnconfirmedAdmissionWithholdsAcknowledgement()
         let fixture = try Issue63StreamFixture()
         let defaults = try XCTUnwrap(DroppedRecoveryDefaults(suiteName: fixture.base.suiteName))
         let application = try await makeIssue63StreamRuntime(
@@ -12041,7 +12648,8 @@ extension HealthBridgeCompanionResetAdmissionTests {
         }
         _ = await application.automaticSyncRuntime.observe("heart_rate", id: UUID(), scope: scope,
             completion: BackgroundObserverAcknowledgement { XCTAssertEqual(defaults.attempts, 2) })
-        XCTAssertEqual(submissions, 1)
+        await BackgroundRefreshScheduler.finishSubmissions()
+        XCTAssertEqual(submissions, 0)
         defaults.removeObject(forKey: key)
         let fresh = try XCTUnwrap(UserDefaults(suiteName: fixture.base.suiteName))
         let reopened = BackgroundSyncSettingsStore(userDefaults: fresh)
@@ -12085,6 +12693,7 @@ extension HealthBridgeCompanionResetAdmissionTests {
             }
             _ = await runtime.observe("heart_rate", id: UUID(), scope: vm.automaticSyncConnectionGeneration,
                                       completion: BackgroundObserverAcknowledgement {})
+            BackgroundRefreshScheduler.scheduleNextRefreshIfNeeded(viewModel: vm)
             await held.wait()
             let finished = expectation(description: "Grant returns before the unrelated lookup")
             let grant = Task { @MainActor in
@@ -12147,9 +12756,6 @@ extension HealthBridgeCompanionResetAdmissionTests {
         }
         BackgroundRefreshScheduler.submitRefreshForTesting = { _ in
             refreshes += 1
-            // The early grant consumes the previous request. A rejected
-            // entry submission must be retried by the refresh exit itself.
-            if refreshes == 2 { throw CocoaError(.fileWriteUnknown) }
         }
         BackgroundRefreshScheduler.noteRequestConsumed()
         let runtime = AutomaticSyncRuntime(viewModel: vm, platform: .init(
@@ -12158,8 +12764,9 @@ extension HealthBridgeCompanionResetAdmissionTests {
         vm.installAutomaticSyncRuntime(runtime)
         _ = await runtime.handleDirectProcessing()
         await runtime.handleBackgroundRefresh()
+        await BackgroundRefreshScheduler.finishSubmissions()
         XCTAssertEqual(submits, 1)
-        XCTAssertEqual(refreshes, 3)
+        XCTAssertEqual(refreshes, 0)
         XCTAssertTrue(fixture.readOrder.isEmpty)
         XCTAssertTrue(fixture.base.recorder.payloads.isEmpty)
         #endif
@@ -12270,6 +12877,7 @@ extension HealthBridgeCompanionResetAdmissionTests {
         }
         for offset in [0.0, 10.0] {
             BackgroundRefreshScheduler.scheduleNextRefreshIfNeeded(viewModel: vm, now: now.addingTimeInterval(offset))
+            await BackgroundRefreshScheduler.finishSubmissions()
         }
         XCTAssertEqual(scheduled, [now.addingTimeInterval(HealthBridgeBackgroundSync.defaultMinimumInterval)])
         #endif
@@ -12291,8 +12899,8 @@ extension HealthBridgeCompanionResetAdmissionTests {
         #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
         let fixture = try Issue63StreamFixture()
         defer {
-            BackgroundRefreshScheduler.submitProcessingForTesting = nil
-            BackgroundRefreshScheduler.noteProcessingRequestConsumed()
+            BackgroundRefreshScheduler.submitRefreshForTesting = nil
+            BackgroundRefreshScheduler.noteRequestConsumed()
             fixture.base.cleanUp()
         }
         let runtime = try await makeIssue63StreamRuntime(fixture, eligible: ["heart_rate"], foreground: false)
@@ -12300,11 +12908,12 @@ extension HealthBridgeCompanionResetAdmissionTests {
         vm.directApplicationState = { (false, 8) }
         _ = try fixture.base.admit(["heart_rate"])
         XCTAssertEqual(vm.directProcessingWork, .pending)
-        var requests: [Bool] = []
-        BackgroundRefreshScheduler.noteProcessingRequestConsumed()
-        BackgroundRefreshScheduler.submitProcessingForTesting = { requests.append($0.requiresNetworkConnectivity) }
+        var refreshes = 0
+        BackgroundRefreshScheduler.noteRequestConsumed()
+        BackgroundRefreshScheduler.submitRefreshForTesting = { _ in refreshes += 1 }
         BackgroundRefreshScheduler.scheduleDirectProcessingIfNeeded(viewModel: vm)
-        XCTAssertEqual(requests, [false])
+        await BackgroundRefreshScheduler.finishSubmissions()
+        XCTAssertEqual(refreshes, 1)
         _ = await runtime.automaticSyncRuntime.handleDirectProcessing()
         XCTAssertEqual(fixture.readOrder, ["heart_rate"])
         XCTAssertEqual(try FileOutbox(directory: fixture.base.root.appendingPathComponent("outbox")).pendingItems().count, 1)
@@ -12480,6 +13089,9 @@ extension HealthBridgeCompanionResetAdmissionTests {
     }
 
     func testBackgroundHandoffPrecedesNextReadAtEveryBudget() async throws {
+        #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+        for admissions in [0, 21] { try await checkDirectPickup(admissions: admissions) }
+        #endif
         for remaining in [30.0, 8, 3.1, 3, 2, 0, -1] {
             let fixture = try Issue63StreamFixture()
             let base = fixture.base
@@ -12614,33 +13226,18 @@ extension HealthBridgeCompanionResetAdmissionTests {
                      "push_count", "swimming_stroke_count"]
         fixture.inactiveTypes = Set(types)
         let runtime = try await makeIssue63StreamRuntime(fixture, eligible: types, foreground: true)
-        let pending = try fixture.base.admit(types)
+        _ = try fixture.base.admit(types)
         let queue = try FileOutbox(directory: fixture.base.root.appendingPathComponent("outbox"))
-        fixture.base.recorder.setResponseStatusCode(503)
         await runtime.automaticSyncRuntime.runAutomaticSync(reason: .observerBatch(typeCodes: types))
-        let fences = try queue.pendingItems()
-        XCTAssertEqual(fences.count, 1)
-        for item in fences {
-            let batch = try JSONDecoder().decode(HealthBridgeBatchV1.self, from: Data(contentsOf: item.fileURL))
-            XCTAssertTrue(batch.samples.isEmpty)
-            XCTAssertEqual(batch.sync.cursors.count, types.count)
-            XCTAssertTrue(batch.sync.cursors.allSatisfy { $0.cursorKind.hasPrefix(DailyProjectionObservation.cursorPrefix) })
-        }
-        await runtime.automaticSyncRuntime.runAutomaticSync(reason: .scheduledRefresh)
-        XCTAssertEqual(try queue.pendingItems(), fences)
-        fixture.base.recorder.setResponseStatusCode(202)
-        runtime.viewModel.directRetryNow = { Date().addingTimeInterval(60) }
-        await runtime.automaticSyncRuntime.runAutomaticSync(reason: .launchCatchUp)
-        await runtime.automaticSyncRuntime.runAutomaticSync(reason: .observer(typeCode: "heart_rate"))
         XCTAssertEqual(fixture.quantityReads, types.count)
-        XCTAssertEqual(fixture.inactiveReads.sorted(), types)
-        XCTAssertEqual(fixture.base.recorder.acceptedPayloads.count, 1)
-        XCTAssertEqual(try fixture.base.pending(), pending)
+        XCTAssertTrue(fixture.inactiveReads.isEmpty)
+        XCTAssertTrue(fixture.base.recorder.payloads.isEmpty)
+        XCTAssertTrue(try fixture.base.pending().isEmpty)
         XCTAssertTrue(try queue.pendingItems().isEmpty)
         try runtime.viewModel.automaticSyncSettingsStore.markPendingObserverTypeCodes(["hydration"])
         await runtime.automaticSyncRuntime.runAutomaticSync(reason: .observer(typeCode: "hydration"))
         XCTAssertEqual(fixture.quantityReads, types.count + 1)
-        XCTAssertEqual(fixture.inactiveReads.last, "hydration")
+        XCTAssertTrue(fixture.inactiveReads.isEmpty)
         await runtime.automaticSyncRuntime.cancelAndWait()
     }
 
@@ -12659,16 +13256,16 @@ extension HealthBridgeCompanionResetAdmissionTests {
         await runtime.automaticSyncRuntime.runAutomaticSync(reason: .observerBatch(typeCodes: types))
         let queue = try FileOutbox(directory: directory)
         let files = try queue.pendingItems()
-        XCTAssertEqual(files.count, 2)
+        XCTAssertEqual(files.count, 1)
         let payloads = try files.map { try Data(contentsOf: $0.fileURL) }
         let batches = try payloads.map { try JSONDecoder().decode(HealthBridgeBatchV1.self, from: $0) }
-        XCTAssertEqual(batches.map { $0.healthTypes.count }.sorted(), [3, 7])
+        XCTAssertEqual(batches.map { $0.healthTypes.count }.sorted(), [3])
         let changed = payloads[try XCTUnwrap(batches.firstIndex { !$0.samples.isEmpty })]
         XCTAssertEqual(fixture.base.recorder.payloads.first, changed)
         XCTAssertEqual(Set(fixture.base.recorder.payloads), Set(payloads))
         let holds = try queue.pendingCursorCheckpoints()
         XCTAssertGreaterThanOrEqual(holds.count, 3)
-        XCTAssertEqual(try fixture.base.pending(), generations)
+        XCTAssertEqual(try fixture.base.pending(), generations.filter { !fixture.inactiveTypes.contains($0.key) })
         fixture.base.recorder.setResponseStatusCode(202)
         await runtime.automaticSyncRuntime.cancelAndWait()
         let timeout = try await makeIssue63StreamRuntime(fixture, eligible: types, foreground: true) { _ in
@@ -12679,12 +13276,12 @@ extension HealthBridgeCompanionResetAdmissionTests {
         fixture.base.recorder.setHeldResponseHandler { _ in events.yield(()); return true }
         timeout.viewModel.directRetryNow = { Date().addingTimeInterval(60) }
         await timeout.automaticSyncRuntime.runAutomaticSync(reason: .scheduledRefresh)
-        XCTAssertEqual(fixture.base.recorder.payloads.count, 4)
-        XCTAssertEqual(fixture.base.recorder.payloads[2], changed)
+        XCTAssertEqual(fixture.base.recorder.payloads.count, 2)
+        XCTAssertEqual(try XCTUnwrap(fixture.base.recorder.payloads.last), changed)
         let reopened = try FileOutbox(directory: directory)
         XCTAssertEqual(try reopened.pendingCursorCheckpoints(), holds)
         XCTAssertEqual(try reopened.pendingItems().map { try Data(contentsOf: $0.fileURL) }, payloads)
-        XCTAssertEqual(try fixture.base.pending(), generations)
+        XCTAssertEqual(try fixture.base.pending(), generations.filter { !fixture.inactiveTypes.contains($0.key) })
         fixture.base.recorder.setHeldResponseHandler { _ in false }
         await timeout.automaticSyncRuntime.cancelAndWait()
         let settings = fixture.base.makeSettingsStore(defaults: try XCTUnwrap(UserDefaults(suiteName: fixture.base.suiteName)))
@@ -12697,7 +13294,7 @@ extension HealthBridgeCompanionResetAdmissionTests {
         XCTAssertEqual(fixture.base.recorder.acceptedPayloads, payloads)
         XCTAssertTrue(try reopened.pendingItems().isEmpty)
         XCTAssertTrue(try reopened.pendingCursorCheckpoints().isEmpty)
-        XCTAssertEqual(try fixture.base.pending(), generations.filter { fixture.inactiveTypes.contains($0.key) })
+        XCTAssertTrue(try fixture.base.pending().isEmpty)
         await retry.automaticSyncRuntime.cancelAndWait()
     }
 
@@ -12812,6 +13409,7 @@ extension HealthBridgeCompanionResetAdmissionTests {
         XCTAssertTrue(try queue.pendingItems().isEmpty)
         XCTAssertEqual(try queue.pendingCursorCheckpoints().count, 2)
         XCTAssertTrue(runtime.viewModel.hasQueuedDirectUploads)
+        await BackgroundRefreshScheduler.finishSubmissions()
         XCTAssertEqual(submitted, 1)
         try FileManager.default.removeItem(at: cursors)
         try FileManager.default.moveItem(at: backup, to: cursors)
@@ -12846,6 +13444,7 @@ extension HealthBridgeCompanionResetAdmissionTests {
         XCTAssertFalse(runtime.viewModel.statusIsError)
         XCTAssertEqual(fixture.base.recorder.invocationCount, 0)
         XCTAssertEqual(try queue.pendingItems(), [item])
+        await BackgroundRefreshScheduler.finishSubmissions()
         XCTAssertEqual(scheduled, 1)
         #endif
     }
@@ -12878,6 +13477,7 @@ extension HealthBridgeCompanionResetAdmissionTests {
         XCTAssertTrue(fixture.base.recorder.payloads.isEmpty)
         XCTAssertEqual(try queue.pendingItems(), [item])
         BackgroundRefreshScheduler.scheduleDirectProcessingIfNeeded(viewModel: runtime.viewModel)
+        await BackgroundRefreshScheduler.finishSubmissions()
         XCTAssertEqual(submissions, 1)
         fixture.base.tokenStore.locked = false
         XCTAssertEqual(runtime.viewModel.directProcessingWork, .unavailable)
@@ -12885,6 +13485,7 @@ extension HealthBridgeCompanionResetAdmissionTests {
         let recovered = await runtime.automaticSyncRuntime.handleDirectProcessing()
         XCTAssertTrue(recovered)
         XCTAssertEqual(fixture.base.recorder.acceptedPayloads, [bytes])
+        await BackgroundRefreshScheduler.finishSubmissions()
         XCTAssertEqual(submissions, 1)
         #endif
     }
@@ -12920,6 +13521,7 @@ extension HealthBridgeCompanionResetAdmissionTests {
         XCTAssertEqual(recorder.capabilityRequestCount, 1)
         XCTAssertEqual(recorder.acceptedPayloads.count, 1)
         XCTAssertEqual(recorder.payloads.last, newer)
+        await BackgroundRefreshScheduler.finishSubmissions()
         XCTAssertEqual(submissions, 1)
         XCTAssertEqual(runtime.viewModel.directProcessingWork, .pending)
         recorder.setResponseStatusCode(202)
@@ -12931,6 +13533,7 @@ extension HealthBridgeCompanionResetAdmissionTests {
         XCTAssertEqual(batches.flatMap(\.samples).map(\.typeCode), ["dietary_protein"])
         XCTAssertEqual(try queue.pendingItems(), [workout])
         XCTAssertEqual(runtime.viewModel.directProcessingWork, .held(.rejected))
+        await BackgroundRefreshScheduler.finishSubmissions()
         XCTAssertEqual(submissions, 1)
         #endif
     }
@@ -13041,6 +13644,7 @@ extension HealthBridgeCompanionResetAdmissionTests {
             let finished = await runtime.automaticSyncRuntime.handleDirectProcessing()
             XCTAssertFalse(finished)
         }
+        await BackgroundRefreshScheduler.finishSubmissions()
         XCTAssertEqual(submissions, 0)
         XCTAssertTrue(base.recorder.payloads.isEmpty)
         XCTAssertEqual(vm.displayStatusMessage, BatchSizeError.oversizedPendingUpload.localizedDescription)
@@ -13100,10 +13704,12 @@ extension HealthBridgeCompanionResetAdmissionTests {
         XCTAssertTrue(try fixture.base.pending().isEmpty)
         XCTAssertEqual(try queue.pendingItems(), [item])
         XCTAssertEqual(fixture.base.recorder.payloads, [bytes])
+        await BackgroundRefreshScheduler.finishSubmissions()
         XCTAssertEqual(submissions, 0)
         try queue.markUploaded(item)
         _ = try queue.enqueue(bytes, receiverIdentity: fixture.base.receiverBindingID)
         BackgroundRefreshScheduler.scheduleDirectProcessingIfNeeded(viewModel: runtime.viewModel)
+        await BackgroundRefreshScheduler.finishSubmissions()
         XCTAssertEqual(submissions, 1)
     }
     #endif
@@ -13313,6 +13919,7 @@ extension HealthBridgeCompanionResetAdmissionTests {
         BackgroundRefreshScheduler.submitProcessingForTesting = { _ in submissions += 1 }
         fixture.base.recorder.setResponseStatusCode(500)
         await runtime.automaticSyncRuntime.runAutomaticSync(reason: .launchCatchUp)
+        await BackgroundRefreshScheduler.finishSubmissions()
         XCTAssertEqual(submissions, 1)
         XCTAssertEqual(fixture.base.recorder.payloads, [bytes])
         let journal = queue.directoryURL.appendingPathComponent(".enqueue-transaction")
@@ -13321,6 +13928,7 @@ extension HealthBridgeCompanionResetAdmissionTests {
         XCTAssertFalse(succeeded)
         XCTAssertFalse(runtime.viewModel.automaticSyncRuntimeIsReady)
         XCTAssertEqual(runtime.viewModel.directProcessingWork, .unavailable)
+        await BackgroundRefreshScheduler.finishSubmissions()
         XCTAssertEqual(submissions, 2)
         BackgroundRefreshScheduler.noteProcessingRequestConsumed()
         let store = runtime.viewModel.automaticSyncSettingsStore
@@ -13328,12 +13936,14 @@ extension HealthBridgeCompanionResetAdmissionTests {
         let refresh = try XCTUnwrap(store.lastTaskSchedule)
         BackgroundRefreshScheduler.submitProcessingForTesting = { _ in throw CocoaError(.fileWriteUnknown) }
         BackgroundRefreshScheduler.scheduleDirectProcessingIfNeeded(viewModel: runtime.viewModel)
+        await BackgroundRefreshScheduler.finishSubmissions()
         XCTAssertTrue(runtime.viewModel.backgroundSyncStatus.contains("request failed"))
         XCTAssertEqual(store.lastTaskSchedule, refresh)
         XCTAssertEqual(store.lastDirectProcessingSchedule?.status, "failed")
         XCTAssertEqual(runtime.viewModel.directProcessingScheduleLine, "Direct background processing request failed.")
         BackgroundRefreshScheduler.submitProcessingForTesting = { _ in submissions += 1 }
         BackgroundRefreshScheduler.scheduleDirectProcessingIfNeeded(viewModel: runtime.viewModel)
+        await BackgroundRefreshScheduler.finishSubmissions()
         XCTAssertEqual(submissions, 3)
         XCTAssertEqual(store.lastTaskSchedule, refresh)
         XCTAssertEqual(store.lastDirectProcessingSchedule?.status, "submitted")
@@ -13454,7 +14064,7 @@ extension HealthBridgeCompanionResetAdmissionTests {
         XCTAssertEqual(try fixture.base.pending(), ["insulin_delivery": try XCTUnwrap(original["insulin_delivery"]) + 1])
     }
 
-    func testTenBusyTurnsServeDeferredNutritionDailyStepsAndSpeculativeRead() async throws {
+    func testBusyTurnsServeNutritionDailyStepsAndIdleDiscovery() async throws {
         try await exerciseLimitedBusyTurns()
         for held in [false, true] { try await exerciseTenBusyTurns(held: held) }
         try await exerciseTenBusyTurns(held: true, overlap: true)
@@ -13589,7 +14199,7 @@ extension HealthBridgeCompanionResetAdmissionTests {
             XCTAssertFalse(messages.contains { $0.contains("durably queued") })
             XCTAssertTrue(vm.statusIsError)
             XCTAssertTrue(vm.statusMessage.contains("could not finish saving"), vm.statusMessage)
-            XCTAssertEqual(try fixture.base.pending(), generations)
+            XCTAssertEqual(try fixture.base.pending(), generations.filter { !fixture.inactiveTypes.contains($0.key) })
             let queue = try FileOutbox(directory: fixture.base.root.appendingPathComponent("outbox"))
             let items = try queue.pendingItems()
             XCTAssertEqual(items.count, published ? 1 : 0)

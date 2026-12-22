@@ -550,6 +550,147 @@ final class DailyProjectionRepairTests: XCTestCase {
         XCTAssertEqual(try fixture.stepRetirementsForLastCompletedDay(), ["steps": 1])
     }
 
+    func testLegacyIndexSurvivesInterruptedMigrationAndStaysOffQueuePath() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let owner = try FileOutbox.ObservationOwner(installationID: "synthetic", receiverBindingID: fixture.receiver)
+        try fixture.outbox.prepareObservationOrder(for: owner, freshInstallation: true)
+        let order = try fixture.outbox.reserveDailyProjectionObservation(for: owner)
+        var legacy = try fixture.manifest()
+        var intervals: [String: [String: Int]] = [:]
+        for index in 0..<6_980 {
+            let key = [fixture.receiver, fixture.source.sourceKey, fixture.type, String(index) + String(repeating: "x", count: 84)]
+            intervals[key.joined(separator: "\n")] = ["start": 500_000_000 + index, "end": 500_000_100 + index]
+        }
+        legacy["projectionIntervals"] = intervals
+        for _ in 0..<2 {
+            // On replay the sidecar exists but the atomic FIFO replacement never happened.
+            try fixture.writeManifest(legacy)
+            try fixture.reopen()
+            var migrated = try fixture.manifest()
+            XCTAssertNil(migrated["projectionIntervals"])
+            XCTAssertNotNil(migrated.removeValue(forKey: "projectionIndex"))
+            XCTAssertNotNil(migrated.removeValue(forKey: "projectionIndexSeal"))
+            XCTAssertEqual(migrated as NSDictionary, legacy.filter { $0.key != "projectionIntervals" } as NSDictionary)
+            XCTAssertLessThan(try Data(contentsOf: fixture.directory.appendingPathComponent(".fifo-sequence")).count, 25 * 1024)
+        }
+        let url = try XCTUnwrap(fixture.indexFiles().first)
+        let bytes = try Data(contentsOf: url)
+        XCTAssertTrue(try JSONDecoder().decode([String: [String: Int]].self, from: bytes) == intervals)
+        XCTAssertTrue(try url.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true)
+        try Data("broken".utf8).write(to: url)
+        try fixture.reopen()
+        XCTAssertTrue(try fixture.outbox.pendingItems().isEmpty)
+        XCTAssertNil(try fixture.repairStart())
+        let next = try fixture.outbox.reserveDailyProjectionObservation(for: owner)
+        XCTAssertEqual(next.namespace, order.namespace)
+        XCTAssertGreaterThan(next.sequence, order.sequence)
+        let batch = try fixture.batch([(fixture.a, 1)])
+        XCTAssertThrowsError(try fixture.outbox.prepareProjectionRawBatches(
+            [batch], order: next, receiverBindingID: fixture.receiver, typeCode: fixture.type,
+            fallbackStart: fixture.a, end: fixture.end, calendar: fixture.calendar))
+        try bytes.write(to: url)
+        try fixture.outbox.prepareObservationOrder(for: nil)
+        XCTAssertTrue(try fixture.indexFiles().isEmpty)
+        XCTAssertNil(try fixture.manifest()["projectionIndex"])
+    }
+
+    func testLostOrReplacedIndexReferenceCannotRetireHistoryOrPermitDowngrade() throws {
+        for damage in ["typo", "missing", "null", "different", "both", "wrongType"] {
+            let fixture = try Fixture()
+            defer { fixture.remove() }
+            _ = try fixture.prepareAnchoredSteps()
+            let original = try XCTUnwrap(fixture.indexFiles().first)
+            let bytes = try Data(contentsOf: original)
+            XCTAssertNotEqual(try fixture.outbox.downgradeReadiness(), .ready)
+            XCTAssertThrowsError(try FileOutbox.assertReadableByLegacyV3Reader(directory: fixture.directory))
+            var broken = try fixture.manifest()
+            let reference = try XCTUnwrap(broken.removeValue(forKey: "projectionIndex"))
+            if damage == "both" { broken.removeValue(forKey: "projectionIndexSeal") }
+            if damage == "typo" { broken["projectionIndey"] = reference }
+            if damage == "null" { broken["projectionIndex"] = NSNull() }
+            if damage == "wrongType" {
+                broken["projectionIndex"] = 3
+                broken["version"] = 4
+            }
+            if damage == "different" {
+                let digest = String(repeating: "a", count: 64)
+                try Data("{}".utf8).write(to: fixture.directory.appendingPathComponent(".projection-intervals-" + digest))
+                broken["projectionIndex"] = digest
+            }
+            try fixture.writeManifest(broken)
+            if damage == "wrongType" {
+                XCTAssertEqual(try fixture.outbox.downgradeReadiness(), .hold(.v4Manifest))
+            }
+            XCTAssertThrowsError(try fixture.outbox.pendingItems(), damage)
+            XCTAssertThrowsError(try fixture.reopen(), damage)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: original.path), damage)
+            XCTAssertEqual(try? Data(contentsOf: original), bytes, damage)
+            XCTAssertEqual(try fixture.manifest() as NSDictionary, broken as NSDictionary)
+        }
+    }
+
+    func testUncommittedIndexCannotReplaceLiveHistoryOrSurviveConfirmedDisconnect() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let owner = try FileOutbox.ObservationOwner(installationID: "synthetic", receiverBindingID: fixture.receiver)
+        try fixture.outbox.prepareObservationOrder(for: owner, freshInstallation: true)
+        let id = UUID()
+        _ = try fixture.prepareAnchoredSteps(ids: [id])
+        let sequence = fixture.directory.appendingPathComponent(".fifo-sequence")
+        let before = try Data(contentsOf: sequence)
+        let active = try XCTUnwrap(fixture.indexFiles().first)
+        let bytes = try Data(contentsOf: active)
+        _ = try fixture.prepareAnchoredSteps(ids: [UUID()])
+        let staged = try XCTUnwrap(fixture.indexFiles().first)
+        XCTAssertNotEqual(staged, active)
+        // Recreate the cut after the second index rename but before FIFO publication.
+        try bytes.write(to: active)
+        try before.write(to: sequence, options: .atomic)
+        try fixture.reopen()
+        XCTAssertEqual(Set(try fixture.indexFiles()), [active, staged])
+        try Data("corrupt".utf8).write(to: active)
+        try fixture.reopen()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: staged.path))
+        try bytes.write(to: active)
+        XCTAssertEqual(try Data(contentsOf: sequence), before)
+        _ = try fixture.prepareAnchoredSteps(ids: [id])
+        XCTAssertEqual(try fixture.indexFiles(), [active])
+        XCTAssertEqual(try Data(contentsOf: active), bytes)
+        try FileManager.default.removeItem(at: sequence)
+        XCTAssertThrowsError(try fixture.reopen())
+        XCTAssertEqual(try Data(contentsOf: active), bytes)
+        try before.write(to: sequence)
+        try FileOutbox.beginTerminalResetRequest(directory: fixture.directory)
+        try FileOutbox.beginDestructiveRecovery(directory: fixture.directory)
+        _ = try FileOutbox.completeConfirmedTerminalReset(directory: fixture.directory, observationReset: .unpaired)
+        XCTAssertTrue(try fixture.indexFiles().isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sequence.path))
+    }
+
+    func testMovedRecordThenLateDeletionReplaysLastIndexedDay() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        let id = UUID()
+        for (offset, start) in [fixture.a, fixture.b, nil].enumerated() {
+            try fixture.reopen()
+            let order = try fixture.outbox.reserveDailyProjectionObservation()
+            let changes = HealthKitAnchoredQuantityChanges(typeCode: fixture.type, samples: start.map {
+                [.init(uuid: id, typeCode: fixture.type, start: $0, end: $0.addingTimeInterval(60), value: 1)]
+            } ?? [], deletedSamples: start == nil ? [.init(uuid: id, typeCode: fixture.type, deletedAt: fixture.end)] : [],
+                anchorCursorValue: UUID().uuidString, windowStart: fixture.a, windowEnd: fixture.end)
+            _ = try fixture.outbox.prepareProjectionRawBatches(
+                GenericQuantitySyncBatchFactory.makeAnchoredQuantityBatches(changes: changes, generatedAt: fixture.end),
+                order: order, receiverBindingID: fixture.receiver, typeCode: fixture.type,
+                fallbackStart: fixture.end, end: fixture.end, calendar: fixture.calendar)
+            let table = try XCTUnwrap(fixture.manifest()["projectionRepairs"] as? [String: [[String: NSNumber]]])
+            let updated = table.values.flatMap { $0 }.filter { $0["sequence"]?.uint64Value == order.sequence }
+            let days = updated.compactMap { $0["start"]?.doubleValue }.sorted()
+            XCTAssertEqual(days, [[fixture.a], [fixture.a, fixture.b], [fixture.b]][offset].map(\.timeIntervalSinceReferenceDate))
+            XCTAssertEqual(try fixture.indexFiles().count, 1)
+        }
+    }
+
     func testPrivateResetPreservesObservationOrderForLaterTombstone() throws {
         let id = UUID()
         for stream in ["control", "reset"] {
@@ -565,6 +706,7 @@ final class DailyProjectionRepairTests: XCTestCase {
                     _ = try FileOutbox.completeConfirmedTerminalReset(directory: fixture.directory, observationReset: .retained(owner))
                     try fixture.reopen()
                     XCTAssertNil(try fixture.repairStart())
+                    XCTAssertTrue(try fixture.indexFiles().isEmpty)
                 }
                 let order = try fixture.outbox.reserveDailyProjectionObservation(for: owner)
                 orders.append(order)
@@ -1189,8 +1331,8 @@ final class DailyProjectionRepairTests: XCTestCase {
             at date: Date, generation: Int = 1, history: HealthHistoryDepth = .allAvailable,
             calendar: Calendar? = nil, unlockedAt: Date? = nil,
             binding: String? = nil, source: String? = nil
-        ) throws -> AutomaticReadPriority? {
-            try fixture.outbox.projectionProbePriorities(
+        ) throws -> FileOutbox.DailyCoverage? {
+            try fixture.outbox.dailyCoverage(
                 receiverBindingID: binding ?? fixture.receiver, sourceKey: source ?? fixture.source.sourceKey,
                 pending: [fixture.type: generation], history: history, now: date,
                 calendar: calendar ?? fixture.calendar, unlockedAt: unlockedAt
@@ -1216,7 +1358,7 @@ final class DailyProjectionRepairTests: XCTestCase {
             XCTAssertEqual(try priority(at: before, calendar: other), .changed)
             XCTAssertEqual(try fixture.repairStart(), fixture.a)
             now = now.addingTimeInterval(delay)
-            XCTAssertEqual(try priority(at: now), .probe)
+            XCTAssertEqual(try priority(at: now), .due)
         }
 
         let zero = try fixture.queue([(fixture.a, 0), (fixture.b, 0)], end: now)
@@ -1225,6 +1367,28 @@ final class DailyProjectionRepairTests: XCTestCase {
         try fixture.reopen()
         XCTAssertNil(try priority(at: now))
         XCTAssertNil(try fixture.repairStart())
+    }
+
+    func testLegacyOutstandingWorkSurvivesReopenWithoutTreatingOffersAsRawProof() throws {
+        let fixture = try Fixture()
+        defer { fixture.remove() }
+        _ = try fixture.outbox.reserveDailyProjectionObservation()
+        let proof: [String: Any] = ["binding": fixture.receiver, "connection": "current", "generation": 7]
+        var legacy = try fixture.manifest()
+        legacy["dailyQuantityTurns"] = ["energy": proof]
+        legacy["offeredDailyTurn"] = proof
+        try fixture.writeManifest(legacy)
+        try fixture.reopen()
+        let outstanding = try fixture.outbox.repairState(binding: fixture.receiver, connection: "current")
+        XCTAssertEqual(outstanding.outstanding, ["steps", "energy"])
+        XCTAssertEqual(outstanding.rawAcknowledged, ["energy": 7])
+        legacy["rawStepsTurn"] = proof
+        try fixture.writeManifest(legacy)
+        try fixture.reopen()
+        XCTAssertEqual(try fixture.outbox.repairState(binding: fixture.receiver,
+            connection: "current").rawAcknowledged, ["steps": 7, "energy": 7])
+        XCTAssertTrue(try fixture.outbox.repairState(binding: fixture.receiver, connection: "other").outstanding.isEmpty)
+        XCTAssertTrue(try fixture.outbox.repairState(binding: "other", connection: "current").outstanding.isEmpty)
     }
 
     private final class Fixture {
@@ -1369,6 +1533,11 @@ final class DailyProjectionRepairTests: XCTestCase {
             return try outbox.projectionRetirementsCovered(
                 ["steps": 1], batch: daily, order: order, receiverBindingID: receiver
             )
+        }
+
+        func indexFiles() throws -> [URL] {
+            try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+                .filter { $0.lastPathComponent.hasPrefix(".projection-intervals-") }
         }
 
         func manifest() throws -> [String: Any] {

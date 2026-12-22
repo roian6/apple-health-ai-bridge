@@ -213,8 +213,8 @@ def _assert_shared_engine_ack_backpressure(
     )
     steps = _region(
         source,
-        "private func processAutomaticStepRepresentations(",
-        "private func automaticStepReadFailureResult(",
+        "private func collectRawSteps(",
+        "private func automaticReadFailureResult(",
     )
     raw_read = steps.index(
         "let raw = await performRecentStepCounts(executionMode: .automatic)"
@@ -248,23 +248,14 @@ def _assert_shared_engine_ack_backpressure(
         ),
         steps[:raw_read],
     )
-    daily_read = steps.index("let daily = await performDailyActivityAggregates(")
-    assert re.search(
-        str.join(
-            "",
-            (
-                r"case \.queued\(_, let canProjectBehindRaw\):\s*",
-                r"if mailbox \{ return \.payloadEnqueued \}\s*",
-                r"guard automaticDirectPendingTypes != nil else ",
-                r"\{ return \.blocked \}\s*",
-                r"if !canProjectBehindRaw \|\| !canStartDirectRead \{\s*",
-                r"automaticDirectRawStepsGeneration = pendingGeneration\s*",
-                r"return deferAutomaticDirectTypes\(pendingGenerationRetirements\)",
-                r"\s*\}",
-            ),
-        ),
-        steps[raw_read:daily_read],
+    repair = steps.index("private func collectRepair(")
+    assert "if mailbox { return .payloadEnqueued }" in steps[raw_read:repair]
+    assert "return deferAutomaticDirectTypes(" in steps[raw_read:repair]
+    assert "performDailyActivityAggregates(" not in steps[:repair]
+    assert steps.index("guard let generation = rawConfirmed[type]") < steps.index(
+        "await performDailyActivityAggregates("
     )
+    assert "try self.requireNoPendingAutomaticMailboxProgressHold(" in steps[repair:]
     pending_result = _region(
         background_sync, "switch result.disposition {", "try Task.checkCancellation()"
     )
