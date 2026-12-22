@@ -5,6 +5,7 @@ from typing import Final
 
 import pytest
 
+from tests.guardrails import file_outbox_sources as outbox_sources
 from tests.guardrails import test_ios_mailbox_ack_diagnostics as guards
 from tests.guardrails.mailbox_manual_completion_contract import (
     assert_mailbox_journal_finalization_contract,
@@ -594,7 +595,9 @@ def test_coordinator_cannot_alias_finalization_callback_before_write() -> None:
     )
     with pytest.raises(AssertionError, match="only forward"):
         assert_mailbox_journal_finalization_contract(
-            mutant, (_CORE / "FileOutbox.swift").read_text()
+            mutant,
+            outbox_sources.MAILBOX.read_text(),
+            outbox_sources.OUTBOX.read_text(),
         )
 
 
@@ -612,7 +615,7 @@ def test_journal_does_not_signal_replay_or_uncommitted_write(before: str) -> Non
     coordinator = (_CORE / "OutboxDeliveryCoordinatorAck.swift").read_text(
         encoding="utf-8"
     )
-    source = (_CORE / "FileOutbox.swift").read_text(encoding="utf-8")
+    source = outbox_sources.MAILBOX.read_text(encoding="utf-8")
     start = source.index("func finalizeCommittedMailboxDelivery(")
     end = source.index("public func ", start)
     owner = source[start:end]
@@ -621,7 +624,9 @@ def test_journal_does_not_signal_replay_or_uncommitted_write(before: str) -> Non
 
     with pytest.raises(AssertionError, match="Only a new durable finalization"):
         assert_mailbox_journal_finalization_contract(
-            coordinator, source[:start] + mutant + source[end:]
+            coordinator,
+            source[:start] + mutant + source[end:],
+            outbox_sources.OUTBOX.read_text(),
         )
 
 
@@ -642,9 +647,9 @@ def test_journal_signals_between_atomic_write_and_hardening(before: str) -> None
     coordinator = (_CORE / "OutboxDeliveryCoordinatorAck.swift").read_text(
         encoding="utf-8"
     )
-    source = (_CORE / "FileOutbox.swift").read_text(encoding="utf-8")
-    start = source.index("private func persistManifest(")
-    end = source.index("private static func validate(", start)
+    source = outbox_sources.OUTBOX.read_text(encoding="utf-8")
+    start = source.index("\n    func persistManifest(")
+    end = source.index("\n    static func validate(", start)
     persist = source[start:end]
     callback = ", onRename: onAtomicWrite"
     assert persist.count(before) == 1
@@ -655,7 +660,9 @@ def test_journal_signals_between_atomic_write_and_hardening(before: str) -> None
 
     with pytest.raises(AssertionError, match="after the atomic manifest write"):
         assert_mailbox_journal_finalization_contract(
-            coordinator, source[:start] + mutant + source[end:]
+            coordinator,
+            outbox_sources.MAILBOX.read_text(),
+            source[:start] + mutant + source[end:],
         )
 
 
@@ -665,8 +672,8 @@ def test_journal_signals_between_atomic_write_and_hardening(before: str) -> None
 )
 def test_rename_signal_cannot_move_or_duplicate(before: str) -> None:
     coordinator = (_CORE / "OutboxDeliveryCoordinatorAck.swift").read_text()
-    source = (_CORE / "FileOutbox.swift").read_text()
-    start = source.index("private enum ProtectedSidecar {")
+    source = outbox_sources.OUTBOX.read_text()
+    start = source.index("enum ProtectedSidecar {")
     end = source.index("static func syncDirectory(", start)
     helper = source[start:end]
     if before.startswith("guard rename"):
@@ -675,7 +682,9 @@ def test_rename_signal_cannot_move_or_duplicate(before: str) -> None:
     mutant = helper.replace(before, f"onRename()\n        {before}", 1)
     with pytest.raises(AssertionError, match="after the atomic manifest write"):
         assert_mailbox_journal_finalization_contract(
-            coordinator, source[:start] + mutant + source[end:]
+            coordinator,
+            outbox_sources.MAILBOX.read_text(),
+            source[:start] + mutant + source[end:],
         )
 
 

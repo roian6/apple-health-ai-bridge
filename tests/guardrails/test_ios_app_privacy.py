@@ -11,6 +11,7 @@ from xml.etree import ElementTree as ET
 
 import pytest
 
+from tests.guardrails import file_outbox_sources as outbox_sources
 from tests.guardrails.mailbox_publication_guard import SwiftLexer, swift_block_end
 from tests.guardrails.viewmodel_sources import (
     STEM,
@@ -1432,9 +1433,7 @@ def test_ios_pairing_v2_stages_before_redeem_and_recovers_pending_state() -> Non
     receiver_client = Path(
         "ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore/ReceiverClient.swift"
     ).read_text()
-    settings_store = Path(
-        "ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore/FileOutbox.swift"
-    ).read_text()
+    settings_store = outbox_sources.PAIRING.read_text()
 
     assert "@Published var isPairing" in view_model
     assert "ReceiverPairingMaterial.decode" in view_model

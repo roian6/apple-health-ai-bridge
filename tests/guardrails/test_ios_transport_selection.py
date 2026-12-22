@@ -1,23 +1,22 @@
 from pathlib import Path
 
+from tests.guardrails import file_outbox_sources as outbox_sources
+
 CLIENT_SOURCE = Path(
     "ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore/ReceiverClient.swift"
-)
-SETTINGS_SOURCE = Path(
-    "ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore/FileOutbox.swift"
 )
 CONTENT_VIEW = Path("ios/HealthBridgeCompanion/App/ContentView.swift")
 
 
 def test_ios_pairing_stages_validated_transport_intent_before_capability_use() -> None:
     client = CLIENT_SOURCE.read_text(encoding="utf-8")
-    settings = SETTINGS_SOURCE.read_text(encoding="utf-8")
+    settings = outbox_sources.PAIRING.read_text(encoding="utf-8")
 
     assert "transport: invitation.transport" in settings
     assert "public let transport: ReceiverPairingTransport" in settings
     assert "case (.some(.direct), nil), (nil, nil):" in settings
     assert "case (.some(.mailbox), nil), (.some(.mailbox), 1):" in settings
-    assert "(nil, 1)" not in settings
+    assert "(nil, 1)" not in outbox_sources.all_sources()
     assert "try container.encode(transport, forKey: .transport)" in settings
     assert "try container.encode(1, forKey: .mailboxProtocolVersion)" in settings
     assert "if pending.transport == .mailbox" in client

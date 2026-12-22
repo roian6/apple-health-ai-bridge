@@ -313,7 +313,9 @@ def assert_new_mailbox_finalization_contract(delivery: str) -> None:
     )
 
 
-def assert_mailbox_journal_finalization_contract(coordinator: str, outbox: str) -> None:
+def assert_mailbox_journal_finalization_contract(
+    coordinator: str, mailbox: str, outbox: str
+) -> None:
     coordinator_body = _declaration(
         coordinator, "func finalizeCommitted(\n", "public func "
     )
@@ -337,7 +339,7 @@ def assert_mailbox_journal_finalization_contract(coordinator: str, outbox: str) 
         "Coordinator may only forward the finalization callback"
     )
     writer = _declaration(
-        outbox, "func finalizeCommittedMailboxDelivery(", "public func "
+        mailbox, "func finalizeCommittedMailboxDelivery(", "public func "
     )
     writer_views = SwiftLexer(writer).views()
     body = swift_tokens(writer_views.structure)
@@ -370,10 +372,10 @@ def assert_mailbox_journal_finalization_contract(coordinator: str, outbox: str) 
     assert writer_tokens.count("onNewFinalization") == 2, new_finalization
 
     persist = _declaration(
-        outbox, "private func persistManifest(", "private static func validate("
+        outbox, "\n    func persistManifest(", "\n    static func validate("
     )
     atomic_write = """
-        private func persistManifest(
+        func persistManifest(
             _ manifest: SequenceManifest, onAtomicWrite: () -> Void = {}
         ) throws {
             try Self.validate(manifest)
@@ -394,7 +396,7 @@ def assert_mailbox_journal_finalization_contract(coordinator: str, outbox: str) 
         atomic_write
     ), "Signal after the atomic manifest write and before throwing hardening"
     helper = _declaration(
-        outbox, "private enum ProtectedSidecar {", "static func syncDirectory("
+        outbox, "enum ProtectedSidecar {", "static func syncDirectory("
     )
     views = SwiftLexer(helper).views()
     publication = """

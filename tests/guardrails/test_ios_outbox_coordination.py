@@ -1,5 +1,6 @@
 from pathlib import Path
 
+from tests.guardrails import file_outbox_sources as outbox_sources
 from tests.guardrails.mailbox_publication_effect_contract import swift_tokens
 from tests.guardrails.mailbox_publication_guard import SwiftLexer
 from tests.guardrails.viewmodel_sources import VMSource
@@ -10,9 +11,6 @@ UPLOADER = Path(
 )
 BACKGROUND_UPLOAD = Path(
     "ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore/BackgroundOutboxUpload.swift"
-)
-FILE_OUTBOX = Path(
-    "ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore/FileOutbox.swift"
 )
 
 
@@ -133,7 +131,7 @@ def test_background_completion_requires_exact_atomic_receiver_binding() -> None:
     assert f"try validate()\n            {async_retire}" in async_join
     assert f"{async_retire}\n            try validate()" in async_join
 
-    outbox = FILE_OUTBOX.read_text()
+    outbox = outbox_sources.DIRECT.read_text()
     accepted_start = outbox.index("public func recordDirectUploadAccepted(")
     accepted_end = outbox.index(
         "public func directFinalizationRecordReady(", accepted_start

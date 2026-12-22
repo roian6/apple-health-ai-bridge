@@ -1,5 +1,6 @@
 from pathlib import Path
 
+from tests.guardrails import file_outbox_sources as outbox_sources
 from tests.guardrails.mailbox_publication_effect_contract import swift_tokens
 from tests.guardrails.mailbox_publication_guard import SwiftLexer
 from tests.guardrails.viewmodel_sources import VMSource
@@ -22,7 +23,6 @@ RECEIVER_CLIENT = (
     / "HealthBridgeCompanionCore"
     / "ReceiverClient.swift"
 )
-FILE_OUTBOX = RECEIVER_CLIENT.with_name("FileOutbox.swift")
 HEALTHKIT_CATALOG = RECEIVER_CLIENT.with_name("HealthKitReadTypeCatalog.swift")
 BACKGROUND_UPLOADER = VIEW_MODEL.with_name("BackgroundURLSessionOutboxUploader.swift")
 BACKGROUND_SCHEDULER = VIEW_MODEL.with_name("BackgroundRefreshScheduler.swift")
@@ -182,7 +182,7 @@ def test_terminal_request_reservation_precancels_pairing() -> None:
         gate_start,
     )
     gate = source[gate_start:transition_start]
-    coordinator_source = FILE_OUTBOX.read_text()
+    coordinator_source = outbox_sources.TYPES.read_text()
     coordinator_start = coordinator_source.index(
         "public final class TerminalRequestCoordinator"
     )
@@ -452,7 +452,7 @@ def test_terminal_transition_suppresses_transitive_task_ui_until_decision() -> N
         transition.index("commit: {"),
     )
     assert begin < first_cancel < decisive_check
-    coordinator_source = FILE_OUTBOX.read_text()
+    coordinator_source = outbox_sources.TYPES.read_text()
     coordinator_start = coordinator_source.index(
         "public final class TerminalRequestCoordinator"
     )
@@ -996,7 +996,7 @@ def test_healthkit_callbacks_are_invalidated_when_observers_stop() -> None:
 
 
 def test_outbox_payloads_are_receiver_bound_for_foreground_and_background() -> None:
-    outbox = FILE_OUTBOX.read_text()
+    outbox = outbox_sources.all_sources()
     view_model = VMSource(VIEW_MODEL).read_text()
     background = BACKGROUND_UPLOADER.read_text()
 
@@ -1011,9 +1011,10 @@ def test_outbox_payloads_are_receiver_bound_for_foreground_and_background() -> N
     assert "health-bridge-connection-v1:" in outbox
     assert "case legacyRecordRequiresRepair" in outbox
     assert "throw ReceiverSettingsRecordError.legacyRecordRequiresRepair" in outbox
-    save_start = outbox.index("public func save(")
-    save_end = outbox.index("public func save(", save_start + 1)
-    save = outbox[save_start:save_end]
+    settings = outbox_sources.SETTINGS.read_text()
+    save_start = settings.index("public func save(")
+    save_end = settings.index("public func save(", save_start + 1)
+    save = settings[save_start:save_end]
     assert "let settingsChanged = rotateBindingID" in save
     assert "generation: settingsChanged" in save
     assert "bindingID: settingsChanged || previous.localScope.bindingID.isEmpty" in save

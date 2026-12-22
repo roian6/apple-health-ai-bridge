@@ -9,6 +9,7 @@ from typing import cast
 
 import pytest
 
+from tests.guardrails import file_outbox_sources as outbox_sources
 from tests.guardrails.viewmodel_sources import STEM, VMSource, vm_paths
 
 IOS_ROOT = Path("ios/HealthBridgeCompanion")
@@ -461,8 +462,16 @@ def test_public_documents_target_reuses_only_hidden_qa_source_closure() -> None:
 
     # Then: the public lane reuses the synthetic harness without production code.
     assert public_members == hidden_members
+    shipping = _source_members(project, "HealthBridgeCompanion")
+    assert {name for name in shipping if name.startswith("FileOutbox")} == {
+        path.name for path in (*outbox_sources.SHARED, *outbox_sources.SHIPPING_ONLY)
+    }
     assert {
         "FileOutbox.swift",
+        "FileOutboxDirect.swift",
+        "FileOutboxJournal.swift",
+        "FileOutboxMailbox.swift",
+        "FileOutboxTypes.swift",
         "MailboxQAHarness.swift",
         "MailboxQASyntheticPayload.swift",
         "MailboxTransport.swift",
