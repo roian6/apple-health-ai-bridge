@@ -54,12 +54,16 @@ final class AppTestRow {
 
 private final class DiagnosticProtectionProbe: FileManager {
     private(set) var protectedPaths: [String] = []
+    private(set) var protectedFileNumber: NSNumber?
 
     override func setAttributes(_ attributes: [FileAttributeKey: Any], ofItemAtPath path: String) throws {
         try super.setAttributes(attributes, ofItemAtPath: path)
         if let protection = attributes[.protectionKey] as? FileProtectionType {
             XCTAssertEqual(protection, .completeUntilFirstUserAuthentication)
             protectedPaths.append(path)
+            if path.hasSuffix(".tmp") {
+                protectedFileNumber = try attributesOfItem(atPath: path)[.systemFileNumber] as? NSNumber
+            }
         }
     }
 }
@@ -5313,13 +5317,28 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
                 }
             }
             await fulfillment(of: [entered], timeout: 5)
-            let scheduledAtEntry = schedules
+            XCTAssertEqual(schedules, processing ? 0 : 1)
+            #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+            // Expiration rearms through the shared retry scheduler after bootstrap exits.
+            BackgroundRefreshScheduler.simulateColdLaunch()
+            var retries = 0
+            BackgroundRefreshScheduler.submitRefreshForTesting = { _ in retries += 1 }
+            BackgroundRefreshScheduler.submitProcessingForTesting = { _ in retries += 1 }
+            defer {
+                BackgroundRefreshScheduler.submitRefreshForTesting = nil
+                BackgroundRefreshScheduler.submitProcessingForTesting = nil
+                BackgroundRefreshScheduler.simulateColdLaunch()
+            }
+            #endif
             task.cancel()
             await fulfillment(of: [cancelled], timeout: 5)
             gate.release()
             await task.value
             await vm.waitForBootstrapAndForegroundWork()
-            XCTAssertEqual(schedules, scheduledAtEntry + 1)
+            #if HEALTH_BRIDGE_ISOLATED_APP_TEST_HOST
+            await BackgroundRefreshScheduler.finishSubmissions()
+            XCTAssertEqual(retries, 1)
+            #endif
             XCTAssertEqual(grants, processing ? 0 : 1)
             XCTAssertFalse(vm.automaticSyncRuntimeIsReady)
             XCTAssertFalse(vm.automaticSyncOwnerIsActive)
@@ -5655,9 +5674,12 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
             XCTAssertTrue(store.recordFinal(draft.record), label)
             XCTAssertEqual(store.latestRecord?.failure?.category, .cancellation, label)
             XCTAssertEqual(probe.protectedPaths.first, root.path)
-            XCTAssertEqual(probe.protectedPaths.last, store.fileURL.path)
-            XCTAssertEqual(probe.protectedPaths.count, 3)
-            XCTAssertTrue(probe.protectedPaths.contains { $0.hasSuffix(".tmp") })
+            XCTAssertEqual(probe.protectedPaths.count, 2)
+            // Publication moves the already protected temporary file into place.
+            let published = try manager.attributesOfItem(atPath: store.fileURL.path)
+            XCTAssertEqual(published[.systemFileNumber] as? NSNumber, try XCTUnwrap(probe.protectedFileNumber))
+            XCTAssertEqual(published[.posixPermissions] as? Int, 0o600)
+            XCTAssertEqual(try store.fileURL.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, true)
         }
     }
 
