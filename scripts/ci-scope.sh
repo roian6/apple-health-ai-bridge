@@ -23,6 +23,16 @@ classify_changes() {
       printf 'Incomplete Git change record\n' >&2
       exit 1
     fi
+    # Some PR maintenance and catalog changes are themselves executable tests
+    # or audit code. On main, require a non-code file AND the path rules below.
+    if [[ "${1:-}" == push ]]; then
+      case "$path" in
+        *.md|.coderabbit.yaml|.github/ISSUE_TEMPLATE/*.yml|assets/brand/*.html|\
+        assets/clients/provenance.json|assets/clients/LICENSE|assets/clients/LICENSE.txt|\
+        *.svg|*.png) ;;
+        *) printf 'full\n'; return ;;
+      esac
+    fi
     if [[ ! "$entry" =~ ^:100644\ 100644\ [0-9a-f]{40}\ [0-9a-f]{40}\ M$ ]]; then
       case "$path:$entry" in
         assets/clients/*.svg::000000\ 100644\ *\ A|assets/clients/*.png::000000\ 100644\ *\ A|\
@@ -37,7 +47,7 @@ classify_changes() {
       assets/clients/README.md|scripts/public-release-audit.py|\
       tests/guardrails/test_public_release_audit.py|tests/guardrails/test_client_catalog.py)
         catalog_changed=1 ;;
-      .github/CONTRIBUTING.md|.github/SECURITY.md|.github/SUPPORT.md|\
+      AGENTS.md|.github/CONTRIBUTING.md|.github/SECURITY.md|.github/SUPPORT.md|\
       .github/pull_request_template.md|.github/ISSUE_TEMPLATE/bug_report.yml|\
       .github/ISSUE_TEMPLATE/feature_request.yml|.github/ISSUE_TEMPLATE/setup_feedback.yml|\
       .github/ISSUE_TEMPLATE/config.yml|assets/brand/*.svg|assets/brand/*.png|\
@@ -109,6 +119,27 @@ classify_changes() {
   fi
 }
 
+main_push_scope() {
+  local before actual
+  [[ "${GITHUB_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || return 1
+  actual="$(git rev-parse HEAD)" || return 1
+  [[ "$actual" == "$GITHUB_SHA" ]] || return 1
+  before="$(jq -ers '
+    select(length == 1) | .[0] |
+    select(.ref == env.GITHUB_REF and .after == env.GITHUB_SHA and
+           .forced == false and .created == false and .deleted == false) |
+    .before | strings | select(length == 40 and test("^[0-9a-f]{40}$"))
+  ' "${GITHUB_EVENT_PATH:-}")" || return 1
+  [[ "$before" != 0000000000000000000000000000000000000000 && "$before" != "$actual" ]] || return 1
+  [[ "$(git cat-file -t "$before")" == commit ]] || return 1
+  git merge-base --is-ancestor "$before" "$actual" || return 1
+  changes="$(mktemp "${TMPDIR:-/tmp}/health-bridge-ci-scope.XXXXXX")" || return 1
+  trap 'rm -f "$changes"' EXIT
+  git diff --raw -z --no-abbrev --no-renames --no-ext-diff --no-textconv \
+    "$before..$actual" -- > "$changes" || return 1
+  classify_changes push
+}
+
 # Python's full profile includes release and packaging guardrails. Keep it
 # independent of the decision to allocate a Mac, including adds and deletes.
 native_required() {
@@ -174,9 +205,17 @@ case "${1:-}" in
     [[ "$#" -eq 1 || ( "$#" -eq 2 && "$2" == native ) ]] || usage
     mode=full
     policy=release
-    actual="$(git rev-parse HEAD)"
-    [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
-    [[ "$actual" == "$(git rev-parse "${GITHUB_SHA}^{commit}")" ]]
+    # An unverifiable main range always schedules full work. Workers and gates
+    # still independently verify the checkout before recording a passing result.
+    if [[ "$GITHUB_EVENT_NAME" == push && "${GITHUB_REF:-}" == refs/heads/main ]]; then
+      if selected="$(main_push_scope)"; then
+        case "$selected" in maintenance|catalog) mode="$selected" ;; esac
+      fi
+    else
+      actual="$(git rev-parse HEAD)"
+      [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+      [[ "$actual" == "$(git rev-parse "${GITHUB_SHA}^{commit}")" ]]
+    fi
     case "$GITHUB_EVENT_NAME" in
       pull_request)
         number="$(jq -er '.number | numbers' "$GITHUB_EVENT_PATH")"
@@ -230,9 +269,7 @@ case "${1:-}" in
           policy="$(python3 -m scripts.ci.proof policy)" || policy=unavailable
         fi
         ;;
-      # Every main SHA is a potential signed release source.
-      push) ;;
-      schedule|workflow_dispatch) ;;
+      push|schedule|workflow_dispatch) ;;
       *) usage ;;
     esac
     printf 'mode=%s\npolicy=%s\n' "$mode" "$policy" >> "$GITHUB_OUTPUT"

@@ -531,6 +531,125 @@ public struct SleepSyncManifest: Codable, Equatable, Sendable {
     }
 }
 
+// The pending journal and the Receiver keep their original encodings. Only
+// committed local publications can refer to positions in this same snapshot.
+extension SleepSyncManifest {
+    private struct Publication: Codable {
+        let clientRecordID: String
+        let sourceKey: String
+        let startTime: String
+        let endTime: String
+        let children: [Int]
+
+        func session(using stages: [HealthBridgeSleepStageInterval]) throws -> HealthBridgeSleepSession {
+            let intervals = try children.map { index in
+                guard stages.indices.contains(index) else { throw CocoaError(.fileReadCorruptFile) }
+                return stages[index]
+            }
+            return .init(clientRecordID: clientRecordID, sourceKey: sourceKey,
+                         startTime: startTime, endTime: endTime, stageIntervals: intervals)
+        }
+    }
+
+    private static func stages(_ children: [HealthKitSleepChildSample]) -> [HealthBridgeSleepStageInterval] {
+        let formatter = HealthBridgeUTCFormatter.makeFormatter()
+        return children.map {
+            .init(stage: $0.stage, startTime: HealthBridgeUTCFormatter.string(from: $0.start, using: formatter),
+                  endTime: HealthBridgeUTCFormatter.string(from: $0.end, using: formatter))
+        }
+    }
+
+    struct Archive: Codable {
+        let manifest: SleepSyncManifest
+        let isLegacy: Bool
+        fileprivate enum Format: String, CodingKey { case sessionIndexVersion, extraStages }
+
+        init(_ manifest: SleepSyncManifest) {
+            self.manifest = manifest
+            isLegacy = false
+        }
+
+        init(from decoder: Decoder) throws {
+            let format = try decoder.container(keyedBy: Format.self)
+            isLegacy = !format.contains(.sessionIndexVersion)
+            manifest = try SleepSyncManifest(from: decoder)
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var fields = encoder.container(keyedBy: CodingKeys.self)
+            try fields.encode(manifest.schemaVersion, forKey: .schemaVersion)
+            try fields.encode(manifest.receiverSettingsGeneration, forKey: .receiverSettingsGeneration)
+            try fields.encode(manifest.historyDepth, forKey: .historyDepth)
+            try fields.encodeIfPresent(manifest.historyStartDate, forKey: .historyStartDate)
+            try fields.encodeIfPresent(manifest.sourceKey, forKey: .sourceKey)
+            try fields.encodeIfPresent(manifest.baselineResetEpoch, forKey: .baselineResetEpoch)
+            try fields.encode(manifest.identityNamespace, forKey: .identityNamespace)
+            try fields.encode(manifest.nextRevisionSequence, forKey: .nextRevisionSequence)
+            try fields.encodeIfPresent(manifest.anchorCursorValue, forKey: .anchorCursorValue)
+            try fields.encode(manifest.activeChildSamples, forKey: .activeChildSamples)
+            try fields.encodeIfPresent(manifest.baselineResetPending, forKey: .baselineResetPending)
+
+            // Preserve exact strings (including noncanonical legacy timestamps),
+            // duplicate intervals and ordering. Unmatched publications may outlive
+            // their children through a history change, until their tombstones ACK.
+            struct Shape: Hashable {
+                let stage: Data
+                let start: Data
+                let end: Data
+                init(_ value: HealthBridgeSleepStageInterval) {
+                    stage = Data(value.stage.utf8)
+                    start = Data(value.startTime.utf8)
+                    end = Data(value.endTime.utf8)
+                }
+            }
+            var positions: [Shape: Int] = [:]
+            for (index, stage) in stages(manifest.activeChildSamples).enumerated() {
+                positions[Shape(stage)] = index
+            }
+            var extra: [HealthBridgeSleepStageInterval] = []
+            let publications = manifest.publishedSessions.map { session in
+                let indexes = session.stageIntervals.map { stage in
+                    let shape = Shape(stage)
+                    if let index = positions[shape] { return index }
+                    let index = manifest.activeChildSamples.count + extra.count
+                    positions[shape] = index
+                    extra.append(stage)
+                    return index
+                }
+                return Publication(clientRecordID: session.clientRecordID, sourceKey: session.sourceKey,
+                                   startTime: session.startTime, endTime: session.endTime, children: indexes)
+            }
+            try fields.encode(publications, forKey: .publishedSessions)
+            var format = encoder.container(keyedBy: Format.self)
+            try format.encode(1, forKey: .sessionIndexVersion)
+            try format.encode(extra, forKey: .extraStages)
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try fields.decode(Int.self, forKey: .schemaVersion)
+        receiverSettingsGeneration = try fields.decode(String.self, forKey: .receiverSettingsGeneration)
+        historyDepth = try fields.decode(HealthHistoryDepth.self, forKey: .historyDepth)
+        historyStartDate = try fields.decodeIfPresent(Date.self, forKey: .historyStartDate)
+        sourceKey = try fields.decodeIfPresent(String.self, forKey: .sourceKey)
+        baselineResetEpoch = try fields.decodeIfPresent(UInt64.self, forKey: .baselineResetEpoch)
+        identityNamespace = try fields.decode(UUID.self, forKey: .identityNamespace)
+        nextRevisionSequence = try fields.decode(UInt64.self, forKey: .nextRevisionSequence)
+        anchorCursorValue = try fields.decodeIfPresent(String.self, forKey: .anchorCursorValue)
+        activeChildSamples = try fields.decode([HealthKitSleepChildSample].self, forKey: .activeChildSamples)
+        baselineResetPending = try fields.decodeIfPresent(Bool.self, forKey: .baselineResetPending)
+        let format = try decoder.container(keyedBy: Archive.Format.self)
+        if format.contains(.sessionIndexVersion) {
+            guard try format.decode(Int.self, forKey: .sessionIndexVersion) == 1 else { throw CocoaError(.fileReadCorruptFile) }
+            let stages = try Self.stages(activeChildSamples) + format.decode([HealthBridgeSleepStageInterval].self, forKey: .extraStages)
+            publishedSessions = try fields.decode([Publication].self, forKey: .publishedSessions).map { try $0.session(using: stages) }
+        } else {
+            publishedSessions = try fields.decode([HealthBridgeSleepSession].self, forKey: .publishedSessions)
+        }
+    }
+}
+
 public struct AnchoredSleepSyncTransition: Equatable, Sendable {
     public let batch: HealthBridgeBatchV1
     public let manifest: SleepSyncManifest

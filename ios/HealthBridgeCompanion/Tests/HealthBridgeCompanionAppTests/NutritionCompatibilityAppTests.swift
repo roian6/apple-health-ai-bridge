@@ -592,7 +592,7 @@ final class NutritionCompatibilityAppTests: XCTestCase {
         let probe = NutritionCodecProbe(blocking: true)
         defer { probe.release() }
         fixture.outbox.observeNutritionCodec = { probe.record() }
-        let uploader = BackgroundURLSessionOutboxUploader()
+        let uploader = BackgroundURLSessionOutboxUploader(receiverSettingsStore: fixture.settings)
         var admitted = true
 
         let schedule = Task { @MainActor in

@@ -3,6 +3,7 @@ import SwiftUI
 struct ActivityDiagnosticsView: View {
     @ObservedObject var viewModel: HealthBridgeCompanionViewModel
     @State private var showsAdvanced = false
+    @State private var showsLanes = false
     @AppStorage(AutomaticSyncDiagnosticStore.timingPreference) private var recordTimings = false
 
     var body: some View {
@@ -54,6 +55,14 @@ struct ActivityDiagnosticsView: View {
                         LabeledContent("Last run", value: viewModel.automaticSyncRunLine)
                         Text(viewModel.automaticSyncLaneDiagnosticLine)
                             .textSelection(.enabled)
+                        if !viewModel.automaticSyncLaneDetails.isEmpty {
+                            DisclosureGroup("Lane details", isExpanded: $showsLanes) {
+                                if showsLanes {
+                                    Text(viewModel.automaticSyncLaneDetails)
+                                        .textSelection(.enabled)
+                                }
+                            }
+                        }
                         Toggle("Record local stage timings", isOn: $recordTimings)
                         if recordTimings {
                             Text(viewModel.automaticSyncTimingSummary)
@@ -81,6 +90,12 @@ struct ActivityDiagnosticsView: View {
             }
         }
         .navigationTitle("Activity")
+        .onChange(of: [showsAdvanced, recordTimings], initial: true) {
+            viewModel.showActivityDiagnostics(advanced: showsAdvanced, timings: recordTimings)
+        }
+        .onDisappear {
+            viewModel.showActivityDiagnostics(advanced: false, timings: false)
+        }
     }
 
     @ViewBuilder

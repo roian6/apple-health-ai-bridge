@@ -21,7 +21,7 @@ APP_CASES: Final = {
     "CompanionDurabilityAppTests": 3,
     "CompanionPairingInputAppTests": 21,
     "CompanionSyncPresentationAppTests": 49,
-    "HealthBridgeCompanionResetAdmissionTests": 176,
+    "HealthBridgeCompanionResetAdmissionTests": 201,
     "MailboxForegroundLaunchCatchUpTests": 39,
     "MailboxReceiverCapabilitiesTests": 9,
     "NutritionCompatibilityAppTests": 24,
@@ -258,6 +258,8 @@ def test_actual_runner_selects_component_tests_and_preserves_coverage(
         assert "tests/guardrails/test_repository_automation.py" in args
         assert "tests/guardrails/test_ios_app_privacy.py" in args
         assert "tests/guardrails/test_public_release_audit.py" in args
+        assert "tests/guardrails/test_public_language.py" in args
+        assert "tests/guardrails/test_governance_surfaces.py" in args
         assert "tests/mcp/test_reference_examples.py" in args
         assert "tests" not in args
         assert "tests/receiver/test_mailbox_keys_reopened.py" not in args
@@ -351,7 +353,7 @@ def test_hosted_shards_cover_every_suite_once_on_disposable_devices(
 ) -> None:
     environment, calls = tools
     covered: set[str] = set()
-    for shard, count in ((1, 242), (2, 115)):
+    for shard, count in ((1, 267), (2, 115)):
         _ = subprocess.run(
             ["/bin/bash", str(RUNNER), "native-builds", "full", f"shard-{shard}"],
             env=environment,

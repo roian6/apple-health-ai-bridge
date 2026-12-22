@@ -127,6 +127,10 @@ When you use a cloud model, the query results your client sends go to that model
 
 [Privacy policy](https://healthbridge.chanhyo.dev/privacy) · [Security model](.github/SECURITY.md) · [Remove local data](docs/setup.md#remove-local-bridge-data)
 
+## Community examples
+
+- [Apple Watch Health Monitor](https://github.com/purge-unlimited/apple-watch-health-monitor/blob/main/docs/apple-health-bridge.md): a community-maintained example for manually importing sleep duration and resting heart rate. Includes a synthetic walkthrough tested with receiver v1.3.0.
+
 ## Join the community
 
 Have a question or an idea you'd like to try? Join us on [Discord](https://healthbridge.chanhyo.dev/discord/) for setup help, useful prompts, and conversations about using Apple Health with your AI.
