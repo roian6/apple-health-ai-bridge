@@ -402,14 +402,34 @@ public final class HealthKitWorkoutReader: @unchecked Sendable {
 }
 
 func workoutSummary(for workout: HKWorkout) -> HealthKitWorkoutSummary {
-    HealthKitWorkoutSummary(
+    workoutSummary(
         uuid: workout.uuid,
-        workoutType: workoutTypeString(for: workout.workoutActivityType),
+        activityType: workout.workoutActivityType,
         start: workout.startDate,
         end: workout.endDate,
-        durationSeconds: max(0, Int(workout.duration.rounded())),
+        duration: workout.duration,
         activeEnergyKcal: activeEnergyKcal(for: workout),
         distanceMeters: workout.totalDistance?.doubleValue(for: .meter())
+    )
+}
+
+func workoutSummary(
+    uuid: UUID,
+    activityType: HKWorkoutActivityType,
+    start: Date,
+    end: Date,
+    duration: TimeInterval,
+    activeEnergyKcal: Double?,
+    distanceMeters: Double?
+) -> HealthKitWorkoutSummary {
+    HealthKitWorkoutSummary(
+        uuid: uuid,
+        workoutType: workoutTypeString(for: activityType),
+        start: start,
+        end: end,
+        durationSeconds: max(0, Int(duration.rounded())),
+        activeEnergyKcal: activeEnergyKcal,
+        distanceMeters: distanceMeters
     )
 }
 

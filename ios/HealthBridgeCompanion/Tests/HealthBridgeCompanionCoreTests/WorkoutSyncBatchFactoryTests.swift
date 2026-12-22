@@ -128,35 +128,31 @@ final class WorkoutSyncBatchFactoryTests: XCTestCase {
         ]
         for (rawValue, expected) in activities {
             let activity = try XCTUnwrap(HKWorkoutActivityType(rawValue: rawValue))
-            try assertExportedActivity(activity, equals: expected, unmapped: true)
+            try assertExportedActivity(activity, equals: expected)
         }
     }
 
     private func assertExportedActivity(
         _ activity: HKWorkoutActivityType,
         equals expected: String,
-        unmapped: Bool = false,
         file: StaticString = #filePath,
         line: UInt = #line
     ) throws {
         let start = try date("2026-06-09T10:00:00Z")
         let end = try date("2026-06-09T10:45:00Z")
-        // HealthKit validates constructor inputs against this SDK's known types.
-        // Override only the activity getter to model a future/unknown SDK value.
-        let workoutClass: HKWorkout.Type = unmapped ? UnmappedActivityWorkout.self : HKWorkout.self
-        let workout = workoutClass.init(
-            activityType: unmapped ? .other : activity,
+        // Exercise unknown activity values without constructing or saving an HKWorkout.
+        let uuid = UUID()
+        let summary = workoutSummary(
+            uuid: uuid,
+            activityType: activity,
             start: start,
             end: end,
             duration: 2700,
-            totalEnergyBurned: nil,
-            totalDistance: nil,
-            metadata: nil
+            activeEnergyKcal: nil,
+            distanceMeters: nil
         )
-        (workout as? UnmappedActivityWorkout)?.unmappedActivity = activity
-        let summary = workoutSummary(for: workout)
         XCTAssertEqual(summary.workoutType, expected, file: file, line: line)
-        XCTAssertEqual(summary.uuid, workout.uuid, file: file, line: line)
+        XCTAssertEqual(summary.uuid, uuid, file: file, line: line)
         let batch = WorkoutSyncBatchFactory.makeAnchoredWorkoutBatch(
             workouts: [summary],
             deletedWorkouts: [],
@@ -173,7 +169,7 @@ final class WorkoutSyncBatchFactoryTests: XCTestCase {
         XCTAssertEqual(record["workout_type"] as? String, expected, file: file, line: line)
         XCTAssertEqual(
             record["client_record_id"] as? String,
-            "hk-workout-\(workout.uuid.uuidString.lowercased())",
+            "hk-workout-\(uuid.uuidString.lowercased())",
             file: file,
             line: line
         )
@@ -515,16 +511,6 @@ final class WorkoutSyncBatchFactoryTests: XCTestCase {
         XCTAssertEqual(legacyBatch.sync.cursors.first?.cursorKind, "foreground_workout_sync")
     }
 }
-
-#if canImport(HealthKit)
-private final class UnmappedActivityWorkout: HKWorkout, @unchecked Sendable {
-    var unmappedActivity: HKWorkoutActivityType = .other
-
-    override var workoutActivityType: HKWorkoutActivityType {
-        unmappedActivity
-    }
-}
-#endif
 
 private func date(_ string: String) throws -> Date {
     let formatter = ISO8601DateFormatter()

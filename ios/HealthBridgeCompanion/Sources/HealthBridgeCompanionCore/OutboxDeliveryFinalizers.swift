@@ -645,11 +645,11 @@ public final class OutboxDeliverySleepFinalizer: OutboxDeliveryCommitFinalizing 
     @MainActor
     public func finalize(_ context: OutboxDeliveryFinalizationContext) async throws {
         try validate(context)
-        var revision = try store.revisionForSync()
+        let revision = MainActorBox(try store.revisionForSync())
         let check = { @MainActor in
             try Task.checkCancellation()
             try self.validateOwner()
-            guard try self.store.revisionForSync() == revision else { throw CancellationError() }
+            guard try self.store.revisionForSync() == revision.value else { throw CancellationError() }
         }
         let expected = pendingTransition
         if let current = try await store.loadPendingForSync(validate: check) {
@@ -662,9 +662,9 @@ public final class OutboxDeliverySleepFinalizer: OutboxDeliveryCommitFinalizing 
             let committed = try await SleepSyncValueWork.run { manifest == expected.manifest }
             try check()
             if !committed {
-                revision = try await store.saveManifestForSync(expected.manifest, validate: check)
+                revision.value = try await store.saveManifestForSync(expected.manifest, validate: check)
             }
-            revision = try await store.clearPendingForSync(id: expected.id, validate: check)
+            revision.value = try await store.clearPendingForSync(id: expected.id, validate: check)
         } else {
             let manifest = try await store.loadManifestForSync(validate: check)
             let committed = try await SleepSyncValueWork.run { manifest == expected.manifest }

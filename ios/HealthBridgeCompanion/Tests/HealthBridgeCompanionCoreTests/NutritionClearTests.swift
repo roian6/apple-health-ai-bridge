@@ -215,7 +215,7 @@ final class NutritionClearTests: XCTestCase {
     }
 }
 
-private final class InterruptedRemoval: FileManager, @unchecked Sendable {
+private final class InterruptedRemoval: FileManager {
     var interrupt = false
 
     override func removeItem(at url: URL) throws {

@@ -390,7 +390,7 @@ final class AutomaticSyncEngineContractTests: XCTestCase {
             diagnosticRunID: UUID()
         )
         releaseTrailing.resolve(())
-        let thirdCompleted = await thirdRan.wait(timeout: 1)
+        let thirdCompleted: Void? = await thirdRan.wait(timeout: 1)
         try await owner.value
 
         XCTAssertNotNil(thirdCompleted)

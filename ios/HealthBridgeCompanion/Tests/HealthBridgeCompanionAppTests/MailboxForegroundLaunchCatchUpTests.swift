@@ -2262,14 +2262,14 @@ final class MailboxForegroundLaunchCatchUpTests: XCTestCase {
         #else
         let fixture = try MailboxLaunchFixture(representation: .raw, enabled: false)
         var quantityReads = 0
-        var expectResumedFromFinalizedCursor = false
+        let expectResumedFromFinalizedCursor = MainActorBox(false)
         let runtime = try fixture.makeRuntime(
             cleanup: nil,
             automaticSyncEligibleTypeCodesForTesting: ["basal_energy"],
             readAnchoredQuantityChanges: { typeCode, anchor, start, now in
                 quantityReads += 1
                 XCTAssertEqual(typeCode, "basal_energy")
-                if expectResumedFromFinalizedCursor {
+                if expectResumedFromFinalizedCursor.value {
                     XCTAssertEqual(anchor, fixture.nextAnchor)
                     XCTAssertNil(start)
                 } else {
@@ -2354,7 +2354,7 @@ final class MailboxForegroundLaunchCatchUpTests: XCTestCase {
         ), fixture.nextAnchor)
         XCTAssertEqual(try fixture.pending(), newerGeneration)
 
-        expectResumedFromFinalizedCursor = true
+        expectResumedFromFinalizedCursor.value = true
         let resumed = await runtime.viewModel.processAutomaticSyncType(
             "basal_energy",
             pendingGenerations: newerGeneration

@@ -3195,7 +3195,7 @@ final class ProductionMailboxPerformanceTests: XCTestCase {
     }
 }
 
-private final class PayloadPublicationFault: FileManager, @unchecked Sendable {
+private final class PayloadPublicationFault: FileManager {
     enum CollisionTiming { case beforeFinalCheck, duringMove }
 
     var collisionTiming: CollisionTiming?
@@ -3228,7 +3228,7 @@ private final class PayloadPublicationFault: FileManager, @unchecked Sendable {
     }
 }
 
-private final class ProjectionJournalUnlinkFault: FileManager, @unchecked Sendable {
+private final class ProjectionJournalUnlinkFault: FileManager {
     var failUnlink = false
     private(set) var attemptedUnlink = false
 
