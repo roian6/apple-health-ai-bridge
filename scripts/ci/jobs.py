@@ -71,6 +71,16 @@ def one(items: list[Row]) -> Row:
     return items[0]
 
 
+def require_full_push(steps: object, ref: str, commit: str, attempt: int) -> None:
+    """Bind release qualification to one successful, full CI gate marker."""
+    markers = [s for s in rows(steps) if str(s.get("name")).startswith("CI-v1 ")]
+    marker = one(markers)
+    require(
+        complete(marker)
+        and marker["name"] == f"CI-v1 {ref} {commit} full {attempt} release"
+    )
+
+
 def collection(value: object, key: str) -> list[Row]:
     page = obj(value)
     items = rows(page[key])
@@ -172,6 +182,14 @@ class Attempt:
         )
         verdict = self.steps(gate)
         require("Verify required result" in verdict)
+        if self.run["event"] == "push":
+            job = one([item for item in self.jobs if item["name"] == gate])
+            require_full_push(
+                job["steps"],
+                ref,
+                sha(self.run["head_sha"]),
+                integer(self.run["run_attempt"]),
+            )
         names = [s for s in verdict if s.startswith(prefix) and s.endswith(suffix)]
         require(len(names) == 1)
         candidate_sha, declared = names[0][len(prefix) : -len(suffix)].split()
@@ -180,8 +198,6 @@ class Attempt:
         mode = declared
         worker_source = f"Source-v1 {candidate} {self.run['run_attempt']}"
         if native:
-            if self.run["event"] == "push":
-                require(mode == "full" and candidate == self.run["head_sha"])
             skip = mode in {"catalog", "maintenance", "python"}
             for name, required in NATIVE_WORKERS.items():
                 steps = self.steps(name, skipped=skip)

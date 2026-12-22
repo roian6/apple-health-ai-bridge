@@ -8,6 +8,7 @@ from collections.abc import Callable, Mapping
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from socket import socket
 from threading import Lock
 from typing import ClassVar, Final, Self, TypeAlias, assert_never, cast, final
 from urllib.parse import urlparse
@@ -25,6 +26,13 @@ from health_bridge.receiver._mailbox_key_models import (
     MailboxKeyStoreError,
 )
 from health_bridge.receiver.batch_acceptance import BatchAcceptanceInput
+from health_bridge.receiver.diagnostics import (
+    BatchSummary,
+    Observation,
+    Reason,
+    ReceiverDiagnostics,
+    Route,
+)
 from health_bridge.receiver.direct_http_acceptance import (
     DirectBatchAccepted,
     DirectBatchPayloadInvalid,
@@ -139,6 +147,9 @@ class ReceiverHTTPServer(ThreadingHTTPServer):
         mailbox_worker: MailboxRuntimeWorker | None = None,
     ) -> None:
         self.db_path: Path = db_path
+        self._diagnostics_lock: Lock = Lock()
+        self._diagnostics: ReceiverDiagnostics | None = None
+        self._closed: bool = False
         self.mailbox_key_store: MailboxKeyStore | None = mailbox_key_store
         self.mailbox_connection_store: MailboxConnectionStore | None = (
             mailbox_connection_store
@@ -148,6 +159,48 @@ class ReceiverHTTPServer(ThreadingHTTPServer):
             PairingRedeemRateLimiter()
         )
         super().__init__((host, port), ReceiverRequestHandler)
+
+    @property
+    def diagnostics(self) -> ReceiverDiagnostics:
+        """Bind counters and replay state to the active store, including QA servers."""
+        with self._diagnostics_lock:
+            recorder = self._diagnostics
+            if self._closed:
+                if recorder is None:
+                    message = "receiver closed before startup"
+                    raise RuntimeError(message)
+                return recorder
+            db = self.db_path
+            if recorder is None or recorder.db_path != db:
+                if recorder is not None:
+                    recorder.close()
+                recorder = ReceiverDiagnostics(db)
+                self._diagnostics = recorder
+            return recorder
+
+    def _stop_diagnostics(self) -> None:
+        with self._diagnostics_lock:
+            self._closed = True
+            recorder = self._diagnostics
+        if recorder is not None:
+            recorder.close()
+
+    @override
+    def server_close(self) -> None:
+        self._stop_diagnostics()
+        super().server_close()
+
+    @override
+    def serve_forever(self, poll_interval: float = 0.5) -> None:
+        self.diagnostics.heartbeat()
+        try:
+            super().serve_forever(poll_interval)
+        finally:
+            self._stop_diagnostics()
+
+    @override
+    def service_actions(self) -> None:
+        self.diagnostics.heartbeat()
 
     @override
     def handle_error(
@@ -159,6 +212,55 @@ class ReceiverHTTPServer(ThreadingHTTPServer):
 
 
 class ReceiverRequestHandler(BaseHTTPRequestHandler):
+    _started: int = 0
+    _route: Route = Route.OTHER
+    _reason: Reason | None = None
+    _batch: BatchSummary | None = None
+
+    def __init__(
+        self,
+        request: socket,
+        client_address: tuple[str, int],
+        server: ReceiverHTTPServer,
+    ) -> None:
+        # Authentication, ingest, replay detection and the response all
+        # belong to one store, even if it is retired while we read the body.
+        self._recorder: ReceiverDiagnostics = server.diagnostics
+        super().__init__(request, client_address, server)
+
+    @override
+    def handle_one_request(self) -> None:
+        self._started = time.monotonic_ns()
+        self._route = Route.OTHER
+        self._reason = None
+        self._batch = None
+        super().handle_one_request()
+
+    @override
+    def send_error(
+        self, code: int, message: str | None = None, explain: str | None = None
+    ) -> None:
+        """Discard parser text that can contain the request line or headers."""
+        self.close_connection: bool = True
+        self._send_json(
+            HTTPStatus(code), {"error": "protocol_error"}, {"Connection": "close"}
+        )
+
+    @override
+    def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
+        """Observe the selected response, including stdlib HTTP parser errors."""
+        if not isinstance(code, int) or code == HTTPStatus.OK:
+            return
+        self._recorder.record(
+            Observation(
+                self._route,
+                HTTPStatus(code),
+                (time.monotonic_ns() - self._started) // 1_000_000,
+                self._reason,
+                self._batch,
+            )
+        )
+
     @property
     def receiver_server(self) -> ReceiverHTTPServer:
         return cast("ReceiverHTTPServer", self.server)
@@ -174,6 +276,7 @@ class ReceiverRequestHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         path = urlparse(self.path).path
         if path == "/v1/capabilities":
+            self._route = Route.CAPABILITIES
             if self._authorize_batch_request() is None:
                 return
             self._send_json(
@@ -185,6 +288,7 @@ class ReceiverRequestHandler(BaseHTTPRequestHandler):
         if path != "/health":
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
             return
+        self._route = Route.HEALTH
         receiver_server = getattr(self, "server", None)
         worker = (
             receiver_server.mailbox_worker
@@ -220,23 +324,32 @@ class ReceiverRequestHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: PLR0911
         path = urlparse(self.path).path
         if path == "/v1/pairing/redeem":
+            self._route = Route.PAIRING
             self._handle_pairing_redeem()
             return
         if path != "/v1/batches":
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
             return
+        self._route = Route.BATCHES
         principal = self._authorize_batch_request()
         if principal is None:
             return
         body = self._read_body()
         if body is None:
             return
-        result = DirectHTTPAcceptance(self.receiver_server.db_path).accept(
+        result = DirectHTTPAcceptance(self._recorder.db_path).accept(
             BatchAcceptanceInput(exact_bytes=body, principal=principal)
         )
         # BasedPyright rejects an unreachable default; terminal assert_never follows.
         match result:  # noqa: RUF100 -- no-excuse marker "# noqa: MATCH_OK"
             case DirectBatchAccepted(ingest_result=ingest_result):
+                agents = self.headers.get_all("User-Agent", [])
+                self._batch = self._recorder.accepted(
+                    ingest_result,
+                    body,
+                    principal.installation_id_hash,
+                    agents[0] if len(agents) == 1 else None,
+                )
                 self._send_json(
                     HTTPStatus.ACCEPTED,
                     _response_for_ingest_result(ingest_result),
@@ -295,7 +408,7 @@ class ReceiverRequestHandler(BaseHTTPRequestHandler):
                 payload,
             )
             completion = redeem_pairing_invitation(
-                self.receiver_server.db_path,
+                self._recorder.db_path,
                 invitation_secret=payload.invitation_secret,
                 invitation_code=payload.invitation_code,
                 installation_id=payload.installation_id,
@@ -305,6 +418,7 @@ class ReceiverRequestHandler(BaseHTTPRequestHandler):
             )
             mailbox_completion = provisioning.completion
         except (PairingInvitationError, ValidationError):
+            self._reason = Reason.PAIRING_INVALID
             self._send_json(
                 HTTPStatus.BAD_REQUEST,
                 {"error": "pairing_invitation_invalid"},
@@ -312,6 +426,8 @@ class ReceiverRequestHandler(BaseHTTPRequestHandler):
             return
         except MailboxConnectionError as exc:
             status, error = _mailbox_connection_error_response(exc)
+            if status == HTTPStatus.BAD_REQUEST:
+                self._reason = Reason.PAIRING_INVALID
             self._send_json(status, {"error": error})
             return
         except MailboxTransportUnavailableError:
@@ -364,6 +480,7 @@ class ReceiverRequestHandler(BaseHTTPRequestHandler):
         try:
             principal = self._authenticated_principal()
         except (sqlite3.Error, OSError):
+            self._reason = Reason.AUTH_UNAVAILABLE
             self._send_json(
                 HTTPStatus.INTERNAL_SERVER_ERROR,
                 {"error": "authentication_temporarily_unavailable"},
@@ -386,7 +503,7 @@ class ReceiverRequestHandler(BaseHTTPRequestHandler):
         if separator == "" or scheme.lower() != "bearer" or empty_token:
             return None
         return authenticate_receiver_token_principal(
-            self.receiver_server.db_path,
+            self._recorder.db_path,
             token,
         )
 
@@ -406,12 +523,14 @@ class ReceiverRequestHandler(BaseHTTPRequestHandler):
         try:
             content_length = int(content_length_header)
         except ValueError:
+            self._reason = Reason.INVALID_LENGTH
             self._send_json(
                 HTTPStatus.BAD_REQUEST,
                 {"error": "invalid_content_length"},
             )
             return None
         if content_length < 0:
+            self._reason = Reason.INVALID_LENGTH
             self._send_json(
                 HTTPStatus.BAD_REQUEST,
                 {"error": "invalid_content_length"},
@@ -444,7 +563,8 @@ class ReceiverRequestHandler(BaseHTTPRequestHandler):
                 for header_name, header_value in extra_headers.items():
                     self.send_header(header_name, header_value)
             self.end_headers()
-            _ = self.wfile.write(response_body)
+            if getattr(self, "command", None) != "HEAD":
+                _ = self.wfile.write(response_body)
         except (BrokenPipeError, ConnectionResetError):
             return
 

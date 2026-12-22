@@ -325,6 +325,15 @@ def release_graph(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ReleaseGra
                     "head_sha": target,
                     "status": "completed",
                     "conclusion": "success",
+                    "steps": [
+                        {
+                            "name": f"CI-v1 refs/heads/main {target} full 1 release",
+                            "status": "completed",
+                            "conclusion": "success",
+                        }
+                    ]
+                    if workflow != "codeql.yml"
+                    else [],
                 }
             ]
         }

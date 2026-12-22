@@ -71,6 +71,10 @@ Keep deterministic fuzz contracts in the normal suite; run the native campaign
 on its supported platform. Explain in the PR when a change has no testable
 behavior, such as a prose-only correction.
 
+In Swift tests, use `runtime` or `companion` for the local app binding. The strict
+public-release audit can mistake `app` followed by two dotted member names for
+a bundle ID.
+
 ### Fast local feedback
 
 While iterating, start with the test file covering the change, then widen to
@@ -84,7 +88,7 @@ uv run pytest -q tests/guardrails/test_issue_forms.py
 To investigate one failing case, use its full node ID:
 
 ```bash
-uv run pytest -q tests/guardrails/test_issue_forms.py::test_bug_report_keeps_reproduction_required
+uv run pytest -q tests/guardrails/test_issue_forms.py::test_issue_forms_require_expected_fields
 ```
 
 A focused run is feedback for that selection, not a replacement for the selected
@@ -130,9 +134,9 @@ baselines/source suppressions to hide findings.
 The wrapper prints the version and file coverage, accepts a clean synthetic
 control, and requires a known-bad forced cast to fail with the expected rule.
 Download, checksum, runtime, empty-scope, control, and production violations fail
-the command. The existing **Swift tests and unsigned app builds** job in
-[iOS CI](workflows/ios.yml) runs it before the unchanged tests and builds.
-Static analysis complements those gates and does not replace them.
+the command. The Core job in
+[iOS CI](workflows/ios.yml) runs SwiftLint. The required **Swift tests and unsigned app builds**
+job aggregates the native results.
 
 ## Input Fuzzing
 
@@ -187,17 +191,18 @@ Use a short branch name with one of these prefixes:
 
 Get a maintainer decision before implementation when a change affects HealthKit permissions or read/write scope, receiver authentication or pairing, disconnect/reset/deletion behavior, outbox or cursor semantics, public/hosted network paths, telemetry, analytics, advertising, third-party AI calls, privacy copy, entitlements, or App Review disclosures.
 
-Non-trivial features should link an accepted issue. The public triage, merge, and release process is recorded in [`docs/maintainer-guide.md`](../docs/maintainer-guide.md).
+Non-trivial features should link an accepted issue. See [Intake and triage](../docs/maintainer-guide.md#intake-and-triage) for issue decisions and labels.
 
 ## Before Opening a PR
 
-Run the same impact-aware checks used by CI against your current PR base:
+Refresh the PR base and run the checks for your changes:
 
 ```bash
+git fetch origin main
 bash scripts/run-checks.sh local origin/main
 ```
 
-Update the base ref before reviewing a branch. The command includes committed,
+The local runner includes committed,
 staged and unstaged changes; untracked files, unknown inputs, deletions, renames
 and changes to CI controls select the full profile. A change to both a mapped
 Python consumer and the shipping app selects both sets of checks. Python checks use an isolated test HOME, while native checks retain
@@ -205,11 +210,11 @@ the macOS keychain context. Temporary directories are removed when the command
 exits. Reports and build outputs go to `.tmp/checks`;
 `CHECKS_OUTPUT_DIR` can select another task-owned output directory.
 
-| Profile | Selected validation |
+| Profile | Selected validation (local) |
 | --- | --- |
 | Catalog | Client catalog entries, provenance, public audit fixtures, documentation links and package smoke. |
 | Maintenance | Mapped docs, community, marketing assets and automation contracts, including public links, executable CLI/MCP examples and package smoke. |
-| Python | Query, ingest, storage, CLI, MCP, receiver and other runtime consumers, guardrails, package smoke and hosted fuzzing. |
+| Python | Query, ingest, storage, CLI, MCP, receiver and other runtime consumers, guardrails, and package smoke. |
 | Native | Swift analysis, all simulator app tests, package tests, one unsigned shipping-app device SDK build, and native source and contract guards. |
 | Helper or QA | Native ACK host tests and helper build, or the affected QA app configurations and Python consumers. |
 | Full | The complete Python suite and native gates. Shared protocols, release inputs, dependencies, CI logic and uncertain impact keep this profile. |
@@ -219,7 +224,7 @@ security, workflow schema and public-release checks. The exact path policy is in
 [`scripts/ci-scope.sh`](../scripts/ci-scope.sh), and both local and CI execution
 use [`scripts/run-checks.sh`](../scripts/run-checks.sh). Draft PRs get a separate fast Python result and require Ready qualification before merging.
 
-For pull requests, the native workflow checks the merge diff separately. Documentation, review configuration and Python-only changes can pass the required Ubuntu verdict without a macOS runner. Changes to shared contracts, Swift, Xcode, native workflows or the check runner require macOS. All native profiles run the entire app test target serially with an isolated host. The real Keychain integration test requires an unlocked login Keychain on a provisioned Mac.
+For pull requests, the native workflow checks the merge diff separately. Documentation, review configuration and Python-only changes can pass the required Ubuntu verdict without a macOS runner. Changes to shared contracts, Swift, Xcode, native workflows or the check runner require macOS. For every active native profile, hosted [iOS CI](workflows/ios.yml) splits simulator tests across two shards, verifies that SwiftPM covers selected shared cases, and builds both the macOS helper and QA app. The real Keychain integration test requires an unlocked login Keychain on a provisioned Mac.
 
 Every push to `main`, component tag push, manual run and weekly run uses the full profile. A new push to `main` can cancel the previous iOS CI run to free macOS runners. If a release needs a superseded commit, rerun **all jobs** of its original iOS CI push and wait for every required check on that exact SHA to pass. A manual dispatch cannot qualify the push.
 
@@ -238,28 +243,19 @@ Use the full local profile when impact is uncertain or for release-facing work:
 bash scripts/run-checks.sh full
 ```
 
-Selected native checks require macOS with Xcode and fail visibly when unavailable.
-Report that limitation rather than treating an unrun native check as passed.
-The full Python baseline remains:
-
-```bash
-uv run ruff format --check .
-uv run ruff check .
-uv run basedpyright
-uv run bandit -r src -q
-uv run pip-audit --local --skip-editable
-uv run pytest -q --durations=30 --durations-min=1.0
-uv run python scripts/public-release-audit.py --strict
-git diff --check
-```
-
-The duration report identifies slow tests without reducing the test selection.
-Use it to guide optimization rather than assuming the largest test file is the
-slowest.
-
-For iOS/Swift changes, use Xcode 16 or later and also run Swift package tests and the relevant Xcode build.
+Selected native checks require macOS with Xcode 16 or later. Report them as
+blocked if unavailable. Both commands include the strict public-release audit,
+even for Swift changes.
 
 ## PR Shape
+
+The PR title becomes the squash commit summary. Use Conventional Commits
+`type(scope): summary` with an optional scope, for example `fix(ios): recover pending reads`.
+Omit target versions unless the PR prepares a release.
+
+Finalize the body before opening the PR. Body edits rerun Python and iOS CI.
+Later pushes may require a fresh review because approval must cover the latest
+push. Automatic incremental review is off.
 
 Prefer small PRs that do one thing. If you are looking for safe starter work, see [`docs/contribution-ideas.md`](../docs/contribution-ideas.md). Good PRs include:
 

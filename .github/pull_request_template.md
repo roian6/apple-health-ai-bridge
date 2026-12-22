@@ -4,7 +4,7 @@
 
 ## Related issue
 
-- Closes #
+- Closes # for a resolution or Refs # for a follow-up. Link the accepted design issue for sensitive or breaking changes.
 - Leave blank only for small maintenance or documentation changes that do not need an issue.
 
 ## Privacy Boundary
@@ -18,21 +18,20 @@
 
 ## Tests
 
-- [ ] Added automated regression tests for major functionality or behavior-changing bug fixes; reproduced fixes with a failing test, or explained why no testable behavior changed.
-- [ ] Python quality, security, type, and test gates run: `uv run ruff format --check .`, `uv run ruff check .`, `uv run basedpyright`, `uv run bandit -r src -q`, `uv run pip-audit --local --skip-editable`, and `uv run pytest -q`.
-- [ ] `uv run python scripts/public-release-audit.py --strict` run if public docs, templates, assets, privacy copy, or release surfaces changed.
-- [ ] `bash scripts/swift-analysis.sh`, Swift package tests, and relevant unsigned Xcode builds run for Swift/iOS changes.
+- Local `scripts/run-checks.sh` profile and results:
+- Regression test before and after the fix, or why it doesn't apply:
+- Skipped or blocked checks and reasons:
+- Hosted CI results, if available:
 
 ## Release note
 
-- [ ] User-visible change; add the `release-note` label after maintainer triage.
-- [ ] No user-visible release note required.
-- [ ] For release-facing changes, use the [release notes template](release/release-notes-template.md) and state exact component compatibility; historical notes remain unchanged.
+- State the user-visible change or write “None”. Add `release-note` after maintainer triage for user-visible changes.
+
+For release-facing changes, use the [release notes template](https://github.com/roian6/apple-health-ai-bridge/blob/main/.github/release/release-notes-template.md) and state exact component compatibility. Leave historical notes unchanged.
 
 ## Breaking change
 
-- [ ] This is backward compatible.
-- [ ] This intentionally breaks a public contract and is linked to an accepted design issue.
+- Compatibility: confirm backward compatibility or describe the breaking change and link the accepted design issue.
 
 ## Notes
 

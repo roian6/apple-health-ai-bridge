@@ -256,6 +256,8 @@ def test_actual_runner_selects_component_tests_and_preserves_coverage(
         assert "tests/guardrails/test_repository_automation.py" in args
         assert "tests/guardrails/test_ios_app_privacy.py" in args
         assert "tests/guardrails/test_public_release_audit.py" in args
+        assert "tests/guardrails/test_public_language.py" in args
+        assert "tests/guardrails/test_governance_surfaces.py" in args
         assert "tests/mcp/test_reference_examples.py" in args
         assert "tests" not in args
         assert "tests/receiver/test_mailbox_keys_reopened.py" not in args

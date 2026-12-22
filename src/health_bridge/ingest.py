@@ -12,7 +12,7 @@ from health_bridge.storage.models import (
     failed_ingest_result,
 )
 from health_bridge.storage.records import upsert_batch_records
-from health_bridge.storage.sync_runs import insert_sync_run
+from health_bridge.storage.sync_runs import RunOrigin, insert_sync_run
 
 MALFORMED_JSON_SUMMARY = "Fixture JSON could not be decoded."
 SCHEMA_ERROR_SUMMARY = "Fixture did not match health_bridge.batch.v1 schema."
@@ -50,6 +50,8 @@ def ingest_batch(
     db_path: Path,
     batch: HealthBridgeBatchV1,
     source_name: str,
+    *,
+    origin: RunOrigin = "fixture",
 ) -> IngestResult:
     initialize_database(db_path)
     try:
@@ -58,10 +60,13 @@ def ingest_batch(
                 connection,
                 batch,
                 source_name,
+                origin=origin,
             )
     except sqlite3.Error:
         failed_result = failed_ingest_result(STORAGE_ERROR_SUMMARY)
-        _record_failed_sync_run(db_path, source_name, failed_result, batch)
+        _record_failed_sync_run(
+            db_path, source_name, failed_result, batch, origin=origin
+        )
         raise
     return committed.result
 
@@ -70,12 +75,16 @@ def ingest_batch_in_connection(
     connection: sqlite3.Connection,
     batch: HealthBridgeBatchV1,
     source_name: str,
+    *,
+    origin: RunOrigin = "fixture",
 ) -> TransactionalIngestResult:
     result = _successful_result(batch)
     upsert_batch_records(connection, batch)
     return TransactionalIngestResult(
         result=result,
-        sync_run_id=insert_sync_run(connection, source_name, result, batch),
+        sync_run_id=insert_sync_run(
+            connection, source_name, result, batch, origin=origin
+        ),
     )
 
 
@@ -125,9 +134,11 @@ def _record_failed_sync_run(
     source_name: str,
     result: IngestResult,
     batch: HealthBridgeBatchV1 | None = None,
+    *,
+    origin: RunOrigin = "fixture",
 ) -> None:
     with connect_database(db_path) as connection:
-        _ = insert_sync_run(connection, source_name, result, batch)
+        _ = insert_sync_run(connection, source_name, result, batch, origin=origin)
 
 
 def _is_malformed_json_error(exc: ValidationError) -> bool:

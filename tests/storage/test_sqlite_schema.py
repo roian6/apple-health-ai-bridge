@@ -59,6 +59,8 @@ EXPECTED_TABLES = {
     "daily_projection_records",
     "daily_projection_fences",
     "daily_projection_replays",
+    "receiver_http",
+    "receiver_service",
 }
 
 
@@ -499,6 +501,9 @@ def test_initialize_database_creates_core_tables_when_database_is_empty(
         ("012_catalogue_coverage_index",),
         ("013_mailbox_enrollment",),
         ("014_uv_raw_aggregation",),
+        ("015_receiver_diagnostics",),
+        ("016_receiver_run_origin",),
+        ("017_receiver_service_generation",),
     ]
 
 
@@ -517,7 +522,7 @@ def test_initialize_database_is_idempotent_when_called_twice(tmp_path: Path) -> 
             "select count(*) from schema_migrations",
         )
 
-    assert migration_count == 14
+    assert migration_count == 17
 
 
 def _create_legacy_sleep_revision_database(db_path: Path) -> None:
