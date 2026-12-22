@@ -160,15 +160,39 @@ def main_jobs(
             "Run Python quality and package checks",
             "Scan Git history for credentials",
             "Run selected Python checks",
-            f"Source-v1 {MERGE} 2",
+            f"Source-v1 {source} 2",
         )
         job(
             "Coverage-guided input fuzzing",
             "Replay synthetic seeds and run mutation campaigns",
-            f"Source-v1 {MERGE} 2",
+            f"Source-v1 {source} 2",
             skipped=mode not in {"python", "full", "combined"},
         )
     return jobs
+
+
+@pytest.mark.parametrize("workflow", ["ios", "python"])
+@pytest.mark.parametrize("mode", ["maintenance", "catalog"])
+def test_green_reduced_main_gate_cannot_qualify_for_release(
+    workflow: str, mode: str
+) -> None:
+    ref = "refs/heads/main"
+    run: Row = {
+        "run_attempt": 2,
+        "head_sha": SOURCE,
+        "path": f".github/workflows/{workflow}.yml",
+        "event": "push",
+    }
+    full = main_jobs(16, workflow, "full", "release", ref=ref)
+    assert Attempt(run, full).candidate(ref, "full", "release") == SOURCE
+    reduced = main_jobs(16, workflow, mode, "release", ref=ref)
+    assert reduced[1]["conclusion"] == "success"
+    with pytest.raises(EvidenceError):
+        _ = Attempt(run, reduced).candidate(ref, mode, "release")
+    # Even successful full workers cannot override a reduced gate marker.
+    full[1] = reduced[1]
+    with pytest.raises(EvidenceError):
+        _ = Attempt(run, full).candidate(ref, "full", "release")
 
 
 @pytest.mark.parametrize(

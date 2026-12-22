@@ -255,7 +255,10 @@ jobs:
         run: |
           set -eu
           [[ "$SCOPE_ATTEMPT" == "$GITHUB_RUN_ATTEMPT" ]]
-          [[ "$GITHUB_EVENT_NAME" == pull_request || "$MODE" == full ]]
+          if [[ "$GITHUB_EVENT_NAME" != pull_request && "$MODE" != full ]]; then
+            [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]]
+            [[ "$MODE" == maintenance || "$MODE" == catalog ]]
+          fi
           for result in "$SHARD_1" "$SHARD_2" "$CORE" "$APPS"; do
             bash scripts/ci-scope.sh check native "$SCOPE_RESULT" "$MODE" "$result"
           done
