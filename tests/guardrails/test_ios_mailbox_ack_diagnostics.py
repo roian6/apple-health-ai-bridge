@@ -25,8 +25,11 @@ from tests.guardrails.mailbox_publication_guard import (
     assert_failed_mailbox_publication,
     assert_successful_mailbox_publication,
 )
+from tests.guardrails.viewmodel_sources import VMSource
 
-VIEW_MODEL = Path("ios/HealthBridgeCompanion/App/HealthBridgeCompanionViewModel.swift")
+VIEW_MODEL = VMSource(
+    Path("ios/HealthBridgeCompanion/App/HealthBridgeCompanionViewModel.swift")
+)
 APP = Path("ios/HealthBridgeCompanion/App/HealthBridgeCompanionApp.swift")
 AUTOMATIC_SYNC_RUNTIME = Path(
     "ios/HealthBridgeCompanion/App/AutomaticSyncRuntime.swift"
@@ -162,7 +165,9 @@ def _assert_bootstrap_readiness(source: str, runtime: str) -> None:
         "activateAutomaticSyncIfReady()"
     )
     activate_forwarding = _region(
-        source, "private func activateAutomaticSyncIfReady(", "private func "
+        source,
+        "internal func activateAutomaticSyncIfReady(",
+        "private func performImportPairingText(",
     )
     assert (
         "automaticSyncRuntime?.activateIfReady(scheduleOutbox: scheduleOutbox)"
@@ -195,7 +200,7 @@ def _assert_shared_engine_ack_backpressure(
     work = _region(
         source,
         "private func performBackgroundRefreshWork(",
-        "private func noteAutomaticSyncQueryStarted(",
+        "internal func noteAutomaticSyncQueryStarted(",
     )
     before_payload = work.index(
         "await reconcileMailboxDeliveryIfNeeded(at: .beforePayloadGeneration)"
@@ -224,7 +229,7 @@ def _assert_shared_engine_ack_backpressure(
     )
     automatic_flush = _region(
         source,
-        "private func flushAutomaticPendingOutbox(",
+        "internal func flushAutomaticPendingOutbox(",
         "private func flushPendingOutbox(",
     )
     assert (
@@ -270,7 +275,7 @@ def _assert_retained_mailbox_reconciliation(source: str) -> None:
     mailbox_entry_end = source.index("func noteSceneLeftActive()", mailbox_entry_start)
     helper_start = source.index("private func reconcileForegroundMailboxDelivery(")
     helper_end = source.index(
-        "private func reconcileMailboxDeliveryIfNeeded(", helper_start
+        "internal func reconcileMailboxDeliveryIfNeeded(", helper_start
     )
 
     mailbox_entry = source[mailbox_entry_start:mailbox_entry_end]
@@ -314,10 +319,10 @@ def _assert_retained_mailbox_reconciliation(source: str) -> None:
     )
 
     cancellation_start = source.index(
-        "private func cancelAndAwaitForegroundPayloadTasks()"
+        "internal func cancelAndAwaitForegroundPayloadTasks()"
     )
     cancellation_end = source.index(
-        "private func drainTerminalBackgroundPayloadCancellation()", cancellation_start
+        "internal func drainTerminalBackgroundPayloadCancellation()", cancellation_start
     )
     cancellation = source[cancellation_start:cancellation_end]
     assert cancellation.index("catchUpTask?.cancel()") < cancellation.index(
@@ -401,14 +406,14 @@ def _assert_scoped_mailbox_summary(
 
 def test_manual_mailbox_ack_diagnostic_publishes_only_after_generation_check() -> None:
     source = VIEW_MODEL.read_text(encoding="utf-8")
-    target_start = source.index("private func capturePayloadDeliveryTarget()")
-    target_end = source.index("private struct PayloadDelivery {", target_start)
+    target_start = source.index("internal func capturePayloadDeliveryTarget()")
+    target_end = source.index("internal struct PayloadDelivery {", target_start)
     target_helpers = source[target_start:target_end]
     capture = target_helpers[
-        : target_helpers.index("private func requireCurrentPayloadDeliveryTarget(")
+        : target_helpers.index("internal func requireCurrentPayloadDeliveryTarget(")
     ]
     validation = target_helpers[
-        target_helpers.index("private func requireCurrentPayloadDeliveryTarget(") :
+        target_helpers.index("internal func requireCurrentPayloadDeliveryTarget(") :
     ]
     assert "let generation = settingsStore.receiverSettingsGenerationToken" in capture
     capture_tokens = swift_tokens(SwiftLexer(capture).views().structure)
@@ -439,9 +444,9 @@ def test_manual_mailbox_ack_diagnostic_publishes_only_after_generation_check() -
     assert "try requireCurrentConnectionGeneration(target.generation)" in validation
     assert "try capturePayloadDeliveryTarget() == target" in validation
 
-    helper_start = source.index("private func uploadPendingOutbox(")
+    helper_start = source.index("internal func uploadPendingOutbox(")
     helper_end = source.index(
-        "private func makeProductionMailboxDelivery()", helper_start
+        "internal func makeProductionMailboxDelivery()", helper_start
     )
     helper = source[helper_start:helper_end]
     mailbox_start = helper.index("if target.route == .mailbox")
@@ -542,7 +547,7 @@ def test_mailbox_failure_diagnostic_never_uses_arbitrary_error_text() -> None:
     failure_publisher = _region(
         source,
         "func publishMailboxDeliveryFailure(",
-        "private func publishMailboxDeliverySummary(",
+        "internal func publishMailboxDeliverySummary(",
     )
     publisher = SwiftLexer(failure_publisher).views().structure
     failure_factory = r"MailboxDeliveryDiagnosticLine\.failure\(\s*for:\s*error\b"
@@ -595,7 +600,7 @@ def test_mailbox_failure_diagnostic_never_uses_arbitrary_error_text() -> None:
     current_failures = _region(
         source,
         "var currentMailboxDeliveryFailures:",
-        "private var hasPendingManualMailboxRetry:",
+        "internal var hasPendingManualMailboxRetry:",
     )
     assert "let generation = settingsStore.receiverSettingsGenerationToken" in (
         current_failures
@@ -614,7 +619,7 @@ def test_mailbox_failure_diagnostic_never_uses_arbitrary_error_text() -> None:
     formatter = _region(
         source,
         "static func failure(",
-        "private struct ReceiverSyncProgressScope",
+        "internal struct ReceiverSyncProgressScope",
     )
     assert "itemOwnership: itemError?.ownership" in formatter
     for raw_error in ("describe(", "localizedDescription", "String(describing:"):
@@ -662,7 +667,7 @@ def test_background_delivery_uses_separate_bounded_publish_and_ack_phases() -> N
     source = VIEW_MODEL.read_text(encoding="utf-8")
     helper = _region(
         source,
-        "private func reconcileMailboxDeliveryIfNeeded(",
+        "internal func reconcileMailboxDeliveryIfNeeded(",
         "func performAutomaticSyncOpportunity(",
     )
 

@@ -2,6 +2,7 @@ from pathlib import Path
 
 from tests.guardrails.mailbox_publication_effect_contract import swift_tokens
 from tests.guardrails.mailbox_publication_guard import SwiftLexer
+from tests.guardrails.viewmodel_sources import VMSource
 
 VIEW_MODEL = Path("ios/HealthBridgeCompanion/App/HealthBridgeCompanionViewModel.swift")
 UPLOADER = Path(
@@ -16,10 +17,10 @@ FILE_OUTBOX = Path(
 
 
 def test_direct_sync_takes_exclusive_outbox_handoff_before_uploading() -> None:
-    text = VIEW_MODEL.read_text()
+    text = VMSource(VIEW_MODEL).read_text()
 
     for required in (
-        "private let directOutboxTransferGate = AsyncExclusiveAccessGate()",
+        "internal let directOutboxTransferGate = AsyncExclusiveAccessGate()",
         "directOutboxTransferRequestCount += 1",
         "await directOutboxTransferGate.acquire()",
         "await cancelBackgroundOutboxSchedulingIfNeeded()",
@@ -59,7 +60,7 @@ def test_background_event_completion_waits_for_persistent_finalization() -> None
 
 def test_build3_background_tasks_cancel_before_bootstrap() -> None:
     uploader = UPLOADER.read_text()
-    view_model = VIEW_MODEL.read_text()
+    view_model = VMSource(VIEW_MODEL).read_text()
 
     for fragment in (
         "HealthBridgeAppIdentity.legacyBackgroundUploadSessionIdentifiers",

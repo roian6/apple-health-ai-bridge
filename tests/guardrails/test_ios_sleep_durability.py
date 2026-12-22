@@ -4,9 +4,12 @@ from pathlib import Path
 import pytest
 
 from tests.guardrails.mailbox_publication_guard import SwiftLexer, swift_block_end
+from tests.guardrails.viewmodel_sources import VMSource
 
 ROOT = Path(__file__).resolve().parents[2]
-VIEW_MODEL = ROOT / "ios/HealthBridgeCompanion/App/HealthBridgeCompanionViewModel.swift"
+VIEW_MODEL = VMSource(
+    ROOT / "ios/HealthBridgeCompanion/App/HealthBridgeCompanionViewModel.swift"
+)
 CORE = (
     ROOT
     / "ios/HealthBridgeCompanion/Sources/HealthBridgeCompanionCore"
@@ -73,7 +76,7 @@ def test_index_fifo_and_sleep_publication_sync_before_retirement() -> None:
 def test_clear_pending_uploads_uses_durable_intent_and_removes_it_last() -> None:
     source = VIEW_MODEL.read_text(encoding="utf-8")
     start = source.index("func clearPendingOutbox()")
-    end = source.index("\n    private func resetPrivateSyncStateAndOutbox(", start)
+    end = source.index("\n    internal func resetPrivateSyncStateAndOutbox(", start)
     operation = source[start:end]
     expected_capture = "".join(  # noqa: FLY002
         (
@@ -185,7 +188,7 @@ def test_private_storage_preflight_precedes_bootstrap_activation_and_fifo_flush(
         "preparePrivateStorageForUploadAdmission()"
     ) < bootstrap.index("activateAutomaticSyncIfReady()")
 
-    ready_start = source.index("private var automaticSyncEnablePrerequisitesReady")
+    ready_start = source.index("internal var automaticSyncEnablePrerequisitesReady")
     ready_end = source.index("\n    var canSaveReceiverSettings", ready_start)
     assert "privateStorageAdmissionReady" in source[ready_start:ready_end]
 
@@ -206,9 +209,9 @@ def test_rejected_sleep_epoch_recovery_is_durable_before_fifo_retirement() -> No
     reset = recovery.index("manifestStore.resetSynchronizationState()")
     assert save < reserve < retire < reset
 
-    view_recovery_start = source.index("private func recoverRejectedSleepBaseline(")
+    view_recovery_start = source.index("internal func recoverRejectedSleepBaseline(")
     view_recovery_end = source.index(
-        "\n    private func uploadPendingOutbox(", view_recovery_start
+        "\n    internal func uploadPendingOutbox(", view_recovery_start
     )
     assert (
         "SleepBaselineRejectionRecovery.recover("
@@ -252,13 +255,13 @@ def test_background_sleep_conflict_body_is_recovered_before_task_finalization() 
 
 def test_transient_installation_identity_and_bootstrap_failures_are_retryable() -> None:
     source = VIEW_MODEL.read_text(encoding="utf-8")
-    assert "private let pairingStateStore: ReceiverPairingStateStore" in source
-    assert "private var sleepSourceKey: String?" in source
+    assert "internal let pairingStateStore: ReceiverPairingStateStore" in source
+    assert "internal var sleepSourceKey: String?" in source
     preflight_start = source.index(
-        "private func preparePrivateStorageForUploadAdmission()"
+        "internal func preparePrivateStorageForUploadAdmission()"
     )
     preflight_end = source.index(
-        "\n    private func recoverRejectedSleepBaseline", preflight_start
+        "\n    internal func recoverRejectedSleepBaseline", preflight_start
     )
     preflight = source[preflight_start:preflight_end]
     assert "pairingStateStore.loadOrCreateInstallationID()" in preflight
@@ -275,14 +278,14 @@ def test_nil_item_is_reconciled_by_exact_payload_before_migration() -> None:
     source = VIEW_MODEL.read_text(encoding="utf-8")
     start = source.index("private func matchingPendingSleepOutboxItems(")
     end = source.index(
-        "\n    private func preparePrivateStorageForUploadAdmission", start
+        "\n    internal func preparePrivateStorageForUploadAdmission", start
     )
     reconcile = source[start:end]
     assert reconcile.index("SleepSyncValueWork.run") < reconcile.index(
         "Data(contentsOf: item.fileURL)"
     )
     assert "Data(contentsOf: item.fileURL) == pendingTransition.payload" in reconcile
-    admission_end = source.index("private func recoverRejectedSleepBaseline", end)
+    admission_end = source.index("internal func recoverRejectedSleepBaseline", end)
     admission = source[end:admission_end]
     match = admission.index("await matchingPendingSleepOutboxItems")
     recheck = admission.index("try validate()", match)
@@ -293,23 +296,23 @@ def test_nil_item_is_reconciled_by_exact_payload_before_migration() -> None:
 
 def test_private_store_retry_recovery_and_manifest_probe_are_explicit() -> None:
     source = VIEW_MODEL.read_text(encoding="utf-8")
-    assert "private var outbox: FileOutbox?" in source
-    assert "private var sleepManifestStore: SleepSyncManifestStoring?" in source
+    assert "internal var outbox: FileOutbox?" in source
+    assert "internal var sleepManifestStore: SleepSyncManifestStoring?" in source
     assert "retryPrivateStoreInitialization()" in source
     assert "FileOutbox.beginDestructiveRecovery" in source
     assert "FileOutbox.completeConfirmedTerminalReset" in source
 
-    probe_start = source.index("private static func sleepStorageMayNeedRecovery(")
+    probe_start = source.index("internal static func sleepStorageMayNeedRecovery(")
     probe_end = source.index(
-        "\n    private func refreshPendingOutboxCount()", probe_start
+        "\n    internal func refreshPendingOutboxCount()", probe_start
     )
     probe = source[probe_start:probe_end]
     assert "store?.recoveryMayBeNeeded ?? true" in probe
     preflight_start = source.index(
-        "private func preparePrivateStorageForUploadAdmission"
+        "internal func preparePrivateStorageForUploadAdmission"
     )
     preflight_end = source.index(
-        "private func recoverRejectedSleepBaseline", preflight_start
+        "internal func recoverRejectedSleepBaseline", preflight_start
     )
     preflight = source[preflight_start:preflight_end]
     header_read = preflight.index("await sleepManifestStore.loadHeaderForSync")
@@ -332,9 +335,9 @@ def test_private_store_retry_recovery_and_manifest_probe_are_explicit() -> None:
     assert header_read < pending_read < legacy_ack < manifest_read
     assert manifest_read < hold < hold_end < ready
 
-    refresh_start = source.index("private func refreshPendingOutboxCount()")
+    refresh_start = source.index("internal func refreshPendingOutboxCount()")
     refresh_end = source.index(
-        "\n    private static func receiverSettingsAreComplete", refresh_start
+        "\n    internal static func receiverSettingsAreComplete", refresh_start
     )
     refresh = source[refresh_start:refresh_end]
     assert "outbox = nil" in refresh
@@ -344,7 +347,7 @@ def test_private_store_retry_recovery_and_manifest_probe_are_explicit() -> None:
 def test_destructive_intent_is_persisted_only_after_transfer_cancellation() -> None:
     source = VIEW_MODEL.read_text(encoding="utf-8")
     start = source.index("func clearPendingOutbox()")
-    end = source.index("\n    private func resetPrivateSyncStateAndOutbox(", start)
+    end = source.index("\n    internal func resetPrivateSyncStateAndOutbox(", start)
     operation = source[start:end]
     exclusive = operation.index("runWithExclusiveDirectOutboxTransfer")
     cancel_foreground = operation.index("cancelAndAwaitForegroundPayloadTasks")
@@ -365,7 +368,7 @@ def test_destructive_intent_is_persisted_only_after_transfer_cancellation() -> N
 
 def test_bootstrap_single_flight_keeps_attempt_identity() -> None:
     source = VIEW_MODEL.read_text(encoding="utf-8")
-    assert "private var bootstrapAttemptID: UUID?" in source
+    assert "internal var bootstrapAttemptID: UUID?" in source
     bootstrap_start = source.index("func bootstrap()")
     bootstrap_end = source.index(
         "\n    private func performBootstrap()", bootstrap_start
@@ -405,19 +408,19 @@ def test_missing_outbox_and_unreadable_sleep_journal_fail_closed_and_stay_visibl
     None
 ):
     source = VIEW_MODEL.read_text(encoding="utf-8")
-    upload_start = source.index("private func uploadPayloadsWithOutbox(")
+    upload_start = source.index("internal func uploadPayloadsWithOutbox(")
     upload_end = source.index("\n    private func enqueuePayloads(", upload_start)
     upload = source[upload_start:upload_end]
     assert "guard let outbox else" in upload
     assert "let initialItemIDs = Set(try outbox.pendingItems().map(\\.id))" in upload
 
-    refresh_start = source.index("private func refreshPendingOutboxCount()")
+    refresh_start = source.index("internal func refreshPendingOutboxCount()")
     refresh_end = source.index(
-        "\n    private static func receiverSettingsAreComplete", refresh_start
+        "\n    internal static func receiverSettingsAreComplete", refresh_start
     )
     refresh = source[refresh_start:refresh_end]
     assert "sleepStorageMayNeedRecovery()" in refresh
-    probe_start = source.index("private static func sleepStorageMayNeedRecovery(")
+    probe_start = source.index("internal static func sleepStorageMayNeedRecovery(")
     assert "store?.recoveryMayBeNeeded ?? true" in source[probe_start:refresh_start]
     core = FILE_OUTBOX.read_text(encoding="utf-8")
     hint_start = core.index("public var recoveryMayBeNeeded: Bool")
@@ -562,7 +565,7 @@ def test_non_sleep_progress_is_receiver_scoped_and_fail_closed() -> None:
 
 def test_private_storage_preflight_retries_atomic_connection_and_cursor_store() -> None:
     source = VIEW_MODEL.read_text(encoding="utf-8")
-    start = source.index("private func retryPrivateStoreInitialization()")
+    start = source.index("internal func retryPrivateStoreInitialization()")
     end = source.index("private func matchingPendingSleepOutboxItems", start)
     preflight = source[start:end]
 
@@ -630,7 +633,7 @@ def test_pairing_entry_points_stay_closed_until_private_recovery_completes() -> 
 
 def test_destructive_recovery_resets_all_progress_and_unreadable_connection() -> None:
     source = VIEW_MODEL.read_text(encoding="utf-8")
-    helper_start = source.index("private func resetPrivateSyncStateAndOutbox(")
+    helper_start = source.index("internal func resetPrivateSyncStateAndOutbox(")
     helper_end = source.index(
         "\n    private func performClearPendingOutbox(", helper_start
     )
@@ -827,7 +830,7 @@ def test_bg_task_cancellation_propagates_to_bootstrap_and_sync_children() -> Non
         ),
         app,
     )
-    lifecycle_start = source.index("private func performBackgroundRefreshSync(")
+    lifecycle_start = source.index("internal func performBackgroundRefreshSync(")
     lifecycle = source[
         lifecycle_start : source.index(
             "private func finalizeBackgroundRefresh(", lifecycle_start

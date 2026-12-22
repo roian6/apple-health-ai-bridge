@@ -161,8 +161,8 @@ def assert_single_mailbox_finalization_observation(success: str, lane: str) -> N
 def assert_live_mailbox_finalization_attribution(view_model: str) -> None:
     helper = _declaration(
         view_model,
-        "private func recordNewMailboxFinalization(",
-        "private func makeProductionMailboxDelivery()",
+        "internal func recordNewMailboxFinalization(",
+        "internal func makeProductionMailboxDelivery()",
     )
     tokens = swift_tokens(SwiftLexer(helper).views().structure)
     authority = """
