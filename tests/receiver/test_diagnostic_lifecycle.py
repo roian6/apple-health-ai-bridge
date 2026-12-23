@@ -446,11 +446,16 @@ from health_bridge.receiver.service_generation import (
 )
 db = Path(sys.argv[1])
 ticket = register_receiver_start(db)
-signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
-_, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
-resource.setrlimit(resource.RLIMIT_FSIZE, (7, hard))
-with pytest.raises(OSError):
-    receiver_generation(db, ticket, advance=True)
+limits = resource.getrlimit(resource.RLIMIT_FSIZE)
+handler = signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+try:
+    resource.setrlimit(resource.RLIMIT_FSIZE, (7, limits[1]))
+    with pytest.raises(OSError):
+        receiver_generation(db, ticket, advance=True)
+finally:
+    # Subprocess coverage writes its data during interpreter shutdown.
+    resource.setrlimit(resource.RLIMIT_FSIZE, limits)
+    signal.signal(signal.SIGXFSZ, handler)
 """
     _ = run([sys.executable, "-c", fault, str(db)], check=True, timeout=10)
     lock = tmp_path / "db.receiver.lock"

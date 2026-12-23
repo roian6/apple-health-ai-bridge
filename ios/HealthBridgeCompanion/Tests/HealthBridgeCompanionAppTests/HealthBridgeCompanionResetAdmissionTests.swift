@@ -5650,7 +5650,7 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
         )
     }
 
-    func testAutomaticSyncDiagnosticStorePersistsCancellationInIOSContainers() throws {
+    func testAutomaticSyncDiagnosticStorePersistsCancellationInIOSContainers() async throws {
         let manager = FileManager.default
         let applicationSupport = try XCTUnwrap(
             manager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -5672,6 +5672,8 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
             draft.noteCompletion(.interrupted)
 
             XCTAssertTrue(store.recordFinal(draft.record), label)
+            // This read runs behind any deferred checkpoint on the store's serial queue.
+            _ = await store.loadPresentation(timings: false)
             XCTAssertEqual(store.latestRecord?.failure?.category, .cancellation, label)
             XCTAssertEqual(probe.protectedPaths.first, root.path)
             XCTAssertEqual(probe.protectedPaths.count, 2)
