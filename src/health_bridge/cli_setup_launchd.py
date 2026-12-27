@@ -33,6 +33,27 @@ def _output(result: LaunchctlResult) -> str:
     return result.stdout
 
 
+def _schedule_override(text: str, label: str) -> bool | None:
+    """Read one print-disabled override. The Boolean names the disabled state."""
+    table = re.fullmatch(r"\s*disabled services\s*=\s*\{([^{}]*)\}\s*", text)
+    if not table:
+        raise ValueError
+    scheduled = None
+    for line in table[1].splitlines():
+        if label not in line:
+            continue
+        row = re.fullmatch(
+            r'\s*"([^"]+)"\s*=>\s*(true|false|enabled|disabled)\s*', line
+        )
+        if not row:
+            raise ValueError
+        if row[1] == label:
+            if scheduled is not None:
+                raise ValueError
+            scheduled = row[2] in {"false", "enabled"}
+    return scheduled
+
+
 def gui_available() -> bool:
     session = _adapter("health-bridge-direct-" + "0" * 32).session()
     return session.returncode == 0 and session.stdout.startswith(
@@ -84,15 +105,7 @@ class LaunchAgent:
         )
 
     def _scheduled(self, agent: LaunchctlAdapter) -> bool:
-        text = _output(agent.disabled())
-        matches = re.findall(
-            r'^\s*"' + re.escape(self.label) + r'"\s*=>\s*(\w+)', text, re.MULTILINE
-        )
-        if "disabled services" not in text or (
-            self.label in text and matches not in (["enabled"], ["disabled"])
-        ):
-            raise ValueError
-        return matches == ["enabled"]
+        return _schedule_override(_output(agent.disabled()), self.label) is True
 
     def inspect(self) -> Job:
         if self.record.uid != os.getuid() or not gui_available():

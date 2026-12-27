@@ -1,11 +1,17 @@
 """Read-only discovery of the single local installation record."""
 
+import base64
+import csv
+import hashlib
 import json
 import os
+import shlex
 import stat
+import sys
 import sysconfig
 from dataclasses import dataclass
 from enum import StrEnum
+from importlib.metadata import distributions
 from pathlib import Path
 from typing import Annotated, ClassVar, Final, Literal, Self, cast
 
@@ -21,6 +27,7 @@ from health_bridge.storage._database_lock_files import require_path_identity
 
 RECORD: Final = "installation.json"
 PENDING: Final = ".installation.pending"
+_MAX_SCRIPT: Final = 8192
 MAX_RECORD: Final = 16_384
 Identifier = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
 
@@ -124,7 +131,14 @@ class Installation(_Metadata):
     def verify(self) -> None:
         if self.canonical_home != str(home_directory()) or self.uid != os.getuid():
             raise ValueError
-        if self.executable != executable_identity():
+        # Installers replace the generated console script on every upgrade.
+        # Verify the current launcher at the same location. Keep the original
+        # inode in the receipt for explicit reconciliation of dependent files.
+        current = executable_identity()
+        if (current.path, current.device) != (
+            self.executable.path,
+            self.executable.device,
+        ):
             raise ValueError
         db = Path(self.db_identity.path)
         if (
@@ -157,11 +171,95 @@ def home_directory() -> Path:
     return home
 
 
+def _verify_script(path: Path, script: bytes) -> None:
+    # Limit discovery to this interpreter's installation, never cwd or PYTHONPATH.
+    (package,) = distributions(
+        name="apple-health-ai-bridge", path=[sysconfig.get_path("purelib")]
+    )
+    commands = [
+        item.value
+        for item in package.entry_points
+        if item.group == "console_scripts" and item.name == path.name
+    ]
+    if (
+        package.name != "apple-health-ai-bridge"
+        or package.version != __version__
+        or commands != ["health_bridge.cli:run"]
+        or b"from health_bridge.cli import run" not in script
+    ):
+        raise ValueError
+    (entry,) = [
+        item
+        for item in package.files or ()
+        if item.name == path.name
+        and Path(str(item.locate())).resolve(strict=True) == path
+    ]
+    digest = base64.urlsafe_b64encode(hashlib.sha256(script).digest()).rstrip(b"=")
+    if (
+        not entry.hash
+        or entry.hash.mode != "sha256"
+        or entry.hash.value != digest.decode()
+    ):
+        raise ValueError
+    # pip and uv use a shell trampoline for long or space-containing prefixes.
+    first, _, rest = script.partition(b"\n")
+    if first == b"#!/bin/sh":
+        match shlex.split(os.fsdecode(rest.partition(b"\n")[0])):
+            case ["exec", program, "$0", "$@"]:
+                python = Path(program)
+            case _:
+                raise ValueError
+    elif first.startswith(b"#!"):
+        python = Path(os.fsdecode(first[2:]))
+    else:
+        raise ValueError
+    if (
+        python.parent != path.parent
+        or Path(sys.executable).parent != path.parent
+        or not python.name.startswith("python")
+        or not python.samefile(sys.executable)
+    ):
+        raise ValueError
+
+
 def executable_identity() -> FileIdentity:
     path = Path(sysconfig.get_path("scripts")) / "health-bridge"
-    if not path.is_absolute() or not os.access(path, os.X_OK):
+    if (
+        path.resolve(strict=True) != path
+        or not str(path).isprintable()
+        or not os.access(path, os.X_OK)
+    ):
         raise ValueError
-    return FileIdentity.capture(path)
+    identity = FileIdentity.capture(path)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_mode & (stat.S_IWOTH | stat.S_ISUID | stat.S_ISGID)
+            or info.st_nlink != 1
+            or (info.st_dev, info.st_ino) != (identity.device, identity.inode)
+            or not 0 < info.st_size <= _MAX_SCRIPT
+        ):
+            raise ValueError
+        script = os.read(fd, info.st_size + 1)
+        if len(script) != info.st_size:
+            raise ValueError
+        try:
+            _verify_script(path, script)
+        except (AttributeError, IndexError, KeyError, TypeError, csv.Error) as exc:
+            # Malformed entry point or RECORD metadata cannot prove ownership.
+            raise ValueError from exc
+        require_path_identity(path, info)
+        if (
+            os.fstat(fd).st_ctime_ns != info.st_ctime_ns
+            or path.resolve(strict=True) != path
+        ):
+            raise ValueError
+        return identity
+    finally:
+        os.close(fd)
 
 
 def database_identity(path: Path) -> FileIdentity:

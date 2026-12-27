@@ -241,6 +241,49 @@ def verify_crypto_primitives(python: Path, *, cwd: Path) -> None:
     _ = run([str(python), "-c", CRYPTO_IMPORT], cwd=cwd)
 
 
+def verify_reinstall(uv: str, wheel: Path, venv: Path, home: Path) -> None:
+    """Reinstall the actual wheel over a saved setup in this disposable venv."""
+    python = venv_executable(venv, "python")
+    cli = venv_executable(venv, "health-bridge")
+    home.mkdir(mode=0o700)
+    save = """
+import os, secrets
+from pathlib import Path
+from health_bridge.cli_installation import (
+    Installation, database_identity, executable_identity,
+)
+from health_bridge.cli_setup_lock import setup_transaction
+from health_bridge.storage import initialize_database
+db = Path.home() / "saved.sqlite"
+with setup_transaction(db) as tx:
+    initialize_database(db)
+    tx.checkpoint(Installation(canonical_home=str(Path.home()), uid=os.getuid(),
+        installation_id=secrets.token_hex(16), executable=executable_identity(),
+        db_identity=database_identity(db), transport="direct", phase="saved"))
+"""
+    _ = run([str(python), "-I", "-c", save], cwd=home, legacy=True)
+    # Keep the original inode allocated so the test cannot pass through reuse.
+    with cli.open("rb") as original:
+        _ = run(
+            [
+                uv,
+                "pip",
+                "install",
+                "--python",
+                str(python),
+                "--reinstall",
+                "--no-deps",
+                str(wheel),
+            ],
+            cwd=home,
+        )
+        if os.path.samestat(os.fstat(original.fileno()), cli.stat()):
+            fail("reinstall did not replace the console script")
+    status = run([str(cli), "doctor", "--json"], cwd=home, legacy=True)
+    if json.loads(status.stdout)["installation"] != "saved":
+        fail("reinstall lost the saved receiver")
+
+
 def smoke_installed_wheel(wheel: Path, expected_migrations: list[str]) -> None:
     """Install the wheel cleanly and run synthetic CLI/MCP checks."""
     uv = shutil.which("uv")
@@ -258,6 +301,7 @@ def smoke_installed_wheel(wheel: Path, expected_migrations: list[str]) -> None:
         )
         verify_crypto_primitives(python, cwd=temp_root)
         _ = run([str(python), "-c", QA_RUNTIME_IMPORTS], cwd=temp_root)
+        verify_reinstall(uv, wheel, venv, temp_root / "reinstall")
         cli = venv_executable(venv, "health-bridge")
         node = shutil.which("node")
         if not node:

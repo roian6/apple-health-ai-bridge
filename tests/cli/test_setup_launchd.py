@@ -9,7 +9,7 @@ import pytest
 from health_bridge import cli_lifecycle, cli_setup_runtime
 from health_bridge import cli_setup_launchd as mac
 from health_bridge.cli_installation import inspect_installation
-from health_bridge.cli_service import arguments
+from health_bridge.cli_service import Job, arguments
 from health_bridge.cli_ui_protocol import PlanInput, PrepareInput
 from health_bridge.launchd.adapters import LaunchctlAdapter, LaunchctlResult
 from health_bridge.launchd.models import LAUNCH_AGENT_LABEL, LaunchdServiceError
@@ -50,42 +50,69 @@ def test_no_gui(agent: mac.LaunchAgent, monkeypatch: pytest.MonkeyPatch) -> None
         _ = agent.inspect()
 
 
+@pytest.mark.parametrize(
+    ("value", "scheduled"),
+    [("false", True), ("true", False), ("enabled", True), ("disabled", False)],
+)
 def test_scheduled_unloaded(
-    agent: mac.LaunchAgent, monkeypatch: pytest.MonkeyPatch
+    agent: mac.LaunchAgent,
+    monkeypatch: pytest.MonkeyPatch,
+    value: str,
+    *,
+    scheduled: bool,
 ) -> None:
     monkeypatch.setattr(
         LaunchctlAdapter,
         "inspect",
         Mock(return_value=LaunchctlResult(113, "", "Could not find service")),
     )
-    assert not agent.inspect().loaded
+    assert agent.inspect() == Job(loaded=False, scheduled=False)
+    rows = ['"other" => false', f'"{agent.label}" => {value}']
+    table = "disabled services = {\n\t" + "\n\t".join(rows) + "\n}"
+    monkeypatch.setattr(
+        LaunchctlAdapter, "disabled", Mock(return_value=LaunchctlResult(0, table, ""))
+    )
+    assert agent.inspect() == Job(loaded=False, scheduled=scheduled)
+
+
+@pytest.mark.parametrize(
+    "value", ["unknown", "1", "false extra", "true!", "", 'false\n"{label}" => true']
+)
+def test_unverified_override_is_not_absent(
+    agent: mac.LaunchAgent, monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    line = f'"{agent.label}" => {value.format(label=agent.label)}'
     monkeypatch.setattr(
         LaunchctlAdapter,
         "disabled",
         Mock(
             return_value=LaunchctlResult(
-                0, f'disabled services = {{\n"{agent.label}" => enabled\n}}', ""
+                0, "disabled services = {\n" + line + "\n}", ""
             )
         ),
     )
-    assert agent.inspect().scheduled
-    assert not agent.inspect().loaded
+    with pytest.raises(ValueError, match=r"^$"):
+        _ = agent.inspect()
 
 
-@pytest.mark.parametrize("drift", ["none", "argv", "home", "domain", "path", "label"])
-def test_exact_gui_job(
-    agent: mac.LaunchAgent, monkeypatch: pytest.MonkeyPatch, drift: str
-) -> None:
+def job_output(agent: mac.LaunchAgent, state: str) -> str:
     args = arguments(agent.record)
-    text = (
+    return (
         (
             f"gui/{os.getuid()}/{agent.label} = {{\n\tpath = {agent.path}\n"
             f"\tprogram = {args[0]}\n\targuments = {{\n\t\t"
         )
         + "\n\t\t".join(args)
         + "\n\t}\n"
-        + f"\t\tHOME => {Path.home()}\n\tstate = waiting\n}}"
+        + f"\t\tHOME => {Path.home()}\n\tstate = {state}\n}}"
     )
+
+
+@pytest.mark.parametrize("drift", ["none", "argv", "home", "domain", "path", "label"])
+def test_exact_gui_job(
+    agent: mac.LaunchAgent, monkeypatch: pytest.MonkeyPatch, drift: str
+) -> None:
+    text = job_output(agent, "waiting")
     if drift != "none":
         text = text.replace(
             {
@@ -108,9 +135,9 @@ def test_exact_gui_job(
             _ = agent.inspect()
 
 
-def test_failed_initial_bootstrap_keeps_login_disabled(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def simulated_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, fail_first: bool
+) -> tuple[Mock, list[str]]:
     local(tmp_path, monkeypatch)
     actions: list[str] = []
     monkeypatch.setattr(
@@ -118,14 +145,45 @@ def test_failed_initial_bootstrap_keeps_login_disabled(
     )
     monkeypatch.setattr(cli_lifecycle, "manager", mac.LaunchAgent)
     monkeypatch.setattr(mac, "gui_available", lambda: True)
+    unloaded = LaunchctlResult(113, "", "Could not find service")
+    inspect = Mock(return_value=unloaded)
+    monkeypatch.setattr(LaunchctlAdapter, "inspect", inspect)
+    monkeypatch.setattr(mac, "_pid_matches", Mock())
+    monkeypatch.setattr(mac.LaunchAgent, "listening", Mock(return_value=True))
     monkeypatch.setattr(
-        LaunchctlAdapter,
-        "inspect",
-        Mock(return_value=LaunchctlResult(113, "", "Could not find service")),
+        cli_setup_runtime,
+        "read_report",
+        Mock(return_value=Mock(service="recent_heartbeat")),
+    )
+    monkeypatch.setattr(
+        cli_setup_runtime, "check_installation_listener", Mock(return_value=True)
+    )
+    monkeypatch.setattr(
+        cli_setup_runtime,
+        "probe_route",
+        Mock(
+            return_value=Mock(local_health=True, route_health=True, capabilities=True)
+        ),
     )
 
+    def start(path: Path) -> LaunchctlResult:
+        if fail_first and len(actions) == 1:
+            return LaunchctlResult(5, "", "error")
+        record = inspect_installation().installation
+        assert record
+        service = mac.LaunchAgent(record)
+        assert path == service.path
+        inspect.return_value = LaunchctlResult(
+            0, job_output(service, "running\n\tpid = 42"), ""
+        )
+        return LaunchctlResult(0, "", "")
+
+    def stop() -> LaunchctlResult:
+        inspect.return_value = unloaded
+        return LaunchctlResult(0, "", "")
+
     def schedule(_adapter: LaunchctlAdapter, *, enabled: bool) -> LaunchctlResult:
-        actions.append("enabled" if enabled else "disabled")
+        actions.append("false" if enabled else "true")
         return LaunchctlResult(0, "", "")
 
     def disabled(_adapter: LaunchctlAdapter) -> LaunchctlResult:
@@ -137,8 +195,17 @@ def test_failed_initial_bootstrap_keeps_login_disabled(
 
     monkeypatch.setattr(LaunchctlAdapter, "disabled", disabled)
     monkeypatch.setattr(LaunchctlAdapter, "schedule", schedule)
-    bootstrap = Mock(return_value=LaunchctlResult(5, "", "error"))
+    monkeypatch.setattr(LaunchctlAdapter, "bootout", Mock(side_effect=stop))
+    bootstrap = Mock(side_effect=start)
     monkeypatch.setattr(LaunchctlAdapter, "bootstrap", bootstrap)
+    return bootstrap, actions
+
+
+@pytest.mark.parametrize("fail_first", [False, True])
+def test_guided_bootstrap_and_login_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, fail_first: bool
+) -> None:
+    bootstrap, actions = simulated_session(tmp_path, monkeypatch, fail_first=fail_first)
     plan = cli_setup_runtime.receiving(PlanInput(route="https", value=URL))
     result = cli_setup_runtime.receiving(
         PrepareInput(
@@ -151,16 +218,26 @@ def test_failed_initial_bootstrap_keeps_login_disabled(
             grant_confirmed=False,
         )
     )
-    assert result.state == "paused"
     bootstrap.assert_called_once()
-    assert actions == ["enabled", "disabled"]
     saved = inspect_installation().installation
     assert saved
     assert saved.receiving
-    assert saved.receiving.stopped
     service = mac.LaunchAgent(saved)
-    assert not service.inspect().scheduled
     assert (
         cast("dict[str,object]", plistlib.loads(service.path.read_bytes()))["Disabled"]
         is True
     )
+    if fail_first:
+        assert result.state == "paused"
+        assert actions == ["false", "true"]
+        assert saved.receiving.stopped
+        assert not service.inspect().scheduled
+        assert cli_lifecycle.control("start").ok
+    else:
+        assert result.state == "ready"
+        assert saved.phase == "saved"
+        assert not saved.receiving.stopped
+    assert service.inspect().scheduled
+    assert cli_lifecycle.control("stop").ok
+    assert not service.inspect().scheduled
+    assert actions == ["false", "true"] * (2 if fail_first else 1)
