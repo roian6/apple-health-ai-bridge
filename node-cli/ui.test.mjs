@@ -34,7 +34,7 @@ test("redirected input never starts an interactive check", () => {
   assert.equal(result.status, 2);
   assert.equal(result.stdout, "");
   assert.equal(result.stderr, "Guided setup needs a terminal.\n");
-  for (const action of ["doctor", "devices"]) {
+  for (const action of ["connect", "disconnect", "doctor", "devices"]) {
     const cmd = spawnSync(process.execPath, ["health-bridge.mjs", "python", "version", "help", "resume", action, ""], {
       cwd: import.meta.dirname, encoding: "utf8",
     });

@@ -10,7 +10,14 @@ from unittest.mock import Mock
 
 import pytest
 
-from health_bridge import __version__, cli, cli_lifecycle, cli_setup_runtime
+from health_bridge import (
+    __version__,
+    cli,
+    cli_lifecycle,
+    cli_setup_runtime,
+    connect_probe,
+)
+from health_bridge.cli_connections import connection
 from health_bridge.cli_devices import manage_devices
 from health_bridge.cli_doctor import diagnose
 from health_bridge.cli_events import events
@@ -21,8 +28,10 @@ from health_bridge.cli_installation import (
     inspect_installation,
 )
 from health_bridge.cli_service import arguments
-from health_bridge.cli_ui_protocol import DeviceList, PlanInput
+from health_bridge.cli_ui_protocol import ClientInput, DeviceList, PlanInput
+from health_bridge.storage import initialize_database
 from tests.cli.service_support import owned
+from tests.cli.test_connect_transactions import apply, confirm
 from tests.receiver.test_receiver_source_binding import INSTALLATION_A, TOKEN_A, pair
 
 
@@ -213,3 +222,36 @@ def test_wrong_owner_refused(
     assert inspect_installation().state == State.AMBIGUOUS
     assert not cli_lifecycle.control("restart").ok
     assert not job.actions
+
+
+@pytest.mark.parametrize("guided", [True, False])
+def test_reinstall_preserves_connection_but_requires_fresh_consent(
+    tmp_path: Path, entry: Path, monkeypatch: pytest.MonkeyPatch, *, guided: bool
+) -> None:
+    profile = tmp_path / "client.json"
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.setattr(connect_probe, "smoke", Mock(return_value=True))
+    db = tmp_path / "receiver.sqlite"
+    if guided:
+        _ = owned(tmp_path, monkeypatch)
+    else:
+        initialize_database(db)
+    selected = ClientInput(
+        client="claude-code",
+        config=str(profile),
+        host="local",
+        db="" if guided else str(db),
+    )
+    remove = selected.model_copy(update={"disconnect": True})
+    for _ in range(2):
+        assert apply(selected).state == "saved"
+        before = profile.stat()
+        old_consent = confirm(remove)
+        _ = replace_entry(entry)
+        assert connection(old_consent).state == "conflict"
+        assert connection(selected).state == "matching"
+        assert profile.stat().st_mtime_ns == before.st_mtime_ns
+        assert os.path.samestat(profile.stat(), before)
+        assert apply(remove).state == "removed"
+        assert "health-bridge" not in profile.read_text()

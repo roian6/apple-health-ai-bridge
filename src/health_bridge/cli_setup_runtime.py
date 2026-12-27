@@ -102,6 +102,7 @@ class ReceiverStatus:
     details: tuple[str, ...] = ()
     doctor: str = ""
     add: str = ""
+    connect: str = ""
     phones: int = 0
     waiting: bool = False
 
@@ -130,6 +131,7 @@ def receiving_status() -> ReceiverStatus:
         details=tuple(details(report)[1:]),
         doctor=installed_command("doctor"),
         add=installed_command("devices", "add"),
+        connect=installed_command("connect"),
         phones=report.paired_devices or 0,
         waiting=bool(report.paired_devices)
         and report.last_accepted_age_seconds is None,

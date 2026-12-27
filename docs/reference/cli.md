@@ -39,6 +39,92 @@ query returns one point with value `4321.0` and unit `count`; workouts returns o
 1920-second walking session. Daily summary returns seven days. These are synthetic
 examples. Remove your temporary directory when finished.
 
+## Local AI connections
+
+`health-bridge connect` opens a separate picker on an interactive terminal
+with Node.js 22 or newer. `health-bridge disconnect` selects a profile to
+remove a recorded entry. Confirm changes in the picker. With a client ID
+or profile flags, both commands preview changes by default and require
+`--apply` to edit a file. These flag-based commands work without Node.
+
+| Command | Inputs | Behavior |
+| --- | --- | --- |
+| `health-bridge connect` | `name` or `--client ID`, profile selection below | Preview the read-only MCP entry. Add `--apply` to save and check it. |
+| `health-bridge disconnect` | Same client and profile | Preview removal. Add `--apply` to remove only the unchanged entry recorded for that profile. |
+
+Run the client and stdio server on the computer storing the database.
+Read-only access prevents changes to Apple Health. The app can read synced
+records and its AI model provider may process answers. A hosted agent or a
+laptop cannot use a path on another computer. Over SSH, specify `--host local`
+only when the client runs on the SSH host. You can also supply this computer's
+hostname. Use `--db PATH` for an existing local database outside the saved or
+default location. Use absolute paths for all file and directory options.
+
+- **Claude Desktop** (`claude-desktop`) uses the current Mac user's Claude
+  profile. On other systems, supply `--config PATH` explicitly. Fully quit
+  (Cmd+Q on Mac) and reopen the app after saving.
+- **Claude Code** (`claude-code`) uses the top-level servers in
+  `~/.claude.json` with `--scope user`, or `.mcp.json` with
+  `--workspace PATH`. Start a new session and review the trust prompt.
+- **Grok Build (Cursor)** (`cursor`) uses `~/.cursor/mcp.json` with
+  `--scope user`, or `.cursor/mcp.json` with `--workspace PATH`.
+  Reload the local Agents Window and review its MCP settings.
+- **VS Code** (`vscode`) needs the exact local user file from **MCP: Open
+  User Configuration** via `--config PATH`, or a deliberate project
+  selection via `--workspace PATH` for `.vscode/mcp.json`.
+  Reload the window, review trust and start the server in **MCP: List Servers**.
+
+The following clients also support automatic file edits. Use `--scope user`
+for a user profile or `--workspace PATH` for a listed project profile.
+
+| Client ID | User file | Project file |
+| --- | --- | --- |
+| `codex` | `~/.codex/config.toml` | `.codex/config.toml` |
+| `chatgpt-desktop` | Same file as Codex CLI | — |
+| `hermes` | `~/.hermes/config.yaml` | — |
+| `goose` | `~/.config/goose/config.yaml` | — |
+| `opencode` | `~/.config/opencode/opencode.json` or `.jsonc` | `opencode.json` or `opencode.jsonc` |
+| `openclaw` | `~/.openclaw/openclaw.json` | — |
+| `antigravity` | `~/.gemini/config/mcp_config.json` | `.agents/mcp_config.json` (recommended) |
+| `copilot-cli` | `~/.copilot/mcp-config.json` | — |
+| `pi` | `~/.pi/agent/mcp.json` | `.pi/mcp.json` |
+| `amp` | `~/.config/amp/settings.json` | `.amp/settings.json` |
+| `factory-droid` | `~/.factory/mcp.json` | — |
+| `lm-studio` | `~/.lmstudio/mcp.json` | — |
+
+Codex CLI and ChatGPT Desktop respect `CODEX_HOME`. An equivalent entry
+remains owned by the client that created it. Hermes respects `HERMES_HOME`.
+OpenClaw uses `OPENCLAW_CONFIG_PATH` before `OPENCLAW_STATE_DIR`. OpenCode
+respects `XDG_CONFIG_HOME`, `OPENCODE_CONFIG` and `OPENCODE_CONFIG_DIR`. If
+overrides overlap, `OPENCODE_CONFIG_CONTENT` is set or both files exist,
+check which file the app reads and supply its absolute path with `--config`.
+If the picker finds both files, select **Choose the exact file now** and
+enter that path.
+Antigravity user scope grants access across projects and uses a different
+file from the Gemini CLI settings.
+
+Cherry Studio (`cherry-studio`) and Warp (`warp`) use guided manual steps.
+OpenClaw also uses manual steps for rich JSON5 or included settings. In
+these cases `connect` checks local MCP and provides the resolved fields or
+snippet. `disconnect` explains removal. Both return `state="manual"` on
+success in schema-v1 JSON and leave all files unchanged even with `--apply`.
+See the [client recipes](../clients.md) for app-specific instructions.
+
+Use `--config PATH` for an alternate user profile. Project selection implies
+`--scope project`. Keep private paths out of version control. Claude profiles
+use JSON. Cursor and VS Code also support JSON comments and trailing commas.
+After argument parsing, `--json` emits one schema-v1 result on stdout, while
+Typer option-parsing errors exit 2 with a diagnostic on stderr.
+Before applying a change the CLI prints the selected host, profile, entry
+and access notice to stderr. Existing files have an owner-only backup.
+A successful local check can read an empty store and does not test a vendor
+app or an AI response.
+
+A verified reinstall at the same location preserves recorded connections.
+If the entry was deleted or the profile was removed or replaced,
+`disconnect` can offer to clear only the old tracking record. The profile
+stays untouched and the app may still have access. Check its settings before reconnecting.
+
 ## Database and setup
 
 | Command | Inputs | Output and behavior |

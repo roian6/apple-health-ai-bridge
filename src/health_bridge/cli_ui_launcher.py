@@ -27,6 +27,7 @@ MODULES: Final = (
     "ui.mjs",
     "onboarding.mjs",
     "pairing.mjs",
+    "clients.mjs",
 )
 PACKAGES: Final = {
     "@clack/core": ("1.0.1", "dist/index.mjs", "LICENSE"),
@@ -201,15 +202,16 @@ def _without_ui(*, terminal: bool, optional: bool, action: str) -> int | None:
     return 1
 
 
-def launch(  # noqa: C901 - one isolated exec boundary for the public modes.
+def launch(  # noqa: PLR0913, C901 - one isolated exec boundary for the public modes.
     *,
     doctor: bool = False,
     implicit: bool = False,
     db: Path | None = None,
     devices: str = "",
     device_id: str = "",
+    clients: str = "",
 ) -> int | None:
-    action = (
+    action = clients or (
         "doctor"
         if doctor
         else "devices add"
@@ -259,7 +261,31 @@ def launch(  # noqa: C901 - one isolated exec boundary for the public modes.
             command,
             resume,
         ]
-        if devices:
+        if clients:
+            from health_bridge.connect_adapters import (  # noqa: PLC0415
+                ABSOLUTE,
+                ADAPTERS,
+                MAX_PATH,
+                profile_environment,
+                profile_example,
+            )
+
+            env.update(profile_environment())
+            args.extend(
+                [
+                    clients,
+                    json.dumps(
+                        {
+                            "message": ABSOLUTE,
+                            "examples": {k: profile_example(k) for k in ADAPTERS},
+                            "limit": MAX_PATH,
+                            "setup": resume,
+                            "command": installed_command(clients),
+                        }
+                    ),
+                ]
+            )
+        elif devices:
             if devices == "add":
                 device_id = resume
                 args[-1] = installed_command("devices", "add")

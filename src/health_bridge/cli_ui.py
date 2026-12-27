@@ -12,6 +12,7 @@ from health_bridge.cli_ui_protocol import (
     MAX_INPUT,
     REVISION,
     ActivateInput,
+    ClientInput,
     CloudPlan,
     ControlInput,
     DeviceList,
@@ -106,7 +107,7 @@ def _management(
 
 
 def _guided(
-    inputs: DeviceList | CloudPlan | HelperCheck,
+    inputs: ClientInput | DeviceList | CloudPlan | HelperCheck,
 ) -> dict[str, object]:
     from health_bridge.cli_devices import manage_devices  # noqa: PLC0415
     from health_bridge.cli_helper_setup import helper  # noqa: PLC0415
@@ -119,6 +120,10 @@ def _guided(
         return asdict(manage_devices(inputs))
     if not trusted_terminal():
         raise ValueError
+    if isinstance(inputs, ClientInput):
+        from health_bridge.cli_connections import connection  # noqa: PLC0415
+
+        return asdict(connection(inputs))
     if isinstance(inputs, CloudPlan):
         return asdict(cloud(inputs))
     if isinstance(inputs, HelperCheck):
@@ -172,7 +177,7 @@ def exchange(source: "BinaryIO") -> tuple[int, bytes]:
             operation, inputs = request(data)
         except (ValueError, RecursionError):
             return 2, response(None, 2)
-        if isinstance(inputs, (DeviceList, CloudPlan, HelperCheck)):
+        if isinstance(inputs, (ClientInput, DeviceList, CloudPlan, HelperCheck)):
             return 0, response(operation, 0, _guided(inputs))
         if isinstance(inputs, NetworkInput):
             return 0, response(operation, 0, _network(inputs))

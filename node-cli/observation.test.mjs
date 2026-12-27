@@ -32,9 +32,9 @@ test("silence never resets a phone or diagnoses permissions", async () => {
 
 const status = { state: "running", message: "Receiving is running", phones: 1,
   details: ["Last sync · 5m ago", "Paired phones · 1"],
-  doctor: "health-bridge doctor", add: "health-bridge devices add" };
+  doctor: "health-bridge doctor", add: "health-bridge devices add", connect: "health-bridge connect" };
 
-test("returning after pairing shows labelled actions, never a first-transfer celebration", async () => {
+test("returning after pairing or restore shows labelled actions, never a first-transfer celebration", async () => {
   for (const state of ["paired", "received", "existing_devices", "inactive"]) {
     const lines = [], calls = [];
     const show = (...rows) => lines.push(...rows);
@@ -48,7 +48,7 @@ test("returning after pairing shows labelled actions, never a first-transfer cel
     assert.equal(result, 0);
     assert.deepEqual(calls, state === "received" ? ["receiving_status", "pairing_finish", "receiving_status"] : ["receiving_status"]);
     assert.deepEqual(lines.slice(0, 3), [status.message, ...status.details]);
-    assert.deepEqual(lines.slice(-5), ["Check status", status.doctor, "Add another iPhone", status.add, "For AI client setup, see docs/clients.md."]);
+    assert.deepEqual(lines.slice(-6), ["Check status", status.doctor, "Add another iPhone", status.add, "Connect an AI client", status.connect]);
     assert.doesNotMatch(lines.join(" "), /All set!|First health data|AI client setup is separate|denied|HTTP 202/);
   }
 });
@@ -78,18 +78,18 @@ test("a changed scope or lost evidence invalidates success on rerun", async () =
   }
 });
 
-test("new pairing points to the client guide and a runnable doctor command", async () => {
+test("new pairing offers connect without starting a client picker", async () => {
   const steps = [];
   const ui = { pairingHeader() {}, pause: (code = 0) => code, safari() {}, info() {}, success() {}, wait: () => () => {}, nextStep: (hint, command) => steps.push(hint, command), end: (_, code) => code };
   const calls = [];
   const check = async name => {
     calls.push(name);
     if (name === "receiving_status") return status;
-    return { ...view, state: name === "pairing_present" ? "shown" : "received" };
+    return { ...view, connect: "health-bridge connect", state: name === "pairing_present" ? "shown" : "received" };
   };
   assert.equal(await pair({ ...view, state: "pending" }, ui, check), 0);
   assert.deepEqual(calls, ["pairing_present", "pairing_observe", "pairing_finish", "receiving_status"]);
-  assert.deepEqual(steps, ["For AI client setup, see docs/clients.md.", "health-bridge doctor"]);
+  assert.deepEqual(steps, ["Connect Claude, Codex, Antigravity, Cursor, or another AI:", "health-bridge connect"]);
 });
 
 test("stopped receivers cannot celebrate historical transfers", async () => {
@@ -154,7 +154,7 @@ for (const state of ["manual", "stopped", "unavailable", "failed"]) {
         if (state === "failed") throw new Error("Status unavailable");
         return { state, command };
       }
-      return { ...view, state: op === "pairing_present" ? "shown" : "received" };
+      return { ...view, connect: status.connect, state: op === "pairing_present" ? "shown" : "received" };
     };
     const result = await pair({ ...view, state: "pending" }, ui, check, { status });
     assert.deepEqual(calls, ["pairing_present", "pairing_observe", "pairing_finish", "receiving_status"]);
@@ -162,6 +162,6 @@ for (const state of ["manual", "stopped", "unavailable", "failed"]) {
     assert.equal(lines[0], "First health data received from your iPhone!");
     assert.match(lines[1], /future syncs/i);
     assert.equal(lines.at(-2), command);
-    assert.doesNotMatch(lines.join(" "), /All set!|docs\/clients\.md|Last transfer confirmed/);
+    assert.doesNotMatch(lines.join(" "), /All set!|health-bridge connect|Last transfer confirmed/);
   });
 }

@@ -22,7 +22,7 @@ const parse = (body, code = 0) => decode(Buffer.from(body), code, operation, ver
 test("isolated child negotiates the installed revision and reads only host facts", async () => {
   const { signal } = new AbortController();
   const capabilities = await request(python, version, "capabilities", signal);
-  assert.deepEqual(capabilities, { version, revision: 1, operations: ["capabilities", operation, "doctor", "lan_interfaces", "route_validate", "route_probe", "tailscale_preflight", "tailscale_activate", "tailscale_rollback", "service_control", "service_logs", "receiving_status", "receiving_plan", "receiving_prepare", "pairing_observe", "pairing_prepare", "pairing_renew", "pairing_present", "pairing_finish", "helper_check", "helper_install", "cloud_plan", "cloud_prepare", "devices", "remove_device"] });
+  assert.deepEqual(capabilities, { version, revision: 1, operations: ["capabilities", operation, "doctor", "lan_interfaces", "route_validate", "route_probe", "tailscale_preflight", "tailscale_activate", "tailscale_rollback", "service_control", "service_logs", "receiving_status", "receiving_plan", "receiving_prepare", "pairing_observe", "pairing_prepare", "pairing_renew", "pairing_present", "pairing_finish", "helper_check", "helper_install", "cloud_plan", "cloud_prepare", "devices", "remove_device", "client_plan", "client_apply"] });
   const facts = await request(python, version, operation, signal);
   assert.equal(facts.tty, false);
   assert.equal(facts.installation, "fresh");
@@ -77,7 +77,7 @@ test("receiving status is strictly typed and cannot include a private device lab
   const operation = "receiving_status";
   const status = { state: "running", message: "Ready", command: "",
     details: ["Paired phones · 1"], doctor: "health-bridge doctor", add: "health-bridge devices add",
-    phones: 1, waiting: true };
+    connect: "health-bridge connect", phones: 1, waiting: true };
   const read = result => decode(Buffer.from(JSON.stringify({ schema_version: 1, operation, result })), 0, operation, version);
   assert.deepEqual(read(status), status);
   for (const change of [{ state: "unknown" }, { label: "private" }, { phones: -1 },

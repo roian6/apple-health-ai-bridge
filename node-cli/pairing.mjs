@@ -50,12 +50,11 @@ function summary(status, ui, state) {
     ui.info("Open Health Bridge for AI on your iPhone, tap Allow Health Access, then Sync Now.");
   }
   for (const [description, command] of [
-    ["Check status", status.doctor], ["Add another iPhone", status.add],
+    ["Check status", status.doctor], ["Add another iPhone", status.add], ["Connect an AI client", status.connect],
   ]) {
     ui.info(description);
     ui.command(command);
   }
-  ui.info("For AI client setup, see docs/clients.md.");
   return ui.end("Receiver check complete.", 0);
 }
 
@@ -132,7 +131,8 @@ async function finish(view, ui, liveReceipt = false, health) {
     if (view.native) ui.info("If you cancelled, retry the same signed cancellation on iPhone. If keys are missing, restore the receiver backup before pairing again.");
     return ui.pause(1);
   }
-  ui.nextStep(liveReceipt ? "For AI client setup, see docs/clients.md." : "Check receiver status.", view.command);
+  if (liveReceipt && view.connect) ui.nextStep("Connect Claude, Codex, Antigravity, Cursor, or another AI:", view.connect);
+  else ui.nextStep("Check receiver status.", view.command);
   return ui.end(view.state === "received" ? "All set!" : "Paired.", 0);
 }
 

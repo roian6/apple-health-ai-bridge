@@ -277,8 +277,11 @@ def test_non_utf8_scope_never_selects_replacement_directory(
     assert not list(original.iterdir())
 
 
+@pytest.mark.parametrize("action", ["connect", "disconnect"])
 @pytest.mark.parametrize("key", ["HOME", "XDG_CONFIG_HOME"])
-def test_unrenderable_root_stops_before_node(tmp_path: Path, key: str) -> None:
+def test_unrenderable_root_stops_before_node(
+    tmp_path: Path, action: str, key: str
+) -> None:
     tmp_path.chmod(0o700)
     cli = Path(sysconfig.get_path("scripts")) / "health-bridge"
     node = tmp_path / "node"
@@ -287,7 +290,7 @@ def test_unrenderable_root_stops_before_node(tmp_path: Path, key: str) -> None:
     bad = tmp_path / "private\nfolder"
     bad.mkdir(mode=0o700)
     env = {"HOME": str(tmp_path), "PATH": str(tmp_path), key: str(bad)}
-    assert _terminal(cli, env, "devices", "add") == (
+    assert _terminal(cli, env, action) == (
         2,
         b"Use printable UTF-8 paths for HOME and XDG_CONFIG_HOME.\n",
     )

@@ -4,7 +4,7 @@ import { addedPhone, expiry, pair, presentationChoices } from "./pairing.mjs";
 import { decode, OperationError } from "./operations.mjs";
 
 const pending = { state: "pending", snapshot: "a".repeat(64),
-  expires: "2026-12-26T10:00:00Z", desktop: false, columns: 0, rows: 0, command: "health-bridge doctor", native: false };
+  expires: "2026-12-26T10:00:00Z", desktop: false, columns: 0, rows: 0, command: "health-bridge doctor", native: false, connect: "health-bridge connect" };
 
 function fixture(choices) {
   const lines = [];
@@ -129,7 +129,7 @@ for (const native of [false, true]) {
       else assert.equal(params.added, true);
     }
     assert.equal(lines.some(line => line.includes("The Mac saved")), native);
-    assert.ok(lines.includes(pending.command));
+    assert.ok(lines.includes(pending.connect));
     assert.equal(lines.at(-1), "All set!");
   });
 }
