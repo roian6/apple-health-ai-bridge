@@ -1,0 +1,160 @@
+"""Private Direct jobs in the current user's graphical session."""
+
+import os
+import plistlib
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Final
+
+from health_bridge.cli_installation import Installation
+from health_bridge.cli_service import PORT, Job, arguments, verify
+from health_bridge.cli_setup_network import local_command
+from health_bridge.launchd.adapters import LaunchctlAdapter, LaunchctlResult
+
+GUIDANCE: Final = (
+    "On Mac, check Login Items & Extensions and Firewall. For Wi-Fi, allow Local "
+    "Network access. Sleep pauses receiving. After a FileVault restart, sign in."
+)
+
+
+def _adapter(label: str) -> LaunchctlAdapter:
+    return LaunchctlAdapter(
+        launchctl=Path("/bin/launchctl"),
+        uid=os.getuid(),
+        timeout_seconds=5,
+        label=label,
+    )
+
+
+def _output(result: LaunchctlResult) -> str:
+    if result.returncode:
+        raise ValueError
+    return result.stdout
+
+
+def gui_available() -> bool:
+    session = _adapter("health-bridge-direct-" + "0" * 32).session()
+    return session.returncode == 0 and session.stdout.startswith(
+        f"gui/{os.getuid()} = {{"
+    )
+
+
+def _pid_matches(pid: int, args: list[str]) -> None:
+    result = local_command(["/bin/ps", "-ww", "-p", str(pid), "-o", "uid=,command="])
+    if (
+        pid <= 1
+        or result.code
+        or result.stdout.decode().strip().split(maxsplit=1)
+        != [str(os.getuid()), " ".join(args)]
+    ):
+        raise ValueError
+
+
+@dataclass(frozen=True, slots=True)
+class LaunchAgent:
+    record: Installation
+
+    @property
+    def label(self) -> str:
+        return f"health-bridge-direct-{self.record.service_receipt}"
+
+    @property
+    def path(self) -> Path:
+        return (
+            Path(self.record.canonical_home)
+            / "Library/LaunchAgents"
+            / (self.label + ".plist")
+        )
+
+    def content(self) -> bytes:
+        return plistlib.dumps(
+            {
+                "Label": self.label,
+                "ProgramArguments": arguments(self.record),
+                "RunAtLoad": True,
+                # Publication alone must never arm a login start.
+                "Disabled": True,
+                "ProcessType": "Background",
+                "EnvironmentVariables": {"HOME": self.record.canonical_home},
+                "Umask": 0o077,
+                "StandardOutPath": os.devnull,
+                "StandardErrorPath": os.devnull,
+            }
+        )
+
+    def _scheduled(self, agent: LaunchctlAdapter) -> bool:
+        text = _output(agent.disabled())
+        matches = re.findall(
+            r'^\s*"' + re.escape(self.label) + r'"\s*=>\s*(\w+)', text, re.MULTILINE
+        )
+        if "disabled services" not in text or (
+            self.label in text and matches not in (["enabled"], ["disabled"])
+        ):
+            raise ValueError
+        return matches == ["enabled"]
+
+    def inspect(self) -> Job:
+        if self.record.uid != os.getuid() or not gui_available():
+            raise ValueError
+        agent = _adapter(self.label)
+        scheduled = self._scheduled(agent)
+        output = agent.inspect()
+        if output.returncode and "Could not find service" in output.stderr:
+            return Job(loaded=False, scheduled=scheduled)
+        text = _output(output)
+        args = arguments(self.record)
+        if (
+            not text.startswith(f"gui/{self.record.uid}/{self.label} = {{")
+            or re.findall(r"^\s*path = (.+)$", text, re.MULTILINE) != [str(self.path)]
+            or re.findall(r"^\s*program = (.+)$", text, re.MULTILINE) != [args[0]]
+            or f"\n\t\tHOME => {self.record.canonical_home}\n" not in text
+            or "\n\targuments = {\n\t\t" + "\n\t\t".join(args) + "\n\t}" not in text
+        ):
+            raise ValueError
+        states = re.findall(r"^\tstate = (.+)$", text, re.MULTILINE)
+        pids = [m[1] for m in re.finditer(r"^\tpid = (\d+)$", text, re.MULTILINE)]
+        if states == ["running"] and len(pids) == 1:
+            pid = int(pids[0])
+            _pid_matches(pid, args)
+            return Job(loaded=True, scheduled=scheduled, pid=pid)
+        if not pids and states in (["not running"], ["waiting"], ["exited"]):
+            return Job(loaded=True, scheduled=scheduled)
+        return Job(loaded=True, scheduled=scheduled, pending=True)
+
+    def schedule(self, *, enabled: bool) -> None:
+        verify(self.record, self)
+        _ = _output(_adapter(self.label).schedule(enabled=enabled))
+
+    def run(self, job: Job, *, start: bool) -> None:
+        verify(self.record, self)
+        if job.pending or job != self.inspect():
+            raise ValueError
+        agent = _adapter(self.label)
+        if not start:
+            if job.loaded:
+                _ = _output(agent.bootout())
+        elif not job.loaded:
+            _ = _output(agent.bootstrap(self.path))
+        elif not job.pid:
+            _ = _output(agent.kickstart())
+
+    def listening(self, pid: int) -> bool:
+        args = arguments(self.record)
+        _pid_matches(pid, args)
+        result = local_command(
+            [
+                "/usr/sbin/lsof",
+                "-nP",
+                "-a",
+                "-p",
+                str(pid),
+                "-iTCP",
+                "-sTCP:LISTEN",
+                "-Fn",
+            ]
+        )
+        return (
+            result.code == 0
+            and f"n{args[-3]}:{PORT}" in result.stdout.decode().splitlines()
+        )

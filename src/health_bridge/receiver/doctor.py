@@ -18,6 +18,7 @@ from health_bridge.receiver.diagnostics import (
     Route,
     client_version,
 )
+from health_bridge.receiver.service_generation import ListenerKey, current_listener_key
 from health_bridge.storage._database_migrations import migration_was_applied
 from health_bridge.storage._query_database import connect_query_database
 from health_bridge.storage.sqlite_rows import fetch_one_int
@@ -147,6 +148,25 @@ def _read_service(connection: sqlite3.Connection, now: int, report: Report) -> N
         report.uptime_seconds = now - start
 
 
+def read_listener(db: Path) -> ListenerKey:
+    """Require an active service row and its current owner-only generation ticket."""
+    with connect_query_database(db, existing_only=True) as connection:
+        if not migration_was_applied(connection, "017_receiver_service_generation"):
+            raise ValueError
+        # A start ticket precedes the asynchronous first heartbeat. Distinguish
+        # that gap from a stopped or stale heartbeat for the current generation.
+        generation = fetch_one_int(
+            connection,
+            "select coalesce(max(generation), 0) from receiver_service",
+        )
+        key = current_listener_key(db, generation)
+        report = Report()
+        _read_service(connection, int(time.time()), report)
+        if report.service != "recent_heartbeat":
+            raise ValueError
+        return key
+
+
 def _read_http(connection: sqlite3.Connection, now: int, report: Report) -> None:
     minutes = (now // 60 - WINDOW_MINUTES, now // 60)
     rows = _HTTP.validate_python(
@@ -217,10 +237,10 @@ def _guide(report: Report) -> list[str]:
     return hints
 
 
-def read_report(db: Path) -> Report:
+def read_report(db: Path, *, existing_only: bool = False) -> Report:
     report = Report()
     try:
-        with connect_query_database(db) as connection:
+        with connect_query_database(db, existing_only=existing_only) as connection:
             now = int(time.time())
             _read_runs(connection, now, report)
             if fetch_one_int(

@@ -17,13 +17,14 @@ INSERT_SYNC_RUN_SQL = (
 )
 
 
-def insert_sync_run(
+def insert_sync_run(  # noqa: PLR0913 - explicit origin and Direct attribution
     connection: sqlite3.Connection,
     fixture_name: str,
     result: IngestResult,
     batch: HealthBridgeBatchV1 | None,
     *,
     origin: RunOrigin,
+    direct_token_id: int | None = None,
 ) -> int:
     timestamp = _utc_now()
     schema_id = None if batch is None else batch.schema_id
@@ -58,6 +59,28 @@ def insert_sync_run(
         _ = connection.execute(
             "update sync_runs set origin = ? where sync_run_id = ?",
             (origin, sync_run_id),
+        )
+    if (
+        origin == "direct"
+        and direct_token_id is not None
+        and result.status == "succeeded"
+    ):
+        # Authentication precedes this transaction. A revoked or superseded
+        # mapping cannot establish a receipt, even if the upload was accepted.
+        _ = connection.execute(
+            """update sync_runs set direct_token_id = (
+                select t.receiver_token_id from receiver_tokens t
+                join receiver_token_devices m using(receiver_token_id)
+                join receiver_devices d using(receiver_device_id)
+                join pairing_invitation_redemptions r
+                  on r.receiver_token_id=t.receiver_token_id
+                 and r.receiver_device_id=d.receiver_device_id
+                join pairing_invitations i using(pairing_invitation_id)
+                where t.receiver_token_id=? and t.revoked_at is null
+                  and d.revoked_at is null and i.transport='direct'
+                  and i.redeemed_at is not null and i.revoked_at is null
+            ) where sync_run_id=?""",
+            (direct_token_id, sync_run_id),
         )
     return sync_run_id
 

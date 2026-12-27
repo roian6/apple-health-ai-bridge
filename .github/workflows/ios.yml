@@ -254,10 +254,11 @@ jobs:
           ATTEMPTS: ${{ needs.simulator-1.outputs.attempt }}:${{ needs.simulator-2.outputs.attempt }}:${{ needs.core.outputs.attempt }}:${{ needs.apps.outputs.attempt }}
         run: |
           set -eu
-          [[ "$SCOPE_ATTEMPT" == "$GITHUB_RUN_ATTEMPT" ]]
+          # Bash 3.2 does not reliably apply errexit to standalone [[ ... ]].
+          [[ "$SCOPE_ATTEMPT" == "$GITHUB_RUN_ATTEMPT" ]] || exit 1
           if [[ "$GITHUB_EVENT_NAME" != pull_request && "$MODE" != full ]]; then
-            [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]]
-            [[ "$MODE" == maintenance || "$MODE" == catalog ]]
+            [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/main ]] || exit 1
+            [[ "$MODE" == maintenance || "$MODE" == catalog ]] || exit 1
           fi
           for result in "$SHARD_1" "$SHARD_2" "$CORE" "$APPS"; do
             bash scripts/ci-scope.sh check native "$SCOPE_RESULT" "$MODE" "$result"
@@ -265,5 +266,5 @@ jobs:
           # A green job alone cannot prove every step ran in this attempt.
           if [[ "$CORE" == success ]]; then
             n="$GITHUB_RUN_ATTEMPT"
-            [[ "$ATTEMPTS" == "$n:$n:$n:$n" ]]
+            [[ "$ATTEMPTS" == "$n:$n:$n:$n" ]] || exit 1
           fi

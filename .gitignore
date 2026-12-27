@@ -41,3 +41,7 @@ DerivedData/
 *.provisionprofile
 **/xcuserdata/
 *.xcuserstate
+
+# Generated guided CLI dependencies and wheel assets
+node_modules/
+/src/health_bridge/_clack/

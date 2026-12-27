@@ -1,6 +1,8 @@
 import os
 import stat
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 
 import pytest
 
@@ -130,6 +132,89 @@ def test_ensure_private_file_closes_fd_when_path_disappears_after_open(
     assert len(opened_fds) == 1
     with pytest.raises(OSError, match="Bad file descriptor"):
         _ = os.fstat(opened_fds[0])
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires descriptor-relative mkdir")
+def test_concurrent_private_directory_creation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / ".cache" / "apple-health-ai-bridge" / "database-locks"
+    real_mkdir = os.mkdir
+    workers = Barrier(6, timeout=10)
+
+    def simultaneous_mkdir(
+        name: str, mode: int = 0o777, *, dir_fd: int | None = None
+    ) -> None:
+        if dir_fd is not None:
+            _ = workers.wait()
+        real_mkdir(name, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "mkdir", simultaneous_mkdir)
+    with ThreadPoolExecutor(max_workers=workers.parties) as pool:
+        tasks = [
+            pool.submit(ensure_private_directory, root) for _ in range(workers.parties)
+        ]
+        for task in tasks:
+            task.result()
+    for directory in (root, root.parent, root.parent.parent):
+        assert directory.is_dir()
+        assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires descriptor-relative mkdir")
+def test_private_child_swap_refused_before_chmod(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache = tmp_path / ".cache"
+    real_open = os.open
+
+    def swapping_open(
+        name: Path | str, flags: int, *, dir_fd: int | None = None
+    ) -> int:
+        if name == cache.name:
+            assert flags & os.O_NOFOLLOW
+            _ = cache.rename(tmp_path / "original")
+            cache.mkdir()
+            cache.chmod(0o755)
+        return real_open(name, flags, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", swapping_open)
+    with pytest.raises(OSError, match="changed during open"):
+        ensure_private_directory(cache / "database-locks")
+    assert stat.S_IMODE(cache.stat().st_mode) == 0o755
+    assert not list(cache.iterdir())
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires descriptor-relative mkdir")
+@pytest.mark.parametrize("kind", ["file", "symlink", "shared"])
+def test_concurrent_unsafe_component_refused_without_repair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    cache = tmp_path / ".cache"
+    target = tmp_path / "target"
+    target.mkdir(mode=0o700)
+    real_mkdir = os.mkdir
+
+    def competing_mkdir(
+        name: str, mode: int = 0o777, *, dir_fd: int | None = None
+    ) -> None:
+        if name == cache.name:
+            if kind == "file":
+                cache.touch()
+            elif kind == "symlink":
+                cache.symlink_to(target, target_is_directory=True)
+            else:
+                real_mkdir(cache)
+                cache.chmod(0o755)
+        real_mkdir(name, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "mkdir", competing_mkdir)
+    with pytest.raises(OSError, match="changed during open"):
+        ensure_private_directory(cache / "database-locks")
+    assert not list(target.iterdir())
+    if kind == "shared":
+        assert stat.S_IMODE(cache.stat().st_mode) == 0o755
+        assert not list(cache.iterdir())
 
 
 def test_ensure_private_directory_closes_child_fd_when_fchmod_fails(

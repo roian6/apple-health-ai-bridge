@@ -1,7 +1,8 @@
 import fcntl
 import os
 import stat
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
@@ -115,6 +116,35 @@ class MailboxStorageLayout:
             raise MailboxKeyStoreError(
                 MailboxKeyStoreErrorCode.STORAGE_UNAVAILABLE
             ) from exc
+
+    @contextmanager
+    def inspect(self) -> Generator[None, None, None]:
+        """Read only a fully initialized store while the existing lock is shared."""
+        self.validate_policy()
+        for folder in (self.anchor_dir, self.state_dir, self.provisioning_dir):
+            info = folder.lstat()
+            if (
+                info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != PRIVATE_DIRECTORY_MODE
+            ):
+                raise MailboxKeyStoreError(MailboxKeyStoreErrorCode.UNSAFE_PERMISSIONS)
+        path = self.anchor_dir / LOCK_FILE
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_nlink != 1
+                or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != PRIVATE_FILE_MODE
+            ):
+                raise MailboxKeyStoreError(MailboxKeyStoreErrorCode.UNSAFE_PERMISSIONS)
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            yield
+            if not os.path.samestat(path.lstat(), info):
+                raise MailboxKeyStoreError(MailboxKeyStoreErrorCode.STALE_IDENTITY)
+        finally:
+            os.close(fd)
 
     def transaction(self) -> "MailboxStorageTransaction":
         return MailboxStorageTransaction(self)

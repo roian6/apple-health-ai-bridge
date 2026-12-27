@@ -84,6 +84,12 @@ jobs:
           version: "0.11.14"
           enable-cache: false
 
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "22.24.0"
+          package-manager-cache: false
+
       - name: Install locked dependencies
         run: uv sync --all-extras --dev --locked
 
@@ -153,10 +159,43 @@ jobs:
           CHECKS_OUTPUT_DIR: ${{ runner.temp }}/health-bridge-checks
         run: bash scripts/run-checks.sh python "$MODE"
 
+  clack:
+    permissions:
+      contents: read
+    name: Clack on Node.js ${{ matrix.node }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        node: ["24.24.0", "26.15.1"]
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: ${{ matrix.node }}
+          package-manager-cache: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        with:
+          version: "0.11.14"
+          enable-cache: false
+
+      - name: Test locked renderer
+        run: |
+          uv sync --locked --no-dev
+          npm --prefix node-cli ci --ignore-scripts --no-audit --no-fund
+          npm --prefix node-cli test
+
   checks:
     name: Python quality and package checks
     if: always()
-    needs: [scope, python-checks, fuzz]
+    needs: [scope, python-checks, fuzz, clack]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -164,6 +203,11 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Verify Clack result
+        env:
+          RESULT: ${{ needs.clack.result }}
+        run: test "$RESULT" = success
+
       - name: Verify fuzz result
         env:
           MODE: ${{ needs.scope.outputs.mode }}

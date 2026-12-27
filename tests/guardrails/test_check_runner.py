@@ -43,6 +43,7 @@ if [[ "$program" == bash && "${1:-}" == scripts/ci-scope.sh ]]; then
   printf '%s\\n' "$FAKE_SCOPE"
   exit 0
 fi
+if [[ "$program" == npm && "${3:-}" == "$FAIL_ON" ]]; then exit 23; fi
 if [[ "$program" == uname ]]; then printf 'Darwin\\n'; fi
 if [[ "$program" == xcrun && "$*" == "simctl list devices available -j" ]]; then
   if [[ "${FAIL_ON:-}" == no-phone ]]; then printf '{"devices":{}}'; exit 0; fi
@@ -170,7 +171,7 @@ def tools(tmp_path: Path) -> tuple[Mapping[str, str], Path]:
     directory = tmp_path / "bin"
     directory.mkdir()
     calls = tmp_path / "calls"
-    for name in ("uv", "bash", "uname", "swift", "xcodebuild", "xcrun"):
+    for name in ("uv", "npm", "bash", "uname", "swift", "xcodebuild", "xcrun"):
         script = directory / name
         _ = script.write_text(RECORDER)
         script.chmod(0o755)
@@ -272,7 +273,7 @@ def test_actual_runner_selects_component_tests_and_preserves_coverage(
             assert f"tests/guardrails/test_release_management.py::{name}" in args
 
 
-@pytest.mark.parametrize("failure", ["pytest", "ruff"])
+@pytest.mark.parametrize("failure", ["pytest", "ruff", "ci", "test"])
 def test_selected_python_failure_stops_before_package_success(
     tools: tuple[Mapping[str, str], Path], failure: str
 ) -> None:

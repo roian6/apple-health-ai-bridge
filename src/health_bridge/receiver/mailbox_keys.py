@@ -141,19 +141,38 @@ class MailboxKeyStore:
                     MailboxKeyStoreErrorCode.MALFORMED_STATE
                 ) from exc
 
-    def private_identity(self) -> MailboxPrivateIdentity:
+    def _observed(self) -> StoredMailboxKeys:
+        with self._layout.inspect():
+            stored, anchor, provisioning = self._load_state()
+            if stored is None or anchor is None or provisioning is None:
+                raise MailboxKeyStoreError(MailboxKeyStoreErrorCode.KEY_MATERIAL_LOST)
+            writes = required_reconciliation(stored, anchor, provisioning)
+            if writes.anchor or writes.provisioning:
+                raise MailboxKeyStoreError(MailboxKeyStoreErrorCode.STALE_IDENTITY)
+            require_active_state(stored)
+            return stored
+
+    def observe_identity(self) -> MailboxIdentity:
+        return public_identity(self._observed())
+
+    def private_identity(self, *, read_only: bool = False) -> MailboxPrivateIdentity:
+        if read_only:
+            return self._private(self._observed())
         with self._layout.transaction():
-            stored = self._active_stored_keys()
-            signing = strict_base64url_decode(
-                stored.signing_private_key, _PRIVATE_KEY_BYTES
-            )
-            agreement = strict_base64url_decode(
-                stored.agreement_private_key, _PRIVATE_KEY_BYTES
-            )
-            return MailboxPrivateIdentity(
-                signing_private_key=Ed25519PrivateKey.from_private_bytes(signing),
-                agreement_private_key=X25519PrivateKey.from_private_bytes(agreement),
-            )
+            return self._private(self._active_stored_keys())
+
+    @staticmethod
+    def _private(stored: StoredMailboxKeys) -> MailboxPrivateIdentity:
+        signing = strict_base64url_decode(
+            stored.signing_private_key, _PRIVATE_KEY_BYTES
+        )
+        agreement = strict_base64url_decode(
+            stored.agreement_private_key, _PRIVATE_KEY_BYTES
+        )
+        return MailboxPrivateIdentity(
+            signing_private_key=Ed25519PrivateKey.from_private_bytes(signing),
+            agreement_private_key=X25519PrivateKey.from_private_bytes(agreement),
+        )
 
     def revoke(self) -> MailboxKeyLifecycleSummary:
         with self._layout.transaction():

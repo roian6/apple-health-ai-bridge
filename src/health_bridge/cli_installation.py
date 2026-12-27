@@ -1,0 +1,294 @@
+"""Read-only discovery of the single local installation record."""
+
+import json
+import os
+import stat
+import sysconfig
+from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import Path
+from typing import Annotated, ClassVar, Final, Literal, Self, cast
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from health_bridge import __version__
+from health_bridge.private_files import (
+    PRIVATE_DIRECTORY_MODE,
+    PRIVATE_FILE_MODE,
+    require_private_parent,
+)
+from health_bridge.storage._database_lock_files import require_path_identity
+
+RECORD: Final = "installation.json"
+PENDING: Final = ".installation.pending"
+MAX_RECORD: Final = 16_384
+Identifier = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
+
+
+class State(StrEnum):
+    FRESH = "fresh"
+    SAVED = "saved"
+    INTERRUPTED = "interrupted"
+    RETAINED = "retained"
+    UNOWNED = "unowned_existing"
+    HISTORICAL = "historical_preview"
+    INCOMPATIBLE = "incompatible"
+    AMBIGUOUS = "ambiguous"
+
+
+class _Metadata(BaseModel):
+    model_config: ClassVar[ConfigDict] = ConfigDict(
+        strict=True, extra="forbid", frozen=True
+    )
+
+
+class FileIdentity(_Metadata):
+    path: str
+    device: int
+    inode: int
+
+    @classmethod
+    def capture(cls, path: Path) -> Self:
+        entry = path.lstat()
+        if not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1:
+            raise ValueError
+        return cls(path=str(path.absolute()), device=entry.st_dev, inode=entry.st_ino)
+
+
+class Receiving(_Metadata):
+    route: Literal["lan", "https", "tailscale"]
+    upload: str = Field(max_length=2048)
+    host: str
+    background: bool
+    stopped: bool = False
+    service_file: FileIdentity | None = None
+    pending_service: Identifier | None = None
+    create_serve: bool = False
+    route_scope: str = Field(default="", pattern=r"^([0-9a-f]{64})?$")
+    route_snapshot: str = Field(default="", pattern=r"^([0-9a-f]{64})?$")
+
+
+class PairingPage(_Metadata):
+    invitation: Identifier
+    file: FileIdentity
+    digest: str = Field(pattern=r"^[a-f0-9]{64}$")
+    modified_ns: int
+    changed_ns: int
+    created_at: str
+    expires_at: str
+    pending: bool
+    replaces: Identifier | None = None
+
+
+class Installation(_Metadata):
+    schema_version: Literal[1] = 1
+    canonical_home: str
+    uid: int
+    installation_id: Identifier
+    package_version: str = Field(
+        default=__version__, max_length=64, pattern=r"^[0-9A-Za-z.+-]*$"
+    )
+    executable: FileIdentity
+    db_identity: FileIdentity
+    transport: Literal["direct", "icloud-mailbox"]
+    phase: Literal["saved", "interrupted", "retained"]
+    service_receipt: Identifier | None = None
+    route_receipt: Identifier | None = None
+    receiving: Receiving | None = None
+    primary_phone: Identifier | None = None
+    pairing_page: PairingPage | None = None
+    added_phones: tuple[Identifier, ...] = ()
+    added_page: PairingPage | None = None
+    mailbox_binding: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    native_identity: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+
+    def selected(self, *, added: bool) -> PairingPage | None:
+        return self.added_page if added else self.pairing_page
+
+    @model_validator(mode="after")
+    def distinct_scopes(self) -> Self:
+        if self.added_page and (
+            not self.added_phones
+            or (
+                self.pairing_page
+                and self.added_page.invitation == self.pairing_page.invitation
+            )
+        ):
+            raise ValueError
+        if self.primary_phone in self.added_phones or len(
+            set(self.added_phones)
+        ) != len(self.added_phones):
+            raise ValueError
+        return self
+
+    def verify(self) -> None:
+        if self.canonical_home != str(home_directory()) or self.uid != os.getuid():
+            raise ValueError
+        if self.executable != executable_identity():
+            raise ValueError
+        db = Path(self.db_identity.path)
+        if (
+            not db.is_absolute()
+            or not str(db).isprintable()
+            or db.resolve(strict=True) != db
+        ):
+            raise ValueError
+        if self.db_identity != database_identity(Path(self.db_identity.path)):
+            raise ValueError
+
+
+@dataclass(frozen=True, slots=True)
+class Snapshot:
+    state: State
+    db: Path
+    installation: Installation | None = None
+
+
+def home_directory() -> Path:
+    home = Path.home()
+    if (
+        not home.is_absolute()
+        or home.resolve(strict=True) != home
+        or home.lstat().st_uid != os.getuid()
+        or os.getuid() != os.geteuid()
+    ):
+        raise ValueError
+    require_private_parent(home)
+    return home
+
+
+def executable_identity() -> FileIdentity:
+    path = Path(sysconfig.get_path("scripts")) / "health-bridge"
+    if not path.is_absolute() or not os.access(path, os.X_OK):
+        raise ValueError
+    return FileIdentity.capture(path)
+
+
+def database_identity(path: Path) -> FileIdentity:
+    require_private_parent(path.parent)
+    entry = path.lstat()
+    if entry.st_uid != os.getuid() or stat.S_IMODE(entry.st_mode) != PRIVATE_FILE_MODE:
+        raise ValueError
+    return FileIdentity.capture(path)
+
+
+def present(path: Path) -> bool:
+    try:
+        _ = path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def check_parent(path: Path) -> None:
+    if not path.is_absolute() or ".." in path.parts:
+        raise ValueError
+    while not present(path):
+        path = path.parent
+    require_private_parent(path)
+
+
+def config_directory() -> Path:
+    home = home_directory()
+    root = os.getenv("XDG_CONFIG_HOME")
+    folder = (Path(root) if root else home / ".config") / "health-bridge"
+    check_parent(folder)
+    if present(folder):
+        entry = folder.lstat()
+        if (
+            entry.st_uid != os.getuid()
+            or stat.S_IMODE(entry.st_mode) != PRIVATE_DIRECTORY_MODE
+        ):
+            raise ValueError
+    return folder
+
+
+def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError
+    return fields
+
+
+def read_record(folder: Path) -> bytes | None:
+    path = folder / RECORD
+    if not present(path):
+        return None
+    initial = path.lstat()
+    if (
+        not stat.S_ISREG(initial.st_mode)
+        or initial.st_nlink != 1
+        or stat.S_IMODE(initial.st_mode) != PRIVATE_FILE_MODE
+        or initial.st_uid != os.getuid()
+        or initial.st_size > MAX_RECORD
+    ):
+        raise ValueError
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        data = os.read(fd, MAX_RECORD + 1)
+        current = os.fstat(fd)
+        require_path_identity(path, current)
+        if (
+            not os.path.samestat(current, initial)
+            or current.st_ctime_ns != initial.st_ctime_ns
+            or len(data) != initial.st_size
+        ):
+            raise ValueError
+        return data
+    finally:
+        os.close(fd)
+
+
+def _discover(db: Path, *, explicit: bool) -> Snapshot:
+    folder = config_directory()
+    raw = read_record(folder)
+    foreign = any(present(folder / name) for name in ("config.json", "guided.json"))
+    if foreign:
+        return Snapshot(State.HISTORICAL if raw is None else State.AMBIGUOUS, db)
+    if present(folder / PENDING):
+        return Snapshot(State.INTERRUPTED, db)
+    if raw is not None:
+        value = cast("object", json.loads(raw.decode(), object_pairs_hook=_unique))
+        if not isinstance(value, dict):
+            raise ValueError
+        revision = cast("dict[str, object]", value).get("schema_version")
+        if type(revision) is not int:
+            raise ValueError
+        if revision != 1:
+            return Snapshot(State.INCOMPATIBLE, db)
+        record = Installation.model_validate_json(raw)
+        if "package_version" not in record.model_fields_set:
+            record = record.model_copy(update={"package_version": ""})
+        record.verify()
+        saved = Path(record.db_identity.path)
+        if not explicit or saved == db:
+            return Snapshot(State(record.phase), saved, record)
+    return _unmanaged(db, other_saved=raw is not None)
+
+
+def _unmanaged(db: Path, *, other_saved: bool) -> Snapshot:
+    check_parent(db.parent)
+    if present(db):
+        _ = database_identity(db)
+        return Snapshot(State.UNOWNED, db)
+    if other_saved or any(
+        present(Path(f"{db}{suffix}"))
+        for suffix in (
+            "-wal",
+            "-shm",
+            "-journal",
+            ".lifecycle.lock",
+            ".access.lock",
+            ".receiver.lock",
+        )
+    ):
+        return Snapshot(State.AMBIGUOUS, db)
+    return Snapshot(State.FRESH, db)
+
+
+def inspect_installation(db: Path | None = None) -> Snapshot:
+    target = (db or Path.home() / ".local/share/health-bridge/health.sqlite").absolute()
+    try:
+        return _discover(target, explicit=db is not None)
+    except (ValueError, OSError, RuntimeError):
+        return Snapshot(State.AMBIGUOUS, target)

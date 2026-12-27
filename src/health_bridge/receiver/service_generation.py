@@ -1,8 +1,10 @@
 """Durable startup order for receiver diagnostics, independent of wall time."""
 
+import hmac
 import os
+import re
 import secrets
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Final
 
@@ -112,3 +114,58 @@ def receiver_generation(db_path: Path, ticket: bytes, *, advance: bool) -> int |
         if len(ticket) != _TICKET_BYTES or ticket != latest:
             return None
         return _advance_generation(fd, generation) if advance else generation
+
+
+PROBE_HEADER: Final = "X-Health-Bridge-Probe"
+
+
+@dataclass(frozen=True, slots=True)
+class ListenerKey:
+    """Only fresh challenge and response tags go on the wire."""
+
+    ticket: bytes = field(repr=False)
+    generation: int
+    device: int
+    inode: int
+
+    def _tag(self, role: str, host: str, port: int, nonce: str) -> str:
+        scope = (
+            f"hb-listener-v1:{role}:{self.generation}:{self.device}:"
+            f"{self.inode}:{host}:{port}:{nonce}"
+        )
+        return hmac.digest(self.ticket, scope.encode(), "sha256").hex()
+
+    def challenge(self, host: str, port: int) -> tuple[str, str]:
+        nonce = secrets.token_hex(32)
+        return nonce + "." + self._tag("request", host, port, nonce), self._tag(
+            "reply", host, port, nonce
+        )
+
+    def reply(self, host: str, port: int, challenge: str) -> str | None:
+        if not re.fullmatch(r"[0-9a-f]{64}\.[0-9a-f]{64}", challenge):
+            return None
+        nonce, tag = challenge.split(".")
+        if not hmac.compare_digest(tag, self._tag("request", host, port, nonce)):
+            return None
+        return self._tag("reply", host, port, nonce)
+
+
+class ListenerPendingError(ValueError):
+    """The latest start ticket does not yet have a committed service row."""
+
+
+def current_listener_key(db: Path, generation: int) -> ListenerKey:
+    """Read the active ticket without creating or repairing lock files."""
+    plan = replace(_RECEIVER_LOCK, create=False, exclusive=False, existing_only=True)
+    with database_file_lock(db, plan) as fd:
+        if fd is None:
+            raise FileNotFoundError
+        observed, ticket = _receiver_sequence(fd)
+        if len(ticket) != _TICKET_BYTES:
+            raise ValueError
+        if observed is None or observed > generation:
+            raise ListenerPendingError
+        if generation <= 0 or generation != observed:
+            raise ValueError
+        entry = db.lstat()
+        return ListenerKey(ticket, generation, entry.st_dev, entry.st_ino)

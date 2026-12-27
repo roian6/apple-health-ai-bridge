@@ -53,6 +53,7 @@ from health_bridge.receiver.mailbox_pairing import (
     MailboxTransportUnavailableError,
 )
 from health_bridge.receiver.mailbox_runtime import MailboxRuntimeWorker
+from health_bridge.receiver.service_generation import PROBE_HEADER
 from health_bridge.receiver.tokens import (
     ReceiverTokenPrincipal,
     authenticate_receiver_token_principal,
@@ -319,7 +320,20 @@ class ReceiverRequestHandler(BaseHTTPRequestHandler):
                 "service": "health-bridge-receiver",
                 "local_first_default": True,
             },
+            extra_headers=self._probe_headers(receiver_server)
+            if isinstance(receiver_server, ReceiverHTTPServer)
+            else None,
         )
+
+    def _probe_headers(self, server: ReceiverHTTPServer) -> dict[str, str] | None:
+        challenge = self.headers.get(PROBE_HEADER)
+        if not challenge:
+            return None
+        host, port = cast("tuple[str,int]", server.server_address)
+        if host != self.client_address[0]:
+            return None
+        reply = self._recorder.listener_reply(host, port, challenge)
+        return {PROBE_HEADER: reply, "Cache-Control": "no-store"} if reply else None
 
     def do_POST(self) -> None:  # noqa: PLR0911
         path = urlparse(self.path).path

@@ -500,3 +500,18 @@ def test_direct_download_holds_before_artifact_listing(
     assert (run_route in calls) is (wrong == "run-head")
     assert not (tmp_path / "dist").exists()
     assert not (tmp_path / "record.json").exists()
+
+
+def test_release_requires_locked_renderer_before_build() -> None:
+    workflow = (ROOT / ".github/workflows/release.yml").read_text()
+    inputs = [
+        "actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38",
+        "npm --prefix node-cli ci --ignore-scripts --no-audit --no-fund",
+        "npm --prefix node-cli test",
+        "uv run python scripts/stage-clack.py",
+        "test -s src/health_bridge/_clack/manifest.json",
+        "uv build",
+        "uv run python scripts/package-smoke.py --dist-dir dist",
+    ]
+    positions = [workflow.index(step) for step in inputs]
+    assert positions == sorted(positions)

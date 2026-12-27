@@ -4,6 +4,7 @@ import fcntl
 import os
 import re
 import stat
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Annotated, ClassVar, Final, Literal, final
 
@@ -115,6 +116,16 @@ class MailboxTrustedConnectionRecord(BaseModel):
         return hbjcs1_encode(document)
 
 
+@dataclass(frozen=True, slots=True)
+class EnrollmentFacts:
+    receiver_id: bytes
+    device_id: bytes
+    binding: bytes
+    connection_generation: int
+    key_ids: tuple[bytes, ...]
+    digest: str
+
+
 @final
 class MailboxConnectionStore:
     def __init__(self, root: Path, key_store: MailboxKeyStore) -> None:
@@ -160,7 +171,9 @@ class MailboxConnectionStore:
                 fcntl.flock(descriptor, fcntl.LOCK_UN)
                 os.close(descriptor)
 
-    def load(self, mailbox_path: Path) -> DeliveryTrustedConnection:
+    def load(
+        self, mailbox_path: Path, *, read_only: bool = False
+    ) -> DeliveryTrustedConnection:
         receiver_id = mailbox_path.parent.name
         device_id = mailbox_path.name
         self._require_components(receiver_id, device_id)
@@ -170,7 +183,11 @@ class MailboxConnectionStore:
             decoded = hbjcs1_decode(encoded)
             record = MailboxTrustedConnectionRecord.model_validate(decoded)
             self._validate_record(record)
-            private = self._key_store.private_identity()
+            private = (
+                self._key_store.private_identity(read_only=True)
+                if read_only
+                else self._key_store.private_identity()
+            )
             sender_public = Ed25519PublicKey.from_public_bytes(
                 strict_base64url_decode(record.sender_signing_public_key, 32)
             )
@@ -220,6 +237,38 @@ class MailboxConnectionStore:
                 installation_id_hash=record.installation_id_hash
             ),
             sender_key_revoked=record.sender_key_revoked,
+        )
+
+    def inspect_enrollment(
+        self, mailbox_path: Path, installation: str
+    ) -> EnrollmentFacts:
+        """Only return the public facts required for matching committed receipts."""
+        trusted = self.load(mailbox_path, read_only=True)
+        if (
+            trusted.source_principal.installation_id_hash != installation
+            or trusted.device_principal.value != "installation:" + installation
+            or trusted.sender_key_revoked
+        ):
+            raise MailboxConnectionError(MailboxConnectionErrorCode.CONFLICT)
+        keys = (
+            key_id("ed25519", trusted.sender_signing_public_key.public_bytes_raw()),
+            key_id("x25519", trusted.device_agreement_public_key.public_bytes_raw()),
+            key_id(
+                "ed25519",
+                trusted.receiver_signing_private_key.public_key().public_bytes_raw(),
+            ),
+            key_id(
+                "x25519",
+                trusted.receiver_agreement_private_key.public_key().public_bytes_raw(),
+            ),
+        )
+        return EnrollmentFacts(
+            trusted.receiver_id,
+            trusted.device_id,
+            trusted.opaque_binding.value,
+            trusted.connection_generation,
+            tuple(bytes.fromhex(value) for value in keys),
+            trusted.enrollment_digest(),
         )
 
     def lock_path(self, mailbox_path: Path) -> Path:
@@ -303,6 +352,7 @@ def _acquire_connection_record_lock(path: Path) -> int:
 
 
 __all__ = [
+    "EnrollmentFacts",
     "MailboxConnectionError",
     "MailboxConnectionErrorCode",
     "MailboxConnectionStore",

@@ -800,3 +800,24 @@ def test_setup_rejects_zero_receiver_bind_port_before_private_side_effects(
     assert "65535" in completed.stderr
     assert not db_path.exists()
     assert not setup_page.exists()
+
+
+def test_bare_setup_non_tty_still_requires_legacy_options(tmp_path: Path) -> None:
+    cli = Path(sys.executable).with_name("health-bridge")
+    result = run(
+        [str(cli), "setup"],
+        cwd=tmp_path,
+        env={"HOME": str(tmp_path), "PATH": ""},
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=8,
+    )
+    assert result.returncode == 2
+    interactive, flags = result.stderr.splitlines()
+    assert "interactive terminal" in interactive
+    assert "Node.js 22+" in interactive
+    assert "--receiver-url" in flags
+    assert "without Node" in flags
+    assert "Missing option" not in result.stderr
+    assert not list(tmp_path.iterdir())

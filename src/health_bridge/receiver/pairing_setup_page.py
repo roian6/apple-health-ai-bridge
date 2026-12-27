@@ -1,33 +1,73 @@
 # pyright: reportMissingTypeStubs=false, reportUnknownArgumentType=false, reportUnknownMemberType=false, reportUnknownVariableType=false
 
+import base64
 import html
 from io import BytesIO
 from typing import Final
 
 import segno
 
+from health_bridge.receiver.invitations import (
+    INVITATION_SECRET_BYTES,
+    INVITATION_SECRET_PREFIX,
+)
 from health_bridge.receiver.pairing import (
     ReceiverPairingBundle,
     ReceiverPairingInvitationBundle,
+    pairing_deep_link,
 )
 
 SETUP_PAGE_TITLE: Final = "HealthBridge Companion Pairing"
 SETUP_PAGE_DELETE_NOTICE: Final = "Delete this setup page after pairing."
 
 
+def direct_qr_fits(upload: str, redeem: str) -> bool:
+    """Use the real wire encoder without allocating an invitation or credential."""
+    placeholder = base64.urlsafe_b64encode(bytes(INVITATION_SECRET_BYTES)).rstrip(b"=")
+    bundle = ReceiverPairingInvitationBundle(
+        invitation_id="",
+        invitation_code="",
+        label="iPhone",
+        receiver_url=upload,
+        redeem_url=redeem,
+        invitation_secret=INVITATION_SECRET_PREFIX + placeholder.decode("ascii"),
+        created_at="",
+        expires_at="2000-01-01T00:20:00Z",
+    )
+    try:
+        _ = segno.make_qr(pairing_deep_link(bundle), error="m")
+    except segno.DataOverflowError:
+        return False
+    return True
+
+
 def render_pairing_setup_page(
     bundle: ReceiverPairingBundle | ReceiverPairingInvitationBundle,
     pairing_url: str,
+    *,
+    guided: bool = False,
 ) -> str:
     if isinstance(bundle, ReceiverPairingInvitationBundle):
-        return _render_invitation_setup_page(bundle, pairing_url)
+        return _render_invitation_setup_page(bundle, pairing_url, guided=guided)
     return _render_legacy_setup_page(bundle, pairing_url)
 
 
 def _render_invitation_setup_page(
     bundle: ReceiverPairingInvitationBundle,
     pairing_url: str,
+    *,
+    guided: bool,
 ) -> str:
+    title = "Apple Health AI Bridge" if guided else SETUP_PAGE_TITLE
+    heading = "Connect your iPhone" if guided else "Connect HealthBridge Companion"
+    instructions = (
+        (
+            "Install Health Bridge for AI. Scan with iPhone Camera. "
+            "Tap the banner, then tap Connect."
+        )
+        if guided
+        else "Open this page on a trusted screen, then scan the QR code."
+    )
     qr_svg = _pairing_qr_svg(pairing_url)
     escaped_label = html.escape(bundle.label, quote=True)
     escaped_receiver_url = html.escape(
@@ -42,7 +82,7 @@ def _render_invitation_setup_page(
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{SETUP_PAGE_TITLE}</title>
+  <title>{title}</title>
   <style>
     :root {{ color-scheme: light dark; font-family: -apple-system, sans-serif; }}
     * {{ box-sizing: border-box; }}
@@ -87,9 +127,9 @@ def _render_invitation_setup_page(
 <body>
   <main>
     <p class="eyebrow">Temporary invitation · single use</p>
-    <h1>Connect HealthBridge Companion</h1>
+    <h1>{heading}</h1>
     <h2>Scan with iPhone Camera</h2>
-    <p>Open this page on a trusted screen, then scan the QR code.</p>
+    <p>{instructions}</p>
     <div class="qr-shell">
       <div class="qr" aria-label="Pairing QR code">{qr_svg}</div>
     </div>
@@ -139,6 +179,14 @@ def _render_invitation_setup_page(
                 "and a compatible companion and receiver helper.</p>"
             )
             + page[stop:]
+        )
+    elif guided:
+        page = (
+            page.replace('<section class="fallback">', '<details class="fallback">')
+            .replace(
+                "<h2>Use a code instead</h2>", "<summary>Use a code instead</summary>"
+            )
+            .replace("</section>", "</details>")
         )
     return page
 
@@ -348,3 +396,20 @@ def _pairing_qr_svg(pairing_url: str) -> str:
         omitsize=True,
     )
     return buffer.getvalue().decode("utf-8")
+
+
+def terminal_qr(pairing_url: str, *, color: bool) -> tuple[str, int, int]:
+    """One cell per column, two vertical modules per cell, two quiet modules."""
+    symbol = segno.make_qr(pairing_url, error="l", boost_error=False)
+    matrix = [bytes(row) for row in symbol.matrix_iter(border=2)]
+    width = len(matrix)
+    matrix.append(bytes(width))
+    lines: list[str] = []
+    for row in range(0, width, 2):
+        line = "".join(
+            " ▄▀█"[2 * above + below]
+            for above, below in zip(matrix[row], matrix[row + 1], strict=True)
+        )
+        lines.append(" " + (f"\x1b[30;47m{line}\x1b[0m" if color else line))
+    # One cell on each edge, three instruction rows, spinner and cursor.
+    return "\n".join(lines) + "\n", width + 2, len(lines) + 5

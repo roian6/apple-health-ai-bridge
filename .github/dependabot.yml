@@ -13,3 +13,10 @@ updates:
       interval: "monthly"
     # Keep security updates enabled while suppressing routine version PRs.
     open-pull-requests-limit: 0
+
+  - package-ecosystem: "npm"
+    directory: "/node-cli"
+    schedule:
+      interval: "monthly"
+    # Keep security updates enabled while suppressing routine version PRs.
+    open-pull-requests-limit: 0

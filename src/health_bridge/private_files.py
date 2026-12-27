@@ -43,6 +43,38 @@ def _missing_directory_chain(path: Path) -> tuple[Path, list[str]]:
     return current, list(reversed(missing))
 
 
+def _open_private_child(parent_fd: int, path: Path, flags: int) -> int:
+    try:
+        os.mkdir(path.name, PRIVATE_DIRECTORY_MODE, dir_fd=parent_fd)
+    except FileExistsError:
+        # Another first-use worker may have created this component. Never
+        # change its permissions to make an unsafe directory acceptable.
+        created = False
+    else:
+        created = True
+
+    before = path.lstat()
+    if not stat.S_ISDIR(before.st_mode):
+        _raise_path_changed(path)
+    fd = os.open(path.name, flags, dir_fd=parent_fd)
+    try:
+        opened = os.fstat(fd)
+        if opened.st_uid != os.geteuid() or not os.path.samestat(before, opened):
+            _raise_path_changed(path)
+        if created:
+            os.fchmod(fd, PRIVATE_DIRECTORY_MODE)
+        current = path.lstat()
+        if (
+            not os.path.samestat(current, opened)
+            or stat.S_IMODE(current.st_mode) != PRIVATE_DIRECTORY_MODE
+        ):
+            _raise_path_changed(path)
+    except OSError:
+        os.close(fd)
+        raise
+    return fd
+
+
 def _create_private_directory_chain_posix(parent: Path, names: list[str]) -> None:
     directory_flags = (
         os.O_RDONLY
@@ -52,18 +84,11 @@ def _create_private_directory_chain_posix(parent: Path, names: list[str]) -> Non
     )
     directory_fd = os.open(parent, directory_flags)
     try:
+        if not os.path.samestat(parent.lstat(), os.fstat(directory_fd)):
+            _raise_path_changed(parent)
         for name in names:
-            try:
-                os.mkdir(name, PRIVATE_DIRECTORY_MODE, dir_fd=directory_fd)
-            except FileExistsError as exc:
-                msg = f"private directory path changed while creating: {name}"
-                raise OSError(msg) from exc
-            child_fd = os.open(name, directory_flags, dir_fd=directory_fd)
-            try:
-                os.fchmod(child_fd, PRIVATE_DIRECTORY_MODE)
-            except OSError:
-                os.close(child_fd)
-                raise
+            parent /= name
+            child_fd = _open_private_child(directory_fd, parent, directory_flags)
             os.close(directory_fd)
             directory_fd = child_fd
     finally:

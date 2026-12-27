@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, TypeAlias, final
 
 from pydantic import ValidationError
@@ -38,6 +38,7 @@ class BatchAcceptanceInput:
 class PreparedBatch:
     exact_bytes: bytes
     batch: HealthBridgeBatchV1
+    direct_token_id: int | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,7 +72,13 @@ class BatchAcceptanceCore:
             _ = parse_observations(bound)
         except (ValidationError, ProjectionObservationInvalidError):
             return BatchPayloadInvalid()
-        return PreparedBatch(exact_bytes=value.exact_bytes, batch=bound)
+        return PreparedBatch(
+            exact_bytes=value.exact_bytes,
+            batch=bound,
+            direct_token_id=value.principal.token_id
+            if value.principal.is_device_bound
+            else None,
+        )
 
     @staticmethod
     def commit(
@@ -79,7 +86,13 @@ class BatchAcceptanceCore:
         prepared: PreparedBatch,
         source_name: str,
     ) -> IngestResult:
-        return ingest_batch(db_path, prepared.batch, source_name, origin="direct")
+        return ingest_batch(
+            db_path,
+            prepared.batch,
+            source_name,
+            origin="direct",
+            direct_token_id=prepared.direct_token_id,
+        )
 
     @staticmethod
     def commit_in_connection(

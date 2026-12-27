@@ -20,6 +20,8 @@ from health_bridge.launchd.models import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from health_bridge.launchd.adapters import LaunchctlAdapter
 
 _HEALTH_CODES: Final = {
@@ -80,8 +82,10 @@ def restart_launch_agent(
 def install_launch_agent(
     request: LaunchdServiceRequest,
     adapter: LaunchctlAdapter,
+    *,
+    bind: Callable[[LaunchdServiceCode, str], None] | None = None,
 ) -> LaunchdServiceResult:
-    with launch_agent_artifact_transaction(request) as written:
+    with launch_agent_artifact_transaction(request, bind=bind) as written:
         if written.code is LaunchdServiceCode.ALREADY_INSTALLED:
             current = adapter.inspect()
             if current.returncode == 0:

@@ -418,8 +418,8 @@ def _numeric_http_notice(
     return notice + compatibility_notice
 
 
-def _validated_url_port(request: SetupRequest, parsed: SplitResult) -> int | None:
-    if not MIN_RECEIVER_PORT <= request.receiver_port <= MAX_RECEIVER_PORT:
+def _validated_url_port(receiver_port: int, parsed: SplitResult) -> int | None:
+    if not MIN_RECEIVER_PORT <= receiver_port <= MAX_RECEIVER_PORT:
         message = "Receiver bind port must be between 1 and 65535."
         raise ValueError(message)
     try:
@@ -433,10 +433,13 @@ def _validated_url_port(request: SetupRequest, parsed: SplitResult) -> int | Non
     return url_port
 
 
-def _setup_transport_notice(request: SetupRequest) -> str:
-    parsed = urlsplit(request.receiver_url)
+def validate_receiver_route(
+    receiver_url: str, receiver_host: str, receiver_port: int
+) -> SplitResult:
+    """Validate the shared URL and bind rules without discovery or setup."""
+    parsed = urlsplit(receiver_url)
     host = parsed.hostname
-    url_port = _validated_url_port(request, parsed)
+    url_port = _validated_url_port(receiver_port, parsed)
     if parsed.scheme not in {"http", "https"} or host is None:
         message = "Receiver URL must use http or https and include a host."
         raise ValueError(message)
@@ -468,7 +471,7 @@ def _setup_transport_notice(request: SetupRequest) -> str:
     if (
         parsed.scheme == "http"
         and _is_direct_local_host(host)
-        and _is_loopback_host(request.receiver_host)
+        and _is_loopback_host(receiver_host)
     ):
         message = (
             "A direct LAN receiver URL cannot use a loopback-only bind. Set "
@@ -478,7 +481,7 @@ def _setup_transport_notice(request: SetupRequest) -> str:
     if (
         parsed.scheme == "http"
         and _is_direct_local_host(host)
-        and (url_port if url_port is not None else 80) != request.receiver_port
+        and (url_port if url_port is not None else 80) != receiver_port
     ):
         message = (
             "A direct LAN HTTP receiver URL must use the same port as "
@@ -486,6 +489,14 @@ def _setup_transport_notice(request: SetupRequest) -> str:
             "is intentionally routing to the receiver."
         )
         raise ValueError(message)
+    return parsed
+
+
+def _setup_transport_notice(request: SetupRequest) -> str:
+    parsed = validate_receiver_route(
+        request.receiver_url, request.receiver_host, request.receiver_port
+    )
+    host = parsed.hostname or ""
     address = _parsed_ip(host)
     numeric_notice = _numeric_http_notice(
         request,
@@ -503,7 +514,7 @@ def _setup_transport_notice(request: SetupRequest) -> str:
     return "Verify this receiver URL is reachable from the iPhone before pairing."
 
 
-def _local_receiver_health_url(receiver_host: str, receiver_port: int) -> str:
+def local_receiver_health_url(receiver_host: str, receiver_port: int) -> str:
     address = _parsed_ip(receiver_host)
     if isinstance(address, ipaddress.IPv4Address):
         health_host = "127.0.0.1" if address.is_unspecified else str(address)
@@ -513,6 +524,9 @@ def _local_receiver_health_url(receiver_host: str, receiver_port: int) -> str:
     else:
         health_host = receiver_host
     return f"http://{health_host}:{receiver_port}/health"
+
+
+_local_receiver_health_url = local_receiver_health_url
 
 
 def build_setup_manifest(request: SetupRequest) -> SetupManifest:
@@ -562,7 +576,7 @@ def build_setup_manifest(request: SetupRequest) -> SetupManifest:
                 request.icloud_container_identifier,
             )
         )
-    local_receiver_health_url = _local_receiver_health_url(
+    local_health_url = local_receiver_health_url(
         request.receiver_host,
         request.receiver_port,
     )
@@ -626,7 +640,7 @@ def build_setup_manifest(request: SetupRequest) -> SetupManifest:
             ),
             (
                 'On the receiver host, require {"status":"ok"} from the local '
-                f"health check at {local_receiver_health_url}."
+                f"health check at {local_health_url}."
             ),
             (
                 "On the physical iPhone, require the same response from the exact "

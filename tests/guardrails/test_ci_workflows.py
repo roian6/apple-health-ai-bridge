@@ -40,7 +40,8 @@ def test_ci_workflows_use_minimal_permissions_and_immutable_actions() -> None:
     for workflow in workflows:
         text = workflow.read_text()
         assert "permissions:\n  contents: read" in text
-        assert "npm" not in text.lower()
+        if workflow == IOS_WORKFLOW:
+            assert "npm" not in text.lower()
         uses_lines = [line for line in text.splitlines() if "uses:" in line]
         assert uses_lines
         assert all(PINNED_ACTION.match(line) for line in uses_lines)
@@ -64,6 +65,9 @@ def test_python_ci_runs_all_release_facing_python_gates() -> None:
         "uv run python scripts/public-release-audit.py --strict",
         "uv run ruff format --check .",
         "uv run ruff check .",
+        "npm --prefix node-cli ci --ignore-scripts --no-audit --no-fund",
+        "npm --prefix node-cli test",
+        "uv run python scripts/stage-clack.py",
         "uv run basedpyright",
         "uv run bandit -r src -q",
         "uv run pip-audit --local --skip-editable",
@@ -168,8 +172,9 @@ def test_dependabot_keeps_security_updates_without_version_prs() -> None:
     assert "version: 2" in text
     assert 'package-ecosystem: "pip"' in text
     assert 'package-ecosystem: "github-actions"' in text
-    assert text.count('interval: "monthly"') == 2
-    assert text.count("open-pull-requests-limit: 0") == 2
+    assert 'package-ecosystem: "npm"\n    directory: "/node-cli"' in text
+    assert text.count('interval: "monthly"') == 3
+    assert text.count("open-pull-requests-limit: 0") == 3
     assert "cooldown:" not in text
     assert "groups:" not in text
 
@@ -239,7 +244,7 @@ def test_required_gate_executes_actual_dependency_result_contract(
     workers = NATIVE_RESULTS if path == IOS_WORKFLOW else {"WORKER_RESULT": worker_id}
     dependencies = ["scope", *workers.values()]
     if path == PYTHON_WORKFLOW:
-        dependencies.append("fuzz")
+        dependencies.extend(["fuzz", "clack"])
     assert gate["needs"] == dependencies
     steps = [required_object(step) for step in required_list(gate["steps"])]
     cancelled = next(step for step in steps if step.get("if") == "cancelled()")
@@ -340,6 +345,7 @@ def test_native_push_gate_rejects_one_bad_worker_or_incomplete_attempt() -> None
 
     assert passed()
     assert not passed(SCOPE_ATTEMPT="1")
+    assert not passed(SCOPE_ATTEMPT="")
     for index, key in enumerate(NATIVE_RESULTS):
         for bad in ("failure", "cancelled", "skipped", ""):
             assert not passed(**{key: bad})
@@ -351,6 +357,7 @@ def test_native_push_gate_rejects_one_bad_worker_or_incomplete_attempt() -> None
     for mode in ("maintenance", "catalog"):
         assert passed(MODE=mode, **skipped)
         assert not passed(MODE=mode, SCOPE_ATTEMPT="1", **skipped)
+        assert not passed(MODE=mode, SCOPE_ATTEMPT="", **skipped)
         assert not passed(MODE=mode, GITHUB_REF="refs/tags/ios-v1", **skipped)
         assert not passed(MODE=mode, GITHUB_EVENT_NAME="schedule", **skipped)
         assert not passed(MODE=mode, **{**skipped, "CORE": "failure"})
@@ -516,3 +523,24 @@ echo fixture-run/attempts/2
     assert fallback["if"] == "steps.native.outputs.qualified != 'true'"
     assert fallback["working-directory"] == "."
     assert fallback["run"] == "bash scripts/run-checks.sh native full"
+
+
+@pytest.mark.parametrize("result", ["success", "failure", "cancelled", "skipped"])
+def test_python_aggregate_requires_clack_matrix(result: str) -> None:
+    jobs = required_object(_workflow(PYTHON_WORKFLOW)["jobs"])
+    worker = required_object(jobs["clack"])
+    assert worker["permissions"] == {"contents": "read"}
+    assert "continue-on-error" not in worker
+    assert "if" not in worker
+    steps = required_list(required_object(jobs["checks"])["steps"])
+    check = next(
+        required_object(s)
+        for s in steps
+        if required_object(s)["name"] == "Verify Clack result"
+    )
+    assert check["env"] == {"RESULT": "${{ needs.clack.result }}"}
+    assert "if" not in check
+    verdict = subprocess.run(
+        ["bash", "-ec", str(check["run"])], env={"RESULT": result}, check=False
+    )
+    assert (verdict.returncode == 0) == (result == "success")

@@ -112,6 +112,9 @@ run_python() {
   uv run python scripts/public-release-audit.py --strict
   uv run ruff format --check .
   uv run ruff check .
+  npm --prefix node-cli ci --ignore-scripts --no-audit --no-fund
+  npm --prefix node-cli test
+  uv run python scripts/stage-clack.py
   if [[ "$mode" == draft ]]; then run_tests; return; fi
   uv run basedpyright
   uv run bandit -r src -q
@@ -469,7 +472,7 @@ case "$1" in
     case "$scratch/" in
       "$root/"*) printf 'Temporary directory must be outside checkout\n' >&2; exit 1 ;;
     esac
-    mkdir -p "$scratch/home" "$scratch/tmp" "$scratch/cache"
+    mkdir -m 700 "$scratch/home" "$scratch/tmp" "$scratch/cache"
     export TMPDIR="$scratch/tmp" XDG_CACHE_HOME="$scratch/cache"
     (
       export HOME="$scratch/home"

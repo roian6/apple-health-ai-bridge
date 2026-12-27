@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Final, final
 
 from health_bridge.receiver.diagnostic_log import DiagnosticLog
 from health_bridge.receiver.service_generation import (
+    ListenerKey,
     receiver_generation,
     register_receiver_start,
 )
@@ -171,10 +172,13 @@ class ReceiverDiagnostics:
 
     def __init__(self, db: Path) -> None:
         self.db_path = db
+        self._database: tuple[int, int] | None = None
         self._ticket: bytes | None = None
         self._generation: int | None = None
         with suppress(OSError):
             self._ticket = register_receiver_start(db)
+            info = db.lstat()
+            self._database = (info.st_dev, info.st_ino)
         self._started = int(time.time())
         self._pulse = self._started
         self._next_heartbeat = 0.0
@@ -193,6 +197,18 @@ class ReceiverDiagnostics:
         self._log = DiagnosticLog()
         self._thread = Thread(target=self._run, daemon=True)
         self._thread.start()
+
+    def listener_reply(self, host: str, port: int, challenge: str) -> str | None:
+        if (
+            not self._database
+            or self._generation is None
+            or self._ticket is None
+            or self._stop.is_set()
+            or self._cancelled.is_set()
+        ):
+            return None
+        key = ListenerKey(self._ticket, self._generation, *self._database)
+        return key.reply(host, port, challenge)
 
     def accepted(
         self,
