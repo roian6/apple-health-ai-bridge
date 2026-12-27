@@ -157,7 +157,7 @@ try:
     assert output.rfind(b"\x1b[?25h") > output.rfind(b"\x1b[?25l")
     assert b"First health data received from your iPhone!" in output
     assert b"Receiving has stopped" in output and b"future syncs" in output
-    assert b"All set!" not in output and b"docs/clients.md" not in output
+    assert b"All set!" not in output and b"health-bridge connect" not in output
     assert os.waitstatus_to_exitcode(status) == 1
     assert b"First sync saved. Restart receiving to continue." in output
     expected = "health-bridge start" if background else shlex.join(

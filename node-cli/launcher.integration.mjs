@@ -1,7 +1,7 @@
 // Exercise the installed public entry in a real controlling PTY, outside the checkout.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
@@ -17,8 +17,30 @@ const node = join(bin, "node");
 const env = { HOME: home, PATH: bin, TERM: "xterm-256color", LANG: "C.UTF-8" };
 
 const harness = String.raw`
-import errno, os, pty, signal, sys, termios, time
+import errno, json, os, pty, signal, sys, termios, time
+from pathlib import Path
+
+def edit_published_profile():
+    # The real MCP probe runs between publication and the final profile read.
+    # Simulate another editor saving a preference while retaining the entry.
+    path = Path.home() / ".claude.json"
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        profile = json.loads(path.read_text())
+        if "health-bridge" in profile.get("mcpServers", {}):
+            profile["theme"] = "dark"
+            edited = path.with_suffix(".edited")
+            with edited.open("x") as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                json.dump(profile, stream)
+            edited.replace(path)
+            return
+        time.sleep(0.005)
+    raise AssertionError("Profile was never published")
+
 cli, cols, interrupt, *args = sys.argv[1:]
+edit = interrupt == "SSH_EDIT"
+if edit: interrupt = "SSH_LOCAL"
 pid, fd = pty.fork()
 if not pid:
     termios.tcsetwinsize(0, (24, int(cols)))
@@ -32,12 +54,36 @@ if interrupt=="PROMPT":
 if interrupt=="SAVED_MANUAL":
     steps=[(b"Check the receiver",b"\x1b[B\r")]
     interrupt=""
+if interrupt=="PROFILE":
+    steps=[(b"Connect a local AI app",b"\x1b[B"*5+b"\r"),
+           (b"Where should Health Bridge be configured?",b"\x1b[B\r"),(b"Exact profile path",b"relative.json\r"),
+           (b"Use an absolute path",b"\x03")]
+    interrupt=""
+if interrupt in ("WARP_LOCAL", "WARP_OTHER"):
+    steps=[(b"Connect a local AI app",b"\x1b[B"*8+b"\r"),
+           (b"ChatGPT Desktop",b"\x1b[B"*9+b"\r"),
+           (b"Where does Warp run?",b"\x1b[B\r" if interrupt=="WARP_LOCAL" else b"\r")]
+    interrupt=""
+if interrupt.startswith("SSH_"):
+    connect=args[0]=="connect"
+    host_key={"SSH_OTHER":b"\r","SSH_LOCAL":b"\x1b[B\r","SSH_CTRL_C":b"\x03","SSH_ESC":b"\x1b"}[interrupt]
+    steps=[(b"Connect a local AI app" if connect else b"Disconnect a local AI app",b"\x1b[B\r"),
+           (b"Where should Health Bridge be configured?" if connect else b"Which config file do you want to disconnect?",b"\r"),(b"Where does Claude Code run?",host_key)]
+    if interrupt=="SSH_LOCAL":
+        steps.append((b"Save on this computer" if connect else b"Remove this entry",b"\r"))
+    interrupt=""
 if interrupt=="MANUAL":
     steps=[(b"How should your iPhone send health data?",b"\r"),(b"Set up private HTTPS",b"\x1b[B\r"),
            (b"Private HTTPS upload URL",b"https://receiver.internal/team/v1/batches\r"),
            (b"How should receiving run",b"\r"),(b"Check the receiver",b"\x1b[B\r")]
     interrupt=""
 if interrupt: steps=[]
+# Keep draining the terminal while waiting for publication. A small PTY
+# buffer can otherwise block the child before it even starts the write.
+if edit:
+    from concurrent.futures import ThreadPoolExecutor
+    editor = ThreadPoolExecutor(max_workers=1)
+    pending = None
 while True:
     try:
         chunk = os.read(fd, 4096)
@@ -48,11 +94,16 @@ while True:
     data.extend(chunk)
     if steps and steps[0][0] in data:
         os.write(fd,steps.pop(0)[1])
+        if edit and not steps: pending = editor.submit(edit_published_profile)
     if interrupt and b"\x1b[?25l" in data:
         if interrupt == "INT": os.write(fd, b"\x03")
         else: os.kill(pid, signal.SIGTERM)
         interrupt = ""
 _, status = os.waitpid(pid, 0)
+if edit:
+    editor.shutdown(wait=True)
+    assert pending is not None
+    pending.result()
 assert termios.tcgetattr(fd) == before
 sys.stdout.buffer.write(data)
 sys.exit(os.waitstatus_to_exitcode(status))
@@ -116,7 +167,7 @@ try {
   const fallback = "Install Node 22+ and retry, or run 'health-bridge setup --help' for options.";
   assert.equal(bare.raw.trim(), "Guided setup needs Node.js 22 or newer. " + fallback);
   assert.equal(session(80, 1).raw.trim(), bare.raw.trim());
-  for (const args of [["devices", "add"]]) {
+  for (const args of [["connect"], ["disconnect"], ["devices", "add"]]) {
     const { raw } = session(80, 1, "", {}, entry, args);
     assert.ok(raw.includes("health-bridge " + args.join(" ") + " --help"));
     assert.doesNotMatch(raw, /setup --help|stage-clack/);
@@ -126,6 +177,7 @@ try {
   assert.equal(session(80, 1).raw.trim(), old);
   assert.equal(session(80, 1, "", {}, entry, ["setup"]).raw.trim(), old);
   assert.match(doctor(80).raw, /^Not set up yet/);
+  assert.match(session(80, 1, "", {}, entry, ["connect"]).raw, /found 18.19.1.*health-bridge connect --help/);
   rmSync(node);
   symlinkSync(process.execPath, node);
   assert.equal(JSON.parse(doctor(80, 0, "", {}, "--json").raw).installation, "fresh");
@@ -136,10 +188,10 @@ try {
   assert.match(failed.text, /Cannot read/);
   assert.match(failed.text, /Action needed above\./);
   for (const cols of [52, 80]) {
-    for (const args of [["devices", "add"]]) {
+    for (const args of [["connect"], ["devices", "add"]]) {
       const blocked = session(cols, 1, "", {}, entry, args);
       assert.match(blocked.text, /health-bridge setup/);
-      assert.doesNotMatch(blocked.text, /another iPhone/);
+      assert.doesNotMatch(blocked.text, /Connect a local AI app|Claude Code|another iPhone/);
     }
     const fresh = doctor(cols);
     assert.match(fresh.raw, /\x1b\[7m Apple Health AI Bridge /);
@@ -252,6 +304,84 @@ with sqlite3.connect(db.as_uri()+"?mode=ro", uri=True) as connection:
   assert.doesNotMatch(rerun.text, /All set!|First health data received/);
   assert.doesNotMatch(rerun.text, /How should your iPhone send health data?|this iPhone|Received a batch/);
   verifyCount("verify");
+  for (const width of [52, 80]) {
+    const result = session(width, 130, "PROFILE", priorEnv, priorCli, ["connect"]);
+    assert.match(result.text, /Use an absolute path/);
+    assert.match(result.text, /work\/\.vscode\/mcp\.json/);
+  }
+  const profile = join(prior, "client.json");
+  for (const [action, expected] of [["connect", "saved"], ["connect", "matching"], ["disconnect", "removed"]]) {
+    const result = spawnSync(priorCli, [action, "vscode", "--config", profile, "--apply", "--json"], {
+      cwd: root, env: { HOME: prior, PATH: "" }, encoding: "utf8", timeout: 15000,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const view = JSON.parse(result.stdout);
+    assert.equal(view.state, expected);
+    if (expected === "saved") {
+      assert.equal(view.readable, true);
+      assert.equal(view.empty, true);
+      assert.equal(JSON.parse(view.entry).command, cli);
+    }
+  }
+  const sshEnv = { ...priorEnv, SSH_CONNECTION: "synthetic" };
+  const settings = join(prior, ".config/health-bridge");
+  const beforeManual = readdirSync(settings).sort();
+  const other = session(52, 0, "WARP_OTHER", sshEnv, priorCli, ["connect"]);
+  assert.match(other.text, /On my laptop or another computer/);
+  assert.doesNotMatch(other.text, /mcpServers|Verified —/);
+  const manualApp = session(52, 0, "WARP_LOCAL", sshEnv, priorCli, ["connect"]);
+  assert.match(manualApp.text, /Manual setup steps shown\./);
+  assert.match(manualApp.text, /Verified — local health database is readable/);
+  const snippet = manualApp.text.split("\n").find(line => line.startsWith('{"mcpServers"'));
+  assert.ok(snippet);
+  assert.equal(JSON.parse(snippet).mcpServers["health-bridge"].command, cli);
+  assert.deepEqual(readdirSync(settings).sort(), beforeManual);
+  const userFile = join(prior, ".claude.json");
+  const original = '{"projects":{"other":{}}}';
+  writeFileSync(userFile, original, { mode: 0o600 });
+  const snapshot = () => {
+    const stat = statSync(userFile, { bigint: true });
+    return [stat.ino, stat.mtimeNs, readFileSync(userFile, "utf8"),
+      readdirSync(join(prior, ".config/health-bridge")).sort()];
+  };
+  for (const action of ["connect", "disconnect"]) {
+    const before = snapshot();
+    for (const key of ["SSH_OTHER", "SSH_CTRL_C", "SSH_ESC"]) {
+      const declined = session(52, key === "SSH_OTHER" ? 0 : 130, key, sshEnv, priorCli, [action]);
+      assert.match(declined.text, /Where does Claude Code run/);
+      assert.doesNotMatch(declined.text, /Save on this computer|Remove this entry/);
+      assert.match(declined.text, /No changes made/);
+      if (key !== "SSH_OTHER") assert.deepEqual(visibleMarkers(declined.raw), ["■"]);
+      assert.deepEqual(snapshot(), before);
+    }
+    const accepted = session(action === "connect" ? 80 : 52, 0, "SSH_LOCAL", sshEnv, priorCli, [action]);
+    assert.match(accepted.text, /On this SSH computer/);
+    assert.match(accepted.text, action === "connect" ? /◇  Planned change/ : /◇  Removal preview/);
+    assert.match(accepted.text, /◇  Next step/);
+    assert.doesNotMatch(accepted.text, /^│   [^ │].*│$/mu);
+    if (action === "connect") {
+      assert.match(accepted.text, /✓  Settings saved\.\n│  .*\.claude\.json\n│  Private backup:/);
+      assert.match(accepted.raw, /\x1b\[2m.*\.claude\.json\x1b\[22m/);
+    }
+    assert.match(accepted.text, action === "connect" ? /Connected!/ : /Disconnected\./);
+    if (action === "connect") assert.equal(JSON.parse(readFileSync(userFile, "utf8")).mcpServers["health-bridge"].command, cli);
+    else assert.equal(readFileSync(userFile, "utf8"), original);
+  }
+  const conflict = session(80, 1, "SSH_EDIT", sshEnv, priorCli, ["connect"]);
+  assert.match(conflict.text, /Verification failed\. Check the profile before restoring it\./);
+  assert.match(conflict.text, /Check the selected profile — changes may still be present\./);
+  assert.doesNotMatch(conflict.text, /No changes applied/);
+  const retained = JSON.parse(readFileSync(userFile, "utf8"));
+  assert.equal(retained.theme, "dark");
+  assert.deepEqual(retained.mcpServers["health-bridge"], {
+    type: "stdio", command: cli, args: ["mcp", "start", "--db", join(prior, "receiver.sqlite")],
+  });
+  const afterEdit = snapshot();
+  assert.ok(!afterEdit[3].some(name => name.startsWith("connection-")));
+  const removal = session(80, 1, "", priorEnv, priorCli, ["disconnect", "claude-code", "--scope", "user", "--json"]);
+  assert.equal(JSON.parse(removal.raw).state, "conflict");
+  assert.deepEqual(snapshot(), afterEdit);
+
   const listed = session(52, 0, "", priorEnv, priorCli, ["devices", "list"]);
   assert.match(listed.text, /Paired phones/);
   assert.doesNotMatch(listed.text, /\n│\n│\n/);

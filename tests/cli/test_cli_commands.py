@@ -537,8 +537,8 @@ def test_doctor_is_top_level_and_read_only(
 def test_public_commands_have_ordered_panels_and_descriptions() -> None:
     output = ANSI_SGR_PATTERN.sub("", invoke("--help", check=True).stdout)
     sections = {
-        "Get started": ["setup", "doctor", "devices"],
-        "Daily control": ["start", "stop", "restart", "logs"],
+        "Get started": ["setup", "doctor", "connect", "devices"],
+        "Daily control": ["start", "stop", "restart", "logs", "disconnect"],
         "Advanced & automation": [
             "status",
             "query",

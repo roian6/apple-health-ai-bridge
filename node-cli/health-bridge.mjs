@@ -9,10 +9,12 @@ if (!(process.stdin.isTTY && process.stdout.isTTY && process.stderr.isTTY)) {
     devices: "Use health-bridge devices --json.",
     add: "Use health-bridge devices add --help.",
     remove: "Use health-bridge devices remove --help.",
+    connect: "Use health-bridge connect --help for flags.",
+    disconnect: "Use health-bridge disconnect --help for flags.",
   }[mode];
   process.stderr.write(hint ? "Interactive mode needs a terminal. " + hint + "\n" : "Guided setup needs a terminal.\n");
   process.exitCode = 2;
-} else if (!python || !version || !command || !resume || (mode ? !["doctor", "devices", "add", "remove"].includes(mode) || process.argv.length !== 8 : process.argv.length !== 6)) {
+} else if (!python || !version || !command || !resume || (mode ? !["doctor", "devices", "add", "remove", "connect", "disconnect"].includes(mode) || process.argv.length !== 8 : process.argv.length !== 6)) {
   process.stderr.write("Run health-bridge setup --guided.\n");
   process.exitCode = 2;
 } else {

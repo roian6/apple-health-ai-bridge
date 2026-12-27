@@ -45,12 +45,29 @@ class Operation(StrEnum):
     CLOUD_PREPARE = "cloud_prepare"
     DEVICES = "devices"
     REMOVE_DEVICE = "remove_device"
+    CLIENT_PLAN = "client_plan"
+    CLIENT_APPLY = "client_apply"
 
 
 class NetworkInput(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(
         strict=True, extra="forbid", frozen=True
     )
+
+
+class ClientInput(NetworkInput):
+    client: str = Field(max_length=64)
+    disconnect: bool = False
+    scope: Literal["", "user", "project"] = ""
+    workspace: str = Field(default="", max_length=4096)
+    config: str = Field(default="", max_length=4096)
+    db: str = Field(default="", max_length=4096)
+    host: str = Field(default="", max_length=255)
+
+
+class ClientApply(ClientInput):
+    snapshot: str = Field(pattern=r"^[0-9a-f]{64}$")
+    confirmed: bool
 
 
 class PortInput(NetworkInput):
@@ -174,6 +191,8 @@ _NETWORK: Final[dict[Operation, type[NetworkInput]]] = {
     Operation.CLOUD_PREPARE: CloudPrepare,
     Operation.DEVICES: DeviceList,
     Operation.REMOVE_DEVICE: RemoveDevice,
+    Operation.CLIENT_PLAN: ClientInput,
+    Operation.CLIENT_APPLY: ClientApply,
 }
 
 
@@ -218,7 +237,7 @@ ROOT_HINT: Final = "Use printable UTF-8 paths for HOME and XDG_CONFIG_HOME."
 
 
 def renderable_roots() -> bool:
-    """Reject ambiguous inherited paths before launching Node."""
+    """Reject ambiguous inherited paths before a launcher or profile transaction."""
     try:
         home = Path.home()
         config = Path(os.getenv("XDG_CONFIG_HOME") or home / ".config")

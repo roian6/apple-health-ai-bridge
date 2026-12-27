@@ -88,6 +88,7 @@ class PairingView:
     rows: int = 0
     command: str = ""
     native: bool = False
+    connect: str = ""
 
 
 def desktop_session() -> bool:
@@ -285,6 +286,7 @@ def _view(record: Installation, *, added: bool) -> PairingView:
         desktop=desktop_session(),
         command=installed_command("doctor"),
         native=record.transport == "icloud-mailbox",
+        connect=installed_command("connect"),
     )
 
 

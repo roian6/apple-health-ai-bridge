@@ -251,11 +251,11 @@ test("Back also preserves the saved message in a later guided session", async ()
 test("a saved receiver with existing devices gets only receiver-level status", async () => {
   const status = {
     state: "running", message: "Receiving is running", details: ["Paired phones · 1", "Last sync · just now"],
-    doctor: "health-bridge doctor", add: "health-bridge devices add",
+    doctor: "health-bridge doctor", add: "health-bridge devices add", connect: "health-bridge connect",
   };
   const { lines, calls } = await flow([], [status, { state: "existing_devices", command: status.doctor }], "saved");
   assert.deepEqual(calls.map(([name]) => name), ["receiving_status", "pairing_observe"]);
-  for (const line of [status.message, ...status.details, status.doctor, status.add, "For AI client setup, see docs/clients.md."]) {
+  for (const line of [status.message, ...status.details, status.doctor, status.add, status.connect]) {
     assert.ok(lines.includes(line), line);
   }
   assert.doesNotMatch(lines.join(" "), /this iPhone|Received a batch|You're paired/);

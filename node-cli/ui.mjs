@@ -1,4 +1,5 @@
 import { cancel, intro, isCancel, log, note, outro, select, settings, spinner, text } from "@clack/prompts";
+import { clients } from "./clients.mjs";
 import { addedPhone, pair, checkReceiver } from "./pairing.mjs";
 import { onboard } from "./onboarding.mjs";
 import pc from "picocolors";
@@ -172,6 +173,7 @@ function prompts(signal, resume, mode, check) {
         value, label: label(title), hint: hint && title.length + hint.length <= process.stdout.columns - 9 ? label(hint) : compact,
       })),
     })),
+    profilePath: (message, initialValue, placeholder) => answer(text({ message: wrap(message), initialValue: label(initialValue), placeholder, signal })),
     folder: placeholder => answer(text({ message: "Release folder (blank to go back)", placeholder, signal })),
     address: initialValue => answer(text({ message: "Private HTTPS upload URL", initialValue: label(initialValue), signal,
       validate: value => Array.from(value ?? "").length > 2048 ? "Use a URL of 2,048 characters or fewer." : undefined })),
@@ -236,13 +238,19 @@ export async function deviceScreen(mode, id, ui, check, session, resume) {
 }
 
 export async function readiness(version, command, resume, check, signal, diagnose = false, mode, id) {
-  const session = { started: false };
+  const session = { started: false, writing: false };
+  const client = ["connect", "disconnect"].includes(mode);
   const ui = prompts(signal, resume, mode, check);
   intro(pc.inverse(" Apple Health AI Bridge ") + "  " + pc.dim("v" + label(version)));
   const progress = spinner({ delay: 20, withGuide: false });
-  progress.start(diagnose ? "Checking local receiver" : mode ? "Checking paired phones" : "Checking this computer");
+  progress.start(diagnose ? "Checking local receiver" : mode && !client ? "Checking paired phones" : "Checking this computer");
   try {
     await check("capabilities");
+    if (client) {
+      const facts = await check("computer_readiness");
+      progress.clear();
+      return await clients(mode, facts, JSON.parse(id), ui, check, session);
+    }
     if (mode && !diagnose) {
       progress.clear();
       return await deviceScreen(mode, id, ui, check, session, resume);
@@ -279,7 +287,7 @@ export async function readiness(version, command, resume, check, signal, diagnos
   } catch (error) {
     if (signal.aborted || [130, 143].includes(error.code)) {
       progress.clear();
-      cancel(cancellation(session.started, resume, mode === "add"));
+      cancel(client ? clientCancellation(session, mode) : cancellation(session.started, resume, mode === "add"));
       return signal.reason ?? error.code;
     }
     progress.clear();
@@ -287,11 +295,17 @@ export async function readiness(version, command, resume, check, signal, diagnos
       cancel("Check failed unexpectedly. Try running health-bridge doctor --json for details.");
       return error.code === 2 ? 2 : 1;
     }
-    const action = mode ? "devices" : "setup";
+    const action = client ? mode : mode ? "devices" : "setup";
     log.error(wrap("Could not complete " + action + ". Check this computer before retrying."));
     if (!session.started) nextStep("Review " + action + " options.", command);
     return 1;
   } finally {
     progress.clear();
   }
+}
+
+export function clientCancellation(session, mode) {
+  if (!session.cancelledWhileWriting) return "No changes made.";
+  const command = session.verifyCommand || "health-bridge " + mode;
+  return "Cancelled while saving. Run " + label(command) + " to verify the config.";
 }

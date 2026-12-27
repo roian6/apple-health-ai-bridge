@@ -9,6 +9,7 @@ from typer.core import TyperCommand, TyperGroup
 from typing_extensions import override
 
 from health_bridge import __version__
+from health_bridge.cli_connect import profiles
 from health_bridge.cli_dev import (
     AppReviewDemoRequest,
     DevDeviceSessionRequest,
@@ -56,11 +57,13 @@ class _RootGroup(TyperGroup):
         order = (
             "setup",
             "doctor",
+            "connect",
             "devices",
             "start",
             "stop",
             "restart",
             "logs",
+            "disconnect",
             "status",
             "query",
             "mcp",
@@ -82,6 +85,16 @@ app = typer.Typer(
     help="Local-first Apple Health context bridge for read-only CLI and MCP access.",
     invoke_without_command=True,
 )
+_ = app.command(
+    "connect",
+    rich_help_panel=_START,
+    help="Pick an AI app. Flags preview unless you add --apply.",
+)(profiles)
+_ = app.command(
+    "disconnect",
+    rich_help_panel=_DAILY,
+    help="Pick a connection. Flags preview removal without --apply.",
+)(profiles)
 app.add_typer(
     devices_app,
     name="devices",

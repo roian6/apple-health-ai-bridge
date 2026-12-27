@@ -241,6 +241,40 @@ def verify_crypto_primitives(python: Path, *, cwd: Path) -> None:
     _ = run([str(python), "-c", CRYPTO_IMPORT], cwd=cwd)
 
 
+def smoke_client_formats(cli: Path, database: Path) -> None:
+    """Use only the installed console entry with a private HOME and no Node."""
+    for client, name in (
+        ("codex", "codex.toml"),
+        ("hermes", "hermes.yaml"),
+        ("opencode", "opencode.jsonc"),
+        ("openclaw", "openclaw.json"),
+        ("amp", "amp.json"),
+        ("warp", ""),
+        ("cherry-studio", ""),
+    ):
+        config = ["--config", str(database.parent / name)] if name else []
+        for action, expected in (("connect", "saved"), ("disconnect", "removed")):
+            result = run(
+                [
+                    str(cli),
+                    action,
+                    client,
+                    *config,
+                    "--db",
+                    str(database),
+                    "--apply",
+                    "--json",
+                ],
+                cwd=database.parent,
+                legacy=True,
+            )
+            view = json.loads(result.stdout)
+            if view["schema_version"] != 1 or view["state"] != (
+                expected if name else "manual"
+            ):
+                fail(f"unexpected installed {client} {action} result")
+
+
 def verify_reinstall(uv: str, wheel: Path, venv: Path, home: Path) -> None:
     """Reinstall the actual wheel over a saved setup in this disposable venv."""
     python = venv_executable(venv, "python")
@@ -262,6 +296,14 @@ with setup_transaction(db) as tx:
         db_identity=database_identity(db), transport="direct", phase="saved"))
 """
     _ = run([str(python), "-I", "-c", save], cwd=home, legacy=True)
+
+    def profile(action: str, expected: str) -> None:
+        cmd = [str(cli), action, "claude-code", "--scope", "user", "--json", "--apply"]
+        result = run(cmd, cwd=home, legacy=True)
+        if json.loads(result.stdout)["state"] != expected:
+            fail(f"unexpected {action} result across console replacement")
+
+    profile("connect", "saved")
     # Keep the original inode allocated so the test cannot pass through reuse.
     with cli.open("rb") as original:
         _ = run(
@@ -282,6 +324,8 @@ with setup_transaction(db) as tx:
     status = run([str(cli), "doctor", "--json"], cwd=home, legacy=True)
     if json.loads(status.stdout)["installation"] != "saved":
         fail("reinstall lost the saved receiver")
+    profile("connect", "matching")
+    profile("disconnect", "removed")
 
 
 def smoke_installed_wheel(wheel: Path, expected_migrations: list[str]) -> None:
@@ -328,6 +372,7 @@ def smoke_installed_wheel(wheel: Path, expected_migrations: list[str]) -> None:
 
         database = temp_root / "fresh.sqlite"
         _ = run([str(cli), "init", "--db", str(database)], cwd=temp_root, legacy=True)
+        smoke_client_formats(cli, database)
         with sqlite3.connect(database) as connection:
             rows = cast(
                 "list[tuple[str]]",

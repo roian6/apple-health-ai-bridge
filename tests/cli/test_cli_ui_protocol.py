@@ -91,6 +91,8 @@ def test_exact_limit_returns_installed_capabilities() -> None:
                 "cloud_prepare",
                 "devices",
                 "remove_device",
+                "client_plan",
+                "client_apply",
             ],
         },
     }
