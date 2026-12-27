@@ -6,12 +6,13 @@ No-excuse size audit: # noqa: SIZE_OK — splitting would obscure recovery order
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import secrets
 import stat
 from collections.abc import Callable
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Self
 
@@ -54,7 +55,7 @@ from health_bridge.launchd.validation import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
+    from collections.abc import Generator, Iterable
     from types import TracebackType
 
 
@@ -115,6 +116,37 @@ class OwnedArtifacts:
     config: ArtifactSnapshot
     logs: tuple[CreatedArtifact, ...]
 
+    def generation(self) -> str:
+        """Bind the exact plist, request (including container) and ownership file."""
+        # Mutable log streams do not identify a service generation.
+        rows = [
+            (item.name, asdict(item.identity), hashlib.sha256(item.content).hexdigest())
+            for item in (self.manifest, self.config, self.ownership)
+        ]
+        return hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest()
+
+
+def artifact_generation(
+    request: LaunchdServiceRequest,
+    published: Iterable[tuple[PrivateDirectory, CreatedArtifact]] = (),
+) -> str:
+    owned = require_owned_artifacts(
+        request, render_launch_agent_plist(request), render_service_config(request)
+    )
+    for directory, item in published:
+        verify_exact(directory, item)
+    return owned.generation()
+
+
+def _bind_generation(
+    request: LaunchdServiceRequest,
+    bind: Callable[[LaunchdServiceCode, str], None] | None,
+    code: LaunchdServiceCode,
+    created: Iterable[tuple[PrivateDirectory, CreatedArtifact]] = (),
+) -> None:
+    if bind:
+        bind(code, artifact_generation(request, created))
+
 
 @dataclass(frozen=True, slots=True)
 class _PreparedUpgrade:
@@ -160,6 +192,7 @@ def write_launch_agent_artifacts(
 def launch_agent_artifact_transaction(
     request: LaunchdServiceRequest,
     *,
+    bind: Callable[[LaunchdServiceCode, str], None] | None = None,
     mutation_hook: ArtifactMutationHook | None = None,
 ) -> Generator[LaunchdServiceResult, None, None]:
     _ = validate_launch_agent(request)
@@ -174,6 +207,7 @@ def launch_agent_artifact_transaction(
             directories=directories,
         )
         if current is LaunchdServiceCode.ALREADY_INSTALLED:
+            _bind_generation(request, bind, current)
             yield LaunchdServiceResult(code=current)
             return
         created: list[tuple[PrivateDirectory, CreatedArtifact]] = []
@@ -207,8 +241,9 @@ def launch_agent_artifact_transaction(
                 LaunchdServiceErrorCode.UNSAFE_FILESYSTEM
             ) from exc
         try:
+            _bind_generation(request, bind, current, created)
             yield LaunchdServiceResult(code=LaunchdServiceCode.INSTALLED)
-        except (LaunchdServiceError, OSError) as exc:
+        except (LaunchdServiceError, OSError, ValueError, RuntimeError) as exc:
             rollback_error = _rollback_install(created, directories)
             if rollback_error is not None:
                 raise rollback_error from exc

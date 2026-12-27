@@ -504,6 +504,7 @@ def test_initialize_database_creates_core_tables_when_database_is_empty(
         ("015_receiver_diagnostics",),
         ("016_receiver_run_origin",),
         ("017_receiver_service_generation",),
+        ("018_direct_run_pairing",),
     ]
 
 
@@ -522,7 +523,7 @@ def test_initialize_database_is_idempotent_when_called_twice(tmp_path: Path) -> 
             "select count(*) from schema_migrations",
         )
 
-    assert migration_count == 17
+    assert migration_count == 18
 
 
 def _create_legacy_sleep_revision_database(db_path: Path) -> None:

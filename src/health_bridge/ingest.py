@@ -52,6 +52,7 @@ def ingest_batch(
     source_name: str,
     *,
     origin: RunOrigin = "fixture",
+    direct_token_id: int | None = None,
 ) -> IngestResult:
     initialize_database(db_path)
     try:
@@ -61,6 +62,7 @@ def ingest_batch(
                 batch,
                 source_name,
                 origin=origin,
+                direct_token_id=direct_token_id,
             )
     except sqlite3.Error:
         failed_result = failed_ingest_result(STORAGE_ERROR_SUMMARY)
@@ -77,13 +79,19 @@ def ingest_batch_in_connection(
     source_name: str,
     *,
     origin: RunOrigin = "fixture",
+    direct_token_id: int | None = None,
 ) -> TransactionalIngestResult:
     result = _successful_result(batch)
     upsert_batch_records(connection, batch)
     return TransactionalIngestResult(
         result=result,
         sync_run_id=insert_sync_run(
-            connection, source_name, result, batch, origin=origin
+            connection,
+            source_name,
+            result,
+            batch,
+            origin=origin,
+            direct_token_id=direct_token_id,
         ),
     )
 

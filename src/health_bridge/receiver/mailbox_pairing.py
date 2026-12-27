@@ -56,6 +56,13 @@ class MailboxPairingCompletion:
     receiver_agreement_key_id: str
 
 
+def connection_ids(signing_key: bytes, installation_hash: bytes) -> tuple[bytes, bytes]:
+    return (
+        hashlib.sha256(_RECEIVER_ID_DOMAIN + signing_key).digest()[:16],
+        hashlib.sha256(_DEVICE_ID_DOMAIN + installation_hash).digest()[:16],
+    )
+
+
 def provision_mailbox_connection(
     *,
     connection_store: MailboxConnectionStore,
@@ -77,10 +84,9 @@ def provision_mailbox_connection(
     except (MailboxKeyStoreError, ValueError) as exc:
         raise MailboxConnectionError(MailboxConnectionErrorCode.MALFORMED) from exc
     receiver = key_store.load_or_create()
-    receiver_id = hashlib.sha256(
-        _RECEIVER_ID_DOMAIN + receiver.signing_public_key
-    ).digest()[:16]
-    device_id = hashlib.sha256(_DEVICE_ID_DOMAIN + installation_hash).digest()[:16]
+    receiver_id, device_id = connection_ids(
+        receiver.signing_public_key, installation_hash
+    )
     binding = hashlib.sha256(
         _BINDING_DOMAIN
         + receiver_id

@@ -8,8 +8,14 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from health_bridge.receiver._mailbox_key_models import strict_base64url_encode
-from health_bridge.receiver.invitations import create_pairing_invitation
+from health_bridge.receiver._mailbox_key_models import (
+    MailboxIdentity,
+    strict_base64url_encode,
+)
+from health_bridge.receiver.invitations import (
+    IssuedPairingInvitation,
+    create_pairing_invitation,
+)
 from health_bridge.receiver.mailbox_bootstrap import BootstrapDescriptor
 from health_bridge.receiver.mailbox_keys import MailboxKeyStore
 from health_bridge.receiver.tokens import create_receiver_token
@@ -256,6 +262,12 @@ def create_receiver_pairing_invitation_bundle(  # noqa: PLR0913 - deterministic 
         invitation_secret=invitation_secret,
         invitation_code=invitation_code,
     )
+    return invitation_bundle(issued, identity)
+
+
+def invitation_bundle(
+    issued: IssuedPairingInvitation, identity: MailboxIdentity | None = None
+) -> ReceiverPairingInvitationBundle:
     bootstrap = None
     if identity is not None:
         bootstrap = BootstrapDescriptor(

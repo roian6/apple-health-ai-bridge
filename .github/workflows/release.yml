@@ -175,6 +175,19 @@ jobs:
           uv run pip-audit --local --skip-editable
           uv run pytest -q
 
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "22.24.0"
+          package-manager-cache: false
+
+      - name: Stage locked Clack renderer
+        run: |
+          npm --prefix node-cli ci --ignore-scripts --no-audit --no-fund
+          npm --prefix node-cli test
+          uv run python scripts/stage-clack.py
+          test -s src/health_bridge/_clack/manifest.json
+
       - name: Build and smoke-test distributions
         run: |
           rm -rf dist

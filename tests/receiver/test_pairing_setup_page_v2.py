@@ -30,3 +30,22 @@ def test_v2_setup_page_is_qr_first_with_manual_code_fallback(tmp_path: Path) -> 
     assert "Token prefix" not in page
     assert "bearer-token" not in page
     assert "temporary, single-use invitation" in page
+
+
+def test_guided_page_hides_code_and_preserves_legacy_renderer(tmp_path: Path) -> None:
+    bundle = create_receiver_pairing_invitation_bundle(
+        tmp_path / "receiver.sqlite",
+        label="iPhone",
+        receiver_url="https://receiver.internal/team/v1/batches",
+    )
+    url = pairing_deep_link(bundle)
+    legacy = render_pairing_setup_page(bundle, url)
+    current = render_pairing_setup_page(bundle, url, guided=True)
+    assert "HealthBridge Companion" in legacy
+    assert '<section class="fallback">' in legacy
+    assert "Apple Health AI Bridge" in current
+    assert "Health Bridge for AI" in current
+    assert "tap Connect" in current
+    assert '<details class="fallback">' in current
+    assert bundle.invitation_code not in current.split("<details")[0]
+    assert str(bundle.receiver_url) in current

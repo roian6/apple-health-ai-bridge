@@ -80,3 +80,36 @@ def test_package_smoke_strips_checkout_import_path_overrides(
 
     assert "PYTHONPATH" not in environment
     assert "PYTHONHOME" not in environment
+
+
+def test_renderer_is_packaged_in_both_formats() -> None:
+    config = tomllib.loads(Path("pyproject.toml").read_text())
+    for target in ("wheel", "sdist"):
+        assert config["tool"]["hatch"]["build"]["targets"][target]["artifacts"] == [
+            "/src/health_bridge/_clack/**"
+        ]
+
+
+@pytest.mark.parametrize("change", ["extra", "hook", "link"])
+def test_renderer_staging_rejects_unreviewed_inputs(
+    tmp_path: Path, change: str
+) -> None:
+    stage = cast(
+        "Callable[[Path, Path], None]",
+        runpy.run_path("scripts/stage-clack.py")["stage"],
+    )
+    source = tmp_path / "inputs"
+    target = tmp_path / "bundle"
+    modules = source / "node_modules"
+    modules.mkdir(parents=True)
+    scripts = '"test":"node --test *.test.mjs"'
+    if change == "hook":
+        scripts += ',"postinstall":"false"'
+    elif change == "link":
+        (modules / "picocolors").symlink_to(source, target_is_directory=True)
+    else:
+        (modules / "extra.js").touch()
+    _ = (source / "package.json").write_text('{"scripts":{' + scripts + "}}")
+    with pytest.raises(ValueError, match=r"^$|Unexpected dependency path"):
+        stage(source, target)
+    assert not target.exists()

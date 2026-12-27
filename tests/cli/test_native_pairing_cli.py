@@ -1,7 +1,10 @@
+import html
 import json
+import re
 import struct
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from pydantic import TypeAdapter
@@ -9,13 +12,30 @@ from typer.testing import CliRunner
 
 import health_bridge.cli_receiver as receiver_cli
 import health_bridge.receiver.transports as receiver_transports
+from health_bridge import cli_setup_pairing as setup
 from health_bridge.cli import app
+from health_bridge.cli_installation import inspect_installation
+from health_bridge.cli_native_progress import identity_scope
+from health_bridge.cli_setup_lock import setup_transaction
+from health_bridge.cli_ui_protocol import (
+    PairingObservation,
+    PairingRequest,
+    Presentation,
+)
+from health_bridge.mailbox.connections import MailboxConnectionStore
 from health_bridge.mailbox.native_ack_publication import (
     NativeAckPublicationError,
     NativeAckPublisher,
     NativeAckPublisherConfig,
 )
+from health_bridge.receiver.mailbox_keys import MailboxKeyStore
+from health_bridge.receiver.pairing import (
+    ReceiverPairingInvitationPayload,
+    pairing_invitation_from_deep_link,
+)
 from health_bridge.receiver.transports import PublicReceiverTransport, ReceiverTransport
+from tests.cli.pairing_support import issue, observe, page, prepare
+from tests.receiver.native_pairing_support import LegacyPeer
 
 
 def ipc_publisher(
@@ -291,3 +311,86 @@ def test_native_pairing_preserves_safe_helper_diagnostics(
     assert result.stderr.strip() == diagnostic
     assert not database.exists()
     assert not (tmp_path / "protocol").exists()
+
+
+def native(home: Path, patch: pytest.MonkeyPatch) -> LegacyPeer:
+    db = prepare(home, patch)
+    peer = LegacyPeer(home)
+    patch.setattr(setup, "supported", lambda: True)
+    patch.setattr(setup, "native_ready", Mock(return_value=True))
+    patch.setattr(MailboxKeyStore, "production", Mock(return_value=peer.receiver))
+    patch.setattr(
+        MailboxConnectionStore, "production", Mock(return_value=peer.connections)
+    )
+    with setup_transaction(db) as tx:
+        assert tx.saved
+        tx.checkpoint(
+            tx.saved.model_copy(
+                update={
+                    "transport": "icloud-mailbox",
+                    "receiving": None,
+                    "native_identity": identity_scope(peer.receiver.load_or_create()),
+                    "service_receipt": "c" * 32,
+                }
+            )
+        )
+    return peer
+
+
+def payload(path: Path) -> ReceiverPairingInvitationPayload:
+    data = path.read_text()
+    assert "<code>" not in data
+    found = re.search(r'<textarea id="pairing-url" readonly>([^<]+)</textarea>', data)
+    assert found
+    return pairing_invitation_from_deep_link(html.unescape(found[1]))
+
+
+def test_bootstrap_no_manual_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _ = native(tmp_path, monkeypatch)
+    manual = Mock(side_effect=AssertionError)
+    monkeypatch.setattr(
+        "health_bridge.receiver.invitations._generate_invitation_code", manual
+    )
+    pending = issue()
+    manual.assert_not_called()
+    assert pending.state == "pending"
+    assert pending.native
+    first = page()
+    link = payload(first)
+    assert link.mailbox_bootstrap
+    assert not link.receiver_url
+    assert not link.redeem_url
+    assert (
+        setup.pairing(
+            Presentation(snapshot=pending.snapshot, method="manual", confirmed=True)
+        ).state
+        == "conflict"
+    )
+    assert issue() == pending
+    add = setup.pairing(PairingObservation(added=True))
+    second = setup.pairing(
+        PairingRequest(added=True, snapshot=add.snapshot, confirmed=True)
+    )
+    assert second.native
+    assert second.state == "pending"
+    record = inspect_installation().installation
+    assert record
+    assert record.added_page
+    assert (
+        payload(Path(record.added_page.file.path)).mailbox_bootstrap
+        != link.mailbox_bootstrap
+    )
+    assert observe() == pending
+    assert page() == first
+
+
+def test_helper_failure_before_invitation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _ = native(tmp_path, monkeypatch)
+    monkeypatch.setattr(setup, "native_ready", Mock(return_value=False))
+    assert issue().state == "unavailable"
+    assert observe().state == "empty"
+    assert not list(tmp_path.rglob("pairing-*.html"))

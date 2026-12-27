@@ -61,7 +61,7 @@ class MailboxKeysDoctorResult(BaseModel):
     error_code: str | None = None
 
 
-@mailbox_app.command("import")
+@mailbox_app.command("import", help="Import pending Mailbox deliveries in one pass.")
 def import_mailbox(
     db: Annotated[
         Path,

@@ -1,6 +1,9 @@
 import os
 import stat
 import sys
+from collections.abc import Generator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
@@ -26,6 +29,11 @@ class DatabaseLockPlan:
     nonblocking: bool
     lock_database: bool
     optional_lock_file: bool
+    existing_only: bool = False
+
+    def __post_init__(self) -> None:
+        if self.existing_only and (self.create or self.exclusive):
+            raise ValueError
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,7 +61,10 @@ def prepare_darwin_stable_lock(
         database_identity = None
     if database_identity is not None:
         validate_database_lock_stat(db_path, database_identity)
-    lock_path, lock_fd = _open_stable_database_lock_fd(db_path)
+    if plan.existing_only:
+        lock_path, lock_fd = _open_stable_database_lock_fd(db_path, existing_only=True)
+    else:
+        lock_path, lock_fd = _open_stable_database_lock_fd(db_path)
     return DarwinStableDatabaseLock(
         path=lock_path,
         fd=lock_fd,
@@ -74,7 +85,10 @@ def require_darwin_lock_identities(
 def open_lock_file_fd(lock_path: Path, plan: DatabaseLockPlan) -> int | None:
     if plan.create:
         create_private_lock(lock_path)
-    flags = os.O_RDWR | getattr(os, "O_CLOEXEC", 0) | os.O_NOFOLLOW
+    if plan.existing_only:
+        require_private_parent(lock_path.parent)
+    mode = os.O_RDONLY | os.O_NONBLOCK if plan.existing_only else os.O_RDWR
+    flags = mode | getattr(os, "O_CLOEXEC", 0) | os.O_NOFOLLOW
     try:
         fd = os.open(lock_path, flags)
     except FileNotFoundError:
@@ -87,6 +101,60 @@ def open_lock_file_fd(lock_path: Path, plan: DatabaseLockPlan) -> int | None:
         retire_database_descriptor(fd, database_file=False)
         raise
     return fd
+
+
+@dataclass(slots=True)
+class FreshDatabase:
+    path: Path
+    fd: int | None = None
+
+    def open(self, flags: int) -> int:
+        if self.fd is None:
+            return os.open(self.path, flags | os.O_CREAT | os.O_EXCL, 0o600)
+        _ = self.require_identity()
+        return os.open(self.path, flags)
+
+    def pin(self, fd: int, *, create: bool) -> None:
+        if create and self.fd is None:
+            # Pin this inode across migration phases, including their closes.
+            self.fd = os.dup(fd)
+        if self.fd is None or not os.path.samestat(
+            os.fstat(fd), self.require_identity()
+        ):
+            raise OSError
+
+    def require_identity(self) -> os.stat_result:
+        if self.fd is None:
+            raise ValueError
+        entry = os.fstat(self.fd)
+        require_path_identity(self.path, entry)
+        return entry
+
+
+_FRESH: Final[ContextVar[FreshDatabase | None]] = ContextVar(
+    "fresh_database", default=None
+)
+
+
+@contextmanager
+def reserve_fresh_database(path: Path) -> Generator[FreshDatabase, None, None]:
+    """Require the first creating storage open to win O_EXCL, even on Darwin."""
+    reservation = FreshDatabase(path.absolute())
+    token = _FRESH.set(reservation)
+    try:
+        yield reservation
+    finally:
+        _FRESH.reset(token)
+        if reservation.fd is not None:
+            retire_database_descriptor(reservation.fd)
+            reservation.fd = None
+
+
+def _reservation_for(db_path: Path) -> FreshDatabase | None:
+    reservation = _FRESH.get()
+    if reservation is not None and reservation.path == db_path.absolute():
+        return reservation
+    return None
 
 
 def open_database_lock_fd(
@@ -102,7 +170,10 @@ def open_database_lock_fd(
         | os.O_NOFOLLOW
         | getattr(os, "O_NONBLOCK", 0)
     )
-    if create:
+    reservation = _reservation_for(db_path)
+    if create and reservation is not None:
+        fd = reservation.open(flags)
+    elif create:
         try:
             fd = os.open(db_path, flags | os.O_CREAT | os.O_EXCL, 0o600)
         except FileExistsError:
@@ -125,6 +196,8 @@ def open_database_lock_fd(
         ):
             _ = db_path.stat(follow_symlinks=False)
         validate_database_lock_stat(db_path, entry)
+        if reservation is not None:
+            reservation.pin(fd, create=create)
         register_database_descriptor(fd)
     except OSError:
         retire_database_descriptor(fd)
@@ -140,8 +213,11 @@ def _stable_database_lock_path(_db_path: Path) -> Path:
     return _darwin_stable_lock_root() / "database-access.lock"
 
 
-def _ensure_owned_private_lock_directory(directory: Path) -> None:
-    ensure_private_directory(directory)
+def _ensure_owned_private_lock_directory(
+    directory: Path, *, existing_only: bool
+) -> None:
+    if not existing_only:
+        ensure_private_directory(directory)
     flags = (
         os.O_RDONLY
         | getattr(os, "O_CLOEXEC", 0)
@@ -157,7 +233,8 @@ def _ensure_owned_private_lock_directory(directory: Path) -> None:
         if hasattr(os, "getuid") and opened_stat.st_uid != os.getuid():
             message = f"database lock root is not owned by this user: {directory}"
             raise OSError(message)
-        os.fchmod(fd, PRIVATE_DIRECTORY_MODE)
+        if not existing_only:
+            os.fchmod(fd, PRIVATE_DIRECTORY_MODE)
         require_path_identity(directory, opened_stat)
         require_private_parent(directory)
         if stat.S_IMODE(os.fstat(fd).st_mode) != PRIVATE_DIRECTORY_MODE:
@@ -167,11 +244,17 @@ def _ensure_owned_private_lock_directory(directory: Path) -> None:
         os.close(fd)
 
 
-def _open_stable_database_lock_fd(db_path: Path) -> tuple[Path, int]:
+def _open_stable_database_lock_fd(
+    db_path: Path,
+    *,
+    existing_only: bool = False,
+) -> tuple[Path, int]:
     lock_path = _stable_database_lock_path(db_path)
-    _ensure_owned_private_lock_directory(lock_path.parent)
-    create_private_lock(lock_path)
-    flags = os.O_RDWR | getattr(os, "O_CLOEXEC", 0) | os.O_NOFOLLOW
+    _ensure_owned_private_lock_directory(lock_path.parent, existing_only=existing_only)
+    if not existing_only:
+        create_private_lock(lock_path)
+    mode = os.O_RDONLY | os.O_NONBLOCK if existing_only else os.O_RDWR
+    flags = mode | getattr(os, "O_CLOEXEC", 0) | os.O_NOFOLLOW
     fd = os.open(lock_path, flags)
     try:
         validate_lock_stat(lock_path, os.fstat(fd))

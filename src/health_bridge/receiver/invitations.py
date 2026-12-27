@@ -164,6 +164,136 @@ class PairingRedemptionCompletion:
     transport: ReceiverTransport
 
 
+@dataclass(frozen=True, slots=True)
+class DirectReservation:
+    invitation_id: str
+    replaces: str | None = None
+
+
+def prepare_direct_invitation(receiver_url: str) -> IssuedPairingInvitation:
+    """Generate a private page before committing its recoverable invitation."""
+    now = _normalized_now(None)
+    return IssuedPairingInvitation(
+        invitation_id=str(uuid4()),
+        label="iPhone",
+        receiver_url=_validate_receiver_url(receiver_url),
+        redeem_url=receiver_endpoint_url(receiver_url, "/v1/pairing/redeem"),
+        invitation_secret=_generate_invitation_secret(),
+        invitation_code=_generate_invitation_code(),
+        created_at=_format_utc(now),
+        expires_at=_format_utc(now + INVITATION_DEFAULT_TTL),
+        transport=ReceiverTransport.DIRECT,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class NativeReservation(DirectReservation):
+    """URL-free issuance has no usable manual-code credential."""
+
+
+def prepare_native_invitation() -> IssuedPairingInvitation:
+    now = _normalized_now(None)
+    return IssuedPairingInvitation(
+        str(uuid4()),
+        "iPhone",
+        None,
+        None,
+        _generate_invitation_secret(),
+        "",
+        _format_utc(now),
+        _format_utc(now + INVITATION_DEFAULT_TTL),
+        ReceiverTransport.MAILBOX,
+    )
+
+
+def matches_native_invitation(
+    connection: sqlite3.Connection, issued: IssuedPairingInvitation
+) -> bool:
+    return (
+        connection.execute(
+            """select 1 from pairing_invitations where pairing_invitation_id=?
+      and invitation_secret_hash=? and created_at=? and expires_at=? and
+      transport='mailbox'
+      and receiver_url='' and invitation_label='iPhone'""",
+            (
+                issued.invitation_id,
+                _hash_invitation_secret(issued.invitation_secret),
+                issued.created_at,
+                issued.expires_at,
+            ),
+        ).fetchone()
+        is not None
+    )
+
+
+def _supersede(
+    connection: sqlite3.Connection,
+    label: str,
+    timestamp: str,
+    url: str,
+    reservation: DirectReservation | None,
+) -> None:
+    if reservation is None:
+        _ = connection.execute(
+            """update pairing_invitations set revoked_at = ?
+            where invitation_label = ? and redeemed_at is null
+            and revoked_at is null and expires_at > ?""",
+            (timestamp, label, timestamp),
+        )
+    elif reservation.replaces:
+        # A concurrent redemption must win. Never revoke a different scope by label.
+        changed = connection.execute(
+            """update pairing_invitations set revoked_at=coalesce(revoked_at,?)
+               where pairing_invitation_id=? and invitation_label=? and receiver_url=?
+                 and transport=? and redeemed_at is null
+                 and (expires_at<=? or failed_attempt_count>=max_failed_attempts
+                      or revoked_at is not null)""",
+            (
+                timestamp,
+                reservation.replaces,
+                label,
+                url,
+                "mailbox" if isinstance(reservation, NativeReservation) else "direct",
+                timestamp,
+            ),
+        )
+        if changed.rowcount != 1:
+            raise PairingInvitationError(GENERIC_INVITATION_ERROR)
+
+
+def matches_direct_invitation(
+    connection: sqlite3.Connection, issued: IssuedPairingInvitation
+) -> bool:
+    """Check both private credentials without consuming an attempt."""
+    selector, secret = _split_code(_normalize_code(issued.invitation_code))
+    row = INVITATION_LOOKUP_ROW_ADAPTER.validate_python(
+        connection.execute(LOOKUP_BY_CODE_SELECTOR_SQL, (selector,)).fetchone()
+    )
+    if not row or (row[0], row[1], row[2], row[7], row[10]) != (
+        issued.invitation_id,
+        issued.label,
+        issued.receiver_url,
+        issued.expires_at,
+        "direct",
+    ):
+        return False
+    return (
+        hmac.compare_digest(
+            row[3], _hash_code_secret(selector, secret, bytes.fromhex(row[4]))
+        )
+        and connection.execute(
+            """select 1 from pairing_invitations where pairing_invitation_id=?
+            and invitation_secret_hash=? and created_at=?""",
+            (
+                issued.invitation_id,
+                _hash_invitation_secret(issued.invitation_secret),
+                issued.created_at,
+            ),
+        ).fetchone()
+        is not None
+    )
+
+
 def create_pairing_invitation(  # noqa: PLR0913 - test hooks allow deterministic credentials and time.
     db_path: Path,
     *,
@@ -176,6 +306,7 @@ def create_pairing_invitation(  # noqa: PLR0913 - test hooks allow deterministic
     expires_in: timedelta = INVITATION_DEFAULT_TTL,
     invitation_secret: str | None = None,
     invitation_code: str | None = None,
+    reservation: DirectReservation | None = None,
 ) -> IssuedPairingInvitation:
     selected_transport = ReceiverTransport(transport)
     normalized_url = (
@@ -194,30 +325,46 @@ def create_pairing_invitation(  # noqa: PLR0913 - test hooks allow deterministic
         else _normalize_secret(invitation_secret)
     )
     generated_code = invitation_code is None
-    invitation_id = str(uuid4())
+    if isinstance(reservation, NativeReservation):
+        if (
+            selected_transport != ReceiverTransport.MAILBOX
+            or receiver_url is not None
+            or not generated_code
+            or not invitation_secret
+        ):
+            raise PairingInvitationError(GENERIC_INVITATION_ERROR)
+    elif reservation and (
+        generated_code
+        or not invitation_secret
+        or selected_transport != ReceiverTransport.DIRECT
+    ):
+        raise PairingInvitationError(GENERIC_INVITATION_ERROR)
+    invitation_id = reservation.invitation_id if reservation else str(uuid4())
     issued_at_text = _format_utc(issued_at)
     expires_at_text = _format_utc(expires_at)
 
     initialize_database(db_path)
     for _attempt in range(8 if generated_code else 1):
-        code = (
-            _generate_invitation_code()
-            if generated_code
-            else _format_invitation_code(invitation_code or "")
-        )
-        normalized_code = _normalize_code(code)
-        code_selector, code_secret = _split_code(normalized_code)
         code_salt = secrets.token_bytes(CODE_SALT_BYTES)
+        if isinstance(reservation, NativeReservation):
+            # The shared schema requires a unique selector. This namespace
+            # is unreachable through the five-character Direct code parser.
+            code = ""
+            code_selector = f"native:{invitation_id}"
+            code_hash = secrets.token_hex(CODE_SCRYPT_DKLEN)
+        else:
+            code = (
+                _generate_invitation_code()
+                if generated_code
+                else _format_invitation_code(invitation_code or "")
+            )
+            code_selector, code_secret = _split_code(_normalize_code(code))
+            code_hash = _hash_code_secret(code_selector, code_secret, code_salt)
         try:
             with connect_database(db_path) as connection:
                 _ = connection.execute("begin immediate")
-                _ = connection.execute(
-                    _sql(
-                        "update pairing_invitations set revoked_at = ?",
-                        "where invitation_label = ? and redeemed_at is null",
-                        "and revoked_at is null and expires_at > ?",
-                    ),
-                    (issued_at_text, label, issued_at_text),
+                _supersede(
+                    connection, label, issued_at_text, normalized_url, reservation
                 )
                 _ = connection.execute(
                     _sql(
@@ -234,7 +381,7 @@ def create_pairing_invitation(  # noqa: PLR0913 - test hooks allow deterministic
                         normalized_url,
                         _hash_invitation_secret(secret),
                         code_selector,
-                        _hash_code_secret(code_selector, code_secret, code_salt),
+                        code_hash,
                         code_salt.hex(),
                         issued_at_text,
                         expires_at_text,
@@ -243,7 +390,11 @@ def create_pairing_invitation(  # noqa: PLR0913 - test hooks allow deterministic
                     ),
                 )
         except sqlite3.IntegrityError:
-            if not generated_code or not _code_selector_exists(db_path, code_selector):
+            if (
+                reservation
+                or not generated_code
+                or not _code_selector_exists(db_path, code_selector)
+            ):
                 raise
             continue
 
@@ -528,23 +679,30 @@ def revoke_receiver_device(db_path: Path, device_ref: str) -> int:
         if len(rows) != 1:
             raise ReceiverDeviceSelectionError(GENERIC_DEVICE_SELECTION_ERROR)
         device_id = rows[0][0]
-        token_cursor = connection.execute(
-            _sql(
-                "update receiver_tokens set revoked_at = ?",
-                "where revoked_at is null and receiver_token_id in",
-                "(select receiver_token_id from receiver_token_devices",
-                "where receiver_device_id = ?)",
-            ),
-            (timestamp, device_id),
-        )
-        _ = connection.execute(
-            _sql(
-                "update receiver_devices set revoked_at = ?",
-                "where receiver_device_id = ? and revoked_at is null",
-            ),
-            (timestamp, device_id),
-        )
-        return token_cursor.rowcount
+        return revoke_device_access(connection, device_id, timestamp)
+
+
+def revoke_device_access(
+    connection: sqlite3.Connection, device_id: int, timestamp: str
+) -> int:
+    """Revoke one resolved device inside the caller's immediate transaction."""
+    token_cursor = connection.execute(
+        _sql(
+            "update receiver_tokens set revoked_at = ?",
+            "where revoked_at is null and receiver_token_id in",
+            "(select receiver_token_id from receiver_token_devices",
+            "where receiver_device_id = ?)",
+        ),
+        (timestamp, device_id),
+    )
+    _ = connection.execute(
+        _sql(
+            "update receiver_devices set revoked_at = ?",
+            "where receiver_device_id = ? and revoked_at is null",
+        ),
+        (timestamp, device_id),
+    )
+    return token_cursor.rowcount
 
 
 def _code_selector_exists(db_path: Path, selector: str) -> bool:

@@ -2,6 +2,7 @@ import os
 import sys
 from collections.abc import Generator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Final
 
@@ -21,6 +22,22 @@ from health_bridge.storage._database_lock_files import (
 
 DATABASE_LIFECYCLE_LOCK_SUFFIX: Final = ".lifecycle.lock"
 DATABASE_ACCESS_LOCK_SUFFIX: Final = ".access.lock"
+_IN_STORAGE: Final = ContextVar("storage_lock", default=False)
+
+
+def require_outside_storage() -> None:
+    if _IN_STORAGE.get():
+        msg = "Installation transactions must precede database locks"
+        raise RuntimeError(msg)
+
+
+@contextmanager
+def _storage_scope() -> Generator[None, None, None]:
+    token = _IN_STORAGE.set(True)
+    try:
+        yield
+    finally:
+        _IN_STORAGE.reset(token)
 
 
 @contextmanager
@@ -30,16 +47,21 @@ def database_lifecycle_lock(
     exclusive: bool,
     create: bool,
     nonblocking: bool = False,
+    existing_only: bool = False,
 ) -> Generator[None, None, None]:
-    with database_file_lock(
-        db_path,
-        DatabaseLockPlan(
-            suffix=DATABASE_LIFECYCLE_LOCK_SUFFIX,
-            exclusive=exclusive,
-            create=create,
-            nonblocking=nonblocking,
-            lock_database=False,
-            optional_lock_file=False,
+    with (
+        _storage_scope(),
+        database_file_lock(
+            db_path,
+            DatabaseLockPlan(
+                suffix=DATABASE_LIFECYCLE_LOCK_SUFFIX,
+                exclusive=exclusive,
+                create=create,
+                nonblocking=nonblocking,
+                lock_database=False,
+                optional_lock_file=False,
+                existing_only=existing_only,
+            ),
         ),
     ):
         yield
@@ -52,8 +74,10 @@ def database_access_lock(
     exclusive: bool,
     create: bool,
     nonblocking: bool = False,
+    existing_only: bool = False,
 ) -> Generator[None, None, None]:
     with (
+        _storage_scope(),
         database_descriptor_lifetime(db_path),
         database_file_lock(
             db_path,
@@ -64,6 +88,7 @@ def database_access_lock(
                 nonblocking=nonblocking,
                 lock_database=True,
                 optional_lock_file=not create,
+                existing_only=existing_only,
             ),
         ),
     ):

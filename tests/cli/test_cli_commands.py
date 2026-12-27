@@ -520,3 +520,63 @@ def test_cli_ingest_fixture_fails_cleanly_when_storage_write_fails(
 
     assert row is not None
     assert row == ("failed", "Fixture records could not be stored.")
+
+
+def test_doctor_is_top_level_and_read_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    assert " doctor " in ANSI_SGR_PATTERN.sub("", invoke("--help", check=True).stdout)
+    result = invoke("doctor", check=True)
+    assert result.stdout.startswith("Not set up yet")
+    assert result.stdout.rstrip().endswith(" setup")
+    assert not list(tmp_path.iterdir())
+
+
+def test_public_commands_have_ordered_panels_and_descriptions() -> None:
+    output = ANSI_SGR_PATTERN.sub("", invoke("--help", check=True).stdout)
+    sections = {
+        "Get started": ["setup", "doctor", "devices"],
+        "Daily control": ["start", "stop", "restart", "logs"],
+        "Advanced & automation": [
+            "status",
+            "query",
+            "mcp",
+            "receiver",
+            "mailbox",
+            "init",
+            "ingest-fixture",
+            "dev",
+        ],
+    }
+    for title, commands in sections.items():
+        _, output = output.split(title, 1)
+        for command in commands:
+            found = re.search(rf"│ {re.escape(command)} +[A-Z]", output)
+            assert found, command
+            output = output[found.end() :]
+    mailbox = ANSI_SGR_PATTERN.sub("", invoke("mailbox", "--help", check=True).stdout)
+    assert re.search(r"│ import +Import", mailbox)
+
+
+@pytest.mark.parametrize("columns", ["52", "80"])
+def test_setup_help_keeps_both_modes_and_full_names(
+    monkeypatch: pytest.MonkeyPatch, columns: str
+) -> None:
+    monkeypatch.setenv("COLUMNS", columns)
+    help_text = invoke("setup", "--guided", "--help", check=True).stdout
+    assert help_text == invoke("setup", "--help", check=True).stdout
+    plain = " ".join(ANSI_SGR_PATTERN.sub("", help_text).split())
+    for phrase in (
+        "interactive terminal",
+        "Node.js 22+",
+        "without Node.js",
+        "--receiver-url",
+        "--guided",
+        "--allow-nonlocal-receiver-address",
+        "--icloud-container-identifier",
+        "--configure-client",
+    ):
+        assert phrase in plain
+    assert "…" not in plain

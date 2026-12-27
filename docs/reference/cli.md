@@ -45,8 +45,33 @@ examples. Remove your temporary directory when finished.
 | --- | --- | --- |
 | `health-bridge init` | `--db PATH` | Initializes/migrates the database; prints `initialized: PATH`. Unsafe group/other-writable parent directories are rejected. |
 | `health-bridge ingest-fixture` | `--db PATH`, `--input PATH` to batch-v1 synthetic JSON | Ingests a fixture; prints `ingested:` followed by integer `sources`, `health_types`, `samples`, `workouts`, `sleep_sessions`, `deleted_records`, `sync_cursors` counts. Invalid fixture/schema or storage failures exit 1. |
+| `health-bridge doctor` | Optional `--db PATH`, `--json` | Checks the saved or default receiver locally. Reports installation state, database access, heartbeat age, last accepted sync age and paired device count. No setup, database repairs or network requests. |
 | `health-bridge status` | `--db PATH`; optional `--json`, `--markdown`, `--output PATH` | Default: table counts and `last_sync_status`, plus `last_sync_error` when present. JSON is the [MCP status model](mcp.md#get_bridge_status); Markdown is its context rendering. JSON/Markdown are mutually exclusive. `--output` requires one and writes it to a file, printing `wrote: PATH`. |
-| `health-bridge setup` | Options below | Initializes local onboarding, creates a private pairing page, verifies local MCP, and emits a human-readable summary or `--json` manifest. Does not start the receiver. |
+| `health-bridge setup` | Optional `--guided` or options below | In a terminal, guides receiving and pairing. Flag-based setup creates a private page and verifies local MCP without starting a receiver. |
+| `health-bridge devices` | Optional `--json` | Lists active phones and their IDs without creating a database. |
+| `health-bridge devices list` | Optional `--json` | Same read-only list, with plain text when Node is unavailable. |
+| `health-bridge devices add` | Interactive terminal and Node.js 22 or newer | Creates or resumes a separate invitation on the saved receiver. |
+| `health-bridge devices remove` | `device_id`, optional `--yes` | Confirms the exact ID before removing access. Local records, Apple Health data and other paired devices are preserved. |
+
+Use the ID from the device list even if two phones have the same label.
+For Cloud sync (Beta), use the same Apple Account on both devices and follow
+the [signed helper verification instructions](../icloud-mailbox-service.md)
+before selecting the local release folder. If pairing was cancelled, retry
+the same cancellation on the iPhone. Keep the receiver running until the
+phone confirms the cancellation.
+
+Use `health-bridge doctor` on the receiving computer. A fresh installation
+reports “Not set up yet” and exits 0. Use `--db PATH` to inspect an existing
+database managed separately. A missing explicit path, unsafe or busy database,
+or unverifiable installation exits 1. Keep existing locks and write logs intact
+and retry when writes finish.
+
+Interactive terminals can show a guided summary with Node.js 22 or newer.
+Plain text and `--json` work without Node. JSON schema version 1 includes
+`schema_version`, `installation`, `database`, `service`, `heartbeat_age_seconds`,
+`last_accepted_age_seconds` and `paired_devices`. Unknown ages and counts are
+null. Sync activity covers the whole receiver and cannot confirm a particular
+phone's sync.
 
 Migration `012_catalogue_coverage_index` builds a samples covering index for
 catalogue counts and timestamp bounds. Upgrading a populated database needs
@@ -55,7 +80,35 @@ including the first ingest after upgrade, builds it synchronously and can wait
 for readers or writers. Repeated initialization does not rebuild it. Read-only
 queries can still read an unmigrated database without creating the index.
 
-Setup options:
+### Guided receiving
+
+Run `health-bridge setup` by itself in a terminal with Node.js 22 or newer.
+Use `health-bridge setup --guided` to request the interactive flow explicitly. Choose a private HTTPS route or a trusted local Wi-Fi network. Local
+HTTP traffic is unencrypted. Guided setup saves the receiving settings and
+offers a background service or a command to run in a terminal. Run it again
+to resume. Check the health address in Safari on your iPhone before creating
+a private invitation. Install Health Bridge for AI, scan the QR code with the
+iPhone Camera, tap the banner and choose Connect. A terminal resize or retry
+keeps the same 20-minute invitation. Use a trusted screen for the QR code or
+manual code. The initial route check can record a 401 in
+receiver diagnostics because it tests capabilities without signing in.
+
+The following commands use the saved installation. Service controls require
+a verified per-user background job. For a manually started receiver, use
+its terminal or your existing service manager. Stopping the receiver leaves
+private forwarding settings in place.
+
+| Command | Inputs | Behavior |
+| --- | --- | --- |
+| `health-bridge start` | None | Turns on automatic start, starts the receiver if needed and checks local health. |
+| `health-bridge stop` | None | Stops the receiver and turns off automatic start. |
+| `health-bridge restart` | None | Restarts the receiver, enables automatic start and checks local health. |
+| `health-bridge logs` | Optional `--limit N` (1–200, default 20), `--follow` | Shows redacted event summaries for the last day. Gap markers indicate omitted or dropped events. Follow watches for up to five minutes. Press Ctrl+C to finish sooner. |
+
+### Flag-based setup
+
+Use `health-bridge setup` with the options below to create a pairing page
+without starting a service. These options work without Node.js.
 
 | Option | Type/default and purpose |
 | --- | --- |

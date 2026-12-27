@@ -207,13 +207,51 @@ def validate_general_distribution_helper_release(
     return manifest
 
 
-def install_helper(
+def verify_local_packet(
+    archive: Path, manifest_path: Path, expected: HelperReleaseManifest
+) -> None:
+    """Verify a consenting user's exact packet before invoking the installer."""
+    _require_macos(None)
+    manifest, raw, _ = _validate_helper_release_snapshot(
+        archive, manifest_path, expected_version=__version__
+    )
+    distribution = manifest.distribution_identity
+    if manifest != expected or distribution is None:
+        raise HelperError(HelperErrorCode.ARTIFACT_MISMATCH)
+    _require_approved_manifest_distribution(manifest)
+    with tempfile.TemporaryDirectory(prefix="bridge-helper-") as staging:
+        with _open_zip_bytes(raw) as package:
+            _extract_archive(package, _validate_archive_members(package), Path(staging))
+        verify_macos_release_distribution(
+            DistributionVerificationRequest(
+                app=Path(staging) / HELPER_APP_NAME,
+                bundle_identifier=manifest.bundle.identifier,
+                bundle_version=manifest.bundle.version,
+                bundle_build=manifest.bundle.build,
+                icloud_container_identifier=manifest.bundle.icloud_container_identifier,
+                distribution=distribution,
+            )
+        )
+
+
+def installed_manifest(home: Path) -> HelperReleaseManifest:
+    """Bounded metadata for version checks. Ownership still requires status."""
+    paths = HelperPaths.production(home)
+    _require_private_directory(paths.helpers_dir)
+    _require_private_regular(paths.manifest)
+    return HELPER_RELEASE_MANIFEST_ADAPTER.validate_json(
+        _read_regular_bounded(paths.manifest, MAX_MANIFEST_BYTES)
+    )
+
+
+def install_helper(  # noqa: PLR0913 - bind consent to the validated packet.
     archive: Path,
     manifest_path: Path,
     *,
     home: Path | None = None,
     platform: str | None = None,
     verifier: PlatformVerifier | None = None,
+    expected_manifest: HelperReleaseManifest | None = None,
 ) -> HelperResult:
     _require_macos(platform)
     manifest, raw_archive, raw_manifest = _validate_helper_release_snapshot(
@@ -221,6 +259,8 @@ def install_helper(
         manifest_path,
         expected_version=__version__,
     )
+    if expected_manifest is not None and expected_manifest != manifest:
+        raise HelperError(HelperErrorCode.ARTIFACT_MISMATCH)
     if manifest.distribution_identity is None:
         if __version__ not in _LEGACY_V1_INSTALL_VERSIONS:
             raise HelperError(HelperErrorCode.INVALID_MANIFEST)

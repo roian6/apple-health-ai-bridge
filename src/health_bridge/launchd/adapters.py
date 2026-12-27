@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import subprocess  # nosec B404
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, final
@@ -59,13 +60,28 @@ class LaunchctlAdapter:
         uid: int,
         timeout_seconds: float,
         runner: SubprocessRunner = _run_subprocess,
+        label: str = LAUNCH_AGENT_LABEL,
     ) -> None:
         if not launchctl.is_absolute() or uid < 0 or timeout_seconds <= 0:
             raise LaunchdServiceError(LaunchdServiceErrorCode.INVALID_CONFIGURATION)
+        if label != LAUNCH_AGENT_LABEL and not re.fullmatch(
+            r"health-bridge-direct-[a-f0-9]{32}", label
+        ):
+            raise LaunchdServiceError(LaunchdServiceErrorCode.INVALID_CONFIGURATION)
+        self._label = label
         self._launchctl = launchctl
         self._uid = uid
         self._timeout_seconds = timeout_seconds
         self._runner = runner
+
+    def session(self) -> LaunchctlResult:
+        return self._execute("print", self._user_domain())
+
+    def disabled(self) -> LaunchctlResult:
+        return self._execute("print-disabled", self._user_domain())
+
+    def schedule(self, *, enabled: bool) -> LaunchctlResult:
+        return self._execute("enable" if enabled else "disable", self._service_domain())
 
     def inspect(self) -> LaunchctlResult:
         return self._execute("print", self._service_domain())
@@ -77,13 +93,15 @@ class LaunchctlAdapter:
         return self._execute("bootout", self._service_domain())
 
     def kickstart(self) -> LaunchctlResult:
-        return self._execute("kickstart", "-k", self._service_domain())
+        if self._label == LAUNCH_AGENT_LABEL:
+            return self._execute("kickstart", "-k", self._service_domain())
+        return self._execute("kickstart", self._service_domain())
 
     def _user_domain(self) -> str:
         return f"gui/{self._uid}"
 
     def _service_domain(self) -> str:
-        return f"{self._user_domain()}/{LAUNCH_AGENT_LABEL}"
+        return f"{self._user_domain()}/{self._label}"
 
     def _execute(self, *arguments: str) -> LaunchctlResult:
         try:

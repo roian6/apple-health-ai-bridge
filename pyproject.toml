@@ -37,6 +37,7 @@ dev = [
     "pytest-cov>=7.1",
     "pytest-xdist>=3.8",
     "ruff>=0.12",
+    "zxing-cpp==3.2.2",
 ]
 
 [build-system]
@@ -44,6 +45,7 @@ requires = ["hatchling==1.32.0"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
+artifacts = ["/src/health_bridge/_clack/**"]
 packages = ["src/health_bridge"]
 exclude = [
     "/src/health_bridge/mailbox_m2_validator.py",
@@ -63,6 +65,7 @@ exclude = [
 "src/health_bridge/storage/migrations/012_catalogue_coverage_index.sql" = "health_bridge/storage/migrations/012_catalogue_coverage_index.sql"
 
 [tool.hatch.build.targets.sdist]
+artifacts = ["/src/health_bridge/_clack/**"]
 exclude = [
     "/.codegraph",
     "/.hermes",

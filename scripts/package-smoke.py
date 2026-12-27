@@ -23,6 +23,8 @@ from enum import StrEnum
 from pathlib import Path, PurePosixPath
 from typing import NoReturn, cast
 
+from health_bridge.cli_ui_launcher import ASSETS, FILES, verify_assets
+
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE_MIGRATIONS = ROOT / "src/health_bridge/storage/migrations"
 SYNTHETIC_FIXTURE = ROOT / "fixtures/health_bridge_batch_v1.synthetic.json"
@@ -76,15 +78,24 @@ def clean_subprocess_environment() -> dict[str, str]:
     return environment
 
 
-def run(command: list[str], *, cwd: Path) -> subprocess.CompletedProcess[str]:
+def run(
+    command: list[str], *, cwd: Path, legacy: bool = False
+) -> subprocess.CompletedProcess[str]:
     """Run a fixed local command and surface bounded diagnostics on failure."""
+    env = clean_subprocess_environment()
+    if legacy:
+        env = {
+            "PATH": str(Path(command[0]).parent),
+            "HOME": str(cwd),
+            "LANG": "C.UTF-8",
+        }
     result = subprocess.run(
         command,
         cwd=cwd,
         check=False,
         capture_output=True,
         text=True,
-        env=clean_subprocess_environment(),
+        env=env,
     )
     if result.returncode != 0:
         executable = Path(command[0]).name
@@ -165,6 +176,58 @@ def validate_artifacts(wheel: Path, sdist: Path) -> list[str]:
     return [Path(name).stem for name in expected_files]
 
 
+def check_renderer(wheel: Path, sdist: Path) -> None:
+    """Rebuild without npm or network and compare all renderer bytes."""
+    uv = shutil.which("uv")
+    if not uv:
+        fail("uv executable not found")
+    verify_assets(ASSETS)
+    expected = {
+        name: (ASSETS / name).read_bytes() for name in FILES | {"manifest.json"}
+    }
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        _ = run(
+            [
+                uv,
+                "build",
+                "--offline",
+                "--wheel",
+                "--build-constraints",
+                str(ROOT / ".github/release/build-constraints.txt"),
+                "--require-hashes",
+                "--out-dir",
+                folder,
+                str(sdist),
+            ],
+            cwd=root,
+        )
+        for artifact in (wheel, root / wheel.name):
+            with zipfile.ZipFile(artifact) as archive:
+                prefix = "health_bridge/_clack/"
+                names = [name for name in archive.namelist() if name.startswith(prefix)]
+                if sorted(names) != sorted(prefix + name for name in expected):
+                    fail("unexpected wheel renderer contents")
+                if any(
+                    archive.read(prefix + key) != value
+                    for key, value in expected.items()
+                ):
+                    fail("wheel renderer differs from staging")
+    with tarfile.open(sdist) as source:
+        prefix = f"{sdist.name.removesuffix('.tar.gz')}/src/health_bridge/_clack/"
+        items = [
+            item for item in source if item.isfile() and item.name.startswith(prefix)
+        ]
+        if sorted(item.name for item in items) != sorted(
+            prefix + key for key in expected
+        ):
+            fail("unexpected source renderer contents")
+        for item in items:
+            file = source.extractfile(item)
+            if not file or file.read() != expected[item.name.removeprefix(prefix)]:
+                fail("source renderer differs from staging")
+
+
 def venv_executable(venv: Path, name: str) -> Path:
     """Resolve a virtual-environment executable on POSIX or Windows."""
     posix = venv / "bin" / name
@@ -176,6 +239,49 @@ def venv_executable(venv: Path, name: str) -> Path:
 
 def verify_crypto_primitives(python: Path, *, cwd: Path) -> None:
     _ = run([str(python), "-c", CRYPTO_IMPORT], cwd=cwd)
+
+
+def verify_reinstall(uv: str, wheel: Path, venv: Path, home: Path) -> None:
+    """Reinstall the actual wheel over a saved setup in this disposable venv."""
+    python = venv_executable(venv, "python")
+    cli = venv_executable(venv, "health-bridge")
+    home.mkdir(mode=0o700)
+    save = """
+import os, secrets
+from pathlib import Path
+from health_bridge.cli_installation import (
+    Installation, database_identity, executable_identity,
+)
+from health_bridge.cli_setup_lock import setup_transaction
+from health_bridge.storage import initialize_database
+db = Path.home() / "saved.sqlite"
+with setup_transaction(db) as tx:
+    initialize_database(db)
+    tx.checkpoint(Installation(canonical_home=str(Path.home()), uid=os.getuid(),
+        installation_id=secrets.token_hex(16), executable=executable_identity(),
+        db_identity=database_identity(db), transport="direct", phase="saved"))
+"""
+    _ = run([str(python), "-I", "-c", save], cwd=home, legacy=True)
+    # Keep the original inode allocated so the test cannot pass through reuse.
+    with cli.open("rb") as original:
+        _ = run(
+            [
+                uv,
+                "pip",
+                "install",
+                "--python",
+                str(python),
+                "--reinstall",
+                "--no-deps",
+                str(wheel),
+            ],
+            cwd=home,
+        )
+        if os.path.samestat(os.fstat(original.fileno()), cli.stat()):
+            fail("reinstall did not replace the console script")
+    status = run([str(cli), "doctor", "--json"], cwd=home, legacy=True)
+    if json.loads(status.stdout)["installation"] != "saved":
+        fail("reinstall lost the saved receiver")
 
 
 def smoke_installed_wheel(wheel: Path, expected_migrations: list[str]) -> None:
@@ -195,12 +301,33 @@ def smoke_installed_wheel(wheel: Path, expected_migrations: list[str]) -> None:
         )
         verify_crypto_primitives(python, cwd=temp_root)
         _ = run([str(python), "-c", QA_RUNTIME_IMPORTS], cwd=temp_root)
+        verify_reinstall(uv, wheel, venv, temp_root / "reinstall")
         cli = venv_executable(venv, "health-bridge")
-        _ = run([str(cli), "--help"], cwd=temp_root)
-        _ = run([str(cli), "mailbox", "helper", "--help"], cwd=temp_root)
+        node = shutil.which("node")
+        if not node:
+            fail("Node.js required for package checks")
+        _ = run(
+            [
+                node,
+                str(ROOT / "node-cli/launcher.integration.mjs"),
+                str(cli),
+            ],
+            cwd=temp_root,
+        )
+        for args in (
+            [],
+            ["--version"],
+            ["--help"],
+            ["setup", "--help"],
+            ["query", "--help"],
+            ["receiver", "--help"],
+            ["dev", "--help"],
+        ):
+            _ = run([str(cli), *args], cwd=temp_root, legacy=True)
+        _ = run([str(cli), "mailbox", "helper", "--help"], cwd=temp_root, legacy=True)
 
         database = temp_root / "fresh.sqlite"
-        _ = run([str(cli), "init", "--db", str(database)], cwd=temp_root)
+        _ = run([str(cli), "init", "--db", str(database)], cwd=temp_root, legacy=True)
         with sqlite3.connect(database) as connection:
             rows = cast(
                 "list[tuple[str]]",
@@ -223,14 +350,17 @@ def smoke_installed_wheel(wheel: Path, expected_migrations: list[str]) -> None:
                 str(SYNTHETIC_FIXTURE),
             ],
             cwd=temp_root,
+            legacy=True,
         )
         status = run(
             [str(cli), "status", "--db", str(database), "--markdown"],
             cwd=temp_root,
+            legacy=True,
         ).stdout
         smoke = run(
             [str(cli), "mcp", "smoke", "--db", str(database)],
             cwd=temp_root,
+            legacy=True,
         ).stdout
         if not status.strip():
             fail("installed wheel returned empty Markdown status")
@@ -284,8 +414,11 @@ def main() -> int:
 
     wheel, sdist = select_artifacts(dist_dir)
     expected_migrations = validate_artifacts(wheel, sdist)
+    check_renderer(wheel, sdist)
     smoke_installed_wheel(wheel, expected_migrations)
-    artifact_checks = "wheel/sdist contents, migrations, fresh install"
+    artifact_checks = (
+        "wheel/sdist, offline rebuild, guided PTY and Node-free install checks"
+    )
     runtime_checks = (
         "cryptography primitives, QA runtime imports, synthetic status, and MCP smoke"
     )

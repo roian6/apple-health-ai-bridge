@@ -66,6 +66,7 @@ MIGRATION_IDS: Final = (
     "015_receiver_diagnostics",
     "016_receiver_run_origin",
     "017_receiver_service_generation",
+    "018_direct_run_pairing",
 )
 
 

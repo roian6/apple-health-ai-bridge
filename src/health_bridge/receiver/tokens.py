@@ -2,7 +2,7 @@ import hashlib
 import hmac
 import secrets
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final, TypeAlias
 
@@ -27,7 +27,8 @@ INSERT_RECEIVER_TOKEN_SQL: Final = _sql(
     "values (?, ?, ?)",
 )
 SELECT_ACTIVE_TOKEN_PRINCIPALS_SQL: Final = _sql(
-    "select token.token_hash, mapping.receiver_device_id, device.installation_id_hash",
+    "select token.token_hash, mapping.receiver_device_id, device.installation_id_hash,",
+    "token.receiver_token_id",
     "from receiver_tokens token",
     "left join receiver_token_devices mapping",
     "on mapping.receiver_token_id = token.receiver_token_id",
@@ -46,7 +47,7 @@ REVOKE_TOKEN_SQL: Final = _sql(
     "set revoked_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')",
     "where token_prefix = ? and revoked_at is null",
 )
-TokenPrincipalRow: TypeAlias = tuple[str, int | None, str | None]
+TokenPrincipalRow: TypeAlias = tuple[str, int | None, str | None, int]
 TOKEN_PRINCIPAL_ROWS_ADAPTER: Final[TypeAdapter[list[TokenPrincipalRow]]] = TypeAdapter(
     list[TokenPrincipalRow],
 )
@@ -63,6 +64,7 @@ class IssuedReceiverToken:
 @dataclass(frozen=True)
 class ReceiverTokenPrincipal:
     installation_id_hash: str | None
+    token_id: int | None = field(default=None, repr=False)
 
     @property
     def is_device_bound(self) -> bool:
@@ -133,7 +135,7 @@ def authenticate_receiver_token_principal(
                 (legacy_token_prefix, hash_lookup_prefix),
             ).fetchall(),
         )
-        for stored_hash, mapped_device_id, installation_id_hash in rows:
+        for stored_hash, mapped_device_id, installation_id_hash, token_id in rows:
             if not hmac.compare_digest(stored_hash, token_hash):
                 continue
             if mapped_device_id is not None and installation_id_hash is None:
@@ -141,6 +143,7 @@ def authenticate_receiver_token_principal(
             _ = connection.execute(MARK_TOKEN_USED_SQL, (token_hash,))
             return ReceiverTokenPrincipal(
                 installation_id_hash=installation_id_hash,
+                token_id=token_id if mapped_device_id is not None else None,
             )
     return None
 

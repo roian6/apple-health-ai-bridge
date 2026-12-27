@@ -1,5 +1,6 @@
 import os
 import sqlite3
+import struct
 from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -13,12 +14,13 @@ from health_bridge.storage._database_lock_files import (
     validate_lock_stat,
 )
 from health_bridge.storage._database_locks import (
+    DATABASE_LIFECYCLE_LOCK_SUFFIX,
     database_access_lock,
     database_lifecycle_lock,
 )
 from health_bridge.storage.sqlite_rows import fetch_one_int
 
-_ACTIVE: Final[ContextVar[tuple[Path, sqlite3.Connection] | None]] = ContextVar(
+_ACTIVE: Final[ContextVar[tuple[Path, sqlite3.Connection, bool] | None]] = ContextVar(
     "query_database",
     default=None,
 )
@@ -28,7 +30,8 @@ _MAX_PAGE_SIZE: Final = 65536
 
 
 class DatabaseReadError(OSError):
-    def __init__(self) -> None:
+    def __init__(self, reason: str = "unavailable") -> None:
+        self.reason: str = reason
         super().__init__("Health Bridge database is unavailable.")
 
 
@@ -36,7 +39,8 @@ def _require_rollback_database(db_path: Path) -> os.stat_result:
     for suffix in ("-wal", "-shm"):
         sidecar = Path(f"{db_path}{suffix}")
         if sidecar.exists() or sidecar.is_symlink():
-            raise DatabaseReadError
+            reason = "wal"
+            raise DatabaseReadError(reason)
     fd = open_database_lock_fd(db_path, create=False)
     try:
         entry = os.fstat(fd)
@@ -77,28 +81,100 @@ def _require_rollback_database(db_path: Path) -> os.stat_result:
     return entry
 
 
+def _sqlite_read_lock(fd: int, *, release: bool) -> None:
+    """Share SQLite's lock-byte range without altering process-owned locks."""
+    import fcntl  # noqa: PLC0415
+
+    # SQLite src/os.h: SHARED_FIRST and SHARED_SIZE. An EXCLUSIVE writer
+    # needs the entire range. Use an open-file-description lock so SQLite
+    # cannot release it by closing another descriptor in the same process.
+    start, size = 0x40000002, 510
+    kind = fcntl.F_UNLCK if release else fcntl.F_RDLCK
+    host = os.uname()
+    if host.sysname == "Darwin":
+        # Darwin sys/fcntl.h, struct flock and F_OFD_SETLK.
+        command = 90
+        record = struct.pack("@qqihh", start, size, 0, kind, os.SEEK_SET)
+    elif (
+        host.sysname == "Linux"
+        and host.machine in {"aarch64", "x86_64"}
+        and struct.calcsize("P") == struct.calcsize("q")
+        and hasattr(fcntl, "F_OFD_SETLK")
+    ):
+        command = fcntl.F_OFD_SETLK
+        record = struct.pack("@hhqqi0q", kind, os.SEEK_SET, start, size, 0)
+    else:
+        raise DatabaseReadError
+    _ = fcntl.fcntl(fd, command, record)
+
+
 @contextmanager
-def connect_query_database(db_path: Path) -> Generator[sqlite3.Connection, None, None]:
+def _guard_first_read(
+    db_path: Path,
+    identity: os.stat_result,
+    *,
+    existing_only: bool,
+) -> Generator[None, None, None]:
+    if not existing_only:
+        yield
+        return
+    fd = open_database_lock_fd(db_path, create=False)
+    try:
+        if not os.path.samestat(identity, os.fstat(fd)):
+            raise DatabaseReadError
+        _sqlite_read_lock(fd, release=False)
+        try:
+            # The earlier preflight cannot authorize the first SQL statement.
+            # A writer can change journal mode in place during sqlite3.connect.
+            # Check again under the guard, then hand off to SQLite's read lock.
+            if not os.path.samestat(identity, _require_rollback_database(db_path)):
+                raise DatabaseReadError
+            yield
+        finally:
+            _sqlite_read_lock(fd, release=True)
+    finally:
+        retire_database_descriptor(fd)
+
+
+@contextmanager
+def connect_query_database(
+    db_path: Path, *, existing_only: bool = False
+) -> Generator[sqlite3.Connection, None, None]:
     try:
         active = _ACTIVE.get()
-        if active is not None and active[0] == db_path.resolve():
+        if (
+            active is not None
+            and active[0] == db_path.resolve()
+            and (not existing_only or (active[2] and db_path.absolute() == active[0]))
+        ):
             yield active[1]
             return
+        if existing_only:
+            validate_lock_stat(db_path, db_path.lstat())
+            try:
+                _ = Path(f"{db_path}{DATABASE_LIFECYCLE_LOCK_SUFFIX}").lstat()
+            except FileNotFoundError as exc:
+                reason = "missing_lifecycle_lock"
+                raise DatabaseReadError(reason) from exc
         with (
             database_lifecycle_lock(
                 db_path,
                 exclusive=False,
                 create=False,
                 nonblocking=True,
+                existing_only=existing_only,
             ),
             database_access_lock(
                 db_path,
                 exclusive=False,
                 create=False,
                 nonblocking=True,
+                existing_only=existing_only,
             ),
         ):
             identity = _require_rollback_database(db_path)
+            if existing_only:
+                validate_lock_stat(db_path, identity)
             connection = sqlite3.connect(
                 f"{db_path.resolve(strict=True).as_uri()}?mode=ro",
                 uri=True,
@@ -106,16 +182,34 @@ def connect_query_database(db_path: Path) -> Generator[sqlite3.Connection, None,
             )
             try:
                 require_path_identity(db_path, identity)
-                _ = connection.execute("pragma query_only = on")
-                _ = connection.execute("pragma foreign_keys = on")
-                _ = connection.execute("begin")
-                _ = fetch_one_int(connection, "select count(*) from schema_migrations")
-                token = _ACTIVE.set((db_path.resolve(), connection))
+                with _guard_first_read(db_path, identity, existing_only=existing_only):
+                    if existing_only:
+                        _ = connection.execute("pragma temp_store = memory")
+                    _ = connection.execute("pragma query_only = on")
+                    _ = connection.execute("pragma foreign_keys = on")
+                    _ = connection.execute("begin")
+                    _ = fetch_one_int(
+                        connection, "select count(*) from schema_migrations"
+                    )
+                token = _ACTIVE.set((db_path.resolve(), connection, existing_only))
                 try:
                     yield connection
                 finally:
                     _ACTIVE.reset(token)
             finally:
                 connection.close()
+    except DatabaseReadError:
+        raise
+    except BlockingIOError as exc:
+        reason = "busy"
+        raise DatabaseReadError(reason) from exc
+    except sqlite3.OperationalError as exc:
+        reason = (
+            "busy"
+            if getattr(exc, "sqlite_errorcode", None)
+            in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+            else "unavailable"
+        )
+        raise DatabaseReadError(reason) from exc
     except (OSError, sqlite3.Error, RuntimeError) as exc:
         raise DatabaseReadError from exc

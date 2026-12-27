@@ -38,7 +38,8 @@ def test_codeql_runs_on_main_push_and_pull_requests_with_bounded_resources(
         "push": {"branches": ["main"]},
         "pull_request": {},
     }
-    assert set(jobs) == {"analyze"}
+    assert set(jobs) == {"analyze", "javascript"}
+    assert job["name"] == "Analyze Python"
     assert set(job) == {"name", "runs-on", "timeout-minutes", "permissions", "steps"}
     assert job["runs-on"] == "ubuntu-latest"
     assert job["timeout-minutes"] == 15
@@ -65,11 +66,25 @@ def test_codeql_limits_write_permissions_to_analysis_results(
     }
 
 
-def test_codeql_uses_pinned_python_analysis_without_project_execution(
+@pytest.mark.parametrize(
+    ("key", "language"),
+    [("analyze", "python"), ("javascript", "javascript-typescript")],
+)
+def test_codeql_uses_pinned_analysis_without_project_execution(
     workflow: JsonObject,
+    key: str,
+    language: str,
 ) -> None:
     # Given / When
-    job = required_object(required_object(workflow["jobs"])["analyze"])
+    job = required_object(required_object(workflow["jobs"])[key])
+    if key == "javascript":
+        assert job["name"] == "Analyze JavaScript"
+        assert (
+            job["permissions"]
+            == required_object(required_object(workflow["jobs"])["analyze"])[
+                "permissions"
+            ]
+        )
     steps = [required_object(step) for step in required_list(job["steps"])]
     # Then: extraction, query execution, and result upload use official defaults.
     assert len(steps) == 3
@@ -81,6 +96,6 @@ def test_codeql_uses_pinned_python_analysis_without_project_execution(
     )
     assert checkout["with"] == {"persist-credentials": False}
     assert initialize["uses"] == f"github/codeql-action/init@{CODEQL_SHA}"
-    assert initialize["with"] == {"languages": "python", "build-mode": "none"}
+    assert initialize["with"] == {"languages": language, "build-mode": "none"}
     assert analyze["uses"] == f"github/codeql-action/analyze@{CODEQL_SHA}"
-    assert analyze["with"] == {"category": "/language:python"}
+    assert analyze["with"] == {"category": f"/language:{language}"}
