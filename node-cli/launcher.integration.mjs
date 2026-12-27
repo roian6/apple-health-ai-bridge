@@ -162,6 +162,24 @@ function visibleMarkers(raw) {
   return [...markers.values()];
 }
 
+function assertSavePreview(text, executable, database) {
+  const start = text.indexOf("◇  Planned change");
+  const prompt = text.indexOf("Save this read-only connection?");
+  assert.ok(start >= 0 && prompt > start);
+  // Join wrapped Clack rows, including long isolated installation paths.
+  const rows = text.slice(start, prompt).split("\n").slice(1)
+    .filter(line => line.startsWith("│  ") && line.endsWith("│"))
+    .map(line => line.slice(3, -1).trimEnd());
+  const command = rows.findIndex(line => line.startsWith("Command:"));
+  const args = rows.findIndex(line => line.startsWith("Args:"));
+  const end = rows.indexOf("", args);
+  assert.ok(command >= 0 && args > command && end > args);
+  assert.equal(rows.slice(command, args).join("").slice("Command:".length).trim(), executable);
+  assert.equal(rows[args], "Args:     mcp start");
+  assert.ok(rows[args + 1].startsWith("Database: --db"));
+  assert.equal(rows.slice(args + 1, end).join("").slice("Database: --db".length).trim(), database);
+}
+
 function replay(command, path) {
   const other = join(root, "second");
   const result = spawnSync("/bin/sh", ["-c", command + " --help"], {
@@ -378,6 +396,7 @@ with sqlite3.connect(db.as_uri()+"?mode=ro", uri=True) as connection:
     assert.match(accepted.text, /◇  Next step/);
     assert.doesNotMatch(accepted.text, /^│   [^ │].*│$/mu);
     if (action === "connect") {
+      assertSavePreview(accepted.text, cli, join(prior, "receiver.sqlite"));
       assert.match(accepted.text, /✓  Settings saved\.\n│  .*\.claude\.json\n│  Private backup:/);
       assert.match(accepted.raw, /\x1b\[2m.*\.claude\.json\x1b\[22m/);
     }
@@ -388,6 +407,7 @@ with sqlite3.connect(db.as_uri()+"?mode=ro", uri=True) as connection:
   for (const width of [80, 52]) {
     writeFileSync(userFile, original);
     const conflict = session(width, 1, "SSH_EDIT", sshEnv, priorCli, ["connect"]);
+    assertSavePreview(conflict.text, cli, join(prior, "receiver.sqlite"));
     const warning = conflict.text.replace(/\n[│ ]*/gu, " ");
     assert.match(warning, /Verification failed\. Check the profile before restoring it\./);
     assert.match(warning, /Check the selected profile — changes may still be present\./);

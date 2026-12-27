@@ -106,6 +106,23 @@ const outros = {
   absent: "Nothing to remove.",
 };
 
+// Only show the generated stdio invocation. Environment and other
+// adapter-specific settings never belong in the consent screen.
+function commandRows(encoded, rules) {
+  const { command, cmd, args } = JSON.parse(encoded);
+  const [executable, ...argv] = Array.isArray(command) ? command : [command ?? cmd, ...args];
+  const [tool, action, flag, database] = argv;
+  if (argv.length !== 4 || tool !== "mcp" || action !== "start" || flag !== "--db" ||
+      [executable, database].some(path => typeof path !== "string" || pathIssue(path, rules))) {
+    throw new Error("Invalid local MCP command");
+  }
+  return [
+    "Command:  " + executable,
+    "Args:     " + tool + " " + action,
+    "Database: " + flag + " " + database,
+  ];
+}
+
 function verified(view, ui) {
   if (!view.readable) return;
   ui.success("Verified — local health database is readable.");
@@ -215,7 +232,8 @@ export async function clients(mode, facts, rules, ui, check, session = {}) {
     ui.note([
       "Computer: " + preview.host + (facts.ssh ? " (SSH)" : ""),
       "Config:   " + preview.path,
-      tracking ? "Leave the profile untouched." : "Server:   health-bridge (read-only local MCP)",
+      tracking ? "Leave the profile untouched." : "Server:   health-bridge (read-only MCP)",
+      ...(disconnect ? [] : commandRows(preview.entry, rules)),
       "", preview.notice,
     ].join("\n"), disconnect ? "Removal preview" : "Planned change");
     const consent = await ui.pick(preview.message, tracking ? [

@@ -7,14 +7,21 @@ import { decode, OperationError } from "./operations.mjs";
 import { clientCancellation, noteBody, wrap } from "./ui.mjs";
 
 const python = resolve(import.meta.dirname, "../.venv/bin/python");
-const rules = JSON.parse(execFileSync(python, ["-I", "-c", `
+const { entries, ...rules } = JSON.parse(execFileSync(python, ["-I", "-c", `
 import json
 from health_bridge.connect_adapters import ABSOLUTE, ADAPTERS, MAX_PATH, profile_example
-print(json.dumps(dict(message=ABSOLUTE, limit=MAX_PATH,
+from health_bridge.cli_installation import FileIdentity
+from health_bridge.connect_probe import Origin
+from health_bridge.connect_profiles import descriptor
+origin = Origin(FileIdentity(path="/opt/Bridge Tools/health-bridge", device=1, inode=2),
+                FileIdentity(path="/work/My Data/receiver.sqlite", device=1, inode=3))
+entries = {key: descriptor(key, adapter, origin) for key, adapter in ADAPTERS.items()
+           if adapter.format != "gui"}
+print(json.dumps(dict(message=ABSOLUTE, limit=MAX_PATH, entries=entries,
     examples={key: profile_example(key) for key in ADAPTERS})))
 `], { encoding: "utf8" }));
 const preview = { state: "preview", message: "Save?", path: "/work/settings.json", host: "local",
-  entry: "Generated local command", notice: "Read-only. Provider may process answers.", backup: "",
+  entry: JSON.stringify(entries["claude-code"]), notice: "Read-only. Provider may process answers.", backup: "",
   readable: false, empty: null, next_step: "", snapshot: "a".repeat(64) };
 
 async function flow(answers, width = 80, mode = "connect") {
@@ -52,6 +59,43 @@ async function flow(answers, width = 80, mode = "connect") {
 }
 
 for (const width of [52, 80]) {
+  test("all file adapters disclose their generated command and database before consent at " + width, async () => {
+    assert.equal(Object.keys(entries).length, 16);
+    for (const [client, descriptor] of Object.entries(entries)) {
+      const answers = catalog.slice(0, 8).some(([id]) => id === client) ? [client] : ["more", client];
+      answers.push("custom");
+      let planned;
+      const ui = {
+        columns: width, info() {}, profilePath: () => preview.path,
+        note: (body, title) => {
+          assert.equal(title, "Planned change");
+          planned = noteBody(body, width);
+        },
+        pick: prompt => {
+          if (answers.length) return answers.shift();
+          assert.equal(prompt, preview.message);
+          assert.ok(planned, client);
+          assert.deepEqual(planned.split("\n").slice(2, 6), [
+            "Server:   health-bridge (read-only MCP)",
+            "Command:  /opt/Bridge Tools/health-bridge",
+            "Args:     mcp start",
+            "Database: --db /work/My Data/receiver.sqlite",
+          ], client);
+          assert.doesNotMatch(planned, /private-setting|[{}]/);
+          return "cancel";
+        },
+        end: (_, code) => code,
+      };
+      const check = (operation, params) => {
+        assert.equal(operation, "client_plan");
+        assert.equal(params.client, client);
+        return { ...preview, entry: JSON.stringify({ ...descriptor, env: { extra: "private-setting" } }) };
+      };
+      assert.equal(await clients("connect", {}, rules, ui, check), 0);
+      assert.ok(planned);
+    }
+  });
+
   test("VS Code edits only a relative field before sending at " + width, async () => {
     const result = await flow(["vscode", "custom", "relative.json", preview.path, "apply"], width);
     assert.equal(result.code, 0);
@@ -133,6 +177,26 @@ for (const width of [52, 80]) {
     assert.doesNotMatch(text.join(" "), /tools\/|my files\//);
   });
 }
+
+test("unexpected arguments or escaped controls stop the preview before consent", async () => {
+  const entry = entries["claude-code"];
+  for (const invalid of [
+    { ...entry, command: "/opt/\x1b[2Jcli" },
+    { ...entry, args: [...entry.args, "extra"] },
+    { ...entry, args: ["mcp", "start", "--db", "/home/\nother"] },
+  ]) {
+    const answers = ["claude-code", "user"];
+    const ui = {
+      pick: () => answers.shift() ?? assert.fail("unexpected confirmation"),
+      note: () => assert.fail("unsafe preview"),
+    };
+    const check = op => {
+      assert.equal(op, "client_plan");
+      return { ...preview, entry: JSON.stringify(invalid) };
+    };
+    await assert.rejects(clients("connect", {}, rules, ui, check), /Invalid local MCP command/);
+  }
+});
 
 test("fresh connect points to setup before any app, profile or host selection", async () => {
   const setup = "'/opt/Health Bridge/bin/health-bridge' setup";
