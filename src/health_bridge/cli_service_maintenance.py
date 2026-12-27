@@ -1,5 +1,6 @@
 """Preview and reconcile one receipt-scoped receiver in the user's session."""
 
+import re
 import sys
 import time
 from collections.abc import Callable
@@ -127,30 +128,51 @@ def _inspect(record: Installation, service: Manager) -> Job:
     return job
 
 
+def _previous_template(service: Manager, record: Installation, data: bytes) -> Manager:
+    if not isinstance(service, (Systemd, LaunchAgent)) or data == service.content():
+        return service
+    if record != _current(record):
+        # The old launcher may already be gone. Take only a Python basename
+        # before -I. _inspect still requires the complete reconstructed file,
+        # its recorded inode and the manager's loaded command to agree.
+        pattern = (
+            rb"/(python(?:3(?:\.[0-9]{1,2}t?)?)?)"
+            rb'(?:" "-I"|</string>\s*<string>-I</string>)'
+        )
+        match = re.search(pattern, data)
+        if match:
+            service = replace(service, interpreter=match[1].decode("ascii"))
+    if (
+        isinstance(service, LaunchAgent)
+        and not record.package_version
+        and data != service.content()
+    ):
+        service = replace(service, legacy_template=True)
+    return service
+
+
 def _observe(record: Installation, *, upgrade: bool) -> _Observed:
     settings = record.receiving
     if not settings or not settings.background or settings.pending_service:
         raise ValueError
     service = _manager(record)
     current = files.read(service.path, private=True)
-    # Only legacy records can correspond to the original Direct plist
-    # without Disabled. verify() still checks its exact bytes and inode.
-    legacy = False
-    if (
-        isinstance(service, LaunchAgent)
-        and not record.package_version
-        and current
-        and current.data != service.content()
-    ):
-        service = replace(service, legacy_template=True)
-        legacy = True
     if current:
+        service = _previous_template(service, record, current.data)
         job = _inspect(record, service)
         if current.data != service.content():
             raise ValueError
     else:
         # Retry a removal interrupted after unlink but before its checkpoint.
-        job = service.inspect()
+        if (
+            record.removing
+            and not upgrade
+            and isinstance(service, Systemd)
+            and service.removed_failed()
+        ):
+            job = Job(loaded=False, scheduled=False)
+        else:
+            job = service.inspect()
         if (
             upgrade
             or job != Job(loaded=False, scheduled=False)
@@ -159,6 +181,7 @@ def _observe(record: Installation, *, upgrade: bool) -> _Observed:
             raise ValueError
     if upgrade and settings.stopped and (job.pid or job.scheduled):
         raise ValueError
+    legacy = isinstance(service, LaunchAgent) and service.legacy_template
     drift = upgrade and (legacy or record != _current(record))
     scope = fingerprint(
         record.installation_id,
@@ -210,7 +233,9 @@ def _remove(tx: SetupTransaction, before: _Observed) -> None:
     if before.file:
         _disable(before.record, service, before.job)
         files.remove(service.path, before.file)
-        _reload(service)
+    if isinstance(service, Systemd) and (before.file or before.record.removing):
+        service.reload()
+        service.reset_removed_failure()
     if service.inspect() != Job(loaded=False, scheduled=False) or present(service.path):
         raise ValueError
     cleared = settings.model_copy(update={"service_file": None})
@@ -325,7 +350,7 @@ class _Refresh:
     def _restore_manager(self, record: Installation) -> None:
         previous = self.before
         manager = _manager(record)
-        if isinstance(previous.service, LaunchAgent):
+        if isinstance(previous.service, (Systemd, LaunchAgent)):
             manager = replace(previous.service, record=record)
         current = _inspect(record, manager)
         if current == previous.job:

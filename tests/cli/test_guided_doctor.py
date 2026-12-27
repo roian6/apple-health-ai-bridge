@@ -398,3 +398,19 @@ def test_drift_and_retention_have_specific_next_steps(home: Path) -> None:
     view = presentation(None)
     assert "restore receiving" in view["hint"]
     assert shlex.split(view["command"])[1:] == ["setup"]
+
+
+@pytest.mark.parametrize("moved", [False, True])
+def test_interrupted_removal_replays_uninstall(home: Path, *, moved: bool) -> None:
+    record = save(home, "interrupted")
+    entry = record.executable
+    if moved:
+        entry = entry.model_copy(update={"path": str(home / "gone/health-bridge")})
+    pending = record.model_copy(update={"executable": entry, "removal_pending": True})
+    path = config_directory() / RECORD
+    _ = path.write_text(pending.model_dump_json())
+    before = tree(home)
+    view = presentation(None)
+    assert view["headline"] == "Removal was interrupted"
+    assert shlex.split(view["command"])[1:] == ["uninstall", "--json"]
+    assert tree(home) == before

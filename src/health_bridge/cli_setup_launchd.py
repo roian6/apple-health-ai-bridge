@@ -77,6 +77,7 @@ class LaunchAgent:
     record: Installation
     upgrading: bool = False
     legacy_template: bool = False
+    interpreter: str | None = None
 
     @property
     def label(self) -> str:
@@ -94,7 +95,9 @@ class LaunchAgent:
         return plistlib.dumps(
             {
                 "Label": self.label,
-                "ProgramArguments": arguments(self.record),
+                "ProgramArguments": arguments(
+                    self.record, interpreter=self.interpreter
+                ),
                 "RunAtLoad": True,
                 # Publication alone must never arm a login start.
                 **({} if self.legacy_template else {"Disabled": True}),
@@ -121,7 +124,7 @@ class LaunchAgent:
         if output.returncode and "Could not find service" in output.stderr:
             return Job(loaded=False, scheduled=scheduled)
         text = _output(output)
-        args = arguments(self.record)
+        args = arguments(self.record, interpreter=self.interpreter)
         if (
             not text.startswith(f"gui/{self.record.uid}/{self.label} = {{")
             or re.findall(r"^\s*path = (.+)$", text, re.MULTILINE) != [str(self.path)]
@@ -158,7 +161,7 @@ class LaunchAgent:
             _ = _output(agent.kickstart())
 
     def listening(self, pid: int) -> bool:
-        args = arguments(self.record)
+        args = arguments(self.record, interpreter=self.interpreter)
         _pid_matches(pid, args)
         result = local_command(
             [

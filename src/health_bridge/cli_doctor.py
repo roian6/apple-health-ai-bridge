@@ -263,25 +263,25 @@ class View(TypedDict):
 
 def presentation(db: "Path | None") -> View:
     result = diagnose(db, records_only=True)
-    advice = _advice(result, inspect_installation(db).installation)
-    if result.installation == State.AMBIGUOUS:
-        previous = inspect_installation(db, allow_upgrade=True).installation
-        if previous:
-            advice = (
-                Advice(
-                    "error",
-                    "Removal was interrupted",
-                    "Review the remaining setup.",
-                    ("uninstall", "--json"),
-                )
-                if previous.removing
-                else Advice(
-                    "error",
-                    "The installed receiver changed",
-                    "Review the new installed path.",
-                    ("update", "--json"),
-                )
-            )
+    record = inspect_installation(
+        db, allow_upgrade=result.installation == State.AMBIGUOUS
+    ).installation
+    if record and record.removing:
+        advice = Advice(
+            "error",
+            "Removal was interrupted",
+            "Review the remaining setup.",
+            ("uninstall", "--json"),
+        )
+    elif result.installation == State.AMBIGUOUS and record:
+        advice = Advice(
+            "error",
+            "The installed receiver changed",
+            "Review the new installed path.",
+            ("update", "--json"),
+        )
+    else:
+        advice = _advice(result, record)
     command = ""
     hint = advice.hint
     if advice.action:

@@ -559,18 +559,30 @@ Record the exact executable, database, mailbox and container values.
 Stop receiving before updating the CLI. Use only the instructions for your
 installation.
 
-**Guided Cloud sync**. Run `health-bridge update --json` with the existing CLI
-and check that the saved setup is current. Confirm the running service with
-`health-bridge mailbox service status --json`. If ownership or the service
-identity is uncertain, stop here. For a verified running service, unload it
-from the current login session and keep its files in place.
+**Guided Cloud sync**. Use the existing CLI to check the service. This
+also works with earlier releases that lack the top-level `update` command.
+
+```bash
+health-bridge mailbox service status --json
+```
+
+Confirm that this is the guided service for the recorded installation.
+Expect `running_healthy` (exit 0) or `installed_inactive` (exit 1). Stop if ownership
+or identity is uncertain or you see any other status. Check the registration
+in your current login session with
+`launchctl print "gui/$(id -u)/dev.healthbridge.companion"`.
+An inactive service can still be registered. If registered, verify that
+the program and service configuration paths match your installation, then
+unload it without removing any files.
 
 ```bash
 launchctl bootout "gui/$(id -u)/dev.healthbridge.companion"
 ```
 
-If it is already unloaded, skip the bootout. Stay signed in throughout the
-upgrade so login does not reload the old service. Do not run `mailbox service
+Skip bootout only if launchctl confirms the service is already unloaded.
+Confirm it is unloaded and service status reports `installed_inactive`.
+Stay signed in throughout the upgrade so login does not reload the old
+service. Do not run `mailbox service
 uninstall`, `install` or `upgrade` for a guided installation. Recreating the
 files, even with the same settings, breaks the saved ownership check.
 

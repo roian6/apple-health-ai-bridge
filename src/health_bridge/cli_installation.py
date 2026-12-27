@@ -4,6 +4,7 @@ import base64
 import csv
 import hashlib
 import json
+import operator
 import os
 import shlex
 import stat
@@ -29,6 +30,8 @@ RECORD: Final = "installation.json"
 PENDING: Final = ".installation.pending"
 _MAX_SCRIPT: Final = 8192
 MAX_RECORD: Final = 16_384
+_SERVICE_FILE_COUNT: Final = 3
+ArtifactProof = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
 Identifier = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
 
 
@@ -95,7 +98,11 @@ class Installation(_Metadata):
     package_version: str = Field(
         default=__version__, max_length=64, pattern=r"^[0-9A-Za-z.+-]*$"
     )
-    removal_pending: bool = False
+    # Keep ordinary v1 checkpoints readable by older strict parsers.
+    removal_pending: bool = Field(default=False, exclude_if=operator.not_)
+    mailbox_removal: tuple[ArtifactProof, ...] = Field(
+        default=(), max_length=5, exclude_if=operator.not_
+    )
     executable: FileIdentity
     db_identity: FileIdentity
     transport: Literal["direct", "icloud-mailbox"]
@@ -135,6 +142,15 @@ class Installation(_Metadata):
 
     @model_validator(mode="after")
     def distinct_scopes(self) -> Self:
+        if self.mailbox_removal and not (
+            self.removing
+            and self.transport == "icloud-mailbox"
+            and self.service_receipt
+            and self.native_identity
+            and self.mailbox_binding
+            and len(self.mailbox_removal) >= _SERVICE_FILE_COUNT
+        ):
+            raise ValueError
         if self.added_page and (
             not self.added_phones
             or (

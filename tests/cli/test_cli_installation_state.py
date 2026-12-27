@@ -277,3 +277,21 @@ def test_fresh_reservation_rejects_replaced_database_before_checkpoint(
             initialize_database(db)
         assert db.stat().st_ctime_ns == before
     assert not (config_directory() / RECORD).exists()
+
+
+def test_removal_pending_only_persisted_during_removal(home: Path) -> None:
+    record = save(home)
+    path = config_directory() / RECORD
+    assert b'"removal_pending"' not in path.read_bytes()
+    assert Installation.model_validate_json(path.read_bytes()) == record
+    with setup_transaction(Path(record.db_identity.path), maintenance=True) as tx:
+        pending = record.model_copy(
+            update={"phase": "interrupted", "removal_pending": True}
+        )
+        tx.checkpoint(pending)
+        assert Installation.model_validate_json(path.read_bytes()).removing
+        assert b'"removal_pending":true' in path.read_bytes()
+        tx.checkpoint(record)
+    assert b'"removal_pending"' not in path.read_bytes()
+    assert b'"mailbox_removal"' not in path.read_bytes()
+    assert inspect_installation().installation == record

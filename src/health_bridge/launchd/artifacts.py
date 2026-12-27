@@ -254,11 +254,63 @@ def launch_agent_artifact_transaction(
             raise
 
 
+def _removal_proof(item: ArtifactSnapshot | CreatedArtifact, generation: str) -> str:
+    # Mutable logs are identified by metadata only. Never read log contents.
+    content = (
+        hashlib.sha256(item.content).hexdigest()
+        if isinstance(item, ArtifactSnapshot)
+        else None
+    )
+    payload = (generation, item.name, asdict(item.identity), content)
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
+def remaining_launch_agent_artifacts(
+    paths: LaunchdServicePaths,
+    generation: str,
+    proofs: tuple[str, ...],
+    *,
+    retire: bool = False,
+) -> tuple[str, ...]:
+    """A partially retired service can only have an exact suffix left."""
+    if not active_launch_agent_artifacts_exist(paths):
+        return ()
+    with ArtifactDirectories.open_paths(paths, create=False) as directories:
+        remaining: list[
+            tuple[PrivateDirectory, CreatedArtifact | ArtifactSnapshot]
+        ] = []
+        for directory, path in (
+            (directories.manifests, paths.manifest),
+            (directories.state, paths.ownership),
+            (directories.state, paths.config),
+        ):
+            if entry_exists(directory, path.name):
+                remaining.append(
+                    (directory, read_owner_only_file_at(directory, path.name))
+                )
+        remaining.extend(
+            (
+                directories.state,
+                snapshot_owner_only_file_at(directories.state, path.name),
+            )
+            for path in (paths.stdout_log, paths.stderr_log)
+            if entry_exists(directories.state, path.name)
+        )
+        observed = tuple(_removal_proof(item, generation) for _, item in remaining)
+        if not observed or observed != proofs[-len(observed) :]:
+            raise LaunchdServiceError(LaunchdServiceErrorCode.MANIFEST_DRIFT)
+        if retire:
+            for directory, item in remaining:
+                _ = retire_exact(directory, item)
+        return observed
+
+
 def remove_launch_agent_artifacts(
     request: LaunchdServiceRequest,
     *,
     deactivate: bool,
     expected_generation: str | None = None,
+    before_retirement: Callable[[tuple[str, ...]], None] | None = None,
     mutation_hook: ArtifactMutationHook | None = None,
 ) -> LaunchdServiceResult:
     del deactivate
@@ -282,6 +334,11 @@ def remove_launch_agent_artifacts(
                 )
         for directory, artifact in removals:
             verify_exact(directory, artifact)
+        if before_retirement is not None:
+            generation = owned.generation()
+            before_retirement(
+                tuple(_removal_proof(item, generation) for _, item in removals)
+            )
         for directory, artifact in removals:
             if mutation_hook is not None:
                 mutation_hook("before_retire", artifact_path(request, artifact))

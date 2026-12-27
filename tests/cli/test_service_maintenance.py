@@ -1,8 +1,10 @@
 import errno
 import os
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import cast
 from unittest.mock import Mock
 
 import pytest
@@ -15,6 +17,7 @@ from health_bridge import (
     cli_service,
     cli_service_maintenance,
     cli_setup_lock,
+    cli_setup_systemd,
     cli_upgrade,
 )
 from health_bridge.cli_installation import (
@@ -43,6 +46,7 @@ from health_bridge.launchd.private_artifacts import (
     PrivateDirectory,
     move_exact,
 )
+from health_bridge.private_files import ensure_private_directory
 from tests.cli import test_cli_installation_state as state
 from tests.cli.service_support import FakeJob, fixture, owned
 from tests.cli.test_setup_systemd import mock_manager, properties
@@ -461,6 +465,21 @@ def test_update_accepts_only_exact_previous_launchagent_template(
     assert _plan(upgrade=True).state == "conflict"
 
 
+def _record_unit(service: Systemd) -> None:
+    initial = service.record
+    ensure_private_directory(service.path.parent)
+    service.path.touch(mode=0o600)
+    _ = service.path.write_bytes(service.content())
+    assert initial.receiving
+    settings = initial.receiving.model_copy(
+        update={"service_file": FileIdentity.capture(service.path)}
+    )
+    with setup_transaction(Path(initial.db_identity.path)) as tx:
+        tx.checkpoint(
+            initial.model_copy(update={"receiving": settings, "route_receipt": None})
+        )
+
+
 def test_unrecorded_systemd_schedule_blocks_removal(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -472,17 +491,7 @@ def test_unrecorded_systemd_schedule_blocks_removal(
     fields = properties(service)
     fields["UnitFileState"] = "enabled"
     mock_manager(monkeypatch, fields)
-    for directory in reversed(list(service.path.parents)):
-        if directory.is_relative_to(tmp_path) and not directory.exists():
-            directory.mkdir(mode=0o700)
-    service.path.touch(mode=0o600)
-    _ = service.path.write_bytes(service.content())
-    assert initial.receiving
-    new = initial.receiving.model_copy(
-        update={"service_file": FileIdentity.capture(service.path)}
-    )
-    with setup_transaction(Path(initial.db_identity.path)) as tx:
-        tx.checkpoint(initial.model_copy(update={"receiving": new}))
+    _record_unit(service)
     assert _plan().state == "conflict"
     assert _plan(upgrade=True).state == "conflict"
     fields["UnitFileState"] = "disabled"
@@ -617,7 +626,7 @@ def test_guided_mailbox_documented_upgrade_preserves_generation_until_update(
     monkeypatch.setattr(cli_launchd, "LocalHealthProbe", Mock(return_value=probe))
     monkeypatch.setattr(cli_upgrade, "stable_entry", Mock(return_value=old.executable))
     monkeypatch.setattr(cli_upgrade, "_helper_ready", Mock(return_value=True))
-    assert maintain("update").state == "up_to_date"
+    # The old CLI may have only service status, without top-level update.
     cli_launchd.service_status(json_output=True)
 
     # Unregister only. Keep the A service files across the verified wheel and
@@ -852,3 +861,224 @@ def test_replacement_rechecks_pending_direct_service(
         assert service.actions == ["disable", "stop"]
         assert not service.path.exists()
         assert _record().retained
+
+
+@pytest.mark.parametrize("name", ["ownership", "config", "stdout_log", "stderr_log"])
+def test_retry_interrupted_mailbox_removal(
+    mailbox: tuple[LaunchdServiceRequest, MailboxManager],
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+) -> None:
+    request, manager = mailbox
+    manager.register(request)
+    target = cast("Path", getattr(request.paths, name))
+
+    def failed() -> None:
+        assert not request.paths.manifest.exists()
+        assert target.exists()
+
+    _fail_retire_open(monkeypatch, target, failed)
+    assert maintain("uninstall", apply=True).state == "partial"
+    assert _record().removing
+    assert not request.paths.manifest.exists()
+    assert target.exists()
+    assert manager.actions == ["stop"]
+    preview = maintain("uninstall")
+    assert preview.state == "preview"
+    assert target.exists()
+    assert (
+        maintain("uninstall", apply=True, snapshot=preview.snapshot).state == "removed"
+    )
+    assert not artifacts.active_launch_agent_artifacts_exist(request.paths)
+    assert _record().retained
+    assert manager.actions == ["stop"]
+    assert request.db_path.exists()
+
+
+@pytest.mark.parametrize("name", ["manifest", "ownership", "config", "stdout_log"])
+def test_partial_mailbox_removal_refuses_replacement(
+    mailbox: tuple[LaunchdServiceRequest, MailboxManager],
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+) -> None:
+    request, manager = mailbox
+    paths = request.paths
+    target = cast("Path", getattr(paths, name))
+    original = target.read_bytes()
+    _fail_retire_open(monkeypatch, paths.ownership, lambda: None)
+    assert maintain("uninstall", apply=True).state == "partial"
+    replacement = target.with_suffix(".foreign")
+    replacement.touch(mode=0o600)
+    _ = replacement.write_bytes(original)
+    _ = replacement.replace(target)
+    before = (target.stat().st_ino, paths.ownership.read_bytes())
+    assert maintain("uninstall", apply=True).state == "conflict"
+    assert before == (target.stat().st_ino, paths.ownership.read_bytes())
+    assert target.read_bytes() == original
+    assert not manager.actions
+
+
+@pytest.mark.parametrize("kind", [Systemd, LaunchAgent])
+@pytest.mark.parametrize(
+    ("old", "new"), [("python3.11", "python3.12"), ("python3.12", "python3.13")]
+)
+def test_upgrade_uses_previous_python_for_owned_service(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: type[Systemd] | type[LaunchAgent],
+    old: str,
+    new: str,
+) -> None:
+    monkeypatch.setattr(cli_lifecycle, "manager", kind)
+    monkeypatch.setattr(
+        kind, "inspect", Mock(return_value=Job(loaded=False, scheduled=False))
+    )
+    monkeypatch.setattr(Systemd, "reload", Mock())
+    monkeypatch.setattr(
+        cli_service, "installed_command", Mock(return_value="health-bridge")
+    )
+    launcher = tmp_path / "old" / "bin" / "health-bridge"
+    launcher.parent.mkdir(parents=True, mode=0o700)
+    launcher.touch(mode=0o700)
+    with monkeypatch.context() as previous:
+        for module in (state, cli_installation):
+            previous.setattr(
+                module,
+                "executable_identity",
+                Mock(return_value=FileIdentity.capture(launcher)),
+            )
+        previous.setattr(sys, "executable", str(launcher.with_name(old)))
+        initial = fixture(tmp_path, monkeypatch)
+        service = kind(initial)
+        db = Path(initial.db_identity.path)
+        with setup_transaction(db) as tx:
+            _ = cli_service.install(tx, initial, service)
+        original = service.path.read_bytes()
+    replacement = tmp_path / "new" / "bin" / "health-bridge"
+    replacement.parent.mkdir(parents=True, mode=0o700)
+    replacement.touch(mode=0o700)
+    for module in (cli_installation, cli_service_maintenance, cli_setup_lock):
+        monkeypatch.setattr(
+            module,
+            "executable_identity",
+            Mock(return_value=FileIdentity.capture(replacement)),
+        )
+    monkeypatch.setattr(sys, "executable", str(replacement.with_name(new)))
+    assert str(launcher.with_name(old)).encode() in original
+    plan = _plan(upgrade=True)
+    assert plan.state == "change"
+    with setup_transaction(db, allow_upgrade=True) as tx:
+        undo = plan.apply(tx)
+        assert str(replacement.with_name(new)).encode() in service.path.read_bytes()
+        assert _plan(upgrade=True).state == "unchanged"
+        undo()
+        assert service.path.read_bytes() == original
+    _ = service.path.write_bytes(original.replace(old.encode(), b"python-malicious"))
+    assert _plan(upgrade=True).state == "conflict"
+
+
+@pytest.mark.parametrize(
+    "residual",
+    [
+        "failed",
+        "inactive",
+        "active",
+        "busy",
+        "wrong-id",
+        "drop-in",
+        "other-pid",
+        "wrong-user",
+        "missing-pid",
+        "still-failed",
+        "reset-failure",
+    ],
+)
+def test_systemd_removal_clears_only_failed_missing_unit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, residual: str
+) -> None:
+    initial = fixture(tmp_path, monkeypatch)
+    service = Systemd(initial)
+    monkeypatch.setattr(cli_lifecycle, "manager", Systemd)
+    monkeypatch.setattr(cli_setup_systemd, "account", lambda: "synthetic")
+    fields = properties(service)
+    fields.update(ActiveState="failed", SubState="failed")
+    mutations: list[str] = []
+
+    def command(*args: str) -> str:
+        if args[0] == "show":
+            assert args[-1] == service.path.name
+            return "\n".join(f"{k}={v}" for k, v in fields.items())
+        assert not service.path.exists()
+        mutations.append(args[0])
+        if args == ("daemon-reload",):
+            fields.update(
+                LoadState="not-found", FragmentPath="", ExecStart="", UnitFileState=""
+            )
+            fields.update(
+                {
+                    "active": {"ActiveState": "active"},
+                    "inactive": {"ActiveState": "inactive"},
+                    "busy": {"Job": "42"},
+                    "wrong-id": {"Id": "unrelated.service"},
+                    "drop-in": {"DropInPaths": "external.conf"},
+                    "other-pid": {"MainPID": "99"},
+                    "wrong-user": {"User": "other"},
+                }.get(residual, {})
+            )
+            if residual == "missing-pid":
+                del fields["MainPID"]
+        else:
+            assert args == ("reset-failed", service.path.name)
+            if residual == "reset-failure" and mutations.count("reset-failed") == 1:
+                raise ValueError
+            if residual != "still-failed":
+                fields.update(ActiveState="inactive", SubState="dead")
+        return ""
+
+    monkeypatch.setattr(cli_setup_systemd, "_systemctl", command)
+    _record_unit(service)
+    assert maintain("uninstall").state == "preview"
+    assert not mutations
+    result = maintain("uninstall", apply=True)
+    if residual == "reset-failure":
+        assert result.state == "partial"
+        assert mutations == ["daemon-reload", "reset-failed"]
+        assert maintain("uninstall").state == "preview"
+        assert mutations == ["daemon-reload", "reset-failed"]
+        result = maintain("uninstall", apply=True)
+    if residual in {"failed", "reset-failure", "inactive"}:
+        assert result.state == "removed"
+        assert _record().service_receipt is None
+        assert mutations[-1] == (
+            "daemon-reload" if residual == "inactive" else "reset-failed"
+        )
+    else:
+        assert result.state == "partial"
+        assert mutations == (
+            ["daemon-reload", "reset-failed"]
+            if residual == "still-failed"
+            else ["daemon-reload"]
+        )
+        assert _record().removing
+
+
+def test_mailbox_refuses_removal_without_durable_proofs(
+    mailbox: tuple[LaunchdServiceRequest, MailboxManager],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    request, manager = mailbox
+    previous = artifact_generation(request)
+    checkpoint = cli_setup_lock.SetupTransaction.checkpoint
+
+    def fail(tx: cli_setup_lock.SetupTransaction, record: Installation) -> None:
+        if record.mailbox_removal:
+            raise OSError(errno.EIO, "synthetic checkpoint error")
+        checkpoint(tx, record)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(cli_setup_lock.SetupTransaction, "checkpoint", fail)
+        assert maintain("uninstall", apply=True).state == "partial"
+    assert _record().removing
+    assert artifact_generation(request) == previous
+    assert not manager.actions
+    assert maintain("uninstall", apply=True).state == "removed"

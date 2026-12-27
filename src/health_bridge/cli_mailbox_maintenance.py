@@ -30,6 +30,7 @@ from health_bridge.launchd import (
 )
 from health_bridge.launchd.artifacts import (
     artifact_generation,
+    remaining_launch_agent_artifacts,
     replace_launch_agent_artifacts,
 )
 from health_bridge.launchd.models import LAUNCH_AGENT_LABEL, service_paths
@@ -95,6 +96,20 @@ def _request(record: Installation) -> LaunchdServiceRequest | None:
 
 def inspect_mailbox(record: Installation, *, upgrade: bool) -> tuple[str, str, bool]:
     manager = _manager()
+    if record.mailbox_removal:
+        if (
+            upgrade
+            or not record.removing
+            or not record.mailbox_binding
+            or _observe(manager, None).loaded
+        ):
+            raise ValueError
+        paths = service_paths(Path(record.canonical_home))
+        remaining = remaining_launch_agent_artifacts(
+            paths, record.mailbox_binding, record.mailbox_removal
+        )
+        scope = fingerprint(record.model_dump(), remaining)
+        return str(paths.manifest), scope, True
     request = _request(record)
     job = _observe(manager, request)
     # Bootstrap of an idle RunAtLoad agent would start a stopped receiver.
@@ -246,7 +261,7 @@ def apply_mailbox(
     tx: SetupTransaction, record: Installation, snapshot: str, *, upgrade: bool
 ) -> Callable[[], None]:
     manager = _manager()
-    request = _request(record)
+    request = None if record.mailbox_removal else _request(record)
     job = _observe(manager, request)
     if snapshot != inspect_mailbox(record, upgrade=upgrade)[1]:
         raise ValueError
@@ -254,16 +269,38 @@ def apply_mailbox(
         if not request:
             raise ValueError
         return _Refresh(tx, manager, record, request, job).apply()
-    if request:
+    if record.mailbox_removal and record.mailbox_binding:
+        _ = remaining_launch_agent_artifacts(
+            service_paths(Path(record.canonical_home)),
+            record.mailbox_binding,
+            record.mailbox_removal,
+            retire=True,
+        )
+    elif request:
         _unload(manager, record, request, job)
         if _observe(manager, request).loaded or _request(record) != request:
             raise ValueError
+
+        def checkpoint(proofs: tuple[str, ...]) -> None:
+            tx.checkpoint(record.model_copy(update={"mailbox_removal": proofs}))
+            if _observe(manager, None).loaded:
+                raise ValueError
+
         _ = remove_launch_agent_artifacts(
-            request, deactivate=False, expected_generation=record.mailbox_binding
+            request,
+            deactivate=False,
+            expected_generation=record.mailbox_binding,
+            before_retirement=checkpoint if record.removing else None,
         )
     if _request(record) or _observe(manager, None).loaded:
         raise ValueError
     tx.checkpoint(
-        record.model_copy(update={"service_receipt": None, "mailbox_binding": None})
+        record.model_copy(
+            update={
+                "service_receipt": None,
+                "mailbox_binding": None,
+                "mailbox_removal": (),
+            }
+        )
     )
     return lambda: None

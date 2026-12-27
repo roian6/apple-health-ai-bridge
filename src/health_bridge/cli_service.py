@@ -61,7 +61,7 @@ def receiver_args(host: str, db: str) -> list[str]:
     return ["receiver", "start", "--db", db, "--host", host, "--port", str(PORT)]
 
 
-def arguments(record: Installation) -> list[str]:
+def arguments(record: Installation, *, interpreter: str | None = None) -> list[str]:
     settings = record.receiving
     if not settings or not record.service_receipt or not settings.background:
         raise ValueError
@@ -72,13 +72,13 @@ def arguments(record: Installation) -> list[str]:
     elif settings.host != "127.0.0.1":
         raise ValueError
     _ = installed_command(absolute=True)
-    # For upgrade inspection the saved command may refer to an older
-    # installation. Derive its interpreter from that installation, never PATH.
+    # Only a prior service template supplies a basename. Resolve it beside
+    # the recorded launcher, never through PATH or a path from the service.
     entry = Path(record.executable.path)
     if entry.name != "health-bridge" or not entry.is_absolute():
         raise ValueError
     args = [
-        str(entry.with_name(Path(sys.executable).name)),
+        str(entry.with_name(interpreter or Path(sys.executable).name)),
         "-I",
         "-B",
         "-m",

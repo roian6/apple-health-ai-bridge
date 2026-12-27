@@ -355,6 +355,18 @@ def test_mailbox_guidance_distinguishes_helper_and_service_ownership() -> None:
     )[0]
     assert "signed macOS ACK helper is **required for Cloud sync (Beta)**" in overview
     assert "needs neither the helper nor the Mailbox service" in overview
+    upgrade = mailbox.split("## Replace the installed helper", 1)[1]
+    preflight, replacement = upgrade.split("uv tool install --force", 1)
+    assert "health-bridge update" not in preflight
+    assert preflight.index(
+        "health-bridge mailbox service status --json"
+    ) < preflight.index("launchctl bootout")
+    assert "installed_inactive" in preflight
+    assert (
+        replacement.index("health-bridge mailbox helper status --json")
+        < replacement.index("health-bridge update --json")
+        < replacement.index("health-bridge update --apply")
+    )
     uninstall = mailbox.split("## Uninstall", 1)[1]
     guided, manual = uninstall.split("Mailbox service only (manual installations only)")
     assert "health-bridge uninstall --json" in guided
