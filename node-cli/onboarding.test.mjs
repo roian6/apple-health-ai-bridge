@@ -48,7 +48,7 @@ test("bad HTTPS input edits only the address and retains the full corrected moun
   ]);
   assert.equal(result.code, 0);
   assert.ok(result.lines.includes("edit bad"));
-  assert.ok(!result.lines.includes(ready.health));
+  assert.ok(result.lines.every(line => line !== ready.health));
   assert.doesNotMatch(result.lines.join(" "), /Safari/);
   assert.deepEqual(result.calls.map(([op]) => op), ["tailscale_preflight", "receiving_plan", "receiving_plan", "receiving_prepare", "pairing_observe", "pairing_prepare"]);
   assert.equal(result.calls.findLast(([op]) => op === "receiving_prepare")[1].value, link);
@@ -63,7 +63,10 @@ test("missing Tailscale teaches, retries in place and requires precise Serve app
   ]);
   assert.ok(lines.some(line => line.includes("MagicDNS")));
   assert.ok(lines.indexOf("optional command") > lines.indexOf("How should receiving run?"));
-  assert.ok(lines.some(line => line.includes("synthetic.demo.ts.net:8443")));
+  const approval = lines.indexOf("Enable private Tailscale Serve on this computer?");
+  assert.equal(lines[approval - 1],
+    "Expose local receiver at https://synthetic.demo.ts.net:8443 over your private Tailscale network only — never public.\n" +
+    "Allow only your devices on TCP 8443. Certificate logs publish the hostname.");
   assert.equal(calls.findLast(([op]) => op === "receiving_prepare")[1].serve_confirmed, true);
   assert.equal(calls.findLast(([op]) => op === "receiving_prepare")[1].grant_confirmed, true);
   assert.equal(calls.findLast(([op]) => op === "receiving_prepare")[1].value, ts.snapshot);
@@ -83,7 +86,7 @@ for (const [state, choice] of [["missing", "learn"], ["missing", "check"], ["sig
     const guidance = lines.join(" ");
     assert.match(guidance, /same Tailscale account/i);
     assert.match(guidance, /shared tailnet/i);
-    assert.ok(lines.includes("https://login.tailscale.com/admin/dns"));
+    assert.ok(lines.some(line => line === "https://login.tailscale.com/admin/dns"));
     assert.match(guidance, /MagicDNS/);
     const feedback = lines.findIndex(line => /Still waiting for Tailscale/i.test(line));
     assert.ok(feedback > lines.indexOf("Check this computer again?"));
@@ -263,7 +266,7 @@ test("a QR capacity error stays at the HTTPS field and only prepares the correct
   const { lines, calls } = await flow(["direct", "https", long, link, "auto"], [
     ts, { state: "invalid", message: "URL too long for a QR code." }, plan, ready,
   ]);
-  assert.ok(lines.includes("edit " + long));
+  assert.ok(lines.some(line => line === "edit " + long));
   assert.deepEqual(calls.filter(([op]) => op === "receiving_prepare").map(([, params]) => params.value), [link]);
 });
 
@@ -316,11 +319,10 @@ test("reuse bypasses activation consent, manual receiving never suggests linger"
     assert.ok(!lines.some(line => line.startsWith("Enable private")));
     assert.equal(calls.find(([op]) => op === "receiving_prepare")[1].serve_confirmed, false);
     if (state === "borrowed") {
-      const reminder = lines.slice(0, lines.indexOf("How should receiving run?")).join(" ");
-      assert.ok(reminder.includes(target));
-      assert.match(reminder, /current owner/i);
-      assert.match(reminder, /TCP 8443/i);
-      assert.match(reminder, /your devices/i);
+      const beforeChoice = lines.slice(0, lines.indexOf("How should receiving run?"));
+      assert.equal(beforeChoice.find(line => line.startsWith("Using existing private Tailscale Serve")),
+        `Using existing private Tailscale Serve (${target}) — stays under its current owner. ` +
+        "Ensure TCP 8443 is restricted to your devices.");
     } else assert.doesNotMatch(lines.join(" "), /current owner/i);
   }
 });
