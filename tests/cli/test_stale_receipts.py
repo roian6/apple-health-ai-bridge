@@ -34,6 +34,11 @@ def tracked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path
 
 
 def _detach(path: Path, kind: str) -> None:
+    if kind == "in_place":
+        inode = path.stat().st_ino
+        _ = path.write_bytes(b'{"mcpServers":{}}')
+        assert path.stat().st_ino == inode
+        return
     if kind == "deleted":
         path.unlink()
         return
@@ -50,7 +55,7 @@ def _profile(path: Path) -> tuple[bytes, int, int, int] | None:
     return path.read_bytes(), stat.st_ino, stat.st_ctime_ns, stat.st_mtime_ns
 
 
-@pytest.mark.parametrize("kind", ["deleted", "identical", "modified"])
+@pytest.mark.parametrize("kind", ["deleted", "identical", "modified", "in_place"])
 def test_only_clear_tracking_after_consent(
     tracked: tuple[Path, Path],
     kind: str,
@@ -75,6 +80,9 @@ def test_only_clear_tracking_after_consent(
     assert not result.backup
     assert not receipt.exists()
     assert _profile(profile) == before
+    if kind == "in_place":
+        assert connection(_DISCONNECT).state == "absent"
+        assert apply(_CONNECT).state == "saved"
     if kind == "identical":
         assert connection(_CONNECT).state == "equivalent"
         assert connection(_DISCONNECT).state == "conflict"
@@ -102,11 +110,13 @@ def test_unverified_receipt_cannot_be_forgotten(tracked: tuple[Path, Path]) -> N
     assert tree(profile.parent) == before
 
 
+@pytest.mark.parametrize("kind", ["identical", "in_place"])
 def test_public_disconnect_discloses_remaining_access(
     tracked: tuple[Path, Path],
+    kind: str,
 ) -> None:
     profile, receipt = tracked
-    _detach(profile, "identical")
+    _detach(profile, kind)
     before = _profile(profile)
     command = ["disconnect", "claude-code", "--scope", "user", "--host", "local"]
     runner = CliRunner()

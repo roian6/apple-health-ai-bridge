@@ -1,7 +1,7 @@
-// The launcher passes Python's path rule. Reject input before creating a wire request.
+// Mirror the Python path checks before creating a wire request.
 export function pathIssue(value, rules) {
   return Buffer.byteLength(value) <= rules.limit && !/[\p{C}\p{Z}]/u.test(value.replaceAll(" ", "")) &&
-    new RegExp(rules.pattern, "u").test(value) ? "" : rules.message;
+    value.startsWith("/") && !value.startsWith("//") && !value.split("/").includes("..") ? "" : rules.message;
 }
 
 export const catalog = [

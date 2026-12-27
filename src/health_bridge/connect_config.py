@@ -1,9 +1,14 @@
-"""Bounded reads and same-directory, identity-checked profile publication."""
+"""Bounded reads and same-filesystem, identity-checked profile publication."""
 
+import ctypes
+import errno
 import hashlib
 import os
 import secrets
 import stat
+import sys
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final
@@ -17,6 +22,10 @@ from health_bridge.private_files import (
 from health_bridge.storage._database_lock_files import require_path_identity
 
 LIMIT: Final = 1024 * 1024
+
+
+class UnsupportedError(OSError):
+    """Atomic publication is unavailable on this filesystem."""
 
 
 class ChangedError(ValueError):
@@ -109,51 +118,122 @@ def _stage(fd: int, data: bytes) -> os.stat_result:
     return os.fstat(fd)
 
 
+def _rename(src: int, name: str, dst: int, target: str, *, swap: bool) -> None:
+    # Directory-bound variants keep both parents pinned on Linux and Darwin.
+    # RENAME_EXCHANGE and RENAME_SWAP both use 2. Exclusive moves use
+    # RENAME_NOREPLACE (Linux) or RENAME_EXCL (Darwin).
+    try:
+        symbol, exclusive = {"linux": ("renameat2", 1), "darwin": ("renameatx_np", 4)}[
+            sys.platform
+        ]
+        function: Callable[[int, bytes, int, bytes, int], int] = ctypes.CFUNCTYPE(
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_char_p,
+            ctypes.c_int,
+            ctypes.c_char_p,
+            ctypes.c_uint,
+            use_errno=True,
+        )((symbol, ctypes.CDLL(None, use_errno=True)))
+    except (KeyError, AttributeError, OSError) as exc:
+        raise UnsupportedError from exc
+    if function(
+        src, os.fsencode(name), dst, os.fsencode(target), 2 if swap else exclusive
+    ):
+        error = ctypes.get_errno()
+        if error in {errno.ENOSYS, errno.ENOTSUP, errno.EINVAL}:
+            raise UnsupportedError
+        if error in {errno.EEXIST, errno.ENOENT}:
+            raise ChangedError
+        raise OSError(error, "Atomic rename failed")
+
+
+@contextmanager
+def _staging(path: Path, parent: int) -> Generator[tuple[Path, int], None, None]:
+    """Keep displaced entries private. Never sweep an unresolved late save."""
+    name = ".bridge-" + secrets.token_hex(16)
+    os.mkdir(name, 0o700, dir_fd=parent)
+    folder = path.parent / name
+    directory = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        require_path_identity(folder, os.fstat(directory))
+        yield folder / "profile", directory
+    finally:
+        try:
+            require_path_identity(folder, os.fstat(directory))
+            os.rmdir(name, dir_fd=parent)
+        except OSError as exc:
+            if exc.errno != errno.ENOTEMPTY:
+                raise
+        finally:
+            os.close(directory)
+
+
+def _matches(path: Path, expected: Snapshot) -> bool:
+    # A rename can change ctime. Recheck every other field and the exact
+    # bytes, including for in-place edits that keep the original inode.
+    try:
+        moved = read(path)
+    except (ValueError, OSError):
+        return False
+    return (
+        moved is not None
+        and moved.identity[:2] == expected.identity[:2]
+        and moved.identity[3:] == expected.identity[3:]
+        and moved.data == expected.data
+    )
+
+
+def _publish(path: Path, parent: int, before: Snapshot | None, data: bytes) -> Snapshot:
+    with _staging(path, parent) as (tmp, directory):
+        fd = os.open(
+            tmp.name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=directory,
+        )
+        try:
+            try:
+                staged = Snapshot(data, _identity(_stage(fd, data)))
+                _check(path, parent, before)
+                require_path_identity(tmp, os.fstat(fd))
+                _rename(directory, tmp.name, parent, path.name, swap=before is not None)
+            except (ValueError, OSError):
+                # The rename did not commit. Discard only our own staging file.
+                require_path_identity(tmp, os.fstat(fd))
+                os.unlink(tmp.name, dir_fd=directory)
+                raise
+            if before and not _matches(tmp, before):
+                # Restore the late save only over our own publication. If a
+                # second save races the exchange, preserve both versions.
+                if _matches(path, staged):
+                    try:
+                        _rename(directory, tmp.name, parent, path.name, swap=True)
+                    except OSError as exc:
+                        raise ChangedError from exc
+                    if _matches(tmp, staged):
+                        os.unlink(tmp.name, dir_fd=directory)
+                raise ChangedError
+            if before:
+                os.unlink(tmp.name, dir_fd=directory)
+            if not _matches(path, staged):
+                raise ChangedError
+            return Snapshot(data, _identity(os.fstat(fd)))
+        finally:
+            os.close(fd)
+
+
 def replace(path: Path, before: Snapshot | None, data: bytes) -> Snapshot:
     ensure_private_directory(path.parent)
     require_private_parent(path.parent)
     parent = os.open(path.parent, os.O_DIRECTORY | os.O_NOFOLLOW)
-    tmp = ".bridge-" + secrets.token_hex(16)
     try:
-        fd = os.open(
-            tmp,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-            0o600,
-            dir_fd=parent,
-        )
+        installed = _publish(path, parent, before, data)
         try:
-            staged = _stage(fd, data)
-            require_path_identity(path.parent / tmp, staged)
-            _check(path, parent, before)
-            if before:
-                os.replace(tmp, path.name, src_dir_fd=parent, dst_dir_fd=parent)
-            else:
-                # Never overwrite a late creator of a previously missing file.
-                os.link(
-                    tmp,
-                    path.name,
-                    src_dir_fd=parent,
-                    dst_dir_fd=parent,
-                    follow_symlinks=False,
-                )
-                os.unlink(tmp, dir_fd=parent)
-            require_path_identity(path, staged)
-            installed = Snapshot(data, _identity(os.fstat(fd)))
-            try:
-                os.fsync(parent)
-            except OSError as exc:
-                raise PublicationError(installed) from exc
-            return installed
-        finally:
-            try:
-                if os.path.samestat(
-                    os.fstat(fd), os.stat(tmp, dir_fd=parent, follow_symlinks=False)
-                ):
-                    os.unlink(tmp, dir_fd=parent)
-            except FileNotFoundError:
-                pass
-            finally:
-                os.close(fd)
+            os.fsync(parent)
+        except OSError as exc:
+            raise PublicationError(installed) from exc
+        return installed
     finally:
         os.close(parent)
 
@@ -161,8 +241,19 @@ def replace(path: Path, before: Snapshot | None, data: bytes) -> Snapshot:
 def remove(path: Path, before: Snapshot) -> None:
     parent = os.open(path.parent, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        _check(path, parent, before)
-        os.unlink(path.name, dir_fd=parent)
+        with _staging(path, parent) as (tmp, directory):
+            _check(path, parent, before)
+            _rename(parent, path.name, directory, tmp.name, swap=False)
+            if not _matches(tmp, before):
+                # Never overwrite a second editor's save at the public path.
+                try:
+                    _rename(directory, tmp.name, parent, path.name, swap=False)
+                except OSError as exc:
+                    raise ChangedError from exc
+                raise ChangedError
+            os.unlink(tmp.name, dir_fd=directory)
+            if present(path):
+                raise ChangedError
         os.fsync(parent)
     finally:
         os.close(parent)

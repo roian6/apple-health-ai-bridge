@@ -1,3 +1,5 @@
+import ctypes
+import errno
 import json
 import os
 from pathlib import Path
@@ -253,3 +255,98 @@ def test_directory_sync_failure_restores_profile(
     monkeypatch.setattr(os, "fsync", fail_after_replace)
     assert apply(selected).state == "rolled_back"
     assert path.read_bytes() == b"{}"
+
+
+@pytest.mark.parametrize(
+    "operation", ["publish", "rollback_replace", "rollback_remove"]
+)
+@pytest.mark.parametrize("save", ["atomic", "same_bytes", "in_place"])
+def test_late_edit_after_final_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str, save: str
+) -> None:
+    selected = selection(tmp_path, monkeypatch, "cursor")
+    path = Path(selected.config)
+    if operation != "rollback_remove":
+        _ = path.write_bytes(b"{}")
+        path.chmod(0o600)
+
+    check = files._check  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001
+    verifying = False
+    saved: list[tuple[int, bytes]] = []
+
+    def fail(_origin: connect_probe.Origin) -> bool:
+        nonlocal verifying
+        verifying = True
+        raise OSError
+
+    def late_save(target: Path, parent: int, before: files.Snapshot | None) -> None:
+        check(target, parent, before)
+        if target != path or (operation != "publish" and not verifying):
+            return
+        assert not saved
+        data = path.read_bytes() if save == "same_bytes" else b'{"theme":"new"}'
+        if save == "in_place":
+            _ = path.write_bytes(data)
+        else:
+            editor = tmp_path / "late"
+            _ = editor.write_bytes(data)
+            editor.chmod(0o600)
+            _ = editor.replace(path)
+        saved.append((path.stat().st_ino, data))
+
+    monkeypatch.setattr(files, "_check", late_save)
+    monkeypatch.setattr(connect_probe, "smoke", fail)
+    assert apply(selected).state == "conflict"
+    assert saved == [(path.stat().st_ino, path.read_bytes())]
+    assert not list(tmp_path.glob(".bridge-*"))
+    assert not list(tmp_path.rglob("connection-*.json"))
+
+
+@pytest.mark.parametrize("remove", [False, True])
+def test_second_save_at_restore_never_discards_either_edit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, remove: bool
+) -> None:
+    path = tmp_path / "profile.json"
+    before = files.replace(path, None, b"{}")
+    rename = files._rename  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001
+    edits = [b"first", b"second"]
+
+    def race(src: int, name: str, dst: int, target: str, *, swap: bool) -> None:
+        editor = tmp_path / "late"
+        _ = editor.write_bytes(edits.pop(0))
+        editor.chmod(0o600)
+        _ = editor.replace(path)
+        rename(src, name, dst, target, swap=swap)
+
+    monkeypatch.setattr(files, "_rename", race)
+    if remove:
+        with pytest.raises(files.ChangedError):
+            files.remove(path, before)
+    else:
+        with pytest.raises(files.ChangedError):
+            _ = files.replace(path, before, b"new")
+    (preserved,) = tmp_path.glob(".bridge-*/profile")
+    assert preserved.parent.stat().st_mode & 0o777 == 0o700
+    assert {path.read_bytes(), preserved.read_bytes()} == {b"first", b"second"}
+
+
+@pytest.mark.parametrize("error", [errno.ENOSYS, errno.ENOTSUP, errno.EINVAL])
+def test_no_unsafe_fallback_for_unsupported_rename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: int
+) -> None:
+    selected = selection(tmp_path, monkeypatch, "cursor")
+    path = Path(selected.config)
+    before = files.replace(path, None, b"{}")
+
+    def unsupported(*_args: object) -> int:
+        _ = ctypes.set_errno(error)
+        return -1
+
+    monkeypatch.setattr(
+        ctypes, "CFUNCTYPE", Mock(return_value=Mock(return_value=unsupported))
+    )
+    assert apply(selected).state == "unavailable"
+    with pytest.raises(files.UnsupportedError):
+        files.remove(path, before)
+    assert files.read(path) == before
+    assert not list(tmp_path.rglob(".bridge-*"))

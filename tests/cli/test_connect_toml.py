@@ -103,3 +103,30 @@ def test_duplicate_block_in_multiline_string_cannot_redirect_removal() -> None:
     for current in (saved, saved.replace(b"args = ", b"args=")):
         with pytest.raises(ValueError, match=r"^$"):
             _ = Profile(decoy + current, _GROUP).remove(created_group=profile.created)
+
+
+@pytest.mark.parametrize("tail", [b"", b", last={command='also keep'}"])
+def test_inline_member_after_prepended_sibling(tail: bytes) -> None:
+    source = Profile(b"mcp_servers={}", _GROUP)
+    saved = source.insert(_DESCRIPTOR)
+    sibling = b'other={command="keep, me"}'
+    edited = saved.replace(b"{", b"{" + sibling + b", ", 1)[:-1] + tail + b"}"
+    current = Profile(edited, _GROUP)
+    assert current.original() == Profile(saved, _GROUP).original()
+    assert current.remove(created_group=source.created) == (
+        b"mcp_servers={" + sibling + tail + b"}"
+    )
+
+
+def test_inline_decoy_does_not_authorize_a_reformatted_entry() -> None:
+    saved = Profile(b"mcp_servers={}", _GROUP).insert(_DESCRIPTOR)
+    original = Profile(saved, _GROUP).original().encode()
+    changed = (
+        b"mcp_servers={other={"
+        + original
+        + b"}, "
+        + original.replace(b" = ", b"=", 1)
+        + b"}"
+    )
+    with pytest.raises(ValueError, match=r"^$"):
+        _ = Profile(changed, _GROUP).original()

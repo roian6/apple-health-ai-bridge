@@ -266,7 +266,6 @@ def launch(  # noqa: PLR0913, C901 - one isolated exec boundary for the public m
                 ABSOLUTE,
                 ADAPTERS,
                 MAX_PATH,
-                PATH_RULE,
                 profile_environment,
                 profile_example,
             )
@@ -277,7 +276,6 @@ def launch(  # noqa: PLR0913, C901 - one isolated exec boundary for the public m
                     clients,
                     json.dumps(
                         {
-                            "pattern": PATH_RULE,
                             "message": ABSOLUTE,
                             "examples": {k: profile_example(k) for k in ADAPTERS},
                             "limit": MAX_PATH,

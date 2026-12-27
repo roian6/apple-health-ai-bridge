@@ -92,32 +92,50 @@ class Profile:
         comma = ", " if self._servers else ""
         return (self._source[:at] + block + comma + self._source[at:]).encode()
 
-    def original(self) -> str:
+    def _owned_range(self) -> tuple[int, int]:
         if not isinstance(self.descriptor, dict):
             raise ValueError  # noqa: TRY004 - missing or foreign table
         block = self._render(cast("dict[str, object]", self.descriptor))
         if self._inline is not None:
-            if not self._source.startswith(block, self._inline):
+            # Locate the value via its parsed key, even if the same text
+            # appears in a string, nested table or comment.
+            document = tomlkit.parse(self._source)
+            table = cast("InlineTable", document.item(self._group))
+            table[NAME] = False
+            rendered = document.as_string()
+            key = NAME + " = "
+            start = len(commonprefix((self._source, rendered))) - len(key)
+            end = start + len(block)
+            if (
+                start < self._inline
+                or self._source[start:end] != block
+                or self._source[:start] + key + "false" + self._source[end:] != rendered
+            ):
                 raise ValueError
-        else:
-            before, found, after = self._source.partition(block)
-            if not found or block in after or (before and not before.endswith("\n")):
-                raise ValueError
-            # A copy inside a multiline string must not establish ownership.
-            if Profile((before + after).encode(), self._group).entry:
-                raise ValueError
-        return block
+            return start, end
+        before, found, after = self._source.partition(block)
+        if not found or block in after or (before and not before.endswith("\n")):
+            raise ValueError
+        # A copy inside a multiline string must not establish ownership.
+        if Profile((before + after).encode(), self._group).entry:
+            raise ValueError
+        return len(before), len(before) + len(block)
+
+    def original(self) -> str:
+        start, end = self._owned_range()
+        return self._source[start:end]
 
     def remove(self, *, created_group: int) -> bytes:
-        block = self.original()
-        start = self._inline
-        if start is None:
-            start = self._source.index(block)
-        end = start + len(block)
+        start, end = self._owned_range()
         if self._inline is not None:
             # A sibling added later need not use the spacing we insert.
             if separator := _INLINE_SEPARATOR.match(self._source, end):
                 end = separator.end()
+            elif len(self._servers) > 1:
+                comma = self._source.rfind(",", self._inline, start)
+                if comma < 0 or self._source[comma + 1 : start].strip(" \t"):
+                    raise ValueError
+                start = comma
         elif created_group == _SEPARATOR and end == len(self._source):
             if not self._source[:start].endswith(self._newline):
                 raise ValueError

@@ -9,8 +9,8 @@ import { clientCancellation, noteBody, wrap } from "./ui.mjs";
 const python = resolve(import.meta.dirname, "../.venv/bin/python");
 const rules = JSON.parse(execFileSync(python, ["-I", "-c", `
 import json
-from health_bridge.connect_adapters import ABSOLUTE, ADAPTERS, MAX_PATH, PATH_RULE, profile_example
-print(json.dumps(dict(pattern=PATH_RULE, message=ABSOLUTE, limit=MAX_PATH,
+from health_bridge.connect_adapters import ABSOLUTE, ADAPTERS, MAX_PATH, profile_example
+print(json.dumps(dict(message=ABSOLUTE, limit=MAX_PATH,
     examples={key: profile_example(key) for key in ADAPTERS})))
 `], { encoding: "utf8" }));
 const preview = { state: "preview", message: "Save?", path: "/work/settings.json", host: "local",
@@ -192,8 +192,11 @@ for (const scope of ["user", "project"]) {
 }
 
 test("invalid or overlong absolute paths never pass the common rule", () => {
-  for (const value of ["../path", "~/file", "//mnt/profile", "/tmp/../x", "/foo\n", "/a\u00a0b", "/a\x1b", "/" + "é".repeat(2500)]) {
+  for (const value of ["../path", "~/file", "/..", "/../x", "/a/..", "//mnt/profile", "/tmp/../x", "/foo\n", "/a\u00a0b", "/a\x1b", "/" + "é".repeat(2500)]) {
     assert.equal(pathIssue(value, rules), rules.message);
+  }
+  for (const value of ["/a b/path", "/a/..foo", "/dot/.../file", "/tmp/./safe"]) {
+    assert.equal(pathIssue(value, rules), "");
   }
 });
 
@@ -420,24 +423,31 @@ test("manual setup and removal never send apply, and Back returns to popular cli
   }
 });
 
-test("retiring a replaced profile never promises disconnection", async () => {
-  const lines = [], answers = ["claude-code", "user", "apply"];
-  const ui = {
-    note: text => lines.push(text), success: text => lines.push(text), wait: () => () => {},
-    pick: (_, choices) => {
-      if (answers.length === 1) assert.deepEqual(choices.slice(0, 2), [
-        ["cancel", "Keep tracking"], ["apply", "Clear tracking only"],
-      ]);
-      return answers.shift();
-    },
-    end: (message, code) => { lines.push(message); return code; },
-  };
-  const check = op => ({
-    ...preview, state: op === "client_plan" ? "preview" : "removed", entry: "",
-    notice: "The app may still have access.", message: "Tracking only",
+for (const consent of ["cancel", "apply"]) {
+  test(`missing entry offers tracking-only cleanup with a safe default: ${consent}`, async () => {
+    const lines = [], calls = [], answers = ["claude-code", "user", consent];
+    const ui = {
+      note: text => lines.push(text), success: text => lines.push(text), wait: () => () => {},
+      pick: (_, choices) => {
+        if (answers.length === 1) assert.deepEqual(choices.slice(0, 2), [
+          ["cancel", "Keep tracking"], ["apply", "Clear tracking only"],
+        ]);
+        return answers.shift();
+      },
+      end: (message, code) => { lines.push(message); return code; },
+    };
+    const check = op => {
+      calls.push(op);
+      return {
+        ...preview, state: op === "client_plan" ? "preview" : "removed", entry: "",
+        notice: "The entry is missing. The app may still have access.", message: "Tracking only",
+      };
+    };
+    assert.equal(await clients("disconnect", { host: "Linux" }, rules, ui, check), 0);
+    assert.deepEqual(calls, consent === "apply" ? ["client_plan", "client_apply"] : ["client_plan"]);
+    assert.match(lines.join(" "), /Leave the profile untouched/);
+    assert.match(lines.join(" "), /may still have access/);
+    assert.ok(!lines.includes("Disconnected."));
+    assert.equal(lines.at(-1), consent === "apply" ? "Tracking cleared." : "No changes made.");
   });
-  assert.equal(await clients("disconnect", { host: "Linux" }, rules, ui, check), 0);
-  assert.match(lines.join(" "), /may still have access/);
-  assert.ok(!lines.includes("Disconnected."));
-  assert.equal(lines.at(-1), "Tracking cleared.");
-});
+}

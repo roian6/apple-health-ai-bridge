@@ -17,30 +17,59 @@ const node = join(bin, "node");
 const env = { HOME: home, PATH: bin, TERM: "xterm-256color", LANG: "C.UTF-8" };
 
 const harness = String.raw`
-import errno, json, os, pty, signal, sys, termios, time
+import errno, os, pty, shlex, shutil, signal, sys, termios
 from pathlib import Path
 
-def edit_published_profile():
-    # The real MCP probe runs between publication and the final profile read.
-    # Simulate another editor saving a preference while retaining the entry.
-    path = Path.home() / ".claude.json"
-    deadline = time.monotonic() + 8
-    while time.monotonic() < deadline:
-        profile = json.loads(path.read_text())
-        if "health-bridge" in profile.get("mcpServers", {}):
-            profile["theme"] = "dark"
-            edited = path.with_suffix(".edited")
-            with edited.open("x") as stream:
-                os.fchmod(stream.fileno(), 0o600)
-                json.dump(profile, stream)
-            edited.replace(path)
-            return
-        time.sleep(0.005)
-    raise AssertionError("Profile was never published")
+# For SSH_EDIT only, interpose on the installed backend's real MCP probe.
+# Launch a separate editor after the probe and wait for its successful
+# atomic save before returning control to the final verification read.
+editor = """
+import json, os
+from pathlib import Path
+path = Path.home() / ".claude.json"
+profile = json.loads(path.read_text())
+assert "health-bridge" in profile["mcpServers"]
+profile["theme"] = "dark"
+edited = path.with_suffix(".edited")
+with edited.open("x") as stream:
+    os.fchmod(stream.fileno(), 0o600)
+    json.dump(profile, stream)
+edited.replace(path)
+"""
+backend = """
+import subprocess, sys
+from health_bridge import cli_ui, connect_probe
+probe = connect_probe.smoke
+def verify(origin):
+    result = probe(origin)
+    subprocess.run([sys.executable, "-I", "-c", %r], check=True, timeout=5)
+    return result
+connect_probe.smoke = verify
+sys.exit(cli_ui.main())
+""" % editor
+
+def use_editor():
+    folder = Path.cwd() / "editor"
+    folder.mkdir(mode=0o700, exist_ok=True)
+    python = folder / "backend"
+    python.write_text("#!/bin/sh\nexec " + shlex.join([sys.executable, "-I", "-B", "-c", backend]) + "\n")
+    python.chmod(0o700)
+    node = folder / "node"
+    real = shlex.quote(shutil.which("node"))
+    node.write_text(f"""#!/bin/sh
+if [ "$1" = --version ]; then exec {real} "$@"; fi
+module=$1
+shift 2
+exec {real} "$module" {shlex.quote(str(python))} "$@"
+""")
+    node.chmod(0o700)
+    os.environ["PATH"] = str(folder) + os.pathsep + os.environ["PATH"]
 
 cli, cols, interrupt, *args = sys.argv[1:]
 edit = interrupt == "SSH_EDIT"
-if edit: interrupt = "SSH_LOCAL"
+if edit:
+    use_editor()
+    interrupt = "SSH_LOCAL"
 pid, fd = pty.fork()
 if not pid:
     termios.tcsetwinsize(0, (24, int(cols)))
@@ -78,12 +107,6 @@ if interrupt=="MANUAL":
            (b"How should receiving run",b"\r"),(b"Check the receiver",b"\x1b[B\r")]
     interrupt=""
 if interrupt: steps=[]
-# Keep draining the terminal while waiting for publication. A small PTY
-# buffer can otherwise block the child before it even starts the write.
-if edit:
-    from concurrent.futures import ThreadPoolExecutor
-    editor = ThreadPoolExecutor(max_workers=1)
-    pending = None
 while True:
     try:
         chunk = os.read(fd, 4096)
@@ -94,16 +117,11 @@ while True:
     data.extend(chunk)
     if steps and steps[0][0] in data:
         os.write(fd,steps.pop(0)[1])
-        if edit and not steps: pending = editor.submit(edit_published_profile)
     if interrupt and b"\x1b[?25l" in data:
         if interrupt == "INT": os.write(fd, b"\x03")
         else: os.kill(pid, signal.SIGTERM)
         interrupt = ""
 _, status = os.waitpid(pid, 0)
-if edit:
-    editor.shutdown(wait=True)
-    assert pending is not None
-    pending.result()
 assert termios.tcgetattr(fd) == before
 sys.stdout.buffer.write(data)
 sys.exit(os.waitstatus_to_exitcode(status))
@@ -367,20 +385,24 @@ with sqlite3.connect(db.as_uri()+"?mode=ro", uri=True) as connection:
     if (action === "connect") assert.equal(JSON.parse(readFileSync(userFile, "utf8")).mcpServers["health-bridge"].command, cli);
     else assert.equal(readFileSync(userFile, "utf8"), original);
   }
-  const conflict = session(80, 1, "SSH_EDIT", sshEnv, priorCli, ["connect"]);
-  assert.match(conflict.text, /Verification failed\. Check the profile before restoring it\./);
-  assert.match(conflict.text, /Check the selected profile — changes may still be present\./);
-  assert.doesNotMatch(conflict.text, /No changes applied/);
-  const retained = JSON.parse(readFileSync(userFile, "utf8"));
-  assert.equal(retained.theme, "dark");
-  assert.deepEqual(retained.mcpServers["health-bridge"], {
-    type: "stdio", command: cli, args: ["mcp", "start", "--db", join(prior, "receiver.sqlite")],
-  });
-  const afterEdit = snapshot();
-  assert.ok(!afterEdit[3].some(name => name.startsWith("connection-")));
-  const removal = session(80, 1, "", priorEnv, priorCli, ["disconnect", "claude-code", "--scope", "user", "--json"]);
-  assert.equal(JSON.parse(removal.raw).state, "conflict");
-  assert.deepEqual(snapshot(), afterEdit);
+  for (const width of [80, 52]) {
+    writeFileSync(userFile, original);
+    const conflict = session(width, 1, "SSH_EDIT", sshEnv, priorCli, ["connect"]);
+    const warning = conflict.text.replace(/\n[│ ]*/gu, " ");
+    assert.match(warning, /Verification failed\. Check the profile before restoring it\./);
+    assert.match(warning, /Check the selected profile — changes may still be present\./);
+    assert.doesNotMatch(warning, /No changes applied/);
+    const retained = JSON.parse(readFileSync(userFile, "utf8"));
+    assert.equal(retained.theme, "dark");
+    assert.deepEqual(retained.mcpServers["health-bridge"], {
+      type: "stdio", command: cli, args: ["mcp", "start", "--db", join(prior, "receiver.sqlite")],
+    });
+    const afterEdit = snapshot();
+    assert.ok(!afterEdit[3].some(name => name.startsWith("connection-")));
+    const removal = session(80, 1, "", priorEnv, priorCli, ["disconnect", "claude-code", "--scope", "user", "--json"]);
+    assert.equal(JSON.parse(removal.raw).state, "conflict");
+    assert.deepEqual(snapshot(), afterEdit);
+  }
 
   const listed = session(52, 0, "", priorEnv, priorCli, ["devices", "list"]);
   assert.match(listed.text, /Paired phones/);

@@ -121,9 +121,9 @@ A successful local check can read an empty store and does not test a vendor
 app or an AI response.
 
 A verified reinstall at the same location preserves recorded connections.
-If a profile was deleted or replaced, `disconnect` can offer to clear only
-the old tracking record. The replacement file stays untouched and the app
-may still have access. Check its settings before reconnecting.
+If the entry was deleted or the profile was removed or replaced,
+`disconnect` can offer to clear only the old tracking record. The profile
+stays untouched and the app may still have access. Check its settings before reconnecting.
 
 ## Database and setup
 

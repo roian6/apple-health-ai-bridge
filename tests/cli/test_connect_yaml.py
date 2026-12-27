@@ -138,3 +138,14 @@ def test_flow_group_keeps_a_sibling_added_after_publication() -> None:
         after.remove(created_group=source.created)
         == b"extensions: {another: {cmd: '/opt/tool'}}\n"
     )
+
+
+@pytest.mark.parametrize("gap", [b"  ", b" # keep, this\n   ", b"\r\n # note\r\n "])
+def test_flow_separator_after_comment_or_space(gap: bytes) -> None:
+    source = Profile(b"extensions: {}\n", "extensions")
+    saved = source.insert(_GOOSE)
+    sibling = b"other: {cmd: '/opt/tool'}}\n"
+    after = Profile(saved[:-2] + gap + b", " + sibling, "extensions")
+    removed = after.remove(created_group=source.created)
+    assert removed == b"extensions: {" + gap + sibling
+    assert not Profile(removed, "extensions").entry

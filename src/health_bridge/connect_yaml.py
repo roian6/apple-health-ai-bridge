@@ -173,21 +173,38 @@ class Profile:
             return (self._source[: member.start] + "{}" + self._source[end:]).encode()
         return self._without_member(mapping, member.start, end)
 
+    def _without_flow_member(self, start: int, end: int) -> bytes:
+        # Comments can contain commas. Keep the complete gap between
+        # the owned value and its separator, including line breaks.
+        comma = end
+        while comma < len(self._source):
+            if self._source[comma].isspace():
+                comma += 1
+            elif self._source[comma] == "#":
+                while comma < len(self._source) and self._source[comma] not in "\r\n":
+                    comma += 1
+            else:
+                break
+        if self._source.startswith(",", comma):
+            tail = comma + 1
+            if self._source.startswith(" ", tail):
+                tail += 1
+            return (
+                self._source[:start] + self._source[end:comma] + self._source[tail:]
+            ).encode()
+        return (self._source[:start] + self._source[end:]).encode()
+
     def _without_member(self, mapping: MappingNode, start: int, end: int) -> bytes:
         if mapping.flow_style:
-            if self._source.startswith(",", end):
-                end += 1
-                if self._source.startswith(" ", end):
-                    end += 1
-        else:
-            column = int(mapping.start_mark.column)
-            start -= column
-            if self._source[start : start + column].strip(" "):
-                raise ValueError
-            if self._source.startswith("\r\n", end):
-                end += 2
-            elif self._source.startswith("\n", end):
-                end += 1
-            elif end != len(self._source):
-                raise ValueError
+            return self._without_flow_member(start, end)
+        column = int(mapping.start_mark.column)
+        start -= column
+        if self._source[start : start + column].strip(" "):
+            raise ValueError
+        if self._source.startswith("\r\n", end):
+            end += 2
+        elif self._source.startswith("\n", end):
+            end += 1
+        elif end != len(self._source):
+            raise ValueError
         return (self._source[:start] + self._source[end:]).encode()

@@ -318,13 +318,20 @@ class Retirement:
 
 
 def stale_tracking(
-    ref: ProfileRef, current: Origin, previous: files.Snapshot
+    ref: ProfileRef,
+    current: Origin,
+    previous: files.Snapshot,
+    *,
+    missing_entry: files.Snapshot | None = None,
 ) -> Retirement | None:
     tracked = _tracked_identity(ref, current, previous)
     if tracked is None:
         return None
     marker = _profile_identity(ref.path)
-    if marker and marker[:2] == tracked:
+    if missing_entry:
+        if not marker or marker != missing_entry.identity[:5] or marker[:2] != tracked:
+            raise files.ChangedError
+    elif marker and marker[:2] == tracked:
         return None
     view = Result(
         "preview",
@@ -332,7 +339,8 @@ def stale_tracking(
         path=str(ref.path),
         host=host_name(),
         notice=(
-            "The profile is missing or was replaced. Its contents will stay untouched. "
+            "The entry is missing or the profile was removed or replaced. "
+            "The profile will stay untouched. "
             "The app may still have access. Review its settings."
         ),
         snapshot=fingerprint(
@@ -341,6 +349,7 @@ def stale_tracking(
             ref.scope(current),
             current.executable.model_dump(),
             marker,
+            _identity(missing_entry),
             _identity(previous),
         ),
     )
@@ -425,13 +434,19 @@ def _profile(  # noqa: PLR0913 - selected profile and checked private receipt
     adapter: Adapter,
     host: str,
     previous: files.Snapshot | None,
-) -> Result | Plan:
+) -> Result | Plan | Retirement:
     path = ref.path
     before = files.read(path)
     try:
         document = parse(adapter, before.data if before else None)
     except ManualProfile:
         return _manual(inputs, adapter, origin, host, path)
+    if inputs.disconnect and previous and not document.entry:
+        # An editor can delete just the entry without replacing the file.
+        retirement = stale_tracking(ref, origin, previous, missing_entry=before)
+        if not retirement:
+            raise files.ChangedError
+        return retirement
     expected = descriptor(inputs.client, adapter, origin)
     scope = ref.scope(origin)
     ownership = owned_group(ref, origin, document, before, previous)
@@ -675,12 +690,15 @@ def connection(inputs: ClientInput) -> Result:
     if not renderable_roots():
         return Result("invalid", ROOT_HINT)
     try:
-        if isinstance(inputs, ClientApply):
-            return _apply(inputs)
-        result = _plan(inputs)
+        result = _apply(inputs) if isinstance(inputs, ClientApply) else _plan(inputs)
         return result if isinstance(result, Result) else result.view
     except SelectionError as exc:
         return Result("invalid", str(exc))
+    except files.UnsupportedError:
+        return Result(
+            "unavailable",
+            "Use a local filesystem that supports atomic profile changes.",
+        )
     except files.ChangedError:
         return Result("conflict", _CHANGE)
     except _ERRORS:
