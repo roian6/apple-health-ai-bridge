@@ -232,9 +232,12 @@ def _guidance(state: State, record: Installation | None) -> str:
         State.FRESH: (
             "No guided setup found on this computer. Run health-bridge setup first."
         ),
+        State.RETAINED: "Receiving was removed. Run health-bridge setup to restore it.",
     }
     if state in messages:
         return messages[state]
+    if record and record.removal_pending:
+        return "Finish removal with health-bridge uninstall."
     if record and record.transport == "icloud-mailbox":
         return "Check Cloud receiving with health-bridge mailbox service status."
     if record and record.receiving and not record.receiving.background:
@@ -250,6 +253,7 @@ def control(action: Action) -> Result:
     record = snapshot.installation
     if (
         not record
+        or (record.removal_pending and action != "stop")
         or not record.receiving
         or record.receiving.pending_service
         or not record.receiving.service_file

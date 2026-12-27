@@ -15,6 +15,8 @@ from pathlib import Path
 from typing import Final
 from uuid import UUID
 
+from pydantic import TypeAdapter
+
 from health_bridge.cli_helper_setup import supported
 from health_bridge.cli_installation import (
     FileIdentity,
@@ -73,6 +75,7 @@ from health_bridge.storage._query_database import (
     DatabaseReadError,
     connect_query_database,
 )
+from health_bridge.storage.database import connect_database
 
 _LIMIT: Final = 2_097_152
 _TTY: Final = 3
@@ -495,3 +498,79 @@ def pairing(inputs: PairingObservation) -> PairingView:
         )
     except ERRORS:
         return PairingView("conflict")
+
+
+def _redemption(
+    cx: sqlite3.Connection, page: PairingPage
+) -> tuple[str | None, str | None] | None:
+    row = TypeAdapter[tuple[str | None, str | None] | None](
+        tuple[str | None, str | None] | None
+    ).validate_python(
+        cx.execute(
+            """select redeemed_at, revoked_at from pairing_invitations
+        where pairing_invitation_id=? and created_at=? and expires_at=?
+        and invitation_label='iPhone'""",
+            (str(UUID(hex=page.invitation)), page.created_at, page.expires_at),
+        ).fetchone()
+    )
+    if not row and not page.pending:
+        raise ValueError
+    return row
+
+
+def owned_page(record: Installation, page: PairingPage) -> bool:
+    """Reconcile a previously revoked page even after an interrupted unlink."""
+    exists = present(_location(page.invitation))
+    if exists:
+        _ = _read_page(page)
+    with connect_query_database(
+        Path(record.db_identity.path), existing_only=True
+    ) as cx:
+        record.verify(allow_upgrade=record.removing)
+        row = _redemption(cx, page)
+    if exists:
+        return True
+    if row and row[0] is not None:
+        return False
+    if not record.removal_pending or (row and row[1] is None):
+        raise ValueError
+    return True
+
+
+def retire_page(record: Installation, *, added: bool) -> Installation:
+    """Retire only the exact unredeemed invitation, never an enrolled phone."""
+    page = record.selected(added=added)
+    if not page:
+        return record
+    path = _location(page.invitation)
+    exists = present(path)
+    if exists:
+        _ = _read_page(page)
+    identifier = str(UUID(hex=page.invitation))
+    with connect_database(Path(record.db_identity.path), nonblocking=True) as cx:
+        _ = cx.execute("begin immediate")
+        record.verify(allow_upgrade=record.removing)
+        row = _redemption(cx, page)
+        enrolled = bool(row and row[0] is not None)
+        if row and not enrolled and row[1] is None:
+            if not exists:
+                raise ValueError
+            _ = cx.execute(
+                """update pairing_invitations
+                set revoked_at=strftime('%Y-%m-%dT%H:%M:%SZ','now')
+                where pairing_invitation_id=? and redeemed_at is null
+                and revoked_at is null""",
+                (identifier,),
+            )
+    if exists:
+        _ = _read_page(page)
+        if FileIdentity.capture(path) != page.file:
+            raise ValueError
+        path.unlink()
+    if enrolled:
+        return record
+    if added:
+        return record.model_copy(
+            update={"added_page": None, "added_phones": record.added_phones[:-1]}
+        )
+    return record.model_copy(update={"pairing_page": None, "primary_phone": None})

@@ -70,6 +70,7 @@ def _fields(text: str) -> dict[str, str]:
 @dataclass(frozen=True, slots=True)
 class Systemd:
     record: Installation
+    upgrading: bool = False
 
     @property
     def path(self) -> Path:
@@ -94,6 +95,11 @@ class Systemd:
             "UMask=0077\nStandardOutput=null\nStandardError=null\n"
             "[Install]\nWantedBy=default.target\n"
         ).encode()
+
+    @staticmethod
+    def reload() -> None:
+        # Only the current user manager caches the previous unit definition.
+        _ = _systemctl("daemon-reload")
 
     def _scheduled(self) -> bool:
         check_parent(self.link.parent)
@@ -138,6 +144,9 @@ class Systemd:
         ):
             return Job(loaded=False, scheduled=False)
         self._identity(fields)
+        if self.upgrading and (fields["UnitFileState"] == "enabled") != scheduled:
+            # A schedule outside the exact recorded user link is not ours.
+            raise ValueError
         pid = int(fields.get("MainPID", ""))
         state = fields.get("ActiveState")
         if fields.get("Job") or state in {"activating", "deactivating", "reloading"}:
@@ -149,7 +158,7 @@ class Systemd:
         return Job(loaded=True, scheduled=scheduled, pid=pid)
 
     def schedule(self, *, enabled: bool) -> None:
-        verify(self.record, self)
+        verify(self.record, self, allow_upgrade=self.upgrading)
         if self._scheduled() == enabled:
             return
         if enabled:
@@ -157,9 +166,11 @@ class Systemd:
             self.link.symlink_to(self.path)
         else:
             self.link.unlink()
+        if self.upgrading:
+            self.reload()
 
     def run(self, job: Job, *, start: bool) -> None:
-        verify(self.record, self)
+        verify(self.record, self, allow_upgrade=self.upgrading)
         if job.pending or job != self.inspect():
             raise ValueError
         _ = _systemctl("start" if start else "stop", self.path.name)

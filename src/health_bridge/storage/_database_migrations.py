@@ -214,3 +214,13 @@ def migration_was_applied(
         ).fetchone(),
     )
     return row is not None
+
+
+def apply_upgrade_steps(connection: sqlite3.Connection, steps: tuple[str, ...]) -> None:
+    """Apply a validated post-receipts suffix in one caller-owned transaction."""
+    if not connection.in_transaction or DELIVERY_RECEIPT_MIGRATION_ID in steps:
+        raise ValueError
+    for step in steps:
+        source = files(MIGRATIONS_PACKAGE).joinpath(f"{step}.sql").read_text()
+        execute_migration_statements(connection, source)
+        _record_migration(connection, step, None)

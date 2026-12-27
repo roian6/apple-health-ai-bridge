@@ -15,6 +15,7 @@ from health_bridge.cli_installation import (
     Installation,
     State,
     config_directory,
+    executable_identity,
     inspect_installation,
     present,
     read_record,
@@ -67,6 +68,17 @@ class SetupTransaction:
         self.saved = saved
         self.previous = read_record(config_directory())
         self.active = True
+        self.upgrade_from = saved.executable if saved else None
+        self.allow_upgrade = False
+        self.maintenance = False
+
+    def _verify(self, record: Installation) -> None:
+        if self.allow_upgrade and record.executable not in (
+            self.upgrade_from,
+            executable_identity(),
+        ):
+            raise ValueError
+        record.verify(allow_upgrade=self.allow_upgrade)
 
     @checkpoint_phase()
     def checkpoint(self, record: Installation) -> None:
@@ -89,19 +101,22 @@ class SetupTransaction:
         if len(data) > MAX_RECORD:
             raise ValueError
         validated = Installation.model_validate_json(data)
-        validated.verify()
+        self._verify(validated)
         directory = self.folder_fd
         folder = config_directory()
         require_path_identity(folder, os.fstat(directory))
         # Both staging and publication can resume from the verified old
         # record. Never obscure it with the fixed interruption marker.
         pending = PENDING
-        if self.saved and any(
-            (item.receiving and item.receiving.pending_service)
-            or (item.pairing_page and item.pairing_page.pending)
-            or (item.added_page and item.added_page.pending)
-            or item.transport == "icloud-mailbox"
-            for item in (self.saved, validated)
+        if self.saved and (
+            self.maintenance
+            or any(
+                (item.receiving and item.receiving.pending_service)
+                or (item.pairing_page and item.pairing_page.pending)
+                or (item.added_page and item.added_page.pending)
+                or item.transport == "icloud-mailbox"
+                for item in (self.saved, validated)
+            )
         ):
             pending = f".setup-commit-{secrets.token_hex(16)}"
         self._commit(validated, data, pending, folder)
@@ -118,11 +133,13 @@ class SetupTransaction:
         )
         try:
             self._write(fd, folder, pending, data)
-            validated.verify()
+            self._verify(validated)
             if self.reservation is not None:
                 _ = self.reservation.require_identity()
             require_path_identity(folder, os.fstat(directory))
             os.replace(pending, RECORD, src_dir_fd=directory, dst_dir_fd=directory)
+            # Publication happened even if the directory sync fails. A guarded
+            # rollback must now compare against exactly these bytes.
             self.previous = data
             self.saved = validated
             os.fsync(directory)
@@ -151,12 +168,16 @@ class SetupTransaction:
 
 
 @contextmanager
-def setup_transaction(target: Path) -> Generator[SetupTransaction, None, None]:
+def setup_transaction(
+    target: Path, *, allow_upgrade: bool = False, maintenance: bool = False
+) -> Generator[SetupTransaction, None, None]:
     """Take both nonblocking setup locks before callers enter storage APIs."""
     require_outside_storage()
     target = target.absolute()
-    initial = inspect_installation(target)
-    if initial.state != State.FRESH and initial.installation is None:
+    initial = inspect_installation(target, allow_upgrade=allow_upgrade)
+    if (
+        allow_upgrade or maintenance or initial.state != State.FRESH
+    ) and initial.installation is None:
         raise ValueError
     folder = config_directory()
     ensure_private_directory(folder)
@@ -164,7 +185,7 @@ def setup_transaction(target: Path) -> Generator[SetupTransaction, None, None]:
     try:
         flock(fd, exclusive=True, nonblocking=True)
         require_path_identity(config_directory(), os.fstat(fd))
-        snapshot = inspect_installation(target)
+        snapshot = inspect_installation(target, allow_upgrade=allow_upgrade)
         if snapshot != initial:
             raise ValueError
         with (
@@ -175,11 +196,15 @@ def setup_transaction(target: Path) -> Generator[SetupTransaction, None, None]:
                 else nullcontext()
             ) as reservation,
         ):
-            if inspect_installation(target) != snapshot or present(folder / PENDING):
+            if inspect_installation(
+                target, allow_upgrade=allow_upgrade
+            ) != snapshot or present(folder / PENDING):
                 raise ValueError
             transaction = SetupTransaction(
                 fd, target, snapshot.installation, reservation
             )
+            transaction.allow_upgrade = allow_upgrade
+            transaction.maintenance = maintenance or allow_upgrade
             try:
                 yield transaction
             finally:

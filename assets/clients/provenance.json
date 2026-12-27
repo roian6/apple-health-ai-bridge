@@ -112,6 +112,21 @@
       "accessDate": "2026-10-24"
     },
     {
+      "file": "claude-duet.svg",
+      "product": "Claude Duet",
+      "identityURL": "https://claude.com/product/claude-duet",
+      "sourceURL": "https://apps.apple.com/us/app/claude-duet-by-anthropic/id6803276000",
+      "finalDownloadURL": "https://is1-ssl.mzstatic.com/image/thumb/Purple211/v4/83/00/0f/83000fd8-06ff-78ec-dc62-01d3ee29288f/AppIcon-0-0-1x_U007epad-0-1-85-220.png/128x128bb.png",
+      "originalSHA256": "514946d779ad89fd63dadaa7aa19df6ddb27271c2d76f7c46f82b9ae262a19fb",
+      "packagedSHA256": "a9f1d35c257c2ae9ed6a0ac2e1670c4bd498f2d58696e8a84e01f3fccb522674",
+      "viewBox": "0 0 128 128",
+      "sourceRole": "Claude Duet app icon published by Anthropic on the App Store.",
+      "packaging": "Original PNG embedded unchanged in a self-contained SVG.",
+      "sourceContentType": "image/png",
+      "detectedFormat": "PNG",
+      "accessDate": "2026-12-27"
+    },
+    {
       "file": "codex-openai-mark.svg",
       "product": "Codex CLI",
       "identityURL": "https://developers.openai.com/codex/ide/",
@@ -354,8 +369,8 @@
     },
     {
       "file": "gemini.svg",
-      "product": "Tasks in Gemini",
-      "identityURL": "https://gemini.google.com/app",
+      "product": "Gemini Agent",
+      "identityURL": "https://gemini.google/overview/agent/",
       "requestedDownloadURL": "https://www.gstatic.com/lamda/images/gemini_sparkle_aurora_33f86dc0c0257da337c63.svg",
       "finalDownloadURL": "https://www.gstatic.com/lamda/images/gemini_sparkle_aurora_33f86dc0c0257da337c63.svg",
       "originalSHA256": "f56df33f86dc0c0257da337c63bf7ad68c0a1b27b796ec707e147984351bccb3",
@@ -400,5 +415,5 @@
       "httpStatus": 200
     }
   ],
-  "updatedDate": "2026-12-06"
+  "updatedDate": "2026-12-27"
 }

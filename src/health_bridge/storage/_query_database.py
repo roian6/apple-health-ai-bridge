@@ -11,6 +11,7 @@ from health_bridge.storage._database_descriptors import retire_database_descript
 from health_bridge.storage._database_lock_files import (
     open_database_lock_fd,
     require_path_identity,
+    require_quiescent_database,
     validate_lock_stat,
 )
 from health_bridge.storage._database_locks import (
@@ -213,3 +214,31 @@ def connect_query_database(
         raise DatabaseReadError(reason) from exc
     except (OSError, sqlite3.Error, RuntimeError) as exc:
         raise DatabaseReadError from exc
+
+
+@contextmanager
+def quiescent_upgrade(db_path: Path) -> Generator[sqlite3.Connection, None, None]:
+    """Hold both maintenance locks and hand off the header guard to SQLite."""
+    with (
+        database_lifecycle_lock(
+            db_path, exclusive=True, create=False, nonblocking=True
+        ),
+        database_access_lock(db_path, exclusive=True, create=False, nonblocking=True),
+    ):
+        require_quiescent_database(db_path)
+        identity = _require_rollback_database(db_path)
+        validate_lock_stat(db_path, identity)
+        cx = sqlite3.connect(
+            f"{db_path.resolve(strict=True).as_uri()}?mode=rw", uri=True, timeout=0.25
+        )
+        try:
+            require_path_identity(db_path, identity)
+            with _guard_first_read(db_path, identity, existing_only=True):
+                _ = cx.execute("pragma foreign_keys = on")
+                _ = cx.execute("begin immediate")
+            with cx:
+                require_quiescent_database(db_path)
+                yield cx
+                require_path_identity(db_path, identity)
+        finally:
+            cx.close()

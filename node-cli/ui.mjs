@@ -237,15 +237,80 @@ export async function deviceScreen(mode, id, ui, check, session, resume) {
   return pair(pairing, ui, selected, { adding: true });
 }
 
+const maintenanceOptions = {
+  uninstall: [["keep", "Keep setup"], ["apply", "Remove owned setup"]],
+  update: [["keep", "Cancel"], ["apply", "Apply update"]],
+  restore: [["keep", "Keep uninstalled for now"], ["apply", "Restore receiving setup"]],
+};
+
+function maintenanceResult(ui, view) {
+  const ok = ["removed", "updated", "nothing_to_remove", "up_to_date"].includes(view.state);
+  if (ok) ui.success(view.message);
+  else ui.warn(view.message);
+  if (view.outcomes.length) ui.note(view.outcomes.join("\n"), "Results");
+  if (view.action === "uninstall" && view.state === "removed") {
+    ui.info("Your health database and paired phones were kept.");
+  } else if (view.kept.length) ui.note(view.kept.join("\n"), "What stays untouched");
+  if (view.hint) ui.note(view.hint, "Next step");
+  return ui.end(ok ? "Done." : "Review the details above.", ok ? 0 : view.state === "invalid" ? 2 : 1);
+}
+
+export async function maintenanceScreen(action, ui, check, session) {
+  const clear = ui.wait("Checking local setup");
+  let view;
+  try {
+    view = await check("maintenance_plan", { action });
+    if (view.action !== action) throw new Error("Unexpected plan");
+  } finally {
+    clear();
+  }
+  if (view.state !== "preview") return maintenanceResult(ui, view);
+  if (action === "restore") {
+    ui.info(view.message);
+    for (const change of view.changes) ui.info(change);
+  } else {
+    ui.note(view.changes.join("\n"), action === "uninstall" ? "What will be removed" : "Update plan");
+  }
+  if (view.kept.length) ui.note(view.kept.join("\n"), action === "update" ? "What stays the same" : "What stays untouched");
+  const question = action === "restore" ? "Restore receiving on this computer?" : view.message;
+  if (await ui.pick(question, maintenanceOptions[action]) !== "apply") return ui.end("No changes made.", 0);
+  const stop = ui.wait(action === "uninstall" ? "Removing owned setup" : "Updating local settings");
+  session.maintenance = action;
+  let result;
+  try {
+    result = await check("maintenance_apply", { action, snapshot: view.snapshot, confirmed: true });
+    ui.signal?.throwIfAborted();
+  } finally {
+    stop();
+  }
+  if (result.action !== action || result.state === "preview") throw new Error("Unexpected result");
+  if (action === "restore" && result.state === "restored") {
+    session.started = true;
+    session.maintenance = undefined;
+    return;
+  }
+  return maintenanceResult(ui, result);
+}
+
+export function maintenanceWarning(action) {
+  const command = action === "restore" ? "doctor" : action;
+  return wrap("Changes may have started. Check health-bridge " + command + " before retrying.");
+}
+
 export async function readiness(version, command, resume, check, signal, diagnose = false, mode, id) {
   const session = { started: false, writing: false };
   const client = ["connect", "disconnect"].includes(mode);
+  const maintenance = ["uninstall", "update"].includes(mode);
   const ui = prompts(signal, resume, mode, check);
   intro(pc.inverse(" Apple Health AI Bridge ") + "  " + pc.dim("v" + label(version)));
   const progress = spinner({ delay: 20, withGuide: false });
-  progress.start(diagnose ? "Checking local receiver" : mode && !client ? "Checking paired phones" : "Checking this computer");
+  progress.start(diagnose ? "Checking local receiver" : mode && !client && !maintenance ? "Checking paired phones" : "Checking this computer");
   try {
     await check("capabilities");
+    if (maintenance) {
+      progress.clear();
+      return await maintenanceScreen(mode, ui, check, session);
+    }
     if (client) {
       const facts = await check("computer_readiness");
       progress.clear();
@@ -262,7 +327,11 @@ export async function readiness(version, command, resume, check, signal, diagnos
       doctor(facts);
     } else {
       progress.clear();
-      computer(facts);
+      if (facts.installation === "retained") {
+        const stopped = await maintenanceScreen("restore", ui, check, session);
+        if (stopped !== undefined) return stopped;
+        facts.installation = "interrupted";
+      } else computer(facts);
       const inspect = async (operation, params) => {
         if (operation.startsWith("pairing_")) {
           const view = await check(operation, params);
@@ -287,7 +356,7 @@ export async function readiness(version, command, resume, check, signal, diagnos
   } catch (error) {
     if (signal.aborted || [130, 143].includes(error.code)) {
       progress.clear();
-      cancel(client ? clientCancellation(session, mode) : cancellation(session.started, resume, mode === "add"));
+      cancel(session.maintenance ? maintenanceWarning(session.maintenance) : client ? clientCancellation(session, mode) : cancellation(session.started, resume, mode === "add"));
       return signal.reason ?? error.code;
     }
     progress.clear();
@@ -295,7 +364,11 @@ export async function readiness(version, command, resume, check, signal, diagnos
       cancel("Check failed unexpectedly. Try running health-bridge doctor --json for details.");
       return error.code === 2 ? 2 : 1;
     }
-    const action = client ? mode : mode ? "devices" : "setup";
+    if (session.maintenance) {
+      cancel(maintenanceWarning(session.maintenance));
+      return 1;
+    }
+    const action = client || maintenance ? mode : mode ? "devices" : "setup";
     log.error(wrap("Could not complete " + action + ". Check this computer before retrying."));
     if (!session.started) nextStep("Review " + action + " options.", command);
     return 1;

@@ -6,6 +6,7 @@ import re
 import secrets
 import stat
 import subprocess  # nosec B404
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from importlib.metadata import PackageNotFoundError
 from pathlib import Path
@@ -33,6 +34,7 @@ from health_bridge.cli_ui_protocol import (
 )
 from health_bridge.connect_adapters import (
     ABSOLUTE,
+    ADAPTERS,
     LOCAL,
     PROJECT,
     PROVIDER,
@@ -182,14 +184,34 @@ class Plan:
     expected: dict[str, object]
     created_group: int
     scope: str
+    refresh: bool = False
+
+    @property
+    def proof_only(self) -> bool:
+        return (
+            self.refresh and self.before is not None and self.after == self.before.data
+        )
 
 
 def _origin(inputs: ClientInput) -> tuple[Origin, Installation | None] | None:
     db = validate_path(inputs.db) if inputs.db else None
     source = inspect_installation(db)
+    if inputs.disconnect and source.state == State.AMBIGUOUS:
+        # A verified reinstall can clear tracking for the same saved database.
+        candidate = inspect_installation(db, allow_upgrade=True)
+        if candidate.installation:
+            source = candidate
     if source.state == State.FRESH and db is None:
         return None
-    if source.state not in {State.SAVED, State.UNOWNED}:
+    # Let the owner supply the exact path for an opaque legacy receipt
+    # while uninstall is pending. New connections stay disabled.
+    pending_removal = (
+        inputs.disconnect
+        and source.state == State.INTERRUPTED
+        and source.installation is not None
+        and source.installation.removal_pending
+    )
+    if source.state not in {State.SAVED, State.UNOWNED} and not pending_removal:
         raise ValueError
     if not renderable_path(str(source.db)):
         raise SelectionError(ABSOLUTE)
@@ -307,32 +329,52 @@ class Retirement:
     marker: tuple[int, ...] | None
     receipt: files.Snapshot
 
-    def apply(self) -> None:
+    def apply(self) -> Callable[[], None]:
         self.current.verify()
         if (
             self.ref.folder != config_directory()
             or _profile_identity(self.ref.path) != self.marker
+            or files.read(self.ref.receipt, private=True) != self.receipt
         ):
             raise files.ChangedError
         files.remove(self.ref.receipt, self.receipt)
 
+        def undo() -> None:
+            if _profile_identity(self.ref.path) != self.marker:
+                raise files.ChangedError
+            _ = files.replace(self.ref.receipt, None, self.receipt.data)
+
+        return undo
+
 
 def stale_tracking(
-    ref: ProfileRef,
-    current: Origin,
-    previous: files.Snapshot,
-    *,
-    missing_entry: files.Snapshot | None = None,
+    ref: ProfileRef, current: Origin, previous: files.Snapshot
 ) -> Retirement | None:
-    tracked = _tracked_identity(ref, current, previous)
+    # A replacement executable may retire a verified stale receipt. It
+    # cannot use the old binding to edit a profile through disconnect.
+    bound = Origin(ref.recorded or current.executable, current.database)
+    tracked = _tracked_identity(ref, bound, previous)
+    if tracked is None and bound != current:
+        # An interrupted upgrade can publish a new receipt before the
+        # installation checkpoint. Authenticate it against the live entry.
+        bound = current
+        ref = replace(ref, recorded=current.executable)
+        tracked = _tracked_identity(ref, bound, previous)
     if tracked is None:
         return None
     marker = _profile_identity(ref.path)
-    if missing_entry:
-        if not marker or marker != missing_entry.identity[:5] or marker[:2] != tracked:
+    missing_entry = None
+    if marker and marker[:2] == tracked:
+        # Only parse the tracked file. A replacement may have arbitrary
+        # contents. An in-place edit can leave the inode but remove the entry.
+        missing_entry = files.read(ref.path)
+        if not missing_entry or marker != missing_entry.identity[:5]:
             raise files.ChangedError
-    elif marker and marker[:2] == tracked:
-        return None
+        try:
+            if parse(ADAPTERS[ref.client], missing_entry.data).entry:
+                return None
+        except ManualProfile:
+            return None
     view = Result(
         "preview",
         "Clear stale Health Bridge tracking only?",
@@ -346,7 +388,7 @@ def stale_tracking(
         snapshot=fingerprint(
             "retire",
             ref.owner,
-            ref.scope(current),
+            ref.scope(bound),
             current.executable.model_dump(),
             marker,
             _identity(missing_entry),
@@ -416,7 +458,13 @@ def _plan(inputs: ClientInput) -> Result | Plan | Retirement:
             "unavailable", "No receiver database yet. Run health-bridge setup first."
         )
     origin, owner = selected
+    same_install = not owner or (owner.executable.path, owner.executable.device) == (
+        origin.executable.path,
+        origin.executable.device,
+    )
     if path is None:
+        if not same_install:
+            raise ValueError
         return _manual(inputs, adapter, origin, host)
     ref = ProfileRef.for_database(inputs.client, path, owner, origin.database)
     previous = files.read(ref.receipt, private=True)
@@ -424,6 +472,8 @@ def _plan(inputs: ClientInput) -> Result | Plan | Retirement:
         retirement = stale_tracking(ref, origin, previous)
         if retirement:
             return retirement
+    if not same_install:
+        raise ValueError
     return _profile(inputs, ref, origin, adapter, host, previous)
 
 
@@ -434,7 +484,7 @@ def _profile(  # noqa: PLR0913 - selected profile and checked private receipt
     adapter: Adapter,
     host: str,
     previous: files.Snapshot | None,
-) -> Result | Plan | Retirement:
+) -> Result | Plan:
     path = ref.path
     before = files.read(path)
     try:
@@ -442,11 +492,8 @@ def _profile(  # noqa: PLR0913 - selected profile and checked private receipt
     except ManualProfile:
         return _manual(inputs, adapter, origin, host, path)
     if inputs.disconnect and previous and not document.entry:
-        # An editor can delete just the entry without replacing the file.
-        retirement = stale_tracking(ref, origin, previous, missing_entry=before)
-        if not retirement:
-            raise files.ChangedError
-        return retirement
+        # A valid retirement would already have been offered.
+        raise files.ChangedError
     expected = descriptor(inputs.client, adapter, origin)
     scope = ref.scope(origin)
     ownership = owned_group(ref, origin, document, before, previous)
@@ -550,6 +597,12 @@ class _Publication:
         path, owner = plan.ref.path, plan.ref.receipt
         if files.read(owner, private=True) != self.receipt:
             raise files.ChangedError
+        if plan.proof_only and plan.previous:
+            if files.read(path, private=True) != self.saved:
+                raise files.ChangedError
+            if self.receipt != plan.previous:
+                _ = files.replace(owner, self.receipt, plan.previous.data)
+            return
         if plan.before is None:
             files.remove(path, self.saved)
         else:
@@ -569,7 +622,7 @@ class _Publication:
         if not current or current != self.saved or current.data != plan.after:
             raise files.ChangedError
         profile = parse(plan.adapter, current.data)
-        if plan.previous:
+        if plan.previous and not plan.refresh:
             if profile.entry:
                 raise ValueError
             try:
@@ -605,15 +658,19 @@ class _Publication:
         owner = plan.ref.receipt
         fields = _receipt(profile, self.saved, created=plan.created_group)
         data = _encode({**fields, **plan.ref.metadata(plan.scope)})
-        try:
-            self.receipt = files.replace(owner, plan.previous, data)
-        except files.PublicationError as exc:
-            self.receipt = exc.saved
-            raise
+        if plan.proof_only and plan.previous and data == plan.previous.data:
+            if files.read(owner, private=True) != plan.previous:
+                raise files.ChangedError
+        else:
+            try:
+                self.receipt = files.replace(owner, plan.previous, data)
+            except files.PublicationError as exc:
+                self.receipt = exc.saved
+                raise
 
 
-def publish_profile(plan: Plan) -> Result:
-    """Publish under the config directory lock and undo failed verification."""
+def publish_profile(plan: Plan) -> tuple[Result, Callable[[], None] | None]:
+    """Caller holds the config directory lock through commit and any later undo."""
     if (
         plan.ref.folder != config_directory()
         or plan.scope != plan.ref.scope(plan.origin)
@@ -621,7 +678,7 @@ def publish_profile(plan: Plan) -> Result:
         or files.read(plan.ref.path) != plan.before
     ):
         raise files.ChangedError
-    if plan.before:
+    if plan.before and not plan.proof_only:
         backup = plan.ref.folder / ("profile-" + secrets.token_hex(16) + ".bak")
         kept = files.replace(backup, None, plan.before.data)
         if files.read(backup, private=True) != kept:
@@ -631,13 +688,17 @@ def publish_profile(plan: Plan) -> Result:
     if files.read(plan.ref.receipt, private=True) != plan.previous:
         raise files.ChangedError
     try:
-        saved = files.replace(plan.ref.path, plan.before, plan.after)
+        saved = (
+            plan.before
+            if plan.before and plan.proof_only
+            else files.replace(plan.ref.path, plan.before, plan.after)
+        )
     except files.PublicationError as exc:
         effect = _Publication(plan, exc.saved, plan.previous)
     else:
         effect = _Publication(plan, saved, plan.previous)
         try:
-            return effect.verify()
+            return effect.verify(), effect.restore
         except _ERRORS:
             pass  # Recover the exact publication below.
     try:
@@ -647,12 +708,12 @@ def publish_profile(plan: Plan) -> Result:
             plan.view,
             state="conflict",
             message="Verification failed. Check the profile before restoring it.",
-        )
+        ), None
     return replace(
         plan.view,
         state="rolled_back",
         message="Verification failed. Restored the previous settings.",
-    )
+    ), None
 
 
 @checkpoint_phase()
@@ -671,7 +732,7 @@ def _apply(inputs: ClientApply) -> Result:
         if _plan(inputs) != plan:
             raise files.ChangedError
         if isinstance(plan, Retirement):
-            plan.apply()
+            _ = plan.apply()
             return replace(
                 plan.view,
                 state="removed",
@@ -681,7 +742,7 @@ def _apply(inputs: ClientApply) -> Result:
                 ),
                 snapshot="",
             )
-        return publish_profile(plan)
+        return publish_profile(plan)[0]
     finally:
         os.close(fd)
 

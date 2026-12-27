@@ -55,7 +55,7 @@ def _observe(snapshot: Snapshot, *, records_only: bool) -> Diagnosis:
     db = snapshot.db
     with connect_query_database(db, existing_only=True) as connection:
         if snapshot.installation is not None:
-            snapshot.installation.verify()
+            snapshot.installation.verify(allow_upgrade=snapshot.installation.retained)
         report = read_report(db, existing_only=True)
         if report.database != "ready":
             raise DatabaseReadError
@@ -145,8 +145,8 @@ def _ready_advice(result: Diagnosis, record: Installation | None) -> Advice:
         return Advice(
             "info",
             "Receiver data retained",
-            "Previous records were kept. Check the original installation.",
-            (),
+            "Previous records were kept. Run setup to restore receiving.",
+            ("setup",),
         )
     if state != State.SAVED:
         return Advice(
@@ -264,6 +264,24 @@ class View(TypedDict):
 def presentation(db: "Path | None") -> View:
     result = diagnose(db, records_only=True)
     advice = _advice(result, inspect_installation(db).installation)
+    if result.installation == State.AMBIGUOUS:
+        previous = inspect_installation(db, allow_upgrade=True).installation
+        if previous:
+            advice = (
+                Advice(
+                    "error",
+                    "Removal was interrupted",
+                    "Review the remaining setup.",
+                    ("uninstall", "--json"),
+                )
+                if previous.removing
+                else Advice(
+                    "error",
+                    "The installed receiver changed",
+                    "Review the new installed path.",
+                    ("update", "--json"),
+                )
+            )
     command = ""
     hint = advice.hint
     if advice.action:

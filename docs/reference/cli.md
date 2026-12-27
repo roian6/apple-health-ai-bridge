@@ -1,15 +1,82 @@
 # CLI reference
 
-`health-bridge` exposes local database queries, stdio MCP, receiver management,
-mailbox operations, and developer helpers. In a source checkout, prefix commands
-with `uv run`. `--version` prints the installed version. `--help` on any command
-or group lists its current options without performing the operation.
+Install `health-bridge` using the [verified installation guide](../setup.md).
+On the receiver computer, run `health-bridge setup` to pair your iPhone, then
+`health-bridge doctor` to check receiving. Use `health-bridge connect`
+separately to grant a local AI client read access. Use `health-bridge devices`
+to review paired phones.
+
+Interactive screens require Node.js 22 or newer. The [setup flags](#flag-based-setup),
+noninteractive profile commands, `--json` output, queries and stdio MCP work
+without Node. Use the installed wheel for the guided screens. For development
+in a source checkout, prefix commands with `uv run`. `--version` prints the
+installed version. `--help` on any command or group lists its current options
+without performing the operation.
 
 Options below are required unless a default or optional status is stated.
-Paths are local filesystem paths; use an owner-only directory for databases and
+Paths are local filesystem paths. Use an owner-only directory for databases and
 secret outputs. Query and status commands read committed data. Setup, ingest,
-receiver administration, and mailbox commands can create or change local state.
+receiver administration, profile edits and mailbox commands can change local state.
 See [setup](../setup.md) for pairing and network configuration.
+
+## Maintain a guided installation
+
+Use the same account and configuration location that you used for setup.
+Keep command output private because it can include local filenames.
+
+| Command | Options | What happens |
+| --- | --- | --- |
+| `health-bridge update` | Optional `--apply`, `--json` | Review the installed receiver and refresh managed service and client settings after a verified wheel upgrade. |
+| `health-bridge uninstall` | Optional `--apply`, `--json` | Review the components the CLI can safely remove. Keep local records and paired phone keys. |
+
+In an interactive terminal, review the plan and explicitly confirm any changes. For a
+read-only preview, run `health-bridge update --json` or
+`health-bridge uninstall --json`. Noninteractive use also defaults to a
+preview. A script must supply `--apply` to make changes. You can combine
+`--apply` with `--json`. Recheck the plan if settings change.
+
+**Update.** [Verify and install the new wheel](../setup.md#upgrade-the-receiver)
+first. The command uses the installed executable. It never downloads or
+installs a package, changes `PATH`, replaces the signed Mac helper or
+downgrades the database. It checks saved references against ownership
+records and tests the local MCP connection when refreshing client entries.
+A matching installation reports `up_to_date` without contacting a release
+server. This compares settings with the installed version only.
+A receiver you stopped stays stopped. For a supported schema upgrade, close
+database readers and stop receiving first. The CLI makes a private backup
+before migrating the idle store. A later failure can leave that schema in
+place. Check each reported step and keep the backup. If the database requires
+a newer receiver, install a compatible release before continuing.
+
+**Uninstall.** The first choice is **Keep setup**. Removal is limited to the
+verified user service, a private Tailscale Serve listener created for this
+installation on port `8443`, unchanged recorded client entries and owned
+pending pairing pages. Uninstall revokes unused invitations by setting
+`pairing_invitations.revoked_at`. Synced health records and paired phone
+access keys stay intact. Check manually added or modified client access yourself. Independently managed services, borrowed listeners and unverified
+entries stay untouched. The command keeps the database, health records,
+paired phone keys, private backups, signed helper and installed tools. To
+restore receiving later, run `health-bridge setup` and select **Restore
+receiving setup**. The default is **Keep uninstalled for now**. Run
+`health-bridge connect` separately to grant client access again. See
+[Remove local bridge data](../setup.md#remove-local-bridge-data) if you want
+to delete the local database instead.
+
+The JSON result has `schema_version` 1 and fields `action`, `state`, `message`,
+`changes`, `kept`, `outcomes` and `hint`. Both commands can report `preview`.
+Update can return `updated` or `up_to_date`. Uninstall can return `removed`
+or `nothing_to_remove`. These states exit 0. An invalid request exits 2.
+For `partial`, `unavailable`, `incompatible` or `conflict`, read the
+individual outcomes and guidance before retrying. These states exit 1.
+If a profile changed outside the CLI, leave your edits in place and check
+which entry still grants access before deciding what to remove.
+If the entry is missing or the file was deleted or replaced, confirm the original profile selection
+in `disconnect` or review `uninstall` to clear stale tracking only. This
+leaves the external file untouched and the app may still have access.
+
+After reinstalling at a new path, you can review and apply `update` to
+associate a retained database with the verified executable without starting
+receiving. Alternatively, approve the new path when restoring with `setup`.
 
 ## Synthetic quickstart
 
@@ -169,18 +236,27 @@ queries can still read an unmigrated database without creating the index.
 ### Guided receiving
 
 Run `health-bridge setup` by itself in a terminal with Node.js 22 or newer.
-Use `health-bridge setup --guided` to request the interactive flow explicitly. Choose a private HTTPS route or a trusted local Wi-Fi network. Local
-HTTP traffic is unencrypted. Guided setup saves the receiving settings and
-offers a background service or a command to run in a terminal. Run it again
-to resume. Check the health address in Safari on your iPhone before creating
-a private invitation. Install Health Bridge for AI, scan the QR code with the
-iPhone Camera, tap the banner and choose Connect. A terminal resize or retry
-keeps the same 20-minute invitation. Use a trusted screen for the QR code or
-manual code. The initial route check can record a 401 in
+Use `health-bridge setup --guided` to request the interactive flow explicitly.
+For scripts or piped output, use [`--receiver-url` and the setup flags](#flag-based-setup).
+Choose Direct for private HTTPS, Home Wi-Fi for unencrypted local HTTP or,
+on a Mac, Cloud sync (Beta) for encrypted iCloud Mailbox. Guided setup saves
+receiving settings. Direct and Home Wi-Fi offer a background service when
+available or a command to run in a terminal. Run setup again to resume or
+to show a missing foreground receiver’s start command.
+
+Scan the QR code with iPhone Camera, tap the banner to open Health Bridge for AI,
+then tap **Connect**. Tap **Allow Health Access**, choose what to share and
+tap **Sync Now**. Check **Last transfer confirmed** on the phone. A terminal
+resize or retry keeps the same active 20-minute invitation. Keep the QR
+code and any Direct manual code private. If a Direct QR does not fit, choose
+the code option. On iPhone, tap **Use a code instead** and enter the full
+server address and invitation code. If Direct pairing stalls, open the
+pairing options with **R** to check the phone-facing health address in Safari.
+The initial Direct route check can record a 401 in
 receiver diagnostics because it tests capabilities without signing in.
 
 The following commands use the saved installation. Service controls require
-a verified per-user background job. For a manually started receiver, use
+a verified per-user Direct or Home Wi-Fi background receiver. For a manually started receiver, use
 its terminal or your existing service manager. Stopping the receiver leaves
 private forwarding settings in place.
 

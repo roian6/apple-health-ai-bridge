@@ -109,6 +109,7 @@ def _plan(source: Snapshot) -> tuple[LaunchdServiceRequest, str]:
     saved = source.installation
     if source.state != State.FRESH and (
         not saved
+        or saved.removal_pending
         or saved.transport != "icloud-mailbox"
         or source.state not in (State.INTERRUPTED, State.SAVED)
         or not saved.service_receipt

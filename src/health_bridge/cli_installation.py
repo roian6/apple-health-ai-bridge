@@ -95,6 +95,7 @@ class Installation(_Metadata):
     package_version: str = Field(
         default=__version__, max_length=64, pattern=r"^[0-9A-Za-z.+-]*$"
     )
+    removal_pending: bool = False
     executable: FileIdentity
     db_identity: FileIdentity
     transport: Literal["direct", "icloud-mailbox"]
@@ -108,6 +109,26 @@ class Installation(_Metadata):
     added_page: PairingPage | None = None
     mailbox_binding: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     native_identity: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+
+    @property
+    def removing(self) -> bool:
+        """Only an interrupted uninstall authorizes a removal retry."""
+        return self.phase == "interrupted" and self.removal_pending
+
+    @property
+    def retained(self) -> bool:
+        """Only a fully retired record can rebind without live service checks."""
+        return (
+            self.phase == "retained"
+            and not self.removal_pending
+            and not self.service_receipt
+            and not self.route_receipt
+            and not self.mailbox_binding
+            and not (
+                self.receiving
+                and (self.receiving.service_file or self.receiving.pending_service)
+            )
+        )
 
     def selected(self, *, added: bool) -> PairingPage | None:
         return self.added_page if added else self.pairing_page
@@ -128,18 +149,30 @@ class Installation(_Metadata):
             raise ValueError
         return self
 
-    def verify(self) -> None:
+    def verify(self, *, allow_upgrade: bool = False) -> None:
         if self.canonical_home != str(home_directory()) or self.uid != os.getuid():
             raise ValueError
-        # Installers replace the generated console script on every upgrade.
-        # Verify the current launcher at the same location. Keep the original
-        # inode in the receipt for explicit reconciliation of dependent files.
-        current = executable_identity()
-        if (current.path, current.device) != (
-            self.executable.path,
-            self.executable.device,
-        ):
-            raise ValueError
+        if allow_upgrade:
+            # A previous entry need no longer exist. Its path is data only.
+            path = Path(self.executable.path)
+            if (
+                not path.is_absolute()
+                or path.name != "health-bridge"
+                or ".." in path.parts
+                or not self.executable.path.isprintable()
+                or str(path) != self.executable.path
+            ):
+                raise ValueError
+        else:
+            # Installers replace the generated console script on every upgrade.
+            # Verify the current launcher at the same location. Keep the original
+            # inode in the receipt for explicit reconciliation of dependent files.
+            current = executable_identity()
+            if (current.path, current.device) != (
+                self.executable.path,
+                self.executable.device,
+            ):
+                raise ValueError
         db = Path(self.db_identity.path)
         if (
             not db.is_absolute()
@@ -337,7 +370,7 @@ def read_record(folder: Path) -> bytes | None:
         os.close(fd)
 
 
-def _discover(db: Path, *, explicit: bool) -> Snapshot:
+def _discover(db: Path, *, explicit: bool, allow_upgrade: bool) -> Snapshot:
     folder = config_directory()
     raw = read_record(folder)
     foreign = any(present(folder / name) for name in ("config.json", "guided.json"))
@@ -357,7 +390,9 @@ def _discover(db: Path, *, explicit: bool) -> Snapshot:
         record = Installation.model_validate_json(raw)
         if "package_version" not in record.model_fields_set:
             record = record.model_copy(update={"package_version": ""})
-        record.verify()
+        # Discovery of retained data is read-only. A new executable still
+        # needs a verified update or explicit restore before it can receive.
+        record.verify(allow_upgrade=allow_upgrade or record.retained)
         saved = Path(record.db_identity.path)
         if not explicit or saved == db:
             return Snapshot(State(record.phase), saved, record)
@@ -384,9 +419,11 @@ def _unmanaged(db: Path, *, other_saved: bool) -> Snapshot:
     return Snapshot(State.FRESH, db)
 
 
-def inspect_installation(db: Path | None = None) -> Snapshot:
+def inspect_installation(
+    db: Path | None = None, *, allow_upgrade: bool = False
+) -> Snapshot:
     target = (db or Path.home() / ".local/share/health-bridge/health.sqlite").absolute()
     try:
-        return _discover(target, explicit=db is not None)
+        return _discover(target, explicit=db is not None, allow_upgrade=allow_upgrade)
     except (ValueError, OSError, RuntimeError):
         return Snapshot(State.AMBIGUOUS, target)

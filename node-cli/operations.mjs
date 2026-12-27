@@ -4,8 +4,9 @@ import { isAbsolute } from "node:path";
 const pairing = ["pairing_observe", "pairing_prepare", "pairing_renew", "pairing_present", "pairing_finish"];
 const guided = ["helper_check", "helper_install", "cloud_plan", "cloud_prepare", "devices", "remove_device"];
 const clients = ["client_plan", "client_apply"];
-const operations = ["capabilities", "computer_readiness", "doctor", "lan_interfaces", "tailscale_preflight", "receiving_status", "receiving_plan", "receiving_prepare", ...pairing, ...guided, ...clients];
-const capabilities = ["capabilities", "computer_readiness", "doctor", "lan_interfaces", "route_validate", "route_probe", "tailscale_preflight", "tailscale_activate", "tailscale_rollback", "service_control", "service_logs", "receiving_status", "receiving_plan", "receiving_prepare", ...pairing, ...guided, ...clients];
+const maintenance = ["maintenance_plan", "maintenance_apply"];
+const operations = ["capabilities", "computer_readiness", "doctor", "lan_interfaces", "tailscale_preflight", "receiving_status", "receiving_plan", "receiving_prepare", ...pairing, ...guided, ...clients, ...maintenance];
+const capabilities = ["capabilities", "computer_readiness", "doctor", "lan_interfaces", "route_validate", "route_probe", "tailscale_preflight", "tailscale_activate", "tailscale_rollback", "service_control", "service_logs", "receiving_status", "receiving_plan", "receiving_prepare", ...pairing, ...guided, ...clients, ...maintenance];
 const errors = new Map([[1, "unavailable"], [2, "invalid_request"], [130, "cancelled"], [143, "terminated"]]);
 const limit = 2_097_152;
 
@@ -61,6 +62,17 @@ export function decode(bytes, code, operation, version) {
       const result = { state, devices: devices.map(({id, label, active}) => ({id, label, active})), snapshot };
       if (matches({ result })) return result;
     }
+  } else if (maintenance.includes(operation)) {
+    const { action, state, message, changes, kept, outcomes, hint, snapshot } = frame?.result ?? {};
+    const result = { action, state, message, changes, kept, outcomes, hint, snapshot };
+    const states = {
+      uninstall: ["preview", "removed", "nothing_to_remove", "partial", "conflict", "unavailable", "invalid"],
+      update: ["preview", "up_to_date", "updated", "partial", "incompatible", "unavailable", "invalid"],
+      restore: ["preview", "restored", "conflict", "unavailable", "invalid"],
+    };
+    if (safe(action) && Object.hasOwn(states, action) && states[action].includes(state) &&
+        [message, hint].every(safe) && [changes, kept, outcomes].every(rows => Array.isArray(rows) && rows.every(safe)) &&
+        hash(snapshot) && (state === "preview" ? snapshot.length === 64 : !snapshot) && matches({ result })) return result;
   } else if (clients.includes(operation)) {
     const { state, message, path, host, entry, notice, backup, readable, empty, next_step, snapshot } = frame?.result ?? {};
     const result = { state, message, path, host, entry, notice, backup, readable, empty, next_step, snapshot };
@@ -131,7 +143,7 @@ export function request(python, version, operation, signal, params) {
       child.kill("SIGKILL");
       reject(new OperationError());
     };
-    const writing = ["client_apply", "helper_install", "remove_device", "cloud_prepare", "pairing_finish", "receiving_prepare", "pairing_prepare", "pairing_present", "pairing_renew"].includes(operation);
+    const writing = ["maintenance_apply", "client_apply", "helper_install", "remove_device", "cloud_prepare", "pairing_finish", "receiving_prepare", "pairing_prepare", "pairing_present", "pairing_renew"].includes(operation);
     const timer = setTimeout(stop, writing || /^(helper|cloud)_/.test(operation) ? 300_000 : 25_000);
     // Let the backend reach a durable checkpoint before delegating cancellation.
     const abort = writing ? () => child.kill("SIGTERM") : stop;

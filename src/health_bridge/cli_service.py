@@ -72,8 +72,13 @@ def arguments(record: Installation) -> list[str]:
     elif settings.host != "127.0.0.1":
         raise ValueError
     _ = installed_command(absolute=True)
+    # For upgrade inspection the saved command may refer to an older
+    # installation. Derive its interpreter from that installation, never PATH.
+    entry = Path(record.executable.path)
+    if entry.name != "health-bridge" or not entry.is_absolute():
+        raise ValueError
     args = [
-        sys.executable,
+        str(entry.with_name(Path(sys.executable).name)),
         "-I",
         "-B",
         "-m",
@@ -96,8 +101,8 @@ def free_port(host: str) -> bool:
     return True
 
 
-def require_manifest(record: Installation) -> None:
-    observed = inspect_installation()
+def require_manifest(record: Installation, *, allow_upgrade: bool = False) -> None:
+    observed = inspect_installation(allow_upgrade=allow_upgrade)
     if (
         observed.installation != record
         or observed.state not in {State.INTERRUPTED, State.SAVED}
@@ -107,8 +112,10 @@ def require_manifest(record: Installation) -> None:
         raise ValueError
 
 
-def verify(record: Installation, service: Manager) -> None:
-    require_manifest(record)
+def verify(
+    record: Installation, service: Manager, *, allow_upgrade: bool = False
+) -> None:
+    require_manifest(record, allow_upgrade=allow_upgrade)
     settings = record.receiving
     path = service.path
     check_parent(path.parent)

@@ -101,6 +101,13 @@ if interrupt.startswith("SSH_"):
     if interrupt=="SSH_LOCAL":
         steps.append((b"Save on this computer" if connect else b"Remove this entry",b"\r"))
     interrupt=""
+if interrupt.startswith("MAINT_"):
+    label = {"update":b"Apply update", "uninstall":b"Remove owned setup", "setup":b"Restore receiving setup"}[args[0]]
+    key={"MAINT_APPLY":b"\x1b[B\r","MAINT_KEEP":b"\r","MAINT_CANCEL":b"\x03"}[interrupt]
+    steps=[(label,key)]
+    if interrupt == "MAINT_APPLY" and args[0] == "setup":
+        steps.append((b"Finish later", b"\x1b[B\r"))
+    interrupt=""
 if interrupt=="MANUAL":
     steps=[(b"How should your iPhone send health data?",b"\r"),(b"Set up private HTTPS",b"\x1b[B\r"),
            (b"Private HTTPS upload URL",b"https://receiver.internal/team/v1/batches\r"),
@@ -137,7 +144,10 @@ function session(columns, code, interrupt = "", overrides = {}, executable = ent
     assert.doesNotMatch(result.stdout, /Setup saved|Receiving is ready/);
     return { raw: result.stdout, text: result.stdout };
   }
-  assert.equal(result.status, code, result.stderr + result.stdout);
+  if (interrupt === "MAINT_APPLY" && args[0] === "setup" && result.status === 1) {
+    // The manual receiver cannot resume while another listener owns the port.
+    assert.match(result.stdout, /Waiting for this receiver to check in/);
+  } else assert.equal(result.status, code, result.stderr + result.stdout);
   const raw = result.stdout;
   if ((code === 0 && args[0] === "setup") || raw.includes("\x1b[?25l")) {
     assert.ok(raw.includes("\x1b[?25l"));
@@ -330,6 +340,111 @@ with sqlite3.connect(db.as_uri()+"?mode=ro", uri=True) as connection:
     });
     assert.equal(run.status, 0, run.stderr);
   };
+  // The package smoke supplies two independent installations of the wheel.
+  // With the checkout alone the other integration scenarios still run.
+  const upgraded = process.argv[3];
+  if (upgraded) {
+    const folder = join(root, "upgrade");
+    const localBin = join(folder, ".local/bin");
+    mkdirSync(localBin, { recursive: true, mode: 0o700 });
+    symlinkSync(process.execPath, join(localBin, "node"));
+    const local = join(localBin, "health-bridge");
+    symlinkSync(cli, local);
+    const isolated = { HOME: folder, PATH: localBin, LANG: "C.UTF-8" };
+    const seed = spawnSync(python, ["-I", "-c", fixture, "create"], { cwd: folder, env: isolated });
+    assert.equal(seed.status, 0, seed.stderr.toString());
+    const runFlags = (executable, directory, expected, ...args) => {
+      const result = spawnSync(executable, [...args, "--json"], {
+        cwd: directory, env: { ...isolated, HOME: directory, PATH: "" }, timeout: 15000, encoding: "utf8",
+      });
+      assert.equal(result.status, 0, result.stderr + result.stdout);
+      const data = JSON.parse(result.stdout);
+      assert.equal(data.schema_version, 1);
+      assert.equal(data.state, expected);
+    };
+    const flags = (...args) => runFlags(local, folder, ...args);
+    const profile = join(folder, ".claude.json");
+    flags("saved", "connect", "claude-code", "--scope", "user", "--apply");
+    flags("up_to_date", "update");
+    rmSync(local);
+    symlinkSync(upgraded, local);
+    const database = join(folder, "receiver.sqlite");
+    const retained = readFileSync(database);
+    const interactive = (action, choice, columns) => session(columns, choice === "CANCEL" ? 130 : 0,
+      "MAINT_" + choice, isolated, local, [action]);
+    for (const action of ["update", "uninstall"]) {
+      const manifest = join(folder, ".config/health-bridge/installation.json");
+      const before = [profile, manifest].map(file => readFileSync(file));
+      flags("preview", action);
+      for (const width of [52, 80]) {
+        const cancelled = interactive(action, "CANCEL", width);
+        assert.deepEqual(visibleMarkers(cancelled.raw), ["■"]);
+        assert.match(cancelled.text, /No changes made/);
+        assert.doesNotMatch(cancelled.text, /^│   [^ │].*│$/mu);
+      }
+      assert.match(interactive(action, "KEEP", 80).text, /No changes made/);
+      assert.deepEqual([profile, manifest].map(file => readFileSync(file)), before);
+      const approved = interactive(action, "APPLY", 80);
+      assert.match(approved.text, /Done\./);
+      const entry = JSON.parse(readFileSync(profile, "utf8")).mcpServers?.["health-bridge"];
+      if (action === "update") {
+        assert.match(approved.text, /Apply this update to Health Bridge [^?]+\?/);
+        if (process.platform !== "darwin") assert.doesNotMatch(approved.text, /Mac helper/);
+        assert.equal(entry.command, upgraded);
+        flags("up_to_date", "update", "--apply");
+        flags("matching", "connect", "claude-code", "--scope", "user");
+      } else {
+        assert.match(approved.text, /Your health database and paired phones were kept\./);
+        assert.equal(entry, undefined);
+        flags("nothing_to_remove", "uninstall", "--apply");
+        const kept = interactive("setup", "KEEP", 52);
+        assert.match(kept.text, /Keep uninstalled for now/);
+        assert.match(kept.text, /No changes made/);
+        assert.equal(JSON.parse(readFileSync(manifest, "utf8")).phase, "retained");
+      }
+      assert.deepEqual(readFileSync(database), retained);
+    }
+
+    // Uninstall in A before replacing it. Both restore and update must
+    // recognize A's retained records, and neither may rebind on Enter.
+    for (const action of ["setup", "update"]) {
+      const directory = join(root, "retained-" + action);
+      mkdirSync(directory, { mode: 0o700 });
+      const seed = spawnSync(python, ["-I", "-c", fixture, "create"], {
+        cwd: directory, env: { ...isolated, HOME: directory, PATH: dirname(cli) }, timeout: 15000,
+      });
+      assert.equal(seed.status, 0, seed.stderr.toString());
+      const db = join(directory, "receiver.sqlite");
+      const original = readFileSync(db);
+      runFlags(cli, directory, "removed", "uninstall", "--apply");
+      const file = join(directory, ".config/health-bridge/installation.json");
+      const before = readFileSync(file);
+      assert.equal(JSON.parse(before).executable.path, cli);
+      runFlags(upgraded, directory, "nothing_to_remove", "uninstall", "--apply");
+      runFlags(upgraded, directory, "preview", "update");
+      const host = { ...isolated, HOME: directory };
+      const keep = session(52, 0, "MAINT_KEEP", host, upgraded, ["setup"]);
+      assert.match(keep.text, /No changes made/);
+      assert.doesNotMatch(keep.text, /Restore automatic receiving|◇  Restore receiving (?!on this computer\?)/);
+      assert.deepEqual(readFileSync(file), before);
+      session(80, 0, "MAINT_APPLY", host, upgraded, [action]);
+      const after = JSON.parse(readFileSync(file));
+      assert.equal(after.executable.path, upgraded);
+      assert.equal(after.phase, action === "setup" ? "interrupted" : "retained");
+      assert.deepEqual(readFileSync(db), original);
+    }
+
+    const scripted = join(root, "scripted");
+    mkdirSync(scripted, { mode: 0o700 });
+    const init = spawnSync(python, ["-I", "-c", fixture, "create"], {
+      cwd: scripted, env: { ...isolated, HOME: scripted, PATH: dirname(cli) }, timeout: 15000,
+    });
+    assert.equal(init.status, 0, init.stderr.toString());
+    for (const [action, state] of [["update", "updated"], ["uninstall", "removed"]]) {
+      runFlags(upgraded, scripted, "preview", action);
+      runFlags(upgraded, scripted, state, action, "--apply");
+    }
+  }
   verifyStoppedTransfers(cli, python, root);
   verifyCount("create");
   const rerun = session(80, 0, "SAVED_MANUAL", priorEnv, priorCli, ["setup"]);
@@ -397,8 +512,18 @@ with sqlite3.connect(db.as_uri()+"?mode=ro", uri=True) as connection:
     assert.doesNotMatch(accepted.text, /^│   [^ │].*│$/mu);
     if (action === "connect") {
       assertSavePreview(accepted.text, cli, join(prior, "receiver.sqlite"));
-      assert.match(accepted.text, /✓  Settings saved\.\n│  .*\.claude\.json\n│  Private backup:/);
-      assert.match(accepted.raw, /\x1b\[2m.*\.claude\.json\x1b\[22m/);
+      // Deep temporary roots can wrap the profile path across multiple rows.
+      const lines = accepted.text.split("\n");
+      const saved = lines.indexOf("✓  Settings saved.");
+      const backup = lines.findIndex(line => line.startsWith("│  Private backup:"));
+      assert.ok(saved >= 0 && backup > saved + 1);
+      const parts = lines.slice(saved + 1, backup).map(line => {
+        assert.ok(line.startsWith("│  "));
+        const part = line.slice(3);
+        assert.ok(accepted.raw.includes("\x1b[2m" + part + "\x1b[22m"));
+        return part;
+      });
+      assert.equal(parts.join(""), userFile);
     }
     assert.match(accepted.text, action === "connect" ? /Connected!/ : /Disconnected\./);
     if (action === "connect") assert.equal(JSON.parse(readFileSync(userFile, "utf8")).mcpServers["health-bridge"].command, cli);

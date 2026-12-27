@@ -93,7 +93,7 @@ def test_repository_has_no_unpublished_node_wrapper_surface() -> None:
     public_instructions = (
         Path("README.md"),
         Path("AGENTS.md"),
-        Path("docs/setup.md"),
+        *Path("docs").rglob("*.md"),
         Path(".github/release/criteria.md"),
     )
     for path in public_instructions:
@@ -218,6 +218,150 @@ def test_package_metadata_connects_distribution_to_public_surfaces() -> None:
     assert '"serverInfo": {"name": "health-bridge"' in server
 
 
+def test_guided_installation_precedes_manual_routes() -> None:
+    setup = Path("docs/setup.md").read_text(encoding="utf-8")
+    prerequisites, install = setup.split("## Install the receiver\n", 1)
+    tools = {
+        "Standard install": ("uv", "Python 3.11", "Node.js 22", "shasum"),
+        "Full provenance verification": (
+            "Bash",
+            "Git",
+            "SSH",
+            "gh attestation verify",
+            "jq",
+        ),
+        "Cloud sync (Beta)": (
+            "Xcode",
+            "xcrun stapler",
+            "Apple Account",
+            "iCloud Drive",
+        ),
+    }
+    for label, required in tools.items():
+        row = next(
+            line
+            for line in prerequisites.splitlines()
+            if line.startswith(f"| {label} |")
+        )
+        for tool in required:
+            assert tool in row
+    assert 'export PATH="$HOME/.local/bin:$PATH"' in prerequisites
+    standard, full = install.split("## Verify the Receiver release\n", 1)
+    assert "### Option 1" in standard
+    assert "Option 2" in full
+    assert "(#guided-setup)" in standard
+    for option in (standard, full.split("## Guided setup", 1)[0]):
+        assert (
+            option.index("SHA256SUMS")
+            < option.index("uv tool install")
+            < option.index("command -v health-bridge && health-bridge --version")
+            < option.index("`health-bridge --help` lists `doctor` and `connect`")
+        )
+    steps = (
+        "Option 2",
+        "### Verify the signed tag",
+        "Release proof verified.",
+        "## Install and run core setup",
+        'uv tool install "./apple_health_ai_bridge-',
+        "## Guided setup",
+        "## Manage a guided installation",
+        "## Upgrade the Receiver",
+        "## Route A:",
+        "## Route B:",
+        "## Route C:",
+        "## Set up Direct with flags",
+    )
+    positions = [full.index(step) for step in steps]
+    assert positions == sorted(positions)
+
+
+def test_guided_quickstart_checks_features_and_offers_a_direct_code() -> None:
+    readme = Path("README.md").read_text(encoding="utf-8")
+    clients = Path("docs/clients.md").read_text(encoding="utf-8")
+    assert not re.search(r"(?<!\d)\d+\.\d+\.\d+\b", readme)
+    assert not re.search(
+        r"\b(?:\d+|eighteen)\b[\s*]+(?:(?:supported|local|stdio|AI) )*clients\b",
+        readme + clients,
+        re.IGNORECASE,
+    )
+    hero = readme.split("</div>", 1)[0]
+    assert [link.text.strip() for link in html_links(hero) if link.text.strip()] == [
+        "Quickstart",
+        "Examples",
+        "Website",
+        "Discord",
+    ]
+    quickstart, rest = readme.split("## Get started", 1)[1].split(
+        "## Choose your AI", 1
+    )
+    assert (
+        "Direct and Home Wi-Fi background receivers"
+        in rest.split("## Manage your setup", 1)[1]
+    )
+    steps, fallback = quickstart.split("<details>")
+    assert re.findall(r"^(\d+)\. ", steps, re.MULTILINE) == ["1", "2", "3", "4"]
+    assert "(docs/setup.md#install-the-receiver)" in steps.split("\n2. ", 1)[0]
+    assert re.findall(
+        r"^   ```bash\n   health-bridge (.+)\n   ```$", steps, re.MULTILINE
+    ) == ["setup", "doctor", "connect"]
+    assert "Last transfer confirmed" in steps
+    assert "(docs/setup.md#ask-your-first-question)" in steps
+    assert "(docs/reference/cli.md#flag-based-setup)" in fallback
+    setup = Path("docs/setup.md").read_text(encoding="utf-8")
+    for guide in (fallback, setup.split("## Guided setup", 1)[0]):
+        check = guide.split("`health-bridge --help`", 1)[1]
+        for requirement in ("`doctor`", "`connect`", "docs/"):
+            assert requirement in check
+    guided = setup.split("## Guided setup", 1)[1].split(
+        "## Manage a guided installation", 1
+    )[0]
+    for guide in (quickstart, guided):
+        pairing = guide.split("health-bridge setup", 1)[1].lower()
+        for step in (
+            "iphone camera",
+            "ssh",
+            "use a code instead",
+            "server address",
+            "invitation code",
+        ):
+            assert step in pairing
+
+
+def test_quickstart_and_catalog_fragments_resolve() -> None:
+    for source in (Path("README.md"), Path("docs/setup.md"), Path("docs/clients.md")):
+        text = source.read_text(encoding="utf-8")
+        targets = [match[1] for match in MARKDOWN_LINK_PATTERN.finditer(text)]
+        targets.extend(link.href for link in html_links(text))
+        for target in targets:
+            path, _, fragment = target.partition("#")
+            if not fragment or "://" in path:
+                continue
+            destination = (
+                (source.parent / path).read_text(encoding="utf-8") if path else text
+            )
+            headings = re.finditer(r"^#{1,6} (.+)$", destination, re.MULTILINE)
+            anchors = {
+                re.sub(r"[^\w -]", "", heading[1].lower()).replace(" ", "-")
+                for heading in headings
+            }
+            anchors.update(re.findall(r'<a id="([^"]+)">', destination))
+            assert fragment in anchors, (source, target)
+
+
+def test_mailbox_guidance_distinguishes_helper_and_service_ownership() -> None:
+    mailbox = Path("docs/icloud-mailbox-service.md").read_text(encoding="utf-8")
+    overview = mailbox.split("## How Mailbox works", 1)[1].split(
+        "## Release availability", 1
+    )[0]
+    assert "signed macOS ACK helper is **required for Cloud sync (Beta)**" in overview
+    assert "needs neither the helper nor the Mailbox service" in overview
+    uninstall = mailbox.split("## Uninstall", 1)[1]
+    guided, manual = uninstall.split("Mailbox service only (manual installations only)")
+    assert "health-bridge uninstall --json" in guided
+    assert "#replace-the-installed-helper" in manual
+    assert "health-bridge mailbox service uninstall --json" in manual
+
+
 def test_onboarding_connects_a_private_receiver_to_an_existing_store() -> None:
     readme = Path("README.md").read_text(encoding="utf-8")
     setup_guide = Path("docs/setup.md").read_text(encoding="utf-8")
@@ -251,7 +395,7 @@ def test_onboarding_connects_a_private_receiver_to_an_existing_store() -> None:
         assert "incur charges" in safety_copy
         assert "explicit approval for each" in safety_copy
     assert setup_guide.index("Local-network-only fallback") < setup_guide.index(
-        "Install and run core setup"
+        "## Set up Direct with flags"
     )
     assert "--receiver-host 0.0.0.0" in setup_guide
     assert "--receiver-port 8765" in setup_guide
