@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
 import { stripVTControlCharacters } from "node:util";
-import { deviceScreen, cancellation, diagnosisLines, doctorOutros, installations, label, noteBody, wrap } from "./ui.mjs";
+import { maintenanceScreen, maintenanceWarning, deviceScreen, cancellation, diagnosisLines, doctorOutros, installations, label, noteBody, wrap } from "./ui.mjs";
 
 test("strip terminal escapes, line breaks and direction overrides", () => {
   assert.equal(label("\x1b[31mMac\x1b[0m\n\r\u202e\u0000\x7f"), "Mac");
@@ -152,6 +152,63 @@ test("empty device lists suggest the resolved setup command", async () => {
   assert.equal(await deviceScreen("devices", "", ui, check, {}, command), 0);
   assert.deepEqual(lines, ["No phones paired yet.", "Run setup to pair your iPhone.", command]);
 });
+
+for (const [action, safe, result] of [
+  ["update", "Cancel", "updated"],
+  ["uninstall", "Keep setup", "removed"],
+  ["restore", "Keep uninstalled for now", "restored"],
+]) {
+  test(action + " defaults to keeping settings and binds consent to the preview", async () => {
+    for (const consent of [false, true]) {
+      const calls = [], lines = [], session = {};
+      const plan = { action, state: "preview", message: "Review", changes: ["Exact item"], kept: ["Database"],
+        outcomes: [], hint: "", snapshot: "a".repeat(64) };
+      const ui = {
+        wait: () => () => {}, success() {}, info: text => lines.push(text),
+        note: (text, title) => {
+          assert.notEqual(title, "Restore receiving");
+          lines.push(text);
+        },
+        pick: (_, choices) => {
+          assert.equal(choices[0][1], safe);
+          assert.ok(lines.includes("Exact item"));
+          return choices[Number(consent)][0];
+        },
+        end: (title, code) => { lines.push(title); return code; },
+      };
+      const check = (op, params) => {
+        calls.push([op, params]);
+        if (op === "maintenance_plan") return plan;
+        assert.equal(session.maintenance, action);
+        return { ...plan, state: result, snapshot: "" };
+      };
+      await maintenanceScreen(action, ui, check, session);
+      assert.deepEqual(calls[0], ["maintenance_plan", { action }]);
+      if (!consent) {
+        assert.equal(calls.length, 1);
+        assert.equal(lines.at(-1), "No changes made.");
+      } else {
+        assert.deepEqual(calls[1], ["maintenance_apply", { action, confirmed: true, snapshot: plan.snapshot }]);
+        if (action === "restore") assert.equal(session.started, true);
+        if (action === "uninstall") {
+          assert.equal(lines.filter(line => line === "Database").length, 1);
+          assert.ok(lines.includes("Your health database and paired phones were kept."));
+        }
+      }
+    }
+  });
+
+  test(action + " cancellation after confirmation never promises unchanged settings", async () => {
+    const session = {};
+    const ui = { wait: () => () => {}, note() {}, info() {}, pick: () => "apply" };
+    await assert.rejects(maintenanceScreen(action, ui, op => {
+      if (op === "maintenance_plan") return { action, state: "preview", changes: [], kept: [] };
+      throw Object.assign(new Error("Cancelled"), { code: 130 });
+    }, session), { code: 130 });
+    assert.equal(session.maintenance, action);
+    assert.match(maintenanceWarning(action), /Changes may have started/);
+  });
+}
 
 test("devices add with no active phones offers setup or a first pairing", async () => {
   const lines = [];

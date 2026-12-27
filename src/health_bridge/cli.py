@@ -24,6 +24,7 @@ from health_bridge.cli_dev import (
 )
 from health_bridge.cli_devices import devices_app
 from health_bridge.cli_mailbox import mailbox_app
+from health_bridge.cli_maintenance import run_maintenance
 from health_bridge.cli_mcp import mcp_app
 from health_bridge.cli_query import query_app
 from health_bridge.cli_receiver import receiver_app
@@ -47,6 +48,7 @@ from health_bridge.storage._query_database import DatabaseReadError
 
 _START: Final = "Get started"
 _DAILY: Final = "Daily control"
+_MAINTENANCE: Final = "Maintenance"
 _ADVANCED: Final = "Advanced & automation"
 
 
@@ -64,6 +66,8 @@ class _RootGroup(TyperGroup):
             "restart",
             "logs",
             "disconnect",
+            "update",
+            "uninstall",
             "status",
             "query",
             "mcp",
@@ -95,6 +99,16 @@ _ = app.command(
     rich_help_panel=_DAILY,
     help="Pick a connection. Flags preview removal without --apply.",
 )(profiles)
+_ = app.command(
+    "update",
+    rich_help_panel=_MAINTENANCE,
+    help="Review setup after installing a verified wheel.",
+)(run_maintenance)
+_ = app.command(
+    "uninstall",
+    rich_help_panel=_MAINTENANCE,
+    help="Remove owned setup and keep records and paired phones.",
+)(run_maintenance)
 app.add_typer(
     devices_app,
     name="devices",

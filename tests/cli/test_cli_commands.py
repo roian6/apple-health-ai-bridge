@@ -539,6 +539,7 @@ def test_public_commands_have_ordered_panels_and_descriptions() -> None:
     sections = {
         "Get started": ["setup", "doctor", "connect", "devices"],
         "Daily control": ["start", "stop", "restart", "logs", "disconnect"],
+        "Maintenance": ["update", "uninstall"],
         "Advanced & automation": [
             "status",
             "query",

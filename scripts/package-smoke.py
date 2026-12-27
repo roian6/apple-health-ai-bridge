@@ -350,11 +350,26 @@ def smoke_installed_wheel(wheel: Path, expected_migrations: list[str]) -> None:
         node = shutil.which("node")
         if not node:
             fail("Node.js required for package checks")
+        second = temp_root / "second"
+        _ = run([uv, "venv", str(second)], cwd=temp_root)
+        _ = run(
+            [
+                uv,
+                "pip",
+                "install",
+                "--python",
+                str(venv_executable(second, "python")),
+                str(wheel),
+            ],
+            cwd=temp_root,
+        )
+        upgraded = venv_executable(second, "health-bridge")
         _ = run(
             [
                 node,
                 str(ROOT / "node-cli/launcher.integration.mjs"),
                 str(cli),
+                str(upgraded),
             ],
             cwd=temp_root,
         )

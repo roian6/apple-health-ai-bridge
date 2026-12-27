@@ -47,6 +47,8 @@ class Operation(StrEnum):
     REMOVE_DEVICE = "remove_device"
     CLIENT_PLAN = "client_plan"
     CLIENT_APPLY = "client_apply"
+    MAINTENANCE_PLAN = "maintenance_plan"
+    MAINTENANCE_APPLY = "maintenance_apply"
 
 
 class NetworkInput(BaseModel):
@@ -66,6 +68,15 @@ class ClientInput(NetworkInput):
 
 
 class ClientApply(ClientInput):
+    snapshot: str = Field(pattern=r"^[0-9a-f]{64}$")
+    confirmed: bool
+
+
+class MaintenanceInput(NetworkInput):
+    action: Literal["update", "uninstall", "restore"]
+
+
+class MaintenanceApply(MaintenanceInput):
     snapshot: str = Field(pattern=r"^[0-9a-f]{64}$")
     confirmed: bool
 
@@ -193,6 +204,8 @@ _NETWORK: Final[dict[Operation, type[NetworkInput]]] = {
     Operation.REMOVE_DEVICE: RemoveDevice,
     Operation.CLIENT_PLAN: ClientInput,
     Operation.CLIENT_APPLY: ClientApply,
+    Operation.MAINTENANCE_PLAN: MaintenanceInput,
+    Operation.MAINTENANCE_APPLY: MaintenanceApply,
 }
 
 

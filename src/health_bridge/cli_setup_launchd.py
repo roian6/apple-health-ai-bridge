@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
-from health_bridge.cli_installation import Installation
+from health_bridge.cli_installation import Installation, present
 from health_bridge.cli_service import PORT, Job, arguments, verify
 from health_bridge.cli_setup_network import local_command
 from health_bridge.launchd.adapters import LaunchctlAdapter, LaunchctlResult
@@ -75,6 +75,9 @@ def _pid_matches(pid: int, args: list[str]) -> None:
 @dataclass(frozen=True, slots=True)
 class LaunchAgent:
     record: Installation
+    upgrading: bool = False
+    legacy_template: bool = False
+    interpreter: str | None = None
 
     @property
     def label(self) -> str:
@@ -92,10 +95,12 @@ class LaunchAgent:
         return plistlib.dumps(
             {
                 "Label": self.label,
-                "ProgramArguments": arguments(self.record),
+                "ProgramArguments": arguments(
+                    self.record, interpreter=self.interpreter
+                ),
                 "RunAtLoad": True,
                 # Publication alone must never arm a login start.
-                "Disabled": True,
+                **({} if self.legacy_template else {"Disabled": True}),
                 "ProcessType": "Background",
                 "EnvironmentVariables": {"HOME": self.record.canonical_home},
                 "Umask": 0o077,
@@ -105,7 +110,10 @@ class LaunchAgent:
         )
 
     def _scheduled(self, agent: LaunchctlAdapter) -> bool:
-        return _schedule_override(_output(agent.disabled()), self.label) is True
+        override = _schedule_override(_output(agent.disabled()), self.label)
+        if override is None:
+            return self.legacy_template and present(self.path)
+        return override
 
     def inspect(self) -> Job:
         if self.record.uid != os.getuid() or not gui_available():
@@ -116,7 +124,7 @@ class LaunchAgent:
         if output.returncode and "Could not find service" in output.stderr:
             return Job(loaded=False, scheduled=scheduled)
         text = _output(output)
-        args = arguments(self.record)
+        args = arguments(self.record, interpreter=self.interpreter)
         if (
             not text.startswith(f"gui/{self.record.uid}/{self.label} = {{")
             or re.findall(r"^\s*path = (.+)$", text, re.MULTILINE) != [str(self.path)]
@@ -136,11 +144,11 @@ class LaunchAgent:
         return Job(loaded=True, scheduled=scheduled, pending=True)
 
     def schedule(self, *, enabled: bool) -> None:
-        verify(self.record, self)
+        verify(self.record, self, allow_upgrade=self.upgrading)
         _ = _output(_adapter(self.label).schedule(enabled=enabled))
 
     def run(self, job: Job, *, start: bool) -> None:
-        verify(self.record, self)
+        verify(self.record, self, allow_upgrade=self.upgrading)
         if job.pending or job != self.inspect():
             raise ValueError
         agent = _adapter(self.label)
@@ -153,7 +161,7 @@ class LaunchAgent:
             _ = _output(agent.kickstart())
 
     def listening(self, pid: int) -> bool:
-        args = arguments(self.record)
+        args = arguments(self.record, interpreter=self.interpreter)
         _pid_matches(pid, args)
         result = local_command(
             [

@@ -210,18 +210,23 @@ def launch(  # noqa: PLR0913, C901 - one isolated exec boundary for the public m
     devices: str = "",
     device_id: str = "",
     clients: str = "",
+    maintenance: str = "",
 ) -> int | None:
-    action = clients or (
-        "doctor"
-        if doctor
-        else "devices add"
-        if devices == "add"
-        else "devices"
-        if devices
-        else "setup"
+    action = (
+        maintenance
+        or clients
+        or (
+            "doctor"
+            if doctor
+            else "devices add"
+            if devices == "add"
+            else "devices"
+            if devices
+            else "setup"
+        )
     )
     terminal = _has_terminal(include_stderr=not implicit)
-    optional = doctor or devices in {"devices", "remove"}
+    optional = bool(maintenance) or doctor or devices in {"devices", "remove"}
     if implicit and not terminal:
         message = (
             "Run health-bridge setup in an interactive terminal with Node.js 22+.\n"
@@ -285,6 +290,8 @@ def launch(  # noqa: PLR0913, C901 - one isolated exec boundary for the public m
                     ),
                 ]
             )
+        elif maintenance:
+            args.extend([maintenance, ""])
         elif devices:
             if devices == "add":
                 device_id = resume

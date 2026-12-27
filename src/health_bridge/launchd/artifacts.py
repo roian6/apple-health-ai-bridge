@@ -125,6 +125,10 @@ class OwnedArtifacts:
         ]
         return hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest()
 
+    def require_generation(self, expected: str | None) -> None:
+        if expected is not None and self.generation() != expected:
+            raise LaunchdServiceError(LaunchdServiceErrorCode.MANIFEST_DRIFT)
+
 
 def artifact_generation(
     request: LaunchdServiceRequest,
@@ -250,10 +254,63 @@ def launch_agent_artifact_transaction(
             raise
 
 
+def _removal_proof(item: ArtifactSnapshot | CreatedArtifact, generation: str) -> str:
+    # Mutable logs are identified by metadata only. Never read log contents.
+    content = (
+        hashlib.sha256(item.content).hexdigest()
+        if isinstance(item, ArtifactSnapshot)
+        else None
+    )
+    payload = (generation, item.name, asdict(item.identity), content)
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
+def remaining_launch_agent_artifacts(
+    paths: LaunchdServicePaths,
+    generation: str,
+    proofs: tuple[str, ...],
+    *,
+    retire: bool = False,
+) -> tuple[str, ...]:
+    """A partially retired service can only have an exact suffix left."""
+    if not active_launch_agent_artifacts_exist(paths):
+        return ()
+    with ArtifactDirectories.open_paths(paths, create=False) as directories:
+        remaining: list[
+            tuple[PrivateDirectory, CreatedArtifact | ArtifactSnapshot]
+        ] = []
+        for directory, path in (
+            (directories.manifests, paths.manifest),
+            (directories.state, paths.ownership),
+            (directories.state, paths.config),
+        ):
+            if entry_exists(directory, path.name):
+                remaining.append(
+                    (directory, read_owner_only_file_at(directory, path.name))
+                )
+        remaining.extend(
+            (
+                directories.state,
+                snapshot_owner_only_file_at(directories.state, path.name),
+            )
+            for path in (paths.stdout_log, paths.stderr_log)
+            if entry_exists(directories.state, path.name)
+        )
+        observed = tuple(_removal_proof(item, generation) for _, item in remaining)
+        if not observed or observed != proofs[-len(observed) :]:
+            raise LaunchdServiceError(LaunchdServiceErrorCode.MANIFEST_DRIFT)
+        if retire:
+            for directory, item in remaining:
+                _ = retire_exact(directory, item)
+        return observed
+
+
 def remove_launch_agent_artifacts(
     request: LaunchdServiceRequest,
     *,
     deactivate: bool,
+    expected_generation: str | None = None,
+    before_retirement: Callable[[tuple[str, ...]], None] | None = None,
     mutation_hook: ArtifactMutationHook | None = None,
 ) -> LaunchdServiceResult:
     del deactivate
@@ -263,6 +320,7 @@ def remove_launch_agent_artifacts(
     with ArtifactDirectories.open(request, create=False) as directories:
         owned = _read_owned_artifacts(request.paths, directories)
         _require_current_config(request, owned)
+        owned.require_generation(expected_generation)
         removals = (
             (directories.manifests, owned.manifest),
             (directories.state, owned.ownership),
@@ -276,6 +334,11 @@ def remove_launch_agent_artifacts(
                 )
         for directory, artifact in removals:
             verify_exact(directory, artifact)
+        if before_retirement is not None:
+            generation = owned.generation()
+            before_retirement(
+                tuple(_removal_proof(item, generation) for _, item in removals)
+            )
         for directory, artifact in removals:
             if mutation_hook is not None:
                 mutation_hook("before_retire", artifact_path(request, artifact))
@@ -350,12 +413,15 @@ def replace_launch_agent_artifacts(
     current: LaunchdServiceRequest,
     desired: LaunchdServiceRequest,
     *,
+    expected_generation: str | None = None,
+    on_rollback: Callable[[str], None] | None = None,
     mutation_hook: ArtifactMutationHook | None = None,
-) -> Generator[None, None, None]:
+) -> Generator[str | None, None, None]:
     _ = validate_launch_agent(desired)
     with ArtifactDirectories.open(current, create=False) as directories:
         owned = _read_owned_artifacts(current.paths, directories)
         _require_current_config(current, owned)
+        owned.require_generation(expected_generation)
         preparation = _prepare_upgrade(directories, owned, desired)
         replaced: list[
             tuple[
@@ -382,29 +448,19 @@ def replace_launch_agent_artifacts(
                     item.original.name,
                 )
                 replaced.append((item.directory, installed, item.backup))
-        except LaunchdServiceError as exc:
-            rollback_error = _rollback_replacements(replaced)
-            if (
-                exc.code is LaunchdServiceErrorCode.UPGRADE_RECOVERY_REQUIRED
-                or rollback_error is not None
+            yield _replacement_generation(desired, expected_generation, replaced)
+        except (LaunchdServiceError, OSError) as exc:
+            restored = _rollback_replacements(replaced)
+            # Retirement can fail before it touches the next original.
+            # Verify the entire set before rebinding or discarding backups.
+            if restored and on_rollback is not None:
+                on_rollback(_restored_generation(current, directories, owned, restored))
+            elif (
+                len(replaced) != len(preparation.items)
+                and isinstance(exc, LaunchdServiceError)
+                and exc.code is LaunchdServiceErrorCode.UPGRADE_RECOVERY_REQUIRED
             ):
-                raise LaunchdServiceError(
-                    LaunchdServiceErrorCode.UPGRADE_RECOVERY_REQUIRED
-                ) from exc
-            cleanup_error = _cleanup_inventory(preparation.inventory)
-            if cleanup_error is not None:
-                raise LaunchdServiceError(
-                    LaunchdServiceErrorCode.UPGRADE_RECOVERY_REQUIRED
-                ) from exc
-            raise
-        try:
-            yield
-        except LaunchdServiceError as exc:
-            rollback_error = _rollback_replacements(replaced)
-            if rollback_error is not None:
-                raise LaunchdServiceError(
-                    LaunchdServiceErrorCode.UPGRADE_RECOVERY_REQUIRED
-                ) from exc
+                raise
             cleanup_error = _cleanup_inventory(preparation.inventory)
             if cleanup_error is not None:
                 raise LaunchdServiceError(
@@ -416,6 +472,18 @@ def replace_launch_agent_artifacts(
             raise LaunchdServiceError(
                 LaunchdServiceErrorCode.UPGRADE_RECOVERY_REQUIRED
             ) from cleanup_error
+
+
+def _replacement_generation(
+    request: LaunchdServiceRequest,
+    expected: str | None,
+    replaced: list[tuple[PrivateDirectory, CreatedArtifact, CreatedArtifact]],
+) -> str | None:
+    if expected is None:
+        return None
+    return artifact_generation(
+        request, ((directory, active) for directory, active, _backup in replaced)
+    )
 
 
 def _installed_artifact_state(
@@ -606,20 +674,46 @@ def _rollback_replacements(
             CreatedArtifact,
         ]
     ],
-) -> LaunchdServiceError | None:
+) -> dict[str, CreatedArtifact]:
+    restored: dict[str, CreatedArtifact] = {}
     first_error: LaunchdServiceError | None = None
     for directory, installed, backup in reversed(replaced):
         try:
-            _ = retire_exact(
-                directory,
-                installed,
-                recovery_required=True,
-            )
-            _ = move_exact(directory, backup, installed.name)
+            _ = retire_exact(directory, installed, recovery_required=True)
+            restored[installed.name] = move_exact(directory, backup, installed.name)
         except LaunchdServiceError as exc:
             if first_error is None:
                 first_error = exc
-    return first_error
+    if first_error:
+        raise LaunchdServiceError(
+            LaunchdServiceErrorCode.UPGRADE_RECOVERY_REQUIRED
+        ) from first_error
+    return restored
+
+
+def _restored_generation(
+    request: LaunchdServiceRequest,
+    directories: ArtifactDirectories,
+    original: OwnedArtifacts,
+    restored: dict[str, CreatedArtifact],
+) -> str:
+    """Only the exact backups we moved can replace original identities."""
+    try:
+        current = _read_owned_artifacts(request.paths, directories)
+    except LaunchdServiceError as exc:
+        raise LaunchdServiceError(
+            LaunchdServiceErrorCode.UPGRADE_RECOVERY_REQUIRED
+        ) from exc
+    for before, after in (
+        (original.config, current.config),
+        (original.ownership, current.ownership),
+        (original.manifest, current.manifest),
+    ):
+        moved = restored.get(before.name)
+        expected = moved.identity if moved else before.identity
+        if after.identity != expected or after.content != before.content:
+            raise LaunchdServiceError(LaunchdServiceErrorCode.UPGRADE_RECOVERY_REQUIRED)
+    return current.generation()
 
 
 def _cleanup_inventory(

@@ -12,7 +12,9 @@ from pydantic import TypeAdapter
 
 from health_bridge.cli_doctor import diagnose, presentation
 from health_bridge.cli_installation import (
+    RECORD,
     State,
+    config_directory,
     inspect_installation,
 )
 from health_bridge.cli_lifecycle import control
@@ -378,3 +380,37 @@ def test_no_synced_records_is_not_green(home: Path, *, empty_run: bool) -> None:
     assert "Sync Now" in view["hint"]
     assert (diagnose().last_accepted_age_seconds is not None) == empty_run
     assert run(home).returncode == 0
+
+
+def test_drift_and_retention_have_specific_next_steps(home: Path) -> None:
+    record = save(home)
+    path = config_directory() / RECORD
+    old = record.executable.model_copy(
+        update={"path": str(home / "gone/health-bridge")}
+    )
+    moved = record.model_copy(update={"executable": old})
+    _ = path.write_text(moved.model_dump_json())
+    assert shlex.split(presentation(None)["command"])[1:] == ["update", "--json"]
+    retained = moved.model_copy(
+        update={"phase": "retained", "service_receipt": None, "route_receipt": None}
+    )
+    _ = path.write_text(retained.model_dump_json())
+    view = presentation(None)
+    assert "restore receiving" in view["hint"]
+    assert shlex.split(view["command"])[1:] == ["setup"]
+
+
+@pytest.mark.parametrize("moved", [False, True])
+def test_interrupted_removal_replays_uninstall(home: Path, *, moved: bool) -> None:
+    record = save(home, "interrupted")
+    entry = record.executable
+    if moved:
+        entry = entry.model_copy(update={"path": str(home / "gone/health-bridge")})
+    pending = record.model_copy(update={"executable": entry, "removal_pending": True})
+    path = config_directory() / RECORD
+    _ = path.write_text(pending.model_dump_json())
+    before = tree(home)
+    view = presentation(None)
+    assert view["headline"] == "Removal was interrupted"
+    assert shlex.split(view["command"])[1:] == ["uninstall", "--json"]
+    assert tree(home) == before

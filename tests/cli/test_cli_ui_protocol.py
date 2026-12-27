@@ -93,6 +93,8 @@ def test_exact_limit_returns_installed_capabilities() -> None:
                 "remove_device",
                 "client_plan",
                 "client_apply",
+                "maintenance_plan",
+                "maintenance_apply",
             ],
         },
     }

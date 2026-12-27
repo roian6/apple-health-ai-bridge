@@ -114,7 +114,7 @@ def receiving_status() -> ReceiverStatus:
     unavailable = ReceiverStatus(
         "unavailable", "Check the saved receiver.", installed_command("doctor")
     )
-    if not record or snapshot.state != State.SAVED:
+    if not record or snapshot.state != State.SAVED or record.removal_pending:
         return unavailable
     settings = record.receiving
     if settings and settings.stopped:
@@ -212,6 +212,10 @@ def _serve(source: Snapshot, inputs: PlanInput) -> ServeResult | None:
 def _plan(inputs: PlanInput) -> Plan | View:
     source = inspect_installation()
     saved = source.installation
+    if saved and saved.removal_pending:
+        return View(
+            "conflict", "Finish the previous removal with health-bridge uninstall."
+        )
     if (
         saved
         and saved.receiving

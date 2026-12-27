@@ -22,7 +22,7 @@ const parse = (body, code = 0) => decode(Buffer.from(body), code, operation, ver
 test("isolated child negotiates the installed revision and reads only host facts", async () => {
   const { signal } = new AbortController();
   const capabilities = await request(python, version, "capabilities", signal);
-  assert.deepEqual(capabilities, { version, revision: 1, operations: ["capabilities", operation, "doctor", "lan_interfaces", "route_validate", "route_probe", "tailscale_preflight", "tailscale_activate", "tailscale_rollback", "service_control", "service_logs", "receiving_status", "receiving_plan", "receiving_prepare", "pairing_observe", "pairing_prepare", "pairing_renew", "pairing_present", "pairing_finish", "helper_check", "helper_install", "cloud_plan", "cloud_prepare", "devices", "remove_device", "client_plan", "client_apply"] });
+  assert.deepEqual(capabilities, { version, revision: 1, operations: ["capabilities", operation, "doctor", "lan_interfaces", "route_validate", "route_probe", "tailscale_preflight", "tailscale_activate", "tailscale_rollback", "service_control", "service_logs", "receiving_status", "receiving_plan", "receiving_prepare", "pairing_observe", "pairing_prepare", "pairing_renew", "pairing_present", "pairing_finish", "helper_check", "helper_install", "cloud_plan", "cloud_prepare", "devices", "remove_device", "client_plan", "client_apply", "maintenance_plan", "maintenance_apply"] });
   const facts = await request(python, version, operation, signal);
   assert.equal(facts.tty, false);
   assert.equal(facts.installation, "fresh");
@@ -70,6 +70,17 @@ test("doctor rejects a different result shape and injected terminal escapes", ()
   assert.deepEqual(read(result), result);
   for (const changes of [{ db: "private" }, { tone: "unknown" }, { command: "\x1b[31m" }, { details: [4] }]) {
     assert.throws(() => read({ ...result, ...changes }), OperationError);
+  }
+});
+
+test("maintenance plans reject extra fields, controls and mismatched states", () => {
+  const op = "maintenance_plan";
+  const read = result => decode(Buffer.from(JSON.stringify({ schema_version: 1, operation: op, result })), 0, op, version);
+  const plan = { action: "update", state: "preview", message: "Check", changes: ["Installed version"],
+    kept: [], outcomes: [], hint: "", snapshot: "b".repeat(64) };
+  assert.deepEqual(read(plan), plan);
+  for (const changes of [{ action: "unknown" }, { snapshot: "" }, { changes: ["\x1b[2J"] }, { state: "removed", snapshot: "" }, { extra: true }]) {
+    assert.throws(() => read({ ...plan, ...changes }), OperationError);
   }
 });
 

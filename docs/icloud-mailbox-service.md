@@ -1,11 +1,42 @@
 # Encrypted iCloud Mailbox service (Beta)
 
-Encrypted iCloud Mailbox is an explicit opt-in, Mac-only Beta. Direct remains
-the default transport, and a Direct failure never selects mailbox delivery
-automatically. Before iCloud transfer, the app applies application-layer
+On a Mac, choose **Cloud sync (Beta)** in `health-bridge setup` to receive
+records through iCloud Drive without a phone-facing URL. Use the same Apple
+Account on your Mac and iPhone. Keep the Mac signed in and awake while
+pairing. Direct remains the default. The CLI never switches to Mailbox after
+a failed Direct connection.
+
+## Guided setup on a Mac
+
+1. Check the [release requirements](#release-availability). Verify the signed
+   release and the matching helper on the Mac before installing anything.
+2. [Install the verified wheel](#install-the-verified-wheel-and-helper).
+   Run `health-bridge setup` in an interactive terminal with Node.js 22 or
+   newer. Select **Cloud sync (Beta)**. If asked, enter the folder containing
+   the original verified helper zip and manifest. Review the helper
+   installation and automatic startup at sign-in separately.
+3. Scan the QR code with iPhone Camera. Tap the banner to open
+   **Health Bridge for AI**, then tap **Connect**. After pairing, tap
+   **Allow Health Access**, choose what to share and tap **Sync Now**.
+   Native Mailbox has no Direct manual-code fallback.
+4. Run `health-bridge doctor` and check `health-bridge mailbox service status`.
+   The Mac can receive records before the iPhone sees an acknowledgment.
+   Check **Last transfer confirmed** on the phone. If pairing is pending,
+   [retry the same request](#native-url-free-pairing-with-matched-builds).
+5. Use `health-bridge devices` to review paired phones. When you're ready
+   to grant a local AI client read access, run `health-bridge connect` on
+   this Mac. [Review provider access](clients.md) before saving.
+
+The manual helper, service and pairing commands below also work without Node.
+For an existing installation, follow [Upgrade or reconfigure](#upgrade-or-reconfigure)
+instead of creating a new pairing.
+
+## How Mailbox works
+
+Before iCloud transfer, the app applies application-layer
 encryption and a sender signature to the unchanged batch bytes. The user-owned
 receiver decrypts and commits accepted batches, then publishes encrypted,
-receiver-signed ACKs; the app advances committed progress only after validating
+receiver-signed ACKs. The app advances committed progress only after validating
 a committed ACK.
 
 The mailbox service keeps that local receiver running for the Mac user who
@@ -13,9 +44,9 @@ selected the Beta. It runs the supported `health-bridge receiver start` command
 as an optional per-user macOS LaunchAgent. The receiver remains the only owner
 of mailbox discovery, import, database writes, and acknowledgements.
 
-This service and its signed ACK helper are optional. Direct and Tailscale setups
-do not install or enable either component, and
-`health-bridge setup` never installs them implicitly.
+The signed macOS ACK helper is **required for Cloud sync (Beta)**, even
+when you run the Mailbox receiver in a terminal. Direct, including
+Tailscale and Home Wi-Fi, needs neither the helper nor the Mailbox service.
 
 The iCloud container and receiver are owned and operated by the user. The
 project developer does not have access to either endpoint or the transmitted
@@ -177,6 +208,10 @@ supporting these verification flags. Native proof failure is a release blocker.
 These attestations identify the workflow and source; they do not replace the
 helper's macOS signing, notarization, and Gatekeeper checks.
 
+Stop unless the command succeeds and prints `Release proof verified.`
+For Direct or Home Wi-Fi, [return to wheel selection](setup.md#select-the-verified-wheel)
+in the same Bash session. For Mailbox, continue below.
+
 ## Verify the helper on macOS
 
 Run this check for both first-time Mailbox installations and upgrades. Direct
@@ -221,13 +256,28 @@ For a first installation only, require `helper distribution verified` from the
 [macOS helper check](#verify-the-helper-on-macos) before installing the wheel.
 Use the same `version` set by that check. Stop if any command fails.
 
+Install the verified wheel in the current asset directory. Check the
+[tool directory on PATH](setup.md#install-and-run-core-setup) and confirm
+the printed version matches the selected release.
+
 ```bash
 : "${version:?Run the macOS helper check first}"
 uv tool install "./apple_health_ai_bridge-${version}-py3-none-any.whl" &&
-  health-bridge mailbox helper verify \
-    --archive "./HealthBridgeMailboxAckPublisher-${version}.zip" \
-    --manifest "./HealthBridgeMailboxAckPublisher-${version}.manifest.json" \
-    --json &&
+  command -v health-bridge && health-bridge --version
+```
+
+**Guided setup.** Return to [guided setup on a Mac](#guided-setup-on-a-mac).
+Let the CLI check the selected release folder and request confirmation.
+Skip the manual installation and pairing commands below.
+
+**Manual setup.** To install the helper yourself, continue in the same shell.
+
+```bash
+: "${version:?Run the macOS helper check first}"
+health-bridge mailbox helper verify \
+  --archive "./HealthBridgeMailboxAckPublisher-${version}.zip" \
+  --manifest "./HealthBridgeMailboxAckPublisher-${version}.manifest.json" \
+  --json &&
   health-bridge mailbox helper install \
     --archive "./HealthBridgeMailboxAckPublisher-${version}.zip" \
     --manifest "./HealthBridgeMailboxAckPublisher-${version}.manifest.json" \
@@ -244,6 +294,9 @@ publication IPC v1, including completion and cancellation publication.
 No iPhone wire-format change is required by the IPC transport.
 
 ## Native URL-free pairing with matched builds
+
+For a manually managed receiver, use the following commands to create a
+private pairing page. Skip this step if guided setup created the invitation.
 
 ```bash
 : "${HEALTH_BRIDGE_DB:?Set the private local receiver database path}"
@@ -331,10 +384,8 @@ Do not grant Terminal broader access as a substitute for the coordinated update.
 Foreground and LaunchAgent publication must each be qualified with the matching
 signed artifacts; local tests do not establish production or phone success.
 
-This command initializes the local database and writes a private, temporary
-single-use setup page. Open that page locally in a browser on a trusted screen,
-then scan its QR code with the iPhone Camera, or use its setup link with the
-matched companion. Native setup pages do not offer the HTTP server/manual-code
+The pairing command writes a private, temporary single-use setup page.
+Native setup pages do not offer the HTTP server/manual-code
 fallback. Treat the page, QR code, and setup link as private invitation
 material. Don't place them in chat, logs, Git, or a web server, and delete the
 local page after pairing.
@@ -352,7 +403,10 @@ health-bridge receiver start \
 
 The foreground command stays active while the receiver serves locally and
 checks the mailbox. Do not start a second foreground receiver if the existing
-service is running. After pairing, the read-only query for imported metrics is:
+service is running. Open the private page on a trusted screen. Scan the QR
+code with iPhone Camera, tap the banner to open Health Bridge for AI and tap
+**Connect**. After pairing, tap **Allow Health Access**, choose the types to
+share and tap **Sync Now**. Check the imported metrics locally.
 
 ```bash
 health-bridge query synced-metrics --db "$HEALTH_BRIDGE_DB"
@@ -374,9 +428,9 @@ best-effort and may be delayed by iCloud and iOS scheduling.
 
 ## URL-based setup alternative
 
-Use this existing setup flow when the companion/build combination uses a
-receiver URL. `health-bridge setup` still requires `--receiver-url`; this
-alternative is not native URL-free pairing:
+For compatible builds that use a receiver URL, flag-based
+`health-bridge setup` requires `--receiver-url`. Use the following alternative
+only for that workflow.
 
 ```bash
 : "${HEALTH_BRIDGE_RECEIVER_URL:?Set the exact phone-reachable /v1/batches URL}"
@@ -452,9 +506,18 @@ retried. Empty owner-only recovery markers and directories may remain.
 
 ## Upgrade or reconfigure
 
-Service reconfiguration and helper replacement are separate operations. For a
-first installation, install and verify the helper above, then install the
-service below. To change an existing service's executable path, receiver path,
+For a [verified Receiver upgrade](setup.md#upgrade-the-receiver), follow
+[Replace the installed helper](#replace-the-installed-helper). If you chose
+Cloud sync in guided setup, keep the original LaunchAgent files in place.
+After you install the verified wheel and matching helper, `health-bridge update`
+uses the saved configuration to refresh the service and client paths. It does
+not download a wheel or replace the helper. If you already replaced the service
+manually, guided setup cannot verify that generation. Leave it in place and
+review its configuration as a manually managed service.
+
+For a manually managed installation, service reconfiguration and helper
+replacement are separate operations. To change an existing service's
+executable path, receiver path,
 mailbox selection, or generated service-artifact version without replacing the
 helper, use the service `upgrade` command:
 
@@ -469,12 +532,12 @@ health-bridge mailbox service upgrade \
 
 Upgrade first verifies the currently installed plist, configuration, and
 ownership record against their stored generation. It never replaces a foreign
-or drifted manifest. If the old job is loaded, upgrade requires a successful
+or drifted manifest. If the previous LaunchAgent is loaded, upgrade requires a successful
 bootout, replaces only the owned service artifacts through no-clobber,
 directory-bound publication, and bootstraps the new generation. Replaced active
 names are moved to private recovery names rather than deleted. A failed bootstrap
 restores the previous artifact bytes and
-attempts to reactivate the old job. `upgraded` reports a changed generation;
+attempts to reactivate the previous LaunchAgent. `upgraded` reports a changed generation.
 `already_current` reports an idempotent request. The fixed
 `upgrade_recovery_required` error means automatic rollback or reactivation did
 not complete and the owned service state needs operator inspection.
@@ -492,16 +555,45 @@ Keep the existing service or foreground Receiver running until the
 [macOS helper check](#verify-the-helper-on-macos) succeeds and prints
 `helper distribution verified`. Continue in the same shell and asset directory.
 
-Have the exact service executable, database,
-mailbox, and container values ready before removing the service configuration.
-Use the existing paths and identity unless you intend to reconfigure them.
+Record the exact executable, database, mailbox and container values.
+Stop receiving before updating the CLI. Use only the instructions for your
+installation.
 
-Stop the foreground receiver before updating its CLI environment. For an owned
-service, stop and remove it using the currently installed CLI first:
+**Guided Cloud sync**. Use the existing CLI to check the service. This
+also works with earlier releases that lack the top-level `update` command.
+
+```bash
+health-bridge mailbox service status --json
+```
+
+Confirm that this is the guided service for the recorded installation.
+Expect `running_healthy` (exit 0) or `installed_inactive` (exit 1). Stop if ownership
+or identity is uncertain or you see any other status. Check the registration
+in your current login session with
+`launchctl print "gui/$(id -u)/dev.healthbridge.companion"`.
+An inactive service can still be registered. If registered, verify that
+the program and service configuration paths match your installation, then
+unload it without removing any files.
+
+```bash
+launchctl bootout "gui/$(id -u)/dev.healthbridge.companion"
+```
+
+Skip bootout only if launchctl confirms the service is already unloaded.
+Confirm it is unloaded and service status reports `installed_inactive`.
+Stay signed in throughout the upgrade so login does not reload the old
+service. Do not run `mailbox service
+uninstall`, `install` or `upgrade` for a guided installation. Recreating the
+files, even with the same settings, breaks the saved ownership check.
+
+**Manually managed service**. Stop the service and remove its configuration
+with the current CLI. Keep your recorded settings for reinstallation.
 
 ```bash
 health-bridge mailbox service uninstall --json
 ```
+
+**Foreground receiver**. Stop it in its terminal.
 
 With the Receiver stopped, confirm that no process is using the database at
 `$HEALTH_BRIDGE_DB`. Before updating the CLI or running `health-bridge init`,
@@ -545,17 +637,43 @@ health-bridge mailbox helper status --json
 ```
 
 No helper `upgrade` command exists. Wait for helper status to report
-`{"code": "ready"}`. For the [Receiver/CLI upgrade](setup.md#upgrade-the-receiver),
-keep the Receiver stopped and initialize the **existing** database with the
-updated CLI. Use the same `HEALTH_BRIDGE_DB` path you backed up before upgrading:
+`{"code": "ready"}`. Keep receiving stopped while you complete the
+[Receiver/CLI upgrade](setup.md#upgrade-the-receiver).
+
+**Guided Cloud sync**. Preview the changes with the new CLI. Check the old
+and new executable paths and the service and client settings. If anything
+looks unfamiliar, leave the receiver stopped.
+
+```bash
+health-bridge update --json
+```
+
+After review, apply the changes. The command upgrades the existing database
+if necessary and keeps the service unloaded.
+
+```bash
+health-bridge update --apply
+```
+
+Continue only after the update succeeds. If the receiver was running before
+the upgrade and you want to resume, start it explicitly and verify its status.
+Skip the manual installation steps below.
+
+```bash
+health-bridge mailbox service restart --json
+health-bridge mailbox service status --json
+```
+
+**Manually managed service or foreground receiver**. Initialize the existing
+database. Use the same `HEALTH_BRIDGE_DB` path you backed up before upgrading.
 
 ```bash
 health-bridge init --db "$HEALTH_BRIDGE_DB"
 ```
 
-If initialization fails, leave the Receiver stopped. Only after the required
-initialization succeeds, restart the original foreground command or restore the service with its
-original or intentionally updated values:
+If initialization fails, leave the Receiver stopped. Once it succeeds, restart
+the original foreground command or reinstall the manually managed service
+with the recorded values and the new executable.
 
 ```bash
 health-bridge mailbox service install \
@@ -582,7 +700,7 @@ generation.
 
 Helper replacement is not one atomic transaction with the service. A failed
 helper install does not restore the quarantined helper or restart the service;
-leave the service uninstalled and the quarantine untouched while resolving the
+leave receiving stopped and the quarantine untouched while resolving the
 failure. Service `upgrade` has a separate rollback for service artifacts, but
 it is not a helper rollback command. There is no supported command to restore a
 quarantined helper generation.
@@ -638,7 +756,18 @@ errors and never print raw launchctl output.
 
 ## Uninstall
 
-Stop and remove the service with:
+**Guided installation.** Run `health-bridge uninstall --json` to preview
+the components the CLI can verify and remove. Review the plan and confirm
+with `health-bridge uninstall` in a terminal, or use
+`health-bridge uninstall --apply` in a script. The command retains your
+local database, paired phone keys, private backups, iCloud contents and
+signed helper. To restore receiving, run `health-bridge setup` and explicitly
+choose restoration.
+
+**Mailbox service only (manual installations only).** Use the narrower
+service command when replacing the helper or managing the LaunchAgent
+separately. For guided Cloud sync upgrades, [keep the existing service
+files in place](#replace-the-installed-helper).
 
 ```bash
 health-bridge mailbox service uninstall --json

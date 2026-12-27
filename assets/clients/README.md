@@ -23,6 +23,7 @@ width/height attributes. Preserve aspect ratio and the entire viewBox.
 | Antigravity CLI | `antigravity.svg` | 136 x 136 | Original light/dark preference |
 | Claude Code | `claude-code-mark.svg` | 266 x 266 | White/light or dark |
 | Claude Desktop | `claude-desktop-mark.svg` | 32 x 32 | White/light or dark |
+| Claude Duet | `claude-duet.svg` | 128 x 128 | Original tile from [Anthropic’s App Store listing](https://apps.apple.com/us/app/claude-duet-by-anthropic/id6803276000) |
 | Codex CLI / ChatGPT Desktop | `codex-openai-mark.svg` | 385 x 385 | White/light or dark |
 | Hermes Agent | `hermes-agent.svg` | 1024 x 1024 | Original white tile on either background |
 | OpenClaw | `openclaw.svg` | 120 x 120 | White/light or dark |
@@ -38,7 +39,7 @@ width/height attributes. Preserve aspect ratio and the entire viewBox.
 | Grok Bot | `grok-bot.png` | 512 x 512 | App icon from the [official Grok Bot download](https://grok.com/bot/download) |
 | OpenAI dots | `openai-dot.svg` | 20 x 20 | Dot avatar from the [dots documentation](https://learn.chatgpt.com/docs/dots) |
 | Muse | `muse.svg` | 100 x 100 | Original [Muse logo](https://muse.ai/images/landing/brand/muse-logo.svg) |
-| Tasks in Gemini | `gemini.svg` | 192 x 192 | Sparkle from the [Gemini app](https://gemini.google.com/app) |
+| Gemini Agent | `gemini.svg` | 192 x 192 | Sparkle from the [Gemini app](https://gemini.google.com/app) |
 
 Suggested layout sizes, not vendor minimum sizes: cube 28.07 x 32 CSS pixels,
 OpenCode 25.6 x 32, VS Code 32 x 32, Cursor horizontal lockup 134.63 x 32.
@@ -57,7 +58,7 @@ The Cursor, OpenCode and VS Code archive sources below were accessed
 terminal newline. Additional sources were accessed **2026-10-24**, as recorded
 per file in `provenance.json`, with exact URLs and original/packaged SHA-256 hashes.
 See [provenance.json](provenance.json) for source URLs, archive members and
-packaged checksums. Eight PNG icons are embedded in self-contained SVG
+packaged checksums. Several PNG icons are embedded in self-contained SVG
 wrappers. Grok Bot uses its original PNG. The other artwork remains native
 SVG. Factory adds only a terminal newline.
 Paths, colors, backgrounds, transparency, viewBoxes, masks and filters are preserved.
@@ -123,6 +124,7 @@ imply Microsoft association. First mention: Visual Studio Code; later: VS Code.
 | Antigravity CLI | https://antigravity.google/ | Official product-family favicon; not a distinct CLI logo or Gemini consumer mark |
 | Claude Code | https://code.claude.com/docs/en/vs-code | Anthropic's published extension icon, using the Claude family asterisk |
 | Claude Desktop | https://www.claude.com/download | Shared Claude family favicon; not an extracted native desktop app icon |
+| Claude Duet | https://claude.com/product/claude-duet | Product-specific app icon from Anthropic’s App Store listing |
 | Codex CLI | https://developers.openai.com/codex/ide/ | OpenAI's published Codex extension icon, using the shared OpenAI family mark |
 | Hermes Agent | https://github.com/NousResearch/hermes-agent | Official documentation favicon |
 | OpenClaw | https://github.com/openclaw/openclaw | Official static Linux app icon |

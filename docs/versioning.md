@@ -1,6 +1,6 @@
 # Versioning and compatibility
 
-Apple Health AI Bridge contains independently released components. Always include the component name when presenting a version; the phrase “repository version” is intentionally avoided because a Git checkout is identified by a commit or tag, not by a single product version.
+Apple Health AI Bridge releases its components independently. Check `health-bridge --version` on the receiver computer and the installed version and build of **Health Bridge for AI** on the iPhone. Compare both with the compatibility notes for the selected release. Identify a Git checkout by its commit or tag.
 
 ## Current installation default
 
@@ -10,7 +10,13 @@ Apple Health AI Bridge contains independently released components. Always includ
 | iOS Companion | Check the installed version and build from the [App Store](https://apps.apple.com/us/app/health-bridge-for-ai/id6786152806) or the separate [TestFlight beta](https://testflight.apple.com/join/GF4dbSEV). A compatible build listed in Receiver notes may still be awaiting review. |
 | Batch Protocol | `health_bridge.batch.v1` (`1.0.0`) |
 
-Follow the [setup guide](setup.md) for installation and upgrades. Direct is the default. The optional Mac-only Encrypted iCloud Mailbox Beta requires the separately verified helper from the same Receiver release.
+Follow the [setup guide](setup.md) to verify the signed release and install its wheel. Confirm `health-bridge --help` lists `doctor` and `connect`. If either is missing, use the guide in `docs/` linked from the installed release’s notes. Otherwise run `health-bridge setup` to pair your iPhone and `health-bridge doctor` to check the receiver. Direct is the default. The optional Mac-only Encrypted iCloud Mailbox Beta requires the separately verified helper from the same Receiver release. The guided terminal screens need Node.js 22 or newer. Flag-based setup, JSON output and MCP run without Node.
+
+### After installing a new wheel
+
+Follow [Upgrade the Receiver](setup.md#upgrade-the-receiver) to back up your local database and install the verified release. For a guided installation, run `health-bridge update` to review and refresh saved references to the installed executable. The command never installs a package, changes your shell path or downgrades your database. A stopped receiver stays stopped. If a helper change is required, follow the [Mac helper replacement steps](icloud-mailbox-service.md#replace-the-installed-helper).
+
+To remove managed setup while keeping records and paired phone keys, use `health-bridge uninstall`. This leaves the installed CLI and signed helper in place. For both maintenance commands, use `--json` to preview and `--apply` to confirm changes in a script. See the [maintenance reference](reference/cli.md#maintain-a-guided-installation) for recovery and result states.
 
 [`component-versions.json`](../component-versions.json) describes the checked-out source and declares `release_scope`. Validation compares it with the Python package, Xcode settings and canonical Batch fixture. The index on `main` can differ from published releases. A signed iOS checkpoint identifies source. Only distribution records establish availability on the App Store or TestFlight.
 

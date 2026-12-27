@@ -27,11 +27,14 @@ from health_bridge.cli_installation import (
     config_directory,
     inspect_installation,
 )
+from health_bridge.cli_maintenance import maintain
 from health_bridge.cli_service import arguments
 from health_bridge.cli_ui_protocol import ClientInput, DeviceList, PlanInput
 from health_bridge.storage import initialize_database
+from tests.cli.pairing_support import manual
 from tests.cli.service_support import owned
 from tests.cli.test_connect_transactions import apply, confirm
+from tests.cli.test_uninstall_recovery import saved as current_record
 from tests.receiver.test_receiver_source_binding import INSTALLATION_A, TOKEN_A, pair
 
 
@@ -255,3 +258,35 @@ def test_reinstall_preserves_connection_but_requires_fresh_consent(
         assert os.path.samestat(profile.stat(), before)
         assert apply(remove).state == "removed"
         assert "health-bridge" not in profile.read_text()
+
+
+@pytest.mark.parametrize("reconcile", [True, False])
+def test_reinstall_allows_explicit_maintenance(
+    tmp_path: Path, entry: Path, monkeypatch: pytest.MonkeyPatch, *, reconcile: bool
+) -> None:
+    db = manual(tmp_path, monkeypatch)
+    pair(db, installation_id=INSTALLATION_A, token=TOKEN_A, suffix="a")
+    selected = ClientInput(client="claude-code", scope="user", host="local")
+    probe = Mock(return_value=True)
+    monkeypatch.setattr(connect_probe, "smoke", probe)
+    path = Path(apply(selected).path)
+    before = path.stat()
+    probe.reset_mock()
+    prior = current_record()
+    contents = db.read_bytes()
+    _ = replace_entry(entry)
+    assert current_record() == prior
+    if reconcile:
+        assert maintain("update").state == "preview"
+        assert current_record() == prior
+        assert maintain("update", apply=True).state == "updated"
+        assert current_record().executable.inode == entry.stat().st_ino
+        probe.assert_called_once()
+        assert maintain("update", apply=True).state == "up_to_date"
+    assert connection(selected).state == "matching"
+    assert os.path.samestat(before, path.stat())
+    assert before.st_mtime_ns == path.stat().st_mtime_ns
+    assert maintain("uninstall", apply=True).state == "removed"
+    assert "health-bridge" not in path.read_text()
+    assert current_record().retained
+    assert db.read_bytes() == contents

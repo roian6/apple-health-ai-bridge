@@ -10,7 +10,6 @@
   </p>
   <p>
     <a href="#get-started"><strong>Quickstart</strong></a> ·
-    <a href="#documentation">Documentation</a> ·
     <a href="docs/examples/weekly-review.md">Examples</a> ·
     <a href="https://healthbridge.chanhyo.dev/">Website</a> ·
     <a href="https://healthbridge.chanhyo.dev/discord/">Discord</a>
@@ -22,29 +21,56 @@
 
 ---
 
-Apple Health AI Bridge connects Apple Health to MCP-compatible assistants. The iPhone app syncs the records you allow to your own computer, where your AI can query sleep, workouts, activity, and more.
+Sync Apple Health from your iPhone to your own computer and query it from your AI tools over local MCP. No manual exports — your history stays local and updates automatically.
 
 > Before we plan next week, what did my sleep and workouts actually look like?
 
-Automatic sync brings new records into the same local history, without another export. Use it in the assistant you prefer or in your own agent workflows; your data isn't tied to a single AI provider.
+Switch AI assistants anytime without moving your data or pairing your phone again. See a [weekly review walkthrough](docs/examples/weekly-review.md).
 
 ## Get started
 
-You'll need an **iPhone running iOS 18 or later**, a **macOS or Linux computer** that can stay awake to receive records, and an AI assistant. Native Windows receivers are unsupported.
+Requires an **iPhone (iOS 18+)** and a **macOS or Linux computer**. Native Windows is unsupported.
 
-- **Direct (Mac or Linux, default)** uses Tailscale Serve or another private HTTPS route.
-- **[Encrypted iCloud Mailbox Beta](docs/icloud-mailbox-service.md#native-url-free-pairing-with-matched-builds) (Mac only)** pairs without a receiver URL. Use the same Apple Account, iCloud Drive and the verified Mac helper.
+1. Install [Health Bridge for AI](https://apps.apple.com/us/app/health-bridge-for-ai/id6786152806) on your iPhone, then [install the receiver](docs/setup.md#install-the-receiver) on your computer (`uv` for installation and Node.js 22+ for interactive screens).
 
-1. **Install the app.** Download [the iPhone app from the App Store](https://apps.apple.com/us/app/health-bridge-for-ai/id6786152806).
-2. **Set up the receiver.** Check the [latest Receiver/CLI release](https://github.com/roian6/apple-health-ai-bridge/releases/latest) for compatibility with your installed app, then follow the [Direct setup guide](docs/setup.md) or the [Mailbox guide](docs/icloud-mailbox-service.md#native-url-free-pairing-with-matched-builds).
-3. **Pair your iPhone.** Scan your route’s QR with iPhone Camera, review Apple's Health permissions, and enable **Automatic Sync**.
-4. **Connect your AI.** [Choose your client](#choose-your-ai), then [ask your first question](docs/setup.md#ask-your-first-question).
+2. Choose a connection on your computer.
 
-The bridge uses Batch Protocol `health_bridge.batch.v1` (1.0.0). Already using the bridge? Follow the [upgrade steps](docs/setup.md#upgrade-the-receiver) to keep your database and pairing. For the optional Mac-only iCloud Mailbox Beta, use the [helper verification and installation guide](docs/icloud-mailbox-service.md), including its separate helper-replacement steps.
+   ```bash
+   health-bridge setup
+   ```
+
+   | Connection mode | Best for | How it works |
+   | --- | --- | --- |
+   | Direct connection | Sync at home or away | Tailscale Serve or another private HTTPS route |
+   | Home Wi-Fi only | Quick setup on a trusted LAN | Local HTTP on your home network |
+   | [Cloud sync (Beta)](docs/icloud-mailbox-service.md) | Mac without networking setup | iCloud Drive via the same Apple Account (macOS helper) |
+
+   Scan the QR code with iPhone Camera to pair, pick what to share, and tap **Sync Now** (enable **Automatic Sync** for background updates).
+
+3. Verify the receiver is healthy and check **Last transfer confirmed** on your iPhone.
+
+   ```bash
+   health-bridge doctor
+   ```
+
+4. Pick a [local client](#choose-your-ai) below, reload the app, and [ask your first question](docs/setup.md#ask-your-first-question).
+
+   ```bash
+   health-bridge connect
+   ```
+
+<details>
+<summary>Using SSH, no Node.js, or an older release?</summary>
+
+- **SSH or small terminal:** For Direct or Home Wi-Fi, choose the pairing code option during `health-bridge setup`. In the iPhone app, tap **Use a code instead**, enter the full server address and invitation code, then tap **Connect**.
+- **No Node.js or scripts:** [Flag-based setup](docs/reference/cli.md#flag-based-setup), JSON output, and MCP work without Node.js.
+- **Older release:** Confirm `health-bridge --help` lists `doctor` and `connect`. If either is missing, follow your release’s guide in [`docs/`](docs/) or check the [latest release](https://github.com/roian6/apple-health-ai-bridge/releases/latest).
+
+</details>
 
 ## Choose your AI
 
-Choose a local setup guide or check the connection options for a cloud agent.
+Run `health-bridge connect` to set up a local client below, or see the [client guide](docs/clients.md).
 
 ### AI chat apps
 
@@ -56,6 +82,31 @@ Choose a local setup guide or check the connection options for a cloud agent.
 <tr>
 <td width="50%" align="center"><a href="docs/clients.md#lm-studio"><img src="assets/clients/lm-studio.svg" alt="" width="24" height="24"><br>LM Studio</a></td>
 <td width="50%" align="center"><a href="docs/clients.md#cherry-studio"><img src="assets/clients/cherry-studio.svg" alt="" height="24"><br>Cherry Studio</a></td>
+</tr>
+</table>
+
+### Coding agents & developer tools
+
+<table width="100%">
+<tr>
+<td width="50%" align="center"><a href="docs/clients.md#claude-code"><img src="assets/clients/claude-code-mark.svg" alt="" width="24" height="24"><br>Claude Code</a></td>
+<td width="50%" align="center"><a href="docs/clients.md#codex-cli"><img src="assets/clients/codex-openai-mark.svg" alt="" width="24" height="24"><br>Codex CLI</a></td>
+</tr>
+<tr>
+<td width="50%" align="center"><a href="docs/clients.md#vs-code-local-format"><img src="assets/clients/vscode.svg" alt="" width="24" height="24"><br>Visual Studio Code</a></td>
+<td width="50%" align="center"><a href="docs/clients.md#github-copilot-cli"><img src="assets/clients/github-copilot.svg" alt="" width="24" height="24"><br>GitHub Copilot CLI</a></td>
+</tr>
+<tr>
+<td width="50%" align="center"><a href="docs/clients.md#grok-build"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/clients/grok-build-dark.svg"><img src="assets/clients/grok-build.svg" alt="" width="21" height="24"></picture><br>Grok Build</a></td>
+<td width="50%" align="center"><a href="docs/clients.md#opencode"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/clients/opencode-logo-dark.svg"><img src="assets/clients/opencode-logo-light.svg" alt="" width="19" height="24"></picture><br>OpenCode</a></td>
+</tr>
+<tr>
+<td width="50%" align="center"><a href="docs/clients.md#antigravity-cli"><img src="assets/clients/antigravity.svg" alt="" width="24" height="24"><br>Antigravity CLI</a></td>
+<td width="50%" align="center"><a href="docs/clients.md#warp"><img src="assets/clients/warp.svg" alt="" width="24" height="24"><br>Warp</a></td>
+</tr>
+<tr>
+<td width="50%" align="center"><a href="docs/clients.md#amp"><img src="assets/clients/amp.svg" alt="" width="24" height="24"><br>Amp</a></td>
+<td width="50%" align="center"><a href="docs/clients.md#factory-droid"><img src="assets/clients/factory-droid.svg" alt="" width="24" height="24"><br>Factory Droid</a></td>
 </tr>
 </table>
 
@@ -72,48 +123,38 @@ Choose a local setup guide or check the connection options for a cloud agent.
 </tr>
 </table>
 
-### Coding agents & developer tools
-
-<table width="100%">
-<tr>
-<td width="50%" align="center"><a href="docs/clients.md#claude-code"><img src="assets/clients/claude-code-mark.svg" alt="" width="24" height="24"><br>Claude Code</a></td>
-<td width="50%" align="center"><a href="docs/clients.md#codex-cli"><img src="assets/clients/codex-openai-mark.svg" alt="" width="24" height="24"><br>Codex CLI</a></td>
-</tr>
-<tr>
-<td width="50%" align="center"><a href="docs/clients.md#github-copilot-cli"><img src="assets/clients/github-copilot.svg" alt="" width="24" height="24"><br>GitHub Copilot CLI</a></td>
-<td width="50%" align="center"><a href="docs/clients.md#grok-build"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/clients/grok-build-dark.svg"><img src="assets/clients/grok-build.svg" alt="" width="21" height="24"></picture><br>Grok Build</a></td>
-</tr>
-<tr>
-<td width="50%" align="center"><a href="docs/clients.md#vs-code-local-format"><img src="assets/clients/vscode.svg" alt="" width="24" height="24"><br>Visual Studio Code</a></td>
-<td width="50%" align="center"><a href="docs/clients.md#warp"><img src="assets/clients/warp.svg" alt="" width="24" height="24"><br>Warp</a></td>
-</tr>
-<tr>
-<td width="50%" align="center"><a href="docs/clients.md#antigravity-cli"><img src="assets/clients/antigravity.svg" alt="" width="24" height="24"><br>Antigravity CLI</a></td>
-<td width="50%" align="center"><a href="docs/clients.md#opencode"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/clients/opencode-logo-dark.svg"><img src="assets/clients/opencode-logo-light.svg" alt="" width="19" height="24"></picture><br>OpenCode</a></td>
-</tr>
-<tr>
-<td width="50%" align="center"><a href="docs/clients.md#amp"><img src="assets/clients/amp.svg" alt="" width="24" height="24"><br>Amp</a></td>
-<td width="50%" align="center"><a href="docs/clients.md#factory-droid"><img src="assets/clients/factory-droid.svg" alt="" width="24" height="24"><br>Factory Droid</a></td>
-</tr>
-</table>
-
-[Other local MCP clients](docs/setup.md#connect-an-mcp-client-intentionally) can
-use the same read-only server when their configuration supports local stdio.
+[Other local MCP clients](docs/setup.md#connect-an-mcp-client-intentionally) work with the same read-only server over local stdio.
 
 ### Cloud personal agents
 
-These agents run in the cloud. Select one to see how its connection model applies to a local receiver.
+Separate connection guides for cloud-hosted agents:
 
 <table width="100%">
 <tr>
-<td width="50%" align="center"><a href="docs/clients.md#grok-bot"><img src="assets/clients/grok-bot.png" alt="" width="24" height="24"><br>Grok Bot</a></td>
+<td width="50%" align="center"><a href="docs/clients.md#claude-duet"><img src="assets/clients/claude-duet.svg" alt="" width="24" height="24"><br>Claude Duet</a></td>
 <td width="50%" align="center"><a href="docs/clients.md#openai-dots"><img src="assets/clients/openai-dot.svg" alt="" width="24" height="24"><br>OpenAI dots</a></td>
 </tr>
 <tr>
-<td width="50%" align="center"><a href="docs/clients.md#muse"><img src="assets/clients/muse.svg" alt="" width="24" height="24"><br>Muse</a></td>
-<td width="50%" align="center"><a href="docs/clients.md#tasks-in-gemini"><img src="assets/clients/gemini.svg" alt="" width="24" height="24"><br>Tasks in Gemini</a></td>
+<td width="50%" align="center"><a href="docs/clients.md#gemini-agent"><img src="assets/clients/gemini.svg" alt="" width="24" height="24"><br>Gemini Agent</a></td>
+<td width="50%" align="center"><a href="docs/clients.md#grok-bot"><img src="assets/clients/grok-bot.png" alt="" width="24" height="24"><br>Grok Bot</a></td>
+</tr>
+<tr>
+<td colspan="2" align="center"><a href="docs/clients.md#muse"><img src="assets/clients/muse.svg" alt="" width="24" height="24"><br>Muse</a></td>
 </tr>
 </table>
+
+## Manage your setup
+
+| Task | Run on the receiver computer |
+| --- | --- |
+| List paired phones or add one | `health-bridge devices` or `health-bridge devices add` |
+| Control guided Direct and Home Wi-Fi background receivers | `health-bridge start`, `health-bridge stop` or `health-bridge restart` |
+| Check recent activity | `health-bridge logs` |
+| Disconnect an AI client | `health-bridge disconnect` |
+| Refresh settings after [upgrading the receiver](docs/setup.md#upgrade-the-receiver) | `health-bridge update` |
+| Remove managed setup and keep records and paired phones | `health-bridge uninstall` |
+
+See the [CLI reference](docs/reference/cli.md) for previews, script options and recovery.
 
 ## Supported data
 
@@ -121,21 +162,17 @@ Sleep, workouts, steps and energy, heart-rate measurements, weight, and body com
 
 ## Privacy
 
-Health access and MCP queries are **read-only**. The receiver stores your records on your computer, and you decide which clients can query them.
-
-When you use a cloud model, the query results your client sends go to that model provider. Its privacy settings and policies apply.
+Health access and MCP queries are **read-only**. Your records stay on your computer, and you choose which clients can query them. If a client sends results to a cloud model, that provider’s privacy settings and policies apply.
 
 [Privacy policy](https://healthbridge.chanhyo.dev/privacy) · [Security model](.github/SECURITY.md) · [Remove local data](docs/setup.md#remove-local-bridge-data)
 
 ## Community examples
 
-- [Apple Watch Health Monitor](https://github.com/purge-unlimited/apple-watch-health-monitor/blob/main/docs/apple-health-bridge.md): a community-maintained example for manually importing sleep duration and resting heart rate. Includes a synthetic walkthrough tested with receiver v1.3.0.
+- [Apple Watch Health Monitor](https://github.com/purge-unlimited/apple-watch-health-monitor/blob/main/docs/apple-health-bridge.md) includes a community-maintained synthetic walkthrough for manually importing sleep duration and resting heart rate.
 
 ## Join the community
 
-Have a question or an idea you'd like to try? Join us on [Discord](https://healthbridge.chanhyo.dev/discord/) for setup help, useful prompts, and conversations about using Apple Health with your AI.
-
-You can also follow release news and see what we're working on next.
+Have a question or a prompt you’d like to share? Join us on [Discord](https://healthbridge.chanhyo.dev/discord/) for setup help, ideas from other users, and release news.
 
 ## Documentation
 

@@ -1142,17 +1142,19 @@ def test_install_commands_require_one_verified_local_wheel() -> None:
     assert "## Upgrade the Receiver" in setup
     assert "uv tool install" not in readme
     wheel = '"./apple_health_ai_bridge-${version:?Set version}-py3-none-any.whl"'
-    assert re.findall(r"uv tool install (.+)", setup) == [
-        f"--force {wheel} &&",
-        f"{wheel} &&",
-    ]
-    assert setup.index("SHA256SUMS") < setup.index("uv tool install")
+    fresh, upgrade = setup.split("## Upgrade the Receiver", 1)
+    standard, verified = fresh.split("## Verify the Receiver release", 1)
+    for path in (standard, verified):
+        assert re.findall(r"uv tool install (.+)", path) == [f"{wheel} &&"]
+    assert re.findall(r"uv tool install (.+)", upgrade) == [f"--force {wheel} &&"]
+    assert "SHA256SUMS | shasum -a 256 -c - &&\n  uv tool install" in standard
+    assert verified.index("SHA256SUMS") < verified.index("uv tool install")
     portable = "(icloud-mailbox-service.md#verify-published-release-provenance)"
-    assert setup.index(portable) < setup.index("uv tool install")
+    assert verified.index(portable) < verified.index("uv tool install")
     assert "## Verify published release provenance" in mailbox
     shared = mailbox.split("## Verify the helper on macOS", 1)[1]
     for guide, command in (
-        (setup, "uv tool install"),
+        (verified, "uv tool install"),
         (shared, "uv tool install"),
         (shared, "health-bridge mailbox service uninstall"),
     ):
@@ -1247,6 +1249,10 @@ def test_versioned_setup_links_to_matching_mailbox_release_assets() -> None:
         "receiver-final-provenance.intoto.jsonl",
     }
     assert downloaded_assets == expected_assets
+    direct = setup.split("## Verify the Receiver release", 1)[1].split(
+        "### Verify the signed tag", 1
+    )[0]
+    assert re.findall(r"^- `([^`]+)`$", direct, re.MULTILINE) == asset_names
     assert not re.search(
         r"(?:apple_health_ai_bridge|HealthBridgeMailboxAckPublisher)-\d", mailbox
     )
