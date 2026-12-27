@@ -1,5 +1,6 @@
 import os
 import plistlib
+import sys
 from pathlib import Path
 from typing import cast
 from unittest.mock import Mock
@@ -10,6 +11,7 @@ from health_bridge import cli_lifecycle, cli_setup_runtime
 from health_bridge import cli_setup_launchd as mac
 from health_bridge.cli_installation import inspect_installation
 from health_bridge.cli_service import Job, arguments
+from health_bridge.cli_setup_network import CommandOutput
 from health_bridge.cli_ui_protocol import PlanInput, PrepareInput
 from health_bridge.launchd.adapters import LaunchctlAdapter, LaunchctlResult
 from health_bridge.launchd.models import LAUNCH_AGENT_LABEL, LaunchdServiceError
@@ -48,6 +50,84 @@ def test_no_gui(agent: mac.LaunchAgent, monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setattr(mac, "gui_available", lambda: False)
     with pytest.raises(ValueError, match=r"^$"):
         _ = agent.inspect()
+
+
+@pytest.mark.parametrize("position", [0, 49, None])
+def test_gui_schedule_table(
+    agent: mac.LaunchAgent, monkeypatch: pytest.MonkeyPatch, position: int | None
+) -> None:
+    # Preserve print-disabled formatting and distribution with synthetic labels.
+    rows = {
+        agent.label if n == position else f"example.job.{n}": n < 26 for n in range(50)
+    }
+    table = (
+        "disabled services = {\n"
+        + "".join(
+            f'\t"{label}" => {"enabled" if enabled else "disabled"}\n'
+            for label, enabled in rows.items()
+        )
+        + "}\n"
+    )
+    monkeypatch.setattr(
+        LaunchctlAdapter, "disabled", Mock(return_value=LaunchctlResult(0, table, ""))
+    )
+    monkeypatch.setattr(
+        LaunchctlAdapter,
+        "inspect",
+        Mock(return_value=LaunchctlResult(113, "", "Could not find service")),
+    )
+    assert agent.inspect() == Job(loaded=False, scheduled=position == 0)
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        (None, True),
+        (("state = running", "state = waiting"), False),
+        (("pid = 123", "pid = 124"), False),
+        (("health-bridge", "other"), False),
+        (("--db", "--service-config"), False),
+        (("--mailbox-root", "--other"), False),
+        (("receiver", "unrelated"), False),
+    ],
+)
+def test_external_mailbox_inspection(
+    monkeypatch: pytest.MonkeyPatch,
+    change: tuple[str, str] | None,
+    expected: bool,
+) -> None:
+    domain = f"gui/{os.getuid()}"
+    label = "example.mailbox.custom"
+    target = f"{domain}/{label}"
+    listing = (
+        f"{domain} = {{\n\tservices = {{\n"
+        "\t\t    -      0 \texample.mailbox.stopped\n"
+        "\t\t  101      0 \texample.other\n"
+        f"\t\t  123      0 \t{label}\n\t}}\n}}\n"
+    )
+    job = (
+        f"{target} = {{\n\tstate = running\n\targuments = {{\n"
+        "\t\t/opt/launcher\n\t\t/opt/health-bridge\n\t\treceiver\n\t\tstart\n"
+        "\t\t--db\n\t\t/private/example database\n"
+        "\t\t--mailbox-root\n\t\t/private/cloud\n\t}\n\tpid = 123\n}\n"
+    )
+    if change:
+        job = job.replace(*change)
+
+    def inspect(argv: list[str], *, timeout: float) -> CommandOutput:
+        assert timeout > 0
+        assert argv[:2] == ["/bin/launchctl", "print"]
+        output = {domain: listing, target: job}[argv[2]]
+        return CommandOutput(0, output.encode(), b"")
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(mac, "account", lambda: "example")
+    monkeypatch.setattr(mac, "local_command", inspect)
+    assert mac.external_mailbox_running(None) is expected
+    assert mac.external_mailbox_running(Path("/private/example database")) is expected
+    assert not mac.external_mailbox_running(Path("/private/other"))
+    monkeypatch.setattr(mac, "local_command", Mock(side_effect=OSError))
+    assert not mac.external_mailbox_running(None)
 
 
 @pytest.mark.parametrize(

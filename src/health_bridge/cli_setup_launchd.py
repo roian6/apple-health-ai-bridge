@@ -1,14 +1,15 @@
-"""Private Direct jobs in the current user's graphical session."""
+"""Direct jobs and read-only Mailbox discovery in the user's graphical session."""
 
 import os
 import plistlib
 import re
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
 
 from health_bridge.cli_installation import Installation, present
-from health_bridge.cli_service import PORT, Job, arguments, verify
+from health_bridge.cli_service import PORT, Job, account, arguments, verify
 from health_bridge.cli_setup_network import local_command
 from health_bridge.launchd.adapters import LaunchctlAdapter, LaunchctlResult
 
@@ -59,6 +60,65 @@ def gui_available() -> bool:
     return session.returncode == 0 and session.stdout.startswith(
         f"gui/{os.getuid()} = {{"
     )
+
+
+def _external_mailbox(text: str, target: str, pid: str, db: Path | None) -> bool:
+    if (
+        not text.startswith(f"{target} = {{\n")
+        or re.findall(r"^\tstate = (.+)$", text, re.MULTILINE) != ["running"]
+        or re.findall(r"^\tpid = (\d+)$", text, re.MULTILINE) != [pid]
+    ):
+        return False
+    block = re.search(r"\n\targuments = \{\n((?:\t\t.+\n)+)\t\}", text)
+    if not block:
+        return False
+    args = [line[2:] for line in block[1].splitlines()]
+    # A launcher may precede the console script. Never follow argument paths.
+    if "--service-config" in args or not any(
+        Path(arg).name == "health-bridge"
+        and args[i + 1 : i + 3] == ["receiver", "start"]
+        for i, arg in enumerate(args[:2])
+    ):
+        return False
+    for flag in ("--db", "--mailbox-root"):
+        if args.count(flag) != 1:
+            return False
+        index = args.index(flag) + 1
+        if index == len(args) or not args[index].startswith("/"):
+            return False
+    return db is None or args[args.index("--db") + 1] == str(db.absolute())
+
+
+def external_mailbox_running(db: Path | None) -> bool:
+    """Recognize explicit Mailbox jobs without opening plists, configs or databases."""
+    if sys.platform != "darwin":
+        return False
+    try:
+        _ = account()
+        domain = f"gui/{os.getuid()}"
+        command = ["/bin/launchctl", "print"]
+        result = local_command([*command, domain], timeout=1)
+        if result.code:
+            return False
+        text = result.stdout.decode()
+        services = text.partition("\n\tservices = {\n")[2].partition("\n\t}")[0]
+        rows = re.finditer(
+            r"^[ \t]*([1-9]\d*)[ \t]+\S+[ \t]+([\w.-]+)$", services, re.MULTILINE
+        )
+        # Limit inspections to plausible running jobs, even in a large GUI session.
+        candidates = [
+            (row[1], row[2])
+            for row in rows
+            if re.search(r"health[._-]?bridge|mailbox", row[2], re.IGNORECASE)
+        ]
+        for pid, label in candidates[:8]:
+            target = f"{domain}/{label}"
+            job = local_command([*command, target], timeout=1)
+            if not job.code and _external_mailbox(job.stdout.decode(), target, pid, db):
+                return True
+    except (KeyError, OSError, ValueError, RuntimeError):
+        return False
+    return False
 
 
 def _pid_matches(pid: int, args: list[str]) -> None:

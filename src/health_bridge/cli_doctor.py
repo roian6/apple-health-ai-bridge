@@ -15,6 +15,7 @@ from health_bridge.cli_installation import (
     inspect_installation,
 )
 from health_bridge.cli_invocation import doctor_retry_command, installed_command
+from health_bridge.cli_setup_launchd import external_mailbox_running
 from health_bridge.receiver.doctor import read_report
 from health_bridge.storage._database_migrations import migration_was_applied
 from health_bridge.storage._query_database import (
@@ -37,6 +38,8 @@ class Diagnosis:
 def diagnose(db: "Path | None" = None, *, records_only: bool = False) -> Diagnosis:
     snapshot = inspect_installation(db)
     state = snapshot.state
+    if state in (State.FRESH, State.UNOWNED) and external_mailbox_running(db):
+        return Diagnosis(state, "unverified", "external_mailbox_running")
     if state == State.FRESH and db is None:
         return Diagnosis(state, "absent")
     if state in (State.INCOMPATIBLE, State.AMBIGUOUS) or (
@@ -110,6 +113,18 @@ class Advice:
 
 
 def _advice(result: Diagnosis, record: Installation | None = None) -> Advice:
+    if result.service == "external_mailbox_running":
+        return Advice(
+            "warning",
+            "An external Mailbox LaunchAgent is running",
+            (
+                "It may use a different database. Sync health is unverified. "
+                "Review the existing job before upgrading. See "
+                "https://github.com/roian6/apple-health-ai-bridge/blob/main/docs/"
+                "icloud-mailbox-service.md#upgrade-or-reconfigure"
+            ),
+            (),
+        )
     if result.database == "absent":
         return Advice(
             "info",

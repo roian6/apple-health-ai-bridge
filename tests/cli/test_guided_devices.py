@@ -13,6 +13,7 @@ from health_bridge.cli import app
 from health_bridge.cli_devices import manage_devices
 from health_bridge.cli_doctor import diagnose
 from health_bridge.cli_installation import inspect_installation
+from health_bridge.cli_setup_lock import setup_transaction
 from health_bridge.cli_setup_pairing import pairing
 from health_bridge.cli_ui_protocol import (
     DeviceList,
@@ -65,6 +66,43 @@ def test_no_creation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
                 "devices": [],
             }
     assert not list(tmp_path.iterdir())
+
+
+def test_interrupted_route_preserves_pairing_and_requires_verification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = manual(tmp_path, monkeypatch)
+    assert issue().state == "pending"
+    redeem(db)
+    view = manage_devices(DeviceList())
+    record = inspect_installation().installation
+    assert record
+    with setup_transaction(db) as tx:
+        tx.checkpoint(record.model_copy(update={"phase": "interrupted"}))
+    assert diagnose().paired_devices == 1
+    runner = CliRunner()
+    result = runner.invoke(app, ["devices"])
+    assert result.exit_code == 1
+    assert "health-bridge setup" in result.output
+    assert "route verification" in result.output
+    assert view.devices[0].id not in result.output
+    result = runner.invoke(app, ["devices", "list", "--json"])
+    assert result.exit_code == 1
+    assert json.loads(result.stdout) == {
+        "schema_version": 1,
+        "state": "verification_pending",
+        "devices": [],
+    }
+    removal = RemoveDevice(
+        device_id=view.devices[0].id, confirmed=True, snapshot=view.snapshot
+    )
+    assert manage_devices(removal).state == "unavailable"
+    assert diagnose().paired_devices == 1
+    with setup_transaction(db) as tx:
+        tx.checkpoint(
+            record.model_copy(update={"phase": "interrupted", "removal_pending": True})
+        )
+    assert manage_devices(DeviceList()).state == "unavailable"
 
 
 def test_distinct_phone_and_retention(

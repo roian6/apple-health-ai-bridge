@@ -73,6 +73,16 @@ test("doctor rejects a different result shape and injected terminal escapes", ()
   }
 });
 
+test("pending verification cannot include device or removal data", () => {
+  const result = { state: "verification_pending", devices: [], snapshot: "" };
+  const read = (result, operation = "devices") =>
+    decode(Buffer.from(JSON.stringify({ schema_version: 1, operation, result })), 0, operation, version);
+  assert.deepEqual(read(result), result);
+  assert.throws(() => read({ ...result, snapshot: "a".repeat(64) }), OperationError);
+  assert.throws(() => read({ ...result, devices: [{}] }), OperationError);
+  assert.throws(() => read(result, "remove_device"), OperationError);
+});
+
 test("maintenance plans reject extra fields, controls and mismatched states", () => {
   const op = "maintenance_plan";
   const read = result => decode(Buffer.from(JSON.stringify({ schema_version: 1, operation: op, result })), 0, op, version);
