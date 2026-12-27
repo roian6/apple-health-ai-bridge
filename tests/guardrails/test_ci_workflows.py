@@ -15,6 +15,7 @@ from health_bridge.mcp.types import JsonObject, required_list, required_object
 
 PYTHON_WORKFLOW = Path(".github/workflows/python.yml")
 IOS_WORKFLOW = Path(".github/workflows/ios.yml")
+PYPI_WORKFLOW = Path(".github/workflows/publish-pypi.yml")
 DEPENDABOT_CONFIG = Path(".github/dependabot.yml")
 CHECK_RUNNER = Path("scripts/run-checks.sh")
 PINNED_ACTION = re.compile(r"^\s*uses:\s*[^#\s]+@(?P<sha>[0-9a-f]{40})(?:\s+#.*)?$")
@@ -36,15 +37,50 @@ def _load_workflow(path: Path, loader: YamlLoader) -> JsonObject:
 
 
 def test_ci_workflows_use_minimal_permissions_and_immutable_actions() -> None:
-    workflows = (PYTHON_WORKFLOW, IOS_WORKFLOW)
+    workflows = (PYTHON_WORKFLOW, IOS_WORKFLOW, PYPI_WORKFLOW)
     for workflow in workflows:
         text = workflow.read_text()
-        assert "permissions:\n  contents: read" in text
+        if workflow == PYPI_WORKFLOW:
+            assert _workflow(workflow)["permissions"] == {}
+        else:
+            assert "permissions:\n  contents: read" in text
         if workflow == IOS_WORKFLOW:
             assert "npm" not in text.lower()
         uses_lines = [line for line in text.splitlines() if "uses:" in line]
         assert uses_lines
         assert all(PINNED_ACTION.match(line) for line in uses_lines)
+
+
+@pytest.mark.parametrize(
+    ("ref", "allowed"),
+    [
+        ("refs/tags/receiver-v9.0.0", True),
+        ("refs/heads/receiver-v9.0.0", False),
+        ("refs/tags/receiver-v9.0.0-rc.1", False),
+        ("refs/tags/v9.0.0", False),
+        ("refs/tags/receiver-v09.0.0", False),
+    ],
+)
+def test_pypi_dispatch_requires_stable_tag(ref: str, allowed: bool) -> None:
+    jobs = required_object(_workflow(PYPI_WORKFLOW)["jobs"])
+    steps = required_list(required_object(jobs["verify"])["steps"])
+    script = required_object(steps[0])["run"]
+    assert isinstance(script, str)
+    repository = "roian6/apple-health-ai-bridge"
+    result = subprocess.run(
+        ["bash", "-c", script],
+        env={
+            "GITHUB_REPOSITORY": repository,
+            "GITHUB_REF": ref,
+            "GITHUB_REF_NAME": ref.rsplit("/", 1)[-1],
+            "GITHUB_WORKFLOW_REF": f"{repository}/{PYPI_WORKFLOW}@{ref}",
+            "GITHUB_SHA": "a" * 40,
+            "GITHUB_WORKFLOW_SHA": "a" * 40,
+            "RELEASE_ID": "42",
+        },
+        check=False,
+    )
+    assert (result.returncode == 0) is allowed
 
 
 def test_python_ci_runs_all_release_facing_python_gates() -> None:

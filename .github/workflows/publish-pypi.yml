@@ -1,0 +1,167 @@
+name: Publish verified Receiver distributions to PyPI
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_id:
+        description: Immutable GitHub Release ID for the selected Receiver tag
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: publish-pypi-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      attestations: read
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      wheel_sha256: ${{ steps.verify.outputs.wheel_sha256 }}
+      sdist_sha256: ${{ steps.verify.outputs.sdist_sha256 }}
+    steps:
+      - name: Require the exact stable tag workflow
+        env:
+          RELEASE_ID: ${{ inputs.release_id }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = roian6/apple-health-ai-bridge
+          [[ "$RELEASE_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$GITHUB_REF_NAME" =~ ^receiver-v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          test "$GITHUB_REF" = "refs/tags/$GITHUB_REF_NAME"
+          test "$GITHUB_WORKFLOW_REF" = "$GITHUB_REPOSITORY/.github/workflows/publish-pypi.yml@$GITHUB_REF"
+          test "$GITHUB_SHA" = "$GITHUB_WORKFLOW_SHA"
+
+      - name: Check out the selected commit with annotated tags
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify registered SSH signer and immutable publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ inputs.release_id }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse "$GITHUB_REF^{commit}")" = "$GITHUB_SHA"
+          object=$(git rev-parse "$GITHUB_REF^{tag}")
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" --jq .object.sha)" = "$object"
+          gh api users/roian6/ssh_signing_keys --jq '.[] | "roian6 \(.key)"' > "$RUNNER_TEMP/signers"
+          signed_tag=$(git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile="$RUNNER_TEMP/signers" \
+            verify-tag --format='%(tag)' "$GITHUB_REF")
+          test "$signed_tag" = "$GITHUB_REF_NAME"
+          gh api "repos/$GITHUB_REPOSITORY/contents/.github/release/release-policy.json?ref=main" \
+            -H 'Accept: application/vnd.github.raw+json' |
+            jq -e --arg object "$object" --arg commit "$GITHUB_SHA" --arg tag "$GITHUB_REF_NAME" '
+              .signer_login == "roian6" and
+              (.revoked_tag_objects | index($object) == null) and
+              (.revoked_commits | index($commit) == null) and
+              all(.retired_tags[]; .tag != $tag)'
+          gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" > "$RUNNER_TEMP/release.json"
+          jq -e --arg id "$RELEASE_ID" --arg tag "$GITHUB_REF_NAME" --arg commit "$GITHUB_SHA" '
+            (.id | tostring) == $id and .tag_name == $tag and .target_commitish == $commit and
+            .immutable == true and .draft == false and .prerelease == false and
+            .published_at != null and (.assets | length == 8)' "$RUNNER_TEMP/release.json"
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: "3.11"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d
+        with:
+          version: "0.11.14"
+          enable-cache: false
+
+      - name: Install locked verifier dependencies only
+        run: uv sync --locked --no-dev --no-install-project
+
+      - name: Verify all eight assets, checksums and both provenance bundles
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          version="${tag#receiver-v}"
+          packet="$RUNNER_TEMP/packet"
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir "$packet"
+          jq -e '.schema_id == "health_bridge.release.v5"' "$packet/release-metadata.json"
+          asset_digest() {
+            jq -er --arg name "$1" '.assets[] | select(.name == $name) | .digest | sub("^sha256:"; "")' \
+              "$RUNNER_TEMP/release.json"
+          }
+          helper="HealthBridgeMailboxAckPublisher-$version"
+          PYTHONPATH=src .venv/bin/python scripts/release_tools.py verify-final-published \
+            --repo . --dist-dir "$packet" --release-json "$RUNNER_TEMP/release.json" \
+            --notes-file ".github/release/notes-$tag.md" --tag "$tag" \
+            --tag-object "$(git rev-parse "$GITHUB_REF^{tag}")" --commit "$GITHUB_SHA" \
+            --tree "$(git rev-parse 'HEAD^{tree}')" \
+            --helper-sha256 "$(asset_digest "$helper.zip")" \
+            --helper-manifest-sha256 "$(asset_digest "$helper.manifest.json")"
+          wheel="apple_health_ai_bridge-$version-py3-none-any.whl"
+          sdist="apple_health_ai_bridge-$version.tar.gz"
+          mkdir publish
+          cp "$packet/$wheel" "$packet/$sdist" publish/
+          echo "wheel_sha256=$(asset_digest "$wheel")" >> "$GITHUB_OUTPUT"
+          echo "sdist_sha256=$(asset_digest "$sdist")" >> "$GITHUB_OUTPUT"
+
+      - name: Transfer only the two verified distributions
+        id: upload
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: pypi-${{ github.run_id }}-${{ github.run_attempt }}
+          path: publish/
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - name: Download the verified distributions by artifact ID
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          artifact-ids: ${{ needs.verify.outputs.artifact_id }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: dist
+
+      - name: Require the exact verified filenames and bytes
+        env:
+          WHEEL_SHA256: ${{ needs.verify.outputs.wheel_sha256 }}
+          SDIST_SHA256: ${{ needs.verify.outputs.sdist_sha256 }}
+        run: |
+          set -euo pipefail
+          cd dist
+          version="${GITHUB_REF_NAME#receiver-v}"
+          wheel="apple_health_ai_bridge-$version-py3-none-any.whl"
+          sdist="apple_health_ai_bridge-$version.tar.gz"
+          shopt -s dotglob nullglob
+          files=(*)
+          test "${#files[@]}" = 2
+          for file in "$wheel" "$sdist"; do
+            test -f "$file" && test ! -L "$file" || exit 1
+          done
+          [[ "$WHEEL_SHA256" =~ ^[0-9a-f]{64}$ && "$SDIST_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s  %s\n' "$WHEEL_SHA256" "$wheel" "$SDIST_SHA256" "$sdist" | shasum -a 256 -c
+
+      - name: Publish with Trusted Publishing and PEP 740 attestations
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist/
+          attestations: true

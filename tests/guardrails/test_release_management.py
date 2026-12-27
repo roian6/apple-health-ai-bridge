@@ -5,14 +5,19 @@ import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import ClassVar, Literal, cast
+from typing import TYPE_CHECKING, ClassVar, Literal, cast
 
 import pytest
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
+from ruamel.yaml import YAML
 
 from health_bridge import __version__
+from health_bridge.mcp.types import JsonObject, required_list, required_object
 from tests.guardrails.release_cli import run_release_tool as _run_release_tool
 from tests.guardrails.test_release_recovery import recovery_transport
+
+if TYPE_CHECKING:
+    from tests.guardrails.test_ci_workflows import YamlLoader
 
 ROOT = Path(__file__).parents[2]
 LATEST_RELEASE = "https://github.com/roian6/apple-health-ai-bridge/releases/latest"
@@ -1059,7 +1064,99 @@ def test_release_workflow_separates_candidate_and_publication_permissions() -> N
     assert "verify_helper_distribution.py" in publish
     assert "--clobber" not in workflow + publish
     assert "--generate-notes" not in workflow + publish
-    assert "pypi" not in workflow.lower()
+    assert "pypi" not in (workflow + publish).lower()
+
+
+@pytest.fixture
+def pypi_jobs() -> JsonObject:
+    path = RELEASE_WORKFLOW.with_name("publish-pypi.yml")
+    text = path.read_text()
+    loader = cast("YamlLoader", YAML(typ="safe"))
+    workflow = required_object(loader.load(text))
+    assert set(required_object(workflow["on"])) == {"workflow_dispatch"}
+    assert workflow["permissions"] == {}
+    assert "secrets." not in text
+    assert "uv build" not in text
+    jobs = required_object(workflow["jobs"])
+    assert set(jobs) == {"verify", "publish"}
+    return jobs
+
+
+def _steps(job: JsonObject) -> list[JsonObject]:
+    return [required_object(step) for step in required_list(job["steps"])]
+
+
+def test_pypi_only_transfers_verified_published_distributions(
+    pypi_jobs: JsonObject,
+) -> None:
+    verify = required_object(pypi_jobs["verify"])
+    assert verify["permissions"] == {"contents": "read", "attestations": "read"}
+    assert "environment" not in verify
+    steps = _steps(verify)
+    assert all("continue-on-error" not in step and "if" not in step for step in steps)
+    commands = "\n".join(str(step.get("run", "")) for step in steps)
+    for check in (
+        "verify-tag --format",
+        ".immutable == true",
+        ".target_commitish == $commit",
+        "gh release download",
+        "verify-final-published",
+        "--helper-manifest-sha256",
+        'cp "$packet/$wheel" "$packet/$sdist" publish/',
+    ):
+        assert check in commands
+    assert commands.index("verify-final-published") < commands.index("cp ")
+    assert required_object(steps[-1]["with"])["path"] == "publish/"
+    assert required_object(verify["outputs"])["artifact_id"] == (
+        "${{ steps.upload.outputs.artifact-id }}"
+    )
+    publish = required_object(pypi_jobs["publish"])
+    assert publish["needs"] == "verify"
+    assert publish["environment"] == "pypi"
+    assert publish["permissions"] == {"id-token": "write"}
+    download, check_bytes, upload = _steps(publish)
+    assert str(download["uses"]).startswith("actions/download-artifact@")
+    assert required_object(download["with"])["artifact-ids"] == (
+        "${{ needs.verify.outputs.artifact_id }}"
+    )
+    assert "if" not in check_bytes
+    assert "continue-on-error" not in check_bytes
+    assert str(upload["uses"]).startswith("pypa/gh-action-pypi-publish@")
+    assert upload["with"] == {"packages-dir": "dist/", "attestations": True}
+
+
+def test_pypi_handoff_rejects_changed_or_extra_files(
+    pypi_jobs: JsonObject, tmp_path: Path
+) -> None:
+    script = _steps(required_object(pypi_jobs["publish"]))[1]["run"]
+    assert isinstance(script, str)
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    wheel = dist / "apple_health_ai_bridge-9.0.0-py3-none-any.whl"
+    sdist = dist / "apple_health_ai_bridge-9.0.0.tar.gz"
+    _ = wheel.write_bytes(b"wheel")
+    _ = sdist.write_bytes(b"sdist")
+
+    def accepted() -> bool:
+        result = subprocess.run(
+            ["bash", "-c", script],
+            cwd=tmp_path,
+            env={
+                **os.environ,
+                "GITHUB_REF_NAME": "receiver-v9.0.0",
+                "WHEEL_SHA256": hashlib.sha256(b"wheel").hexdigest(),
+                "SDIST_SHA256": hashlib.sha256(b"sdist").hexdigest(),
+            },
+            check=False,
+        )
+        return result.returncode == 0
+
+    assert accepted()
+    (dist / ".extra").touch()
+    assert not accepted()
+    (dist / ".extra").unlink()
+    _ = wheel.write_bytes(b"changed")
+    assert not accepted()
 
 
 def test_historical_release_compatibility_and_artifacts() -> None:
