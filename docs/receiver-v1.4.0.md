@@ -106,7 +106,9 @@ Scan the private QR code with iPhone Camera. Open Health Bridge for AI, tap **Co
 
 Let pending transfers finish. Record your database path, how you start the Receiver and any private network settings. Keep your credentials and phone pairing. If you use Cloud sync, [verify the helper](#verify-the-helper) first.
 
-**Mailbox upgrades** · Follow [Replace the installed helper](icloud-mailbox-service.md#replace-the-installed-helper) from the matching guide. It covers stopping the service, backing up, replacing the wheel and helper, and restoring receiving. Follow the instructions for your particular service. A guided installation needs its saved service files. Removing and recreating them can break ownership checks. If `doctor` reports `external_mailbox_running`, it found a separately managed Mac job. That confirms only that the job is running. Review its actual database and settings with its owner before changing anything.
+Set `HEALTH_BRIDGE_DB` to the recorded absolute database path. Run `health-bridge status --db "$HEALTH_BRIDGE_DB" --json` and note `latest_sync.sync_run_id` and `latest_sync.finished_at` if present.
+
+**Mailbox upgrades** · From the directory used for verification, run `cd assets` and set `version=1.4.0`. Confirm that `HEALTH_BRIDGE_DB` still points to the recorded database. In that same shell, follow [Replace the installed helper](icloud-mailbox-service.md#replace-the-installed-helper) for your service type. A guided installation needs its saved service files. Removing and recreating them can break ownership checks. If `doctor` reports `external_mailbox_running`, it found a separately managed Mac job. That confirms only that the job is running. Review its actual database and settings with its owner before changing anything.
 
 **Direct upgrades** · Stop the Receiver and close clients that use the database. For a guided background Receiver use `health-bridge stop`. For an independently managed Receiver use your existing service manager or terminal. Verify a private SQLite backup of the idle database, including any remaining sidecar files, before installing the wheel.
 
@@ -118,15 +120,19 @@ uv tool install --force ./assets/apple_health_ai_bridge-1.4.0-py3-none-any.whl &
 Check for `health-bridge 1.4.0`, then follow the path that matches your installation.
 
 - **Guided** · Run `health-bridge update` to review and refresh saved paths and settings. It uses the package you installed. Start a stopped background Receiver with `health-bridge start` when ready, or relaunch the original foreground command.
-- **Independently managed** · Set `HEALTH_BRIDGE_DB` to the existing absolute database path. Run `health-bridge init --db "${HEALTH_BRIDGE_DB:?Set the existing database path}"` while stopped to apply migrations. Restart with your original settings. Do not create a new pairing.
+- **Independently managed** · Run `health-bridge init --db "${HEALTH_BRIDGE_DB:?Set the existing database path}"` while stopped to apply migrations. Restart with your original settings. Do not create a new pairing.
 
-Database checks now tolerate a temporary SQLite file disappearing during normal cleanup. If a check still fails, keep the backup and queued uploads. Never delete database lock or journal files to clear an error. To roll back after migration, stop the Receiver and restore the verified pre-upgrade backup before running older software.
+Database checks now tolerate a temporary SQLite file disappearing during normal cleanup. If a check still fails, keep the backup and queued uploads. Never delete database lock or journal files to clear an error.
+
+**Rollback** · Restoring the pre-upgrade backup removes transfers confirmed since that backup. The phone may already have removed those uploads from its queue. Stop receiving and save a private copy of the upgraded database before restoring the verified backup and running older software.
 
 ## Confirm receipt
 
 Run `health-bridge doctor` and `health-bridge devices`. If a paired phone appears in diagnostics but `devices` reports `verification_pending`, run `health-bridge setup` to finish the interrupted Direct check and try again.
 
-Tap **Sync Now** and look for **Last transfer confirmed** on the iPhone. Check the [received records](setup.md#verify-the-first-sync) on the computer. A running service or a successful client check alone cannot confirm a transfer from a particular phone.
+Tap **Sync Now** and look for **Last transfer confirmed** on the iPhone. After an upgrade, rerun the status command against the same database and verify that `latest_sync.status` is `succeeded` with a newer run ID and completion time, or a first successful run if there was none before.
+
+Check the [received records](setup.md#verify-the-first-sync) on the computer. A running service or a successful client check alone cannot confirm a transfer from a particular phone.
 
 ## Connect a local AI app
 

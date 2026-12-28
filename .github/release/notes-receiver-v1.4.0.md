@@ -28,10 +28,10 @@ This Receiver works with Health Bridge for AI 1.2.4 on the [App Store](https://a
 
 Upgrading? Let pending transfers finish. Record your settings, stop receiving and verify a private backup. Keep the same database, credentials and pairing.
 
-- **[Direct](https://github.com/roian6/apple-health-ai-bridge/blob/receiver-v1.4.0/docs/receiver-v1.4.0.md#direct)** · Install the verified wheel. Refresh guided settings or initialize the existing database, then restart your Receiver.
-- **[Cloud sync (Beta)](https://github.com/roian6/apple-health-ai-bridge/blob/receiver-v1.4.0/docs/receiver-v1.4.0.md#mailbox)** · On Mac, [verify the helper](https://github.com/roian6/apple-health-ai-bridge/blob/receiver-v1.4.0/docs/receiver-v1.4.0.md#verify-the-helper) before stopping the service. Replace the wheel and helper together. Restarting the service alone leaves the old helper in place.
+- **[Direct](https://github.com/roian6/apple-health-ai-bridge/blob/receiver-v1.4.0/docs/receiver-v1.4.0.md#upgrade-an-existing-receiver)** · Install the verified wheel. Refresh guided settings or initialize the existing database, then restart your Receiver.
+- **[Cloud sync (Beta)](https://github.com/roian6/apple-health-ai-bridge/blob/receiver-v1.4.0/docs/receiver-v1.4.0.md#upgrade-an-existing-receiver)** · On Mac, [verify the helper](https://github.com/roian6/apple-health-ai-bridge/blob/receiver-v1.4.0/docs/receiver-v1.4.0.md#verify-the-helper) before stopping the service. Replace the wheel and helper together. Restarting the service alone leaves the old helper in place.
 
-If you need to roll back after a database upgrade, restore the pre-upgrade backup before running the older version. Keep pending uploads on the phone.
+Restoring the pre-upgrade backup removes transfers confirmed since that backup. The phone may no longer have them queued. Before rolling back, stop receiving and save a private copy of the upgraded database. Restore the verified backup before running the older version.
 
 ## Limits and privacy
 
