@@ -353,29 +353,70 @@ def test_coordinated_app_change_must_advance_past_reserved_builds(
         assert error in result.stderr
 
 
-@pytest.mark.parametrize("change", ["product", "tests", "downgrade", "new", "protocol"])
+@pytest.mark.parametrize("path", ["ios/App.swift", "ios/Tests/Added.swift"])
+def test_receiver_pins_verified_app_despite_unreleased_ios_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    graph = with_checkpoint(release_graph(tmp_path, monkeypatch))
+    repo = graph.repo
+    (repo / path).parent.mkdir(exist_ok=True)
+    _ = (repo / path).write_text("// unreleased refactor\n")
+    graph = replace_target(graph, (graph.target,))
+    result = run_source(graph)
+    assert result.returncode == 0, result.stderr
+    source = TypeAdapter(dict[str, JsonValue]).validate_json(result.stdout)
+    assert source["source_tree"] == git_output(repo, "rev-parse", "HEAD^{tree}")
+    assert obj(source["compatibility_baseline"])["commit"] == git_output(
+        repo, "rev-parse", APP + "^{commit}"
+    )
+    checked = validate(graph, result.stdout)
+    assert checked.returncode == 0, checked.stderr
+
+
+@pytest.mark.parametrize("verified", [False, True])
+def test_receiver_drift_requires_proof_even_for_previous_app_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, verified: bool
+) -> None:
+    graph = release_graph(tmp_path, monkeypatch)
+    if verified:
+        graph = with_checkpoint(graph, version="1.1.1", build="50")
+    _ = (graph.repo / "ios/App.swift").write_text("// unreleased refactor\n")
+    graph = replace_target(graph, (graph.target,))
+    result = run_source(graph)
+    if not verified:
+        assert result.returncode == 1
+        assert "iOS source tree" in result.stderr
+        return
+    assert result.returncode == 0, result.stderr
+    source = TypeAdapter(dict[str, JsonValue]).validate_json(result.stdout)
+    assert obj(source["compatibility_baseline"])["tag"] == "ios-v1.1.1-build.50"
+    checked = validate(graph, result.stdout)
+    assert checked.returncode == 0, checked.stderr
+
+
+@pytest.mark.parametrize("change", ["downgrade", "new", "protocol", "schema"])
 def test_receiver_rejects_unverified_component_changes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
 ) -> None:
     graph = with_checkpoint(release_graph(tmp_path, monkeypatch))
-    repo = graph.repo
-    if change in {"product", "tests"}:
-        path = repo / (
-            "ios/App.swift" if change == "product" else "ios/Tests/Added.swift"
+    version, build, batch = {
+        "downgrade": ("1.1.1", "50", "1.0.0"),
+        "new": ("1.1.2", "57", "1.0.0"),
+        "protocol": ("1.1.2", "56", "1.0.1"),
+        "schema": ("1.1.2", "56", "1.0.0"),
+    }[change]
+    write_release_tree(
+        graph.repo, ReleaseTree("1.1.4", TAG, "receiver", version, build, batch)
+    )
+    if change == "downgrade":
+        (graph.repo / "ios/App.swift").unlink()
+    if change == "schema":
+        index = graph.repo / "component-versions.json"
+        _ = index.write_text(
+            index.read_text().replace(
+                "health_bridge.batch.v1", "health_bridge.batch.v2"
+            )
         )
-        path.parent.mkdir(exist_ok=True)
-        _ = path.write_text("// changed\n")
-    else:
-        version, build, batch = {
-            "downgrade": ("1.1.1", "50", "1.0.0"),
-            "new": ("1.1.2", "57", "1.0.0"),
-            "protocol": ("1.1.2", "56", "1.0.1"),
-        }[change]
-        write_release_tree(
-            repo, ReleaseTree("1.1.4", TAG, "receiver", version, build, batch)
-        )
-        if change == "downgrade":
-            (repo / "ios/App.swift").unlink()
     graph = replace_target(graph, (graph.target,))
     result = run_source(graph)
     assert result.returncode == 1, result.stdout
@@ -448,14 +489,15 @@ def test_receiver_requires_exact_signed_checkpoint_proof(
 def test_download_rechecks_independent_ios_pin_before_extraction(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    packet = build_packet(
-        tmp_path, sign_candidate(with_checkpoint(release_graph(tmp_path, monkeypatch)))
-    )
+    graph = with_checkpoint(release_graph(tmp_path, monkeypatch))
+    _ = (graph.repo / "ios/App.swift").write_text("// unreleased refactor\n")
+    graph = replace_target(graph, (graph.target,))
+    packet = build_packet(tmp_path, sign_candidate(graph))
     graph = packet.graph
     for state in ("original", "moved"):
         if state == "moved":
             _ = publish_checkpoint(
-                graph, APP, git_output(graph.repo, "rev-parse", "HEAD^")
+                graph, APP, git_output(graph.repo, "rev-parse", APP + "^{commit}")
             )
         output = tmp_path / state
         result = download(

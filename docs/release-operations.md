@@ -19,9 +19,11 @@ Before merging, run `uv run python scripts/release_tools.py version-summary --re
 For a Receiver-only release or coordinated protocol change that reuses an app, check these entries in the candidate source receipt.
 
 - `baseline` pins the latest published stable Receiver by release ID, tag, signed tag object and commit. `baseline_commit` stays on that Receiver. It supplies the version and Batch Protocol baseline.
-- `compatibility_baseline` pins the later signed iOS tag, tag object and commit with a null release ID. When no newer eligible checkpoint exists, the field is null and the previous Receiver supplies the app reference as well.
+- `compatibility_baseline` pins the verified iOS tag, tag object and commit with a null release ID. When the field is null, the previous Receiver supplies the app identity and source tree.
 
-Qualification checks the exact iOS tag push and successful Python and Swift jobs. In the split Python workflow, the worker must pass `Verify iOS checkpoint tag` and the required aggregate must pass `Verify required result` on the same run, attempt and commit. Older combined jobs carry the tag proof directly. The checkpoint must name the published Receiver and preserve its protocol. Compare the entire `ios/` tree, including tests, with the pinned source. For drift, restore the verified tree or qualify the changed app separately. Use a coordinated release when shipping a new app or protocol together with the Receiver.
+Qualification checks the exact iOS tag push and successful Python and Swift jobs. In the split Python workflow, the worker must pass `Verify iOS checkpoint tag` and the required aggregate must pass `Verify required result` on the same run, attempt and commit. Older combined jobs carry the tag proof directly.
+
+For a Receiver-only release, select the latest verified newer app checkpoint for the published Receiver or retain its existing app identity. Reverify a retained independent checkpoint against the same Batch Protocol. The checkpoint identifies the compatible app even when the Receiver commit includes unreleased iOS work. Check the Receiver against the existing Batch, pairing and delivery contracts. Keep the full source checks on the Receiver commit. Without an independent pin, the entire `ios/` tree must match the previous Receiver.
 
 For a coordinated protocol change, select the latest compatible app against the published Receiver and its existing protocol before evaluating the new protocol. Keep the entire verified app tree unchanged when reusing a build.
 
