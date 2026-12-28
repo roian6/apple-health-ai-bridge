@@ -18,7 +18,7 @@ def synthetic_release_base(repo: Path, branch: str) -> str:
     _ = git_output(repo, "config", "core.hooksPath", str(repo / ".git/hooks"))
     write_release_tree(
         repo,
-        ReleaseTree("1.1.3", "receiver-v1.1.3", "receiver", "1.1.1", "50", "1.0.0"),
+        ReleaseTree("1.1.3", "receiver-v1.1.3", "coordinated", "1.1.1", "50", "1.0.0"),
     )
     base = commit_release_tree(repo, "synthetic published receiver baseline")
     _ = git_output(

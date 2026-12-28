@@ -515,11 +515,18 @@ def receiver_compatibility(
 ) -> Baseline | None:
     previous = components_at(repo, receiver.commit)
     checkpoints = checkpoint_refs(repo, policy)
+    # Reverify a retained app pin even when it predates the last Receiver.
+    eligible = {
+        name: ref
+        for name, ref in checkpoints.items()
+        if ios_identity(name) > ios_identity(previous.ios_tag)
+        or name == previous.ios_tag == candidate.ios_tag
+    }
     for checkpoint, app in verified_checkpoints(
         repo,
         policy,
-        checkpoints,
-        after=previous.ios_tag,
+        eligible,
+        after=None,
         published_app=candidate.ios_tag if published else None,
     ):
         verified_merge_commit(repo, checkpoint.commit)
@@ -530,9 +537,9 @@ def receiver_compatibility(
         ):
             message = "invalid independent iOS checkpoint source or components"
             raise ReleaseError(message)
+        newer = app.receiver_tag == receiver.tag and app.ios_build > previous.ios_build
         if (
-            app.receiver_tag == receiver.tag
-            and app.ios_build > previous.ios_build
+            (newer or app.ios_tag == previous.ios_tag)
             and app.batch_schema_id == previous.batch_schema_id
             and app.batch_version == previous.batch_version
         ):
@@ -555,19 +562,45 @@ def receiver_compatibility(
         or candidate.batch_version != previous.batch_version
     ):
         message = (
-            "receiver scope must preserve verified iOS source, build and Batch Protocol"
+            "receiver scope must preserve verified iOS identity and Batch Protocol"
         )
         raise ReleaseError(message)
-    verify_ios_tree(repo, (checkpoint or receiver).commit)
+    if checkpoint is None:
+        verify_published_app_tree(repo, receiver, previous)
+    elif candidate.release_scope == "coordinated":
+        verify_ios_tree(repo, checkpoint.commit)
     return checkpoint
+
+
+def verify_published_app_tree(
+    repo: Path, receiver: Baseline, previous: ComponentSnapshot
+) -> None:
+    """Trace an unpinned app back to the signed release that shipped its tree."""
+    verify_ios_tree(repo, receiver.commit)
+    tree = git(repo, "rev-parse", f"{receiver.commit}:ios")
+    while previous.release_scope == "receiver":
+        version = parse_receiver_release_tag(previous.receiver_tag).version.as_tuple()
+        earlier = published_receiver(repo, before=version)
+        app = components_at(repo, earlier.commit)
+        if (
+            app.ios_tag != previous.ios_tag
+            or app.batch_schema_id != previous.batch_schema_id
+            or app.batch_version != previous.batch_version
+            or git(repo, "rev-parse", f"{earlier.commit}:ios") != tree
+        ):
+            message = (
+                "reusing this build requires its verified independent iOS checkpoint"
+            )
+            raise ReleaseError(message)
+        previous = app
+    if previous.release_scope != "coordinated":
+        message = "published Receiver did not establish the app source"
+        raise ReleaseError(message)
 
 
 def verify_ios_tree(repo: Path, reference: str) -> None:
     if git(repo, "rev-parse", f"{reference}:ios") != git(repo, "rev-parse", "HEAD:ios"):
-        message = (
-            "receiver scope and coordinated releases reusing an app build "
-            "must preserve the verified iOS source tree"
-        )
+        message = "reusing this build requires the verified iOS source tree"
         raise ReleaseError(message)
 
 
