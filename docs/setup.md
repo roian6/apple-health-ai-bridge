@@ -18,6 +18,8 @@ On the computer that will store your records, choose **one** command. Both work 
 brew install roian6/tap/health-bridge
 ```
 
+On Apple silicon Macs and Linux, run `brew tap roian6/tap && brew trust --formula roian6/tap/health-bridge` before installing if Homebrew requires third-party tap approval (use `uv` on Intel Macs).
+
 **[PyPI](https://pypi.org/project/apple-health-ai-bridge/) with [uv](https://docs.astral.sh/uv/)**
 
 ```bash
