@@ -9,10 +9,7 @@
     <a href="https://glama.ai/mcp/servers/roian6/apple-health-ai-bridge"><img src="https://glama.ai/mcp/servers/roian6/apple-health-ai-bridge/badges/score.svg" alt="Glama tool quality and maintenance" width="110" height="20"></a>
   </p>
   <p>
-    <a href="#get-started"><strong>Quickstart</strong></a> ·
-    <a href="docs/examples/weekly-review.md">Examples</a> ·
-    <a href="https://healthbridge.chanhyo.dev/">Website</a> ·
-    <a href="https://healthbridge.chanhyo.dev/discord/">Discord</a>
+    <a href="#get-started"><strong>Start</strong></a> · <a href="docs/examples/weekly-review.md">Example</a> · <a href="https://healthbridge.chanhyo.dev/">Site</a> · <a href="https://healthbridge.chanhyo.dev/discord/">Discord</a>
   </p>
   <p>
     <a href="https://apps.apple.com/us/app/health-bridge-for-ai/id6786152806"><img src="https://developer.apple.com/assets/elements/badges/download-on-the-app-store.svg" alt="Download on the App Store" height="40"></a>
@@ -29,31 +26,45 @@ Switch AI assistants anytime without moving your data or pairing your phone agai
 
 ## Get started
 
-Requires an **iPhone (iOS 18+)** and a **macOS or Linux computer**. Native Windows is unsupported.
+Install [Health Bridge for AI](https://apps.apple.com/us/app/health-bridge-for-ai/id6786152806) on your **iPhone (iOS 18+)**. Guided setup runs on a **macOS or Linux computer** with Node.js 22+.
 
-1. Install [Health Bridge for AI](https://apps.apple.com/us/app/health-bridge-for-ai/id6786152806) on your iPhone, then [install the receiver](docs/setup.md#install-the-receiver) on your computer (`uv` for installation and Node.js 22+ for interactive screens).
+1. **[Install the receiver](docs/setup.md#install-the-receiver)** on your computer. Choose one command.
 
-2. Choose a connection on your computer.
+   **Homebrew**
+
+   ```bash
+   brew install roian6/tap/health-bridge
+   ```
+
+   **PyPI with uv**
+
+   ```bash
+   uv tool install apple-health-ai-bridge
+   ```
+
+   For [Cloud sync (Beta)](docs/icloud-mailbox-service.md) on a Mac, also download the matching signed helper from [GitHub Releases](https://github.com/roian6/apple-health-ai-bridge/releases/latest).
+
+2. **Pair your iPhone.** Run setup and choose a connection.
 
    ```bash
    health-bridge setup
    ```
 
-   | Connection mode | Best for | How it works |
-   | --- | --- | --- |
-   | Direct connection | Sync at home or away | Tailscale Serve or another private HTTPS route |
-   | Home Wi-Fi only | Quick setup on a trusted LAN | Local HTTP on your home network |
-   | [Cloud sync (Beta)](docs/icloud-mailbox-service.md) | Mac without networking setup | iCloud Drive via the same Apple Account (macOS helper) |
+   | Connection | When to use it |
+   | --- | --- |
+   | Direct connection | At home or away over Tailscale Serve or another private HTTPS route |
+   | Home Wi-Fi only | On a trusted home network over unencrypted HTTP |
+   | Cloud sync (Beta) | On a Mac with iCloud Drive and the same Apple Account as your iPhone |
 
-   Scan the QR code with iPhone Camera to pair, pick what to share, and tap **Sync Now** (enable **Automatic Sync** for background updates).
+   Scan the QR code with iPhone Camera. Tap **Connect**, choose what to share, then tap **Sync Now**. Turn on **Automatic Sync** for background updates.
 
-3. Verify the receiver is healthy and check **Last transfer confirmed** on your iPhone.
+3. **Check the first sync.** Run this on your computer and look for **Last transfer confirmed** on your iPhone.
 
    ```bash
    health-bridge doctor
    ```
 
-4. Pick a [local client](#choose-your-ai) below, reload the app, and [ask your first question](docs/setup.md#ask-your-first-question).
+4. **Connect your AI.** Pick a [local client](#choose-your-ai), reload the app, and [ask your first question](docs/setup.md#ask-your-first-question).
 
    ```bash
    health-bridge connect

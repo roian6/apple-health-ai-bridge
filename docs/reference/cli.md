@@ -1,6 +1,6 @@
 # CLI reference
 
-Install `health-bridge` using the [verified installation guide](../setup.md).
+[Install `health-bridge`](../setup.md#install-the-receiver) with Homebrew, uv or a verified GitHub release.
 On the receiver computer, run `health-bridge setup` to pair your iPhone, then
 `health-bridge doctor` to check receiving. Use `health-bridge connect`
 separately to grant a local AI client read access. Use `health-bridge devices`
@@ -8,8 +8,7 @@ to review paired phones.
 
 Interactive screens require Node.js 22 or newer. The [setup flags](#flag-based-setup),
 noninteractive profile commands, `--json` output, queries and stdio MCP work
-without Node. Use the installed wheel for the guided screens. For development
-in a source checkout, prefix commands with `uv run`. `--version` prints the
+without Node. In a source checkout, prefix commands with `uv run`. `--version` prints the
 installed version. `--help` on any command or group lists its current options
 without performing the operation.
 
@@ -26,7 +25,7 @@ Keep command output private because it can include local filenames.
 
 | Command | Options | What happens |
 | --- | --- | --- |
-| `health-bridge update` | Optional `--apply`, `--json` | Review the installed receiver and refresh managed service and client settings after a verified wheel upgrade. |
+| `health-bridge update` | Optional `--apply`, `--json` | Review the installed receiver and refresh managed service and client settings after an upgrade. |
 | `health-bridge uninstall` | Optional `--apply`, `--json` | Review the components the CLI can safely remove. Keep local records and paired phone keys. |
 
 In an interactive terminal, review the plan and explicitly confirm any changes. For a
@@ -35,7 +34,7 @@ read-only preview, run `health-bridge update --json` or
 preview. A script must supply `--apply` to make changes. You can combine
 `--apply` with `--json`. Recheck the plan if settings change.
 
-**Update.** [Verify and install the new wheel](../setup.md#upgrade-the-receiver)
+**Update.** [Upgrade the receiver](../setup.md#upgrade-the-receiver)
 first. The command uses the installed executable. It never downloads or
 installs a package, changes `PATH`, replaces the signed Mac helper or
 downgrades the database. It checks saved references against ownership

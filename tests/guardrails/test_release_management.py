@@ -1237,14 +1237,19 @@ def test_install_commands_require_one_verified_local_wheel() -> None:
     assert "(docs/setup.md#upgrade-the-receiver)" in readme
     assert "(setup.md#upgrade-the-receiver)" in mailbox
     assert "## Upgrade the Receiver" in setup
-    assert "uv tool install" not in readme
     wheel = '"./apple_health_ai_bridge-${version:?Set version}-py3-none-any.whl"'
     fresh, upgrade = setup.split("## Upgrade the Receiver", 1)
     standard, verified = fresh.split("## Verify the Receiver release", 1)
-    for path in (standard, verified):
-        assert re.findall(r"uv tool install (.+)", path) == [f"{wheel} &&"]
+    commands = [
+        "brew install roian6/tap/health-bridge",
+        "uv tool install apple-health-ai-bridge",
+    ]
+    for guide in (readme, standard):
+        assert re.findall(r"(?:brew|uv tool) install .+", guide) == commands
+        for command in commands:
+            assert f"```bash\n{command}\n```" in guide.replace("\n   ", "\n")
+    assert re.findall(r"uv tool install (.+)", verified) == [f"{wheel} &&"]
     assert re.findall(r"uv tool install (.+)", upgrade) == [f"--force {wheel} &&"]
-    assert "SHA256SUMS | shasum -a 256 -c - &&\n  uv tool install" in standard
     assert verified.index("SHA256SUMS") < verified.index("uv tool install")
     portable = "(icloud-mailbox-service.md#verify-published-release-provenance)"
     assert verified.index(portable) < verified.index("uv tool install")
@@ -1358,6 +1363,8 @@ def test_versioned_setup_links_to_matching_mailbox_release_assets() -> None:
 @pytest.mark.parametrize("guide", ["setup.md", "icloud-mailbox-service.md"])
 def test_versioned_guide_links_published_release_before_commands(guide: str) -> None:
     document = (ROOT / "docs" / guide).read_text(encoding="utf-8")
+    if guide == "setup.md":
+        document = document.split("## Verify the Receiver release", 1)[1]
     release_link = f"({LATEST_RELEASE})"
     assert document.index(release_link) < document.index("```bash\n")
     if guide == "icloud-mailbox-service.md":
