@@ -4,7 +4,29 @@
 
 Changes on `main` may be ahead of the published versions listed below.
 
-### iOS Companion 1.2.4 (64)
+## Receiver/CLI 1.4.0
+
+[Install or upgrade the Receiver](docs/receiver-v1.4.0.md) on your Mac or
+Linux computer. This release works with [Health Bridge for AI 1.2.4](https://apps.apple.com/us/app/health-bridge-for-ai/id6786152806)
+(build 64) on the App Store and keeps Batch Protocol `health_bridge.batch.v1`
+(`1.0.0`). Existing users can keep their database and iPhone pairing.
+
+- Run `health-bridge setup` to choose how your phone sends records, then
+  use `doctor` to check receiving and `devices` to review paired phones.
+  Scripts can use explicit flags and `--json` without an interactive terminal.
+- Use `connect` and `disconnect` to manage local AI access separately from
+  phone pairing. The [client guide](docs/clients.md) also explains why
+  Claude Duet and Gemini Agent cannot use the local connection directly.
+- After installing a new version, `update` can refresh saved settings.
+  `uninstall` lets you remove managed setup while keeping records and phone keys.
+- On Mac, `doctor` recognizes older custom Mailbox jobs without taking control
+  of them. A temporary SQLite file disappearing during a check no longer
+  causes a false alarm.
+- PyPI Trusted Publishing is configured for a separate publication step.
+  The [GitHub release](https://github.com/roian6/apple-health-ai-bridge/releases/tag/receiver-v1.4.0)
+  includes the matching signed Mac helper required for Cloud sync (Beta).
+
+## iOS Companion 1.2.4 (64)
 
 - Direct sync status stays steady between uploads and shows partial progress
   when work remains. Settings loads optional sync timings in the background
@@ -42,7 +64,7 @@ Changes on `main` may be ahead of the published versions listed below.
 Keep your existing Receiver/CLI `1.3.0` installation and pairing. Batch
 Protocol remains `health_bridge.batch.v1` (`1.0.0`).
 
-### iOS Companion 1.2.3 (58)
+## iOS Companion 1.2.3 (58)
 
 - With Encrypted iCloud Mailbox, tap **Sync Now** again after the Receiver
   confirms a transfer. In the same app session, sync can continue to Workouts
