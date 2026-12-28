@@ -144,6 +144,21 @@ test("device list hides cancelled mappings retained for removal", async () => {
   assert.deepEqual(lines, [devices[1]]);
 });
 
+test("interrupted Direct setup offers verification before device access", async () => {
+  const setup = "'/opt/Bridge CLI/health-bridge' setup";
+  for (const mode of ["devices", "add", "remove"]) {
+    const lines = [];
+    const ui = { warn: line => lines.push(line), nextStep: (...rows) => lines.push(...rows), end: (_, code) => code };
+    const check = op => {
+      assert.equal(op, "devices");
+      return { state: "verification_pending", devices: [], snapshot: "" };
+    };
+    const adding = mode === "add";
+    assert.equal(await deviceScreen(mode, adding ? setup : "", ui, check, {}, adding ? "health-bridge devices add" : setup), 1);
+    assert.deepEqual(lines, ["Setup was interrupted.", "Run setup to finish route verification.", setup]);
+  }
+});
+
 test("empty device lists suggest the resolved setup command", async () => {
   const lines = [];
   const ui = { info: line => lines.push(line), nextStep: (...rows) => lines.push(...rows), end: (_, code) => code };

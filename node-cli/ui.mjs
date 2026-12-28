@@ -187,6 +187,11 @@ function prompts(signal, resume, mode, check) {
 
 export async function deviceScreen(mode, id, ui, check, session, resume) {
   const view = await check("devices");
+  if (view.state === "verification_pending") {
+    ui.warn("Setup was interrupted.");
+    ui.nextStep("Run setup to finish route verification.", mode === "add" ? id : resume);
+    return ui.end("No changes made.", 1);
+  }
   if (view.state === "unavailable") {
     ui.warn("Cannot read the receiver. Run health-bridge doctor.");
     return ui.end("Check the receiver.", 1);

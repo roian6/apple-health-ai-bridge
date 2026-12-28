@@ -219,6 +219,17 @@ database managed separately. A missing explicit path, unsafe or busy database,
 or unverifiable installation exits 1. Keep existing locks and write logs intact
 and retry when writes finish.
 
+On macOS, `doctor` can recognize a running external Mailbox LaunchAgent
+with explicit database and mailbox paths. The `external_mailbox_running`
+service status confirms only that the job is running. The CLI leaves the
+job and its database alone. Review the [Mailbox upgrade guide](../icloud-mailbox-service.md#upgrade-or-reconfigure)
+with the job's owner before changing the installation.
+
+If Direct setup was interrupted, `doctor` may already count a paired phone
+while `devices` reports `verification_pending` and exits 1. Run
+`health-bridge setup` to finish verifying the route, then run
+`health-bridge devices` again.
+
 Interactive terminals can show a guided summary with Node.js 22 or newer.
 Plain text and `--json` work without Node. JSON schema version 1 includes
 `schema_version`, `installation`, `database`, `service`, `heartbeat_age_seconds`,

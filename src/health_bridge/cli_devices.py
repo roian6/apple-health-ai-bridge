@@ -120,6 +120,16 @@ def manage_devices(inputs: DeviceList) -> Devices:
         source = inspect_installation()
         if source.state == State.FRESH:
             return Devices("fresh")
+        record = source.installation
+        if (
+            source.state == State.INTERRUPTED
+            and not isinstance(inputs, RemoveDevice)
+            and record
+            and not record.removing
+            and record.transport == "direct"
+            and record.receiving
+        ):
+            return Devices("verification_pending")
         if source.state not in (State.SAVED, State.UNOWNED):
             return Devices("unavailable")
         if isinstance(inputs, RemoveDevice):
@@ -151,6 +161,11 @@ def _list(*, as_json: bool) -> None:
                 }
             )
         )
+    elif view.state == "verification_pending":
+        typer.echo(
+            "Setup paused. Run health-bridge setup to finish route verification.",
+            err=True,
+        )
     elif view.state == "unavailable":
         typer.echo("Cannot read the receiver. Run health-bridge doctor.", err=True)
     elif not rows:
@@ -164,7 +179,7 @@ def _list(*, as_json: bool) -> None:
     else:
         for d in rows:
             typer.echo(f"{d.label.strip() or 'iPhone'}  ({d.id})")
-    if view.state == "unavailable":
+    if view.state in {"unavailable", "verification_pending"}:
         raise typer.Exit(1)
 
 

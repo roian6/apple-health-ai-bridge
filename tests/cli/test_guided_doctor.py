@@ -6,10 +6,12 @@ import sys
 import sysconfig
 import time
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from pydantic import TypeAdapter
 
+from health_bridge import cli_doctor
 from health_bridge.cli_doctor import diagnose, presentation
 from health_bridge.cli_installation import (
     RECORD,
@@ -150,6 +152,28 @@ def test_unowned_receiver_and_pre_origin_history(home: Path) -> None:
     plain = run(home).stdout
     assert "Managed outside this CLI" in plain
     assert "health-bridge doctor" not in plain
+    assert tree(home) == before
+
+
+def test_external_mailbox_reports_only_process_evidence(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli_doctor, "external_mailbox_running", Mock(return_value=True))
+    connect = Mock(side_effect=AssertionError)
+    monkeypatch.setattr(cli_doctor, "connect_query_database", connect)
+    assert not list(home.iterdir())
+    assert diagnose().service == "external_mailbox_running"
+    assert not list(home.iterdir())
+    initialize_database(inspect_installation().db)
+    before = tree(home)
+    view = presentation(None)
+    assert "external Mailbox LaunchAgent is running" in view["headline"]
+    assert "upgrade-or-reconfigure" in view["hint"]
+    assert view["details"] == []
+    assert view["command"] == ""
+    assert str(home) not in str(view)
+    assert diagnose().database == "unverified"
+    connect.assert_not_called()
     assert tree(home) == before
 
 

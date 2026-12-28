@@ -56,6 +56,8 @@ export function decode(bytes, code, operation, version) {
         https_port === 8443 && phone_verified === false && matches({ result })) return result;
   } else if (["devices", "remove_device"].includes(operation)) {
     const { state, devices, snapshot } = frame?.result ?? {};
+    if (operation === "devices" && state === "verification_pending" &&
+        matches({ result: { state, devices: [], snapshot: "" } })) return frame.result;
     if (["owned", "external", "fresh", "removed", "unavailable", "declined", "changed", "missing"].includes(state) &&
         hash(snapshot) && Array.isArray(devices) && devices.every(d => safe(d?.id) && /^[0-9a-f]{12}$/.test(d.id) &&
         safe(d.label) && typeof d.active === "boolean")) {
