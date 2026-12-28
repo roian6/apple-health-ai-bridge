@@ -127,11 +127,11 @@ def replace_target(graph: ReleaseGraph, parents: tuple[str, ...]) -> ReleaseGrap
         "tag",
         "-f",
         "-a",
-        TAG,
+        graph.tag,
         "-m",
         "synthetic remote signature",
     )
-    tag_object = git_output(graph.repo, "rev-parse", TAG)
+    tag_object = git_output(graph.repo, "rev-parse", graph.tag)
     payload = (
         graph.transport.read_text()
         .replace(graph.target, target)
