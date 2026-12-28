@@ -89,7 +89,7 @@ def _protect_database_file(
     fd = open_database_lock_fd(path, create=create, optional_sidecar=optional_sidecar)
     try:
         entry = os.fstat(fd)
-        require_path_identity(path, entry)
+        require_path_identity(path, entry, optional_sidecar=optional_sidecar)
         apply_private_file_mode(fd, path)
         return entry.st_dev, entry.st_ino
     finally:

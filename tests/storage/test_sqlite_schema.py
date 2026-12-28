@@ -954,6 +954,7 @@ def test_initialize_database_leaves_existing_parent_mode_unchanged(
     # Given
     existing_parent = tmp_path / "existing"
     existing_parent.mkdir(mode=0o750)
+    existing_parent.chmod(0o750)
     db_path = existing_parent / "test.sqlite"
 
     # When

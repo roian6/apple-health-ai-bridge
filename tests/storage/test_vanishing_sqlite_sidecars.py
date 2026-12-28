@@ -111,6 +111,61 @@ def test_real_commit_can_remove_opened_journal_but_cannot_replace_it(
         assert fetch_one_int(connection, "select count(*) from synthetic_race") == 1
 
 
+@pytest.mark.parametrize("suffix", ["-journal", "-wal", "-shm"])
+@pytest.mark.parametrize("unlink_at", ["open", "identity"])
+def test_unlinked_sidecar_still_visible_during_validation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    suffix: str,
+    unlink_at: str,
+) -> None:
+    db = tmp_path / "synthetic.sqlite"
+    initialize_database(db)
+    sidecar = Path(f"{db}{suffix}")
+    sidecar.touch(mode=0o600)
+    sidecar.chmod(0o640)
+    real_open, real_stat = os.open, Path.stat
+    opened: list[int] = []
+    observed = False
+
+    def capture_open(
+        path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        flags: int,
+        mode: int = 0o777,
+        *,
+        dir_fd: int | None = None,
+    ) -> int:
+        fd = real_open(path, flags, mode, dir_fd=dir_fd)
+        if path == sidecar:
+            opened.append(fd)
+            if unlink_at == "open":
+                sidecar.unlink()
+        return fd
+
+    def transient_stat(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        nonlocal observed
+        if path == sidecar and opened and not observed:
+            assert not follow_symlinks
+            if unlink_at == "identity":
+                sidecar.unlink()
+            # Model a lookup which found the inode before the unlink but
+            # sampled its link count afterwards.
+            current = os.fstat(opened[0])
+            assert current.st_nlink == 0
+            observed = True
+            return current
+        return real_stat(path, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(os, "open", capture_open)
+    monkeypatch.setattr(Path, "stat", transient_stat)
+    with connect_database(db) as connection:
+        (fd,) = opened
+        assert stat.S_IMODE(os.fstat(fd).st_mode) == 0o640
+        assert fetch_one_int(connection, "select 1") == 1
+    assert observed
+    assert not sidecar.exists()
+
+
 @pytest.mark.parametrize("kind", ["symlink", "hardlink", "fifo"])
 def test_present_invalid_sidecar_is_not_treated_as_vanished(
     tmp_path: Path, kind: Literal["symlink", "hardlink", "fifo"]

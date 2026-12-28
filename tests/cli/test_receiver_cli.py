@@ -841,6 +841,7 @@ def test_receiver_create_token_cli_rejects_symlink_secret_output_path(
     db_path = tmp_path / "receiver.sqlite"
     symlink_target = tmp_path / "target.json"
     _ = symlink_target.write_text("existing target\n", encoding="utf-8")
+    symlink_target.chmod(0o640)
     secret_path = tmp_path / "receiver-token.json"
     secret_path.symlink_to(symlink_target)
 
@@ -868,8 +869,9 @@ def test_receiver_create_token_cli_rejects_symlink_secret_output_path(
     assert result.returncode == 1
     assert result.stdout == ""
     assert "Failed to open private token output file" in result.stderr
+    assert secret_path.is_symlink()
     assert symlink_target.read_text(encoding="utf-8") == "existing target\n"
-    assert stat.S_IMODE(symlink_target.stat().st_mode) != 0o600
+    assert stat.S_IMODE(symlink_target.stat().st_mode) == 0o640
     assert not db_path.exists()
 
 
