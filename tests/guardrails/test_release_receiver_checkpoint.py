@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import pytest
@@ -25,7 +27,7 @@ from tests.guardrails.release_version_fixtures import (
 )
 from tests.guardrails.test_release_candidate import download, sign_candidate
 from tests.guardrails.test_release_candidate_packet import build_packet
-from tests.guardrails.test_release_maintenance_policy import run_source
+from tests.guardrails.test_release_maintenance_policy import publish_policy, run_source
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -143,7 +145,7 @@ def validate(graph: ReleaseGraph, source: str) -> CompletedProcess[str]:
         "--repo",
         str(graph.repo),
         "--tag",
-        TAG,
+        graph.tag,
         "--source-receipt",
         str(path),
     )
@@ -280,6 +282,126 @@ def test_receiver_rechecks_changed_checkpoint_object(
     validation = validate(graph, result.stdout)
     assert validation.returncode == 1
     assert "stale" in validation.stderr
+
+
+def following_receiver(graph: ReleaseGraph) -> ReleaseGraph:
+    """Publish the synthetic candidate and start a new PR retaining its app."""
+    previous = graph.read()
+    tag = "receiver-v1.1.5"
+    index = TypeAdapter(dict[str, JsonValue]).validate_json(
+        (graph.repo / "component-versions.json").read_bytes()
+    )
+    app = obj(index["ios_companion"])
+    write_release_tree(
+        graph.repo,
+        ReleaseTree(
+            "1.1.5",
+            tag,
+            "receiver",
+            str(app["marketing_version"]),
+            str(app["build"]),
+            "1.0.0",
+        ),
+    )
+    following = replace_target(replace(graph, tag=tag), (graph.target,))
+    payload = following.read()
+    prefix = PREFIX + "/git/ref/tags/"
+    payload[prefix + tag] = payload[prefix + TAG]
+    obj(payload[PREFIX + f"/git/tags/{following.tag_object}"])["tag"] = tag
+    for route in (prefix + TAG, PREFIX + f"/git/tags/{graph.tag_object}"):
+        payload[route] = previous[route]
+    releases = payload[PREFIX + "/releases?per_page=100&page=1"]
+    assert isinstance(releases, list)
+    releases.append(
+        {
+            "id": 4,
+            "tag_name": TAG,
+            "draft": False,
+            "prerelease": False,
+            "published_at": "2026-01-02T00:00:00Z",
+        }
+    )
+    following.write(payload)
+    return replace(following, base=graph.target)
+
+
+@pytest.fixture
+def retained_app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ReleaseGraph:
+    graph = with_checkpoint(release_graph(tmp_path, monkeypatch))
+    _ = (graph.repo / "ios/App.swift").write_text("// unreleased refactor\n")
+    graph = replace_target(graph, (graph.target,))
+    result = run_source(graph)
+    assert result.returncode == 0, result.stderr
+    return following_receiver(graph)
+
+
+def test_unchanged_receiver_chain_can_reuse_its_original_app_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    graph = following_receiver(release_graph(tmp_path, monkeypatch))
+    result = run_source(graph)
+    assert result.returncode == 0, result.stderr
+    source = TypeAdapter(dict[str, JsonValue]).validate_json(result.stdout)
+    assert source["compatibility_baseline"] is None
+    assert validate(graph, result.stdout).returncode == 0
+
+
+@pytest.mark.parametrize("restore", [False, True])
+def test_coordinated_reuse_checks_retained_app_source(
+    retained_app: ReleaseGraph, *, restore: bool
+) -> None:
+    graph = retained_app
+    if restore:
+        _ = git_output(graph.repo, "restore", "--source", APP, "--", "ios")
+    write_release_tree(
+        graph.repo,
+        ReleaseTree("1.1.5", graph.tag, "coordinated", "1.1.2", "56", "1.0.1"),
+    )
+    graph = replace_target(graph, (graph.target,))
+    result = run_source(graph)
+    if not restore:
+        assert result.returncode == 1
+        assert "iOS source tree" in result.stderr
+        return
+    assert result.returncode == 0, result.stderr
+    source = TypeAdapter(dict[str, JsonValue]).validate_json(result.stdout)
+    assert obj(source["compatibility_baseline"])["tag"] == APP
+    checked = validate(graph, result.stdout)
+    assert checked.returncode == 0, checked.stderr
+
+
+@pytest.mark.parametrize("failure", ["swift", "revoked", "missing"])
+def test_retained_app_cannot_fall_back_to_unreleased_tree(
+    retained_app: ReleaseGraph, failure: str
+) -> None:
+    graph = retained_app
+    first = run_source(graph)
+    assert first.returncode == 0, first.stderr
+    source = TypeAdapter(dict[str, JsonValue]).validate_json(first.stdout)
+    pin = obj(source["compatibility_baseline"])
+    assert pin["tag"] == APP
+    if failure == "revoked":
+        policy = TypeAdapter(dict[str, JsonValue]).validate_json(
+            (graph.repo / POLICY).read_bytes()
+        )
+        policy["revoked_tag_objects"] = [pin["tag_object"]]
+        graph = publish_policy(graph, json.dumps(policy))
+    else:
+        payload = graph.read()
+        if failure == "missing":
+            payload[REFS] = []
+        else:
+            route = (
+                f"{PREFIX}/actions/workflows/ios.yml/runs?head_sha={pin['commit']}"
+                "&event=push&per_page=100&page=1"
+            )
+            runs = obj(payload[route])["workflow_runs"]
+            assert isinstance(runs, list)
+            obj(runs[0])["conclusion"] = "failure"
+        graph.write(payload)
+    result = run_source(graph)
+    assert result.returncode == 1, result.stdout
+    assert "independent iOS checkpoint" in result.stderr
 
 
 @pytest.mark.parametrize("drift", [False, True])

@@ -520,10 +520,7 @@ def receiver_compatibility(
         name: ref
         for name, ref in checkpoints.items()
         if ios_identity(name) > ios_identity(previous.ios_tag)
-        or (
-            candidate.release_scope == "receiver"
-            and name == previous.ios_tag == candidate.ios_tag
-        )
+        or name == previous.ios_tag == candidate.ios_tag
     }
     for checkpoint, app in verified_checkpoints(
         repo,
@@ -568,10 +565,37 @@ def receiver_compatibility(
             "receiver scope must preserve verified iOS identity and Batch Protocol"
         )
         raise ReleaseError(message)
-    # Only an independent, verified pin separates app source from Receiver source.
-    if candidate.release_scope != "receiver" or checkpoint is None:
-        verify_ios_tree(repo, (checkpoint or receiver).commit)
+    if checkpoint is None:
+        verify_published_app_tree(repo, receiver, previous)
+    elif candidate.release_scope == "coordinated":
+        verify_ios_tree(repo, checkpoint.commit)
     return checkpoint
+
+
+def verify_published_app_tree(
+    repo: Path, receiver: Baseline, previous: ComponentSnapshot
+) -> None:
+    """Trace an unpinned app back to the signed release that shipped its tree."""
+    verify_ios_tree(repo, receiver.commit)
+    tree = git(repo, "rev-parse", f"{receiver.commit}:ios")
+    while previous.release_scope == "receiver":
+        version = parse_receiver_release_tag(previous.receiver_tag).version.as_tuple()
+        earlier = published_receiver(repo, before=version)
+        app = components_at(repo, earlier.commit)
+        if (
+            app.ios_tag != previous.ios_tag
+            or app.batch_schema_id != previous.batch_schema_id
+            or app.batch_version != previous.batch_version
+            or git(repo, "rev-parse", f"{earlier.commit}:ios") != tree
+        ):
+            message = (
+                "reusing this build requires its verified independent iOS checkpoint"
+            )
+            raise ReleaseError(message)
+        previous = app
+    if previous.release_scope != "coordinated":
+        message = "published Receiver did not establish the app source"
+        raise ReleaseError(message)
 
 
 def verify_ios_tree(repo: Path, reference: str) -> None:
