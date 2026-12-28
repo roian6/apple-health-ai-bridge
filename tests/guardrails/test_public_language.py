@@ -221,48 +221,40 @@ def test_package_metadata_connects_distribution_to_public_surfaces() -> None:
 def test_guided_installation_precedes_manual_routes() -> None:
     setup = Path("docs/setup.md").read_text(encoding="utf-8")
     prerequisites, install = setup.split("## Install the receiver\n", 1)
-    tools = {
-        "Standard install": ("uv", "Python 3.11", "Node.js 22", "shasum"),
-        "Full provenance verification": (
-            "Bash",
-            "Git",
-            "SSH",
-            "gh attestation verify",
-            "jq",
-        ),
-        "Cloud sync (Beta)": (
-            "Xcode",
-            "xcrun stapler",
-            "Apple Account",
-            "iCloud Drive",
-        ),
-    }
-    for label, required in tools.items():
-        row = next(
-            line
-            for line in prerequisites.splitlines()
-            if line.startswith(f"| {label} |")
-        )
-        for tool in required:
-            assert tool in row
-    assert 'export PATH="$HOME/.local/bin:$PATH"' in prerequisites
+    assert "Node.js 22" in prerequisites
+    assert "(reference/cli.md#flag-based-setup)" in prerequisites
     standard, full = install.split("## Verify the Receiver release\n", 1)
-    assert "### Option 1" in standard
-    assert "Option 2" in full
     assert "(#guided-setup)" in standard
-    for option in (standard, full.split("## Guided setup", 1)[0]):
-        assert (
-            option.index("SHA256SUMS")
-            < option.index("uv tool install")
-            < option.index("command -v health-bridge && health-bridge --version")
-            < option.index("`health-bridge --help` lists `doctor` and `connect`")
-        )
+    assert 'export PATH="$HOME/.local/bin:$PATH"' in standard
+    assert "Cloud sync (Beta)" in standard
+    assert "signed helper" in standard
+    assert (
+        "(icloud-mailbox-service.md#install-and-verify-the-signed-helper)" in standard
+    )
+    assert "same Apple Account" in standard
+    assert "iCloud Drive" in standard
+    assert "<summary>Verify and install a signed GitHub release</summary>" in standard
+    requirements = full.split("### Verify the signed tag", 1)[0]
+    for tool in (
+        "Python 3.11",
+        "uv",
+        "Bash",
+        "Git",
+        "SSH",
+        "shasum",
+        "gh attestation verify",
+        "jq",
+        "Xcode",
+        "xcrun stapler",
+    ):
+        assert tool in requirements
     steps = (
-        "Option 2",
         "### Verify the signed tag",
         "Release proof verified.",
-        "## Install and run core setup",
+        "### Install the verified wheel",
         'uv tool install "./apple_health_ai_bridge-',
+        "command -v health-bridge && health-bridge --version",
+        "</details>",
         "## Guided setup",
         "## Manage a guided installation",
         "## Upgrade the Receiver",
@@ -286,9 +278,9 @@ def test_guided_quickstart_checks_features_and_offers_a_direct_code() -> None:
     )
     hero = readme.split("</div>", 1)[0]
     assert [link.text.strip() for link in html_links(hero) if link.text.strip()] == [
-        "Quickstart",
-        "Examples",
-        "Website",
+        "Start",
+        "Example",
+        "Site",
         "Discord",
     ]
     quickstart, rest = readme.split("## Get started", 1)[1].split(
@@ -388,7 +380,7 @@ def test_onboarding_connects_a_private_receiver_to_an_existing_store() -> None:
         "Keep using the root path until both installed components support a prefix"
         in setup_guide
     )
-    assert "native Windows is not currently supported" in setup_guide
+    assert "Native Windows receivers are unsupported" in setup_guide
     assert "Numeric LAN IPs are supported" in setup_guide
     assert "scutil --get LocalHostName" in setup_guide
     assert "Local Network permission alert may fail" in setup_guide

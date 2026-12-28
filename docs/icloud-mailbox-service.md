@@ -8,9 +8,9 @@ a failed Direct connection.
 
 ## Guided setup on a Mac
 
-1. Check the [release requirements](#release-availability). Verify the signed
-   release and the matching helper on the Mac before installing anything.
-2. [Install the verified wheel](#install-the-verified-wheel-and-helper).
+1. [Download and verify the release and signed Mac helper](#install-and-verify-the-signed-helper).
+   If you already installed the receiver, match the release to `health-bridge --version`.
+2. If you haven't installed the receiver, [install the verified wheel](#install-the-verified-wheel-and-helper).
    Run `health-bridge setup` in an interactive terminal with Node.js 22 or
    newer. Select **Cloud sync (Beta)**. If asked, enter the folder containing
    the original verified helper zip and manifest. Review the helper
@@ -57,10 +57,10 @@ that developer-no-access boundary remains true.
 
 The [latest Receiver/CLI release](https://github.com/roian6/apple-health-ai-bridge/releases/latest)
 contains the IPC publication boundary and its matching signed, notarized helper.
-Use the exact eight-asset packet from that release. All installations require
-the [portable proof checks](#verify-published-release-provenance). Mailbox
-also requires [helper verification on macOS](#verify-the-helper-on-macos)
-before installing the wheel or stopping an existing service.
+Use all eight files from the same release. For Cloud sync, complete the
+[portable proof checks](#verify-published-release-provenance) and
+[helper verification on macOS](#verify-the-helper-on-macos) before installing
+the helper or stopping an existing service.
 
 Receiver/CLI `1.2.0` and its helper use the legacy file handoff and are not an
 IPC-qualified pair. Do not mix wheels and helpers from different releases,
@@ -84,7 +84,7 @@ does not silently download them:
 - `receiver-final-provenance.intoto.jsonl`.
 
 Do not extract the helper zip yourself. For Mailbox, verify the exact release
-asset set and native proofs below before installing the wheel or helper.
+asset set and native proofs below before installing the helper.
 
 The expected final result is `{"code": "ready"}`. Structural `verify` is
 available on non-macOS hosts for synthetic or downloaded packets. Installation
@@ -253,12 +253,12 @@ files unchanged and continue in the same shell with the appropriate steps.
 ## Install the verified wheel and helper
 
 For a first installation only, require `helper distribution verified` from the
-[macOS helper check](#verify-the-helper-on-macos) before installing the wheel.
+[macOS helper check](#verify-the-helper-on-macos) before installing the helper.
 Use the same `version` set by that check. Stop if any command fails.
 
-Install the verified wheel in the current asset directory. Check the
-[tool directory on PATH](setup.md#install-and-run-core-setup) and confirm
-the printed version matches the selected release.
+If Homebrew or uv already installed the matching receiver, skip the wheel
+install and continue to guided or manual setup below. Otherwise, install
+the verified wheel from the current asset directory and check the version.
 
 ```bash
 : "${version:?Run the macOS helper check first}"
@@ -509,7 +509,7 @@ retried. Empty owner-only recovery markers and directories may remain.
 For a [verified Receiver upgrade](setup.md#upgrade-the-receiver), follow
 [Replace the installed helper](#replace-the-installed-helper). If you chose
 Cloud sync in guided setup, keep the original LaunchAgent files in place.
-After you install the verified wheel and matching helper, `health-bridge update`
+After you update the receiver and its matching helper, `health-bridge update`
 uses the saved configuration to refresh the service and client paths. It does
 not download a wheel or replace the helper. If you already replaced the service
 manually, guided setup cannot verify that generation. Leave it in place and
@@ -603,8 +603,9 @@ copy a live database. If you cannot verify the backup, stop here and leave the
 Receiver stopped. Keep the verified pre-upgrade backup for rollback; a copy
 made after schema migration is not a pre-upgrade backup.
 
-Update the Receiver/CLI from the verified matching wheel before checking
-the helper with the installed CLI:
+Update the Receiver/CLI before checking the helper. For Homebrew, upgrade
+the formula and confirm that `health-bridge --version` matches the verified
+release. For uv, install the verified wheel from the asset directory.
 
 ```bash
 : "${version:?Set the verified matching release version}"

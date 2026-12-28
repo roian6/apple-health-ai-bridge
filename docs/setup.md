@@ -1,55 +1,56 @@
 # Set up Apple Health AI Bridge
 
-Start on the computer that will store your records. [Install the receiver](#install-the-receiver), then [pair your iPhone](#guided-setup). You can connect an AI client later.
-
-Already using the bridge? [Upgrade the Receiver](#upgrade-the-receiver) to keep your current database and pairing. If you manage your own service, see [Direct route details](#what-the-receiver-url-means) and [flag-based setup](#set-up-direct-with-flags).
+Already syncing? [Upgrade the receiver](#upgrade-the-receiver) to keep your database and pairing.
 
 ## Before you start
 
-Install [Health Bridge for AI from the App Store](https://apps.apple.com/us/app/health-bridge-for-ai/id6786152806) on an iPhone running iOS 18 or later. [TestFlight](https://testflight.apple.com/join/GF4dbSEV) is a separate beta channel. Advanced users can follow the [self-build guide](self-build.md).
-
-Open the [latest Receiver/CLI release](https://github.com/roian6/apple-health-ai-bridge/releases/latest). Check its compatibility notes against your installed iPhone app version and build and Batch Protocol `health_bridge.batch.v1`. A compatible iOS checkpoint can precede App Store availability. Keep using the root path until both installed components support a prefix.
-
-Use a macOS or Linux computer with a private local disk. For the receiver, native Windows is not currently supported.
-
-| Install path | What you need |
-| --- | --- |
-| Standard install | [`uv`](https://docs.astral.sh/uv/), Python 3.11+, `shasum` and an interactive terminal with Node.js 22+ for guided screens |
-| Full provenance verification | Standard tools plus Bash, Git with SSH signature support, an authenticated GitHub CLI with `gh attestation verify` and `jq` |
-| Cloud sync (Beta) | Full verification on macOS with Xcode and `xcrun stapler` for the signed helper, plus the same Apple Account and iCloud Drive on both devices |
-
-[Explicit flags](reference/cli.md#flag-based-setup), JSON output and MCP work without Node.js.
-
-If `uv` warns that its tool directory is missing from `PATH`, follow its instructions. For the default location, use `export PATH="$HOME/.local/bin:$PATH"` in this shell. For future sessions, add that line to your shell startup file and open a new terminal.
+- **iPhone** · Install [Health Bridge for AI](https://apps.apple.com/us/app/health-bridge-for-ai/id6786152806) on iOS 18 or later. You can also [join the TestFlight beta](https://testflight.apple.com/join/GF4dbSEV) or [build the app yourself](self-build.md).
+- **Computer** · Use a Mac or Linux computer with a private local disk. Native Windows receivers are unsupported.
+- **Guided setup** · Use an interactive terminal with [Node.js 22 or newer](https://nodejs.org/). [Setup flags](reference/cli.md#flag-based-setup), JSON output and MCP work without Node.js.
 
 ## Install the receiver
 
-For a new Direct or Home Wi-Fi installation, choose one of the two options below. The standard check compares your download with the published checksum. To authenticate the release and its build, or to use Cloud sync (Beta), go straight to [Option 2](#verify-the-receiver-release).
+On the computer that will store your records, choose **one** command. Both work on macOS and Linux.
 
-### Option 1 · Standard install with a SHA-256 check
-
-Download `apple_health_ai_bridge-<VERSION>-py3-none-any.whl` and `SHA256SUMS` from the same [Receiver/CLI release](https://github.com/roian6/apple-health-ai-bridge/releases/latest) into a new private folder. Open a terminal there. Replace `<VERSION>` with the numeric part of the release tag, without `receiver-v`.
+**[Homebrew](https://brew.sh/)**
 
 ```bash
-version='<VERSION>' &&
-  printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' &&
-  pattern=$(printf '%s' "$version" | sed 's/[.]/[.]/g') &&
-  grep -E "^[0-9a-f]{64}  apple_health_ai_bridge-${pattern}-py3-none-any[.]whl$" SHA256SUMS | shasum -a 256 -c - &&
-  uv tool install "./apple_health_ai_bridge-${version:?Set version}-py3-none-any.whl" &&
-  command -v health-bridge && health-bridge --version
+brew install roian6/tap/health-bridge
 ```
 
-Stop unless the selected wheel prints `OK` and the executable path and version match your installation. If the command is missing, [check your PATH](#before-you-start). Confirm `health-bridge --help` lists `doctor` and `connect`. If either is missing, follow your release’s guide in `docs/`. Otherwise, skip to [Guided setup](#guided-setup).
+On Apple silicon Macs and Linux, run `brew tap roian6/tap && brew trust --formula roian6/tap/health-bridge` before installing if Homebrew requires third-party tap approval (use `uv` on Intel Macs).
+
+**[PyPI](https://pypi.org/project/apple-health-ai-bridge/) with [uv](https://docs.astral.sh/uv/)**
+
+```bash
+uv tool install apple-health-ai-bridge
+```
+
+For Direct or Home Wi-Fi, continue to [guided setup](#guided-setup).
+
+**Cloud sync (Beta) on Mac** also needs the signed helper from [GitHub Releases](https://github.com/roian6/apple-health-ai-bridge/releases/latest). Match the release to `health-bridge --version` and [verify the helper](icloud-mailbox-service.md#install-and-verify-the-signed-helper) before pairing. Use iCloud Drive with the same Apple Account on both devices.
+
+<details>
+<summary>Command not found or using an older release?</summary>
+
+Run `command -v health-bridge && health-bridge --version` to check the installed copy. If you used uv with its default tool directory, add `export PATH="$HOME/.local/bin:$PATH"` to your shell startup file and open a new terminal.
+
+Confirm `health-bridge --help` lists `doctor` and `connect`. If either is missing, follow the guide in `docs/` linked from your release notes.
+
+</details>
+
+<details>
+<summary>Verify and install a signed GitHub release</summary>
 
 ## Verify the Receiver release
 
-**Option 2 · Full cryptographic and provenance verification**
+Verify the SSH-signed tag, both attestations and the checksums before installing. You'll need Python 3.11+, uv, Bash, Git with SSH signature support, `shasum`, `jq` and an authenticated GitHub CLI with `gh attestation verify`. Cloud sync also needs Xcode and `xcrun stapler` on macOS.
 
-Run the verification and install steps in the **same Bash session**.
+Check the [Receiver/CLI release notes](https://github.com/roian6/apple-health-ai-bridge/releases/latest) against the version and build on your iPhone and Batch Protocol `health_bridge.batch.v1`. Keep using the root path until both installed components support a prefix.
 
-Use the exact signed `receiver-v<VERSION>` tag from your selected release, even if a newer release appears. Follow its verification instructions. Stop on any mismatch. Never install from `main`.
+Use the exact signed `receiver-v<VERSION>` tag you selected. Run all steps in the **same Bash session** and stop on any mismatch.
 
-Download these eight files together, replacing `<VERSION>` with the numeric part of the tag. Direct and Home Wi-Fi also verify the helper files as part of the release, but never install them.
+Download these eight files together, replacing `<VERSION>` with the numeric part of the tag. Direct and Home Wi-Fi verify the helper files but never install them.
 
 - `apple_health_ai_bridge-<VERSION>-py3-none-any.whl`
 - `apple_health_ai_bridge-<VERSION>.tar.gz`
@@ -102,22 +103,22 @@ version="${tag#receiver-v}"
 - **New Cloud sync (Beta) installation.** [Verify the helper on macOS](icloud-mailbox-service.md#verify-the-helper-on-macos) before installing the wheel. Follow the [Mailbox installation guide](icloud-mailbox-service.md) for the matching helper and service.
 - **Existing installation.** Continue with [Upgrade the Receiver](#upgrade-the-receiver) to preserve your setup.
 
-## Install and run core setup
+### Install the verified wheel
 
-For a new Direct or Home Wi-Fi installation, install the verified wheel from `assets`. If you already installed this wheel, skip the install command.
+For a new Direct or Home Wi-Fi installation, install the verified wheel from `assets`. Skip this command if you already installed the receiver with Homebrew or uv.
 
 ```bash
 uv tool install "./apple_health_ai_bridge-${version:?Set version}-py3-none-any.whl" &&
   command -v health-bridge && health-bridge --version
 ```
 
-Check the executable path and version. If the path is missing or points to another installation, [check your PATH](#before-you-start) and rerun `command -v health-bridge && health-bridge --version`. Stop if the version differs from the verified release.
+Check that `health-bridge --version` matches the verified release before continuing.
 
-Confirm `health-bridge --help` lists `doctor` and `connect`. If either is missing, follow the guide in `docs/` linked from your release notes.
-
-For an installation you manage yourself, skip to [manual routes](#what-the-receiver-url-means) and [flag-based setup](#set-up-direct-with-flags).
+</details>
 
 ## Guided setup
+
+If you manage your own service, see [manual routes](#what-the-receiver-url-means) and [flag-based setup](#set-up-direct-with-flags).
 
 1. **Run `health-bridge setup`** in a terminal on that computer. Choose how your phone will send records. If you pause, run the same command again under the same account to continue.
 
@@ -149,7 +150,7 @@ While waiting for a scan, press **P** to pause or **R** for pairing options. Kee
 
 For a read-only preview without prompts, use `health-bridge update --json` or `health-bridge uninstall --json`. Add `--apply` only to carry out the reviewed changes.
 
-After removal, run `health-bridge setup` and choose **Restore receiving setup** to reuse the retained records and phones. The default is **Keep uninstalled for now**. If you reinstalled the verified wheel at a different path, you can confirm that change during restore or use `health-bridge update` to register it while keeping receiving uninstalled. Reconnect any AI clients separately. [Deleting local data](#remove-local-bridge-data) is a separate action.
+After removal, run `health-bridge setup` and choose **Restore receiving setup** to reuse the retained records and phones. The default is **Keep uninstalled for now**. If you reinstalled the receiver at a different path, you can confirm that change during restore or use `health-bridge update` to register it while keeping receiving uninstalled. Reconnect any AI clients separately. [Deleting local data](#remove-local-bridge-data) is a separate action.
 
 <a id="existing-users-conditional-receivercli-120-upgrade"></a>
 <a id="existing-users-receivercli-120-upgrade"></a>
@@ -160,15 +161,17 @@ After removal, run `health-bridge setup` and choose **Restore receiving setup** 
 Let pending transfers finish. Check your installed app version and build against the selected release notes. Keep your existing database, device credentials, pairing, and receiver route.
 
 1. Follow [Verify the Receiver release](#verify-the-receiver-release) and confirm compatibility with your signed iOS app build. Do not install from `main`, an unverified checkout, or an older helper. For Mailbox, complete the [macOS helper check](icloud-mailbox-service.md#verify-the-helper-on-macos) and require `helper distribution verified` before stopping the Receiver or removing the service.
-2. Record the exact database path and existing receiver launch configuration. Set `HEALTH_BRIDGE_DB` to the same database path. **For Mailbox**, follow [Replace the installed helper](icloud-mailbox-service.md#replace-the-installed-helper) through service restoration. That procedure covers stopping the service, backing up the database, installing the verified wheel and matching helper, and upgrading the existing database. Then go to step 6.
-3. **For Direct**, stop receiving and close any clients reading the database. Stop the Receiver with `health-bridge stop` for a guided background installation, or use its terminal or current service manager. Confirm no process is using the database. Using your established SQLite backup procedure, create and verify an owner-only backup of that database before upgrading, including any SQLite sidecar files that remain. Do not copy a live database. Install the verified wheel from the asset directory and check its version before continuing.
+2. Record the exact database path and existing receiver launch configuration. Set `HEALTH_BRIDGE_DB` to the same database path. **For Mailbox**, follow [Replace the installed helper](icloud-mailbox-service.md#replace-the-installed-helper) through service restoration. That procedure covers stopping the service, backing up the database, updating the receiver and its matching helper, and upgrading the existing database. Then go to step 6.
+3. **For Direct**, stop receiving and close any clients reading the database. Stop the Receiver with `health-bridge stop` for a guided background installation, or use its terminal or current service manager. Confirm no process is using the database. Using your established SQLite backup procedure, create and verify an owner-only backup of that database before upgrading, including any SQLite sidecar files that remain. Do not copy a live database.
+
+   If you installed with Homebrew, upgrade the formula and check that `health-bridge --version` matches the selected release. For uv, install the verified wheel from the asset directory.
 
    ```bash
    uv tool install --force "./apple_health_ai_bridge-${version:?Set version}-py3-none-any.whl" &&
      health-bridge --version
    ```
 
-4. **For a guided installation**, run `health-bridge update --json` to preview the saved service and client paths. Review them, then run `health-bridge update --apply` to refresh the owned settings. For a terminal walkthrough, run `health-bridge update` instead. This command uses the wheel you already installed. It never downloads a release, changes your shell path or downgrades a database. Before a supported schema upgrade it makes a private backup of the idle database. Check the result for steps requiring attention. Leave an intentionally stopped receiver off, or use `health-bridge start` when ready to resume a guided Direct background receiver. For a foreground Direct receiver, relaunch with the original settings. Continue with the client check in step 6.
+4. **For a guided installation**, run `health-bridge update --json` to preview the saved service and client paths. Review them, then run `health-bridge update --apply` to refresh the owned settings. For a terminal walkthrough, run `health-bridge update` instead. This command uses the installed receiver. It never downloads a release, changes your shell path or downgrades a database. Before a supported schema upgrade it makes a private backup of the idle database. Check the result for steps requiring attention. Leave an intentionally stopped receiver off, or use `health-bridge start` when ready to resume a guided Direct background receiver. For a foreground Direct receiver, relaunch with the original settings. Continue with the client check in step 6.
 
 5. **For an independently managed installation**, initialize the same database while the Receiver is still stopped.
 
@@ -316,6 +319,8 @@ export HEALTH_BRIDGE_RECEIVER_URL="http://${HEALTH_BRIDGE_LAN_HOST}:8765/v1/batc
 Continue with the [flag-based setup sequence](#set-up-direct-with-flags). The manual Route C example binds to all IPv4 interfaces on `0.0.0.0:8765`. Guided **Home Wi-Fi only** binds to the selected LAN address. Routes A and B keep the loopback default.
 
 After setup, use the JSON receiver command with the same bind and port. Keep the iPhone on that LAN, grant the app's iOS Local Network permission, derive the health URL as `${HEALTH_BRIDGE_RECEIVER_URL%/v1/batches}/health`, and open that exact URL on the physical iPhone before pairing. The Local Network permission alert may fail to resolve the first attempt if access is denied or the route does not recover in time. If an exit node is active, enable **Allow LAN access** or use Route A or Route B instead.
+
+<a id="install-and-run-core-setup"></a>
 
 ## Set up Direct with flags
 
