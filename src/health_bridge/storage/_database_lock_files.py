@@ -188,13 +188,8 @@ def open_database_lock_fd(
         fd = os.open(db_path, flags)
     try:
         entry = os.fstat(fd)
-        if (
-            optional_sidecar
-            and entry.st_nlink == 0
-            and stat.S_ISREG(entry.st_mode)
-            and (not hasattr(os, "getuid") or entry.st_uid == os.getuid())
-        ):
-            _ = db_path.stat(follow_symlinks=False)
+        if optional_sidecar and _unlinked_owned_file(entry):
+            require_path_identity(db_path, entry, optional_sidecar=True)
         validate_database_lock_stat(db_path, entry)
         if reservation is not None:
             reservation.pin(fd, create=create)
@@ -279,7 +274,17 @@ def validate_database_lock_stat(
         raise OSError(message)
 
 
-def require_path_identity(path: Path, opened_stat: os.stat_result) -> None:
+def _unlinked_owned_file(entry: os.stat_result) -> bool:
+    return (
+        entry.st_nlink == 0
+        and stat.S_ISREG(entry.st_mode)
+        and (not hasattr(os, "getuid") or entry.st_uid == os.getuid())
+    )
+
+
+def require_path_identity(
+    path: Path, opened_stat: os.stat_result, *, optional_sidecar: bool = False
+) -> None:
     current_stat = path.stat(follow_symlinks=False)
     if (current_stat.st_dev, current_stat.st_ino) != (
         opened_stat.st_dev,
@@ -287,6 +292,12 @@ def require_path_identity(path: Path, opened_stat: os.stat_result) -> None:
     ):
         message = f"locked path changed during acquisition: {path}"
         raise OSError(message)
+    if optional_sidecar:
+        # During SQLite's unlink, even a no-follow stat can still see the
+        # same inode with zero links. Treat only that observation as absent.
+        if _unlinked_owned_file(current_stat):
+            raise FileNotFoundError(path)
+        validate_database_lock_stat(path, current_stat)
 
 
 def create_private_lock(lock_path: Path) -> None:
