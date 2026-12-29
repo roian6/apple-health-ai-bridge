@@ -24,6 +24,8 @@ from health_bridge.cli_installation import (
 )
 from health_bridge.cli_setup_lock import setup_transaction
 from health_bridge.storage import initialize_database
+from health_bridge.storage._database_descriptors import retire_database_descriptor
+from health_bridge.storage._database_lock_files import open_database_lock_fd
 from health_bridge.storage._query_database import connect_query_database
 from tests.cli.test_cli_commands import invoke
 from tests.storage.test_inspection_locks import tree
@@ -62,14 +64,63 @@ def test_private_group_ancestors_allow_doctor_and_setup(
         path.chmod(0o775)
     initialize_database(db)
     before = tree(home)
-    result = invoke("doctor", "--db", str(db), "--json", check=True)
-    assert json.loads(result.stdout)["database"] == "ready"
+    for spelling in (str(db), f"/{db}"):
+        result = invoke("doctor", "--db", spelling, "--json", check=True)
+        assert json.loads(result.stdout)["database"] == "ready"
     assert tree(home) == before
     record = save(home)
     assert inspect_installation().installation == record
     assert stat.S_IMODE(private_group.stat().st_mode) == 0o775
     assert stat.S_IMODE(config_directory().stat().st_mode) == 0o700
     assert stat.S_IMODE((config_directory() / RECORD).stat().st_mode) == 0o600
+
+
+def _mock_owner(folder: Path, uid: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    original = Path.stat
+
+    def owner(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        entry = original(path, follow_symlinks=follow_symlinks)
+        if path != folder:
+            return entry
+        return os.stat_result((*entry[:4], uid, *entry[5:]))
+
+    monkeypatch.setattr(Path, "stat", owner)
+
+
+@pytest.mark.parametrize("access", ["doctor", "lock"])
+def test_root_owned_read_only_ancestor(
+    home: Path, monkeypatch: pytest.MonkeyPatch, access: str
+) -> None:
+    db = inspect_installation().db
+    initialize_database(db)
+    assert stat.S_IMODE(db.parent.stat().st_mode) == 0o700
+    ancestor = db.parent.parent
+    ancestor.chmod(0o755)
+    _mock_owner(ancestor, 0, monkeypatch)
+    before = tree(home)
+    if access == "doctor":
+        result = invoke("doctor", "--db", str(db), "--json", check=True)
+        assert json.loads(result.stdout)["database"] == "ready"
+    else:
+        fd = open_database_lock_fd(db, create=False)
+        try:
+            assert os.path.samestat(db.stat(), os.fstat(fd))
+        finally:
+            retire_database_descriptor(fd)
+    assert tree(home) == before
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux double-slash aliases")
+def test_double_slash_cannot_bypass_private_receiver_directory(home: Path) -> None:
+    db = inspect_installation().db
+    initialize_database(db)
+    db.parent.chmod(0o755)
+    before = tree(home)
+    for spelling in (str(db), f"/{db}"):
+        result = invoke("doctor", "--db", spelling, "--json")
+        assert result.exit_code == 1
+        assert json.loads(result.stdout)["installation"] == "ambiguous"
+    assert tree(home) == before
 
 
 @pytest.mark.parametrize("change", ["member", "primary", "name", "lookup", "acl"])
@@ -136,15 +187,7 @@ def test_private_group_exception_is_narrow(
             root = private_group.rename(home / "custom")
             monkeypatch.setenv("XDG_CONFIG_HOME", str(root))
         case "owner":
-            original = Path.stat
-
-            def foreign(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
-                entry = original(path, follow_symlinks=follow_symlinks)
-                if path != private_group:
-                    return entry
-                return os.stat_result((*entry[:4], os.getuid() + 1, *entry[5:]))
-
-            monkeypatch.setattr(Path, "stat", foreign)
+            _mock_owner(private_group, os.getuid() + 1, monkeypatch)
         case _:
             pytest.fail(change)
     before = tree(home)

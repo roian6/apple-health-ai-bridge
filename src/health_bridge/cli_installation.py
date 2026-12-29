@@ -337,7 +337,7 @@ def check_parent(path: Path) -> None:
 
 def _check_existing_parent(path: Path) -> None:
     require_private_parent(path)
-    if path == Path.home() / ".local/share/health-bridge":
+    if path.resolve(strict=True) == Path.home() / ".local/share/health-bridge":
         _require_private_directory(path)
 
 

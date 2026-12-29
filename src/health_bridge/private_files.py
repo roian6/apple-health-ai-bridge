@@ -162,20 +162,22 @@ def _default_user_root(path: Path) -> bool:
     if sys.platform != "linux" or path.name not in {".config", ".local", "share"}:
         return False
     home = Path.home()
-    return path in (home / ".config", home / ".local", home / ".local/share")
+    # Keep the final entry intact so a symlink at a default root is rejected.
+    root = path.parent.resolve(strict=True) / path.name
+    return root in (home / ".config", home / ".local", home / ".local/share")
 
 
 def _safe_parent(path: Path, entry: os.stat_result) -> bool:
     mode = stat.S_IMODE(entry.st_mode)
+    if not mode & 0o022:
+        return True
     if _default_user_root(path):
-        if entry.st_uid != os.getuid() or entry.st_uid != os.geteuid():
-            return False
-        return not mode & 0o022 or (
-            mode == _GROUP_WRITABLE_MODE and _user_private_group(path, entry)
+        return (
+            mode == _GROUP_WRITABLE_MODE
+            and entry.st_uid == os.getuid() == os.geteuid()
+            and _user_private_group(path, entry)
         )
-    return not mode & 0o022 or (
-        bool(mode & stat.S_ISVTX) and entry.st_uid in {0, os.geteuid()}
-    )
+    return bool(mode & stat.S_ISVTX) and entry.st_uid in {0, os.geteuid()}
 
 
 def _assert_private_parent(path: Path) -> None:
