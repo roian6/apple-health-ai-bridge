@@ -5724,27 +5724,18 @@ final class HealthBridgeCompanionResetAdmissionTests: XCTestCase {
                 return BackgroundUploadCancellationResult(cancelledCount: 0, fullyFinalized: true)
             }
         )
-        let entered = expectation(description: "before real background handler")
-        let returned = expectation(description: "real handler returned after cancellation finalization")
-        var resume: CheckedContinuation<Void, Never>?
         let runtime = HealthBridgeCompanionApplicationRuntime(viewModel: viewModel)
+        // Both tasks run on the main actor. Cancel before the first suspension
+        // so the handler enters expired, then join it before checking storage.
         let task = Task { @MainActor in
-            await withCheckedContinuation { resume = $0; entered.fulfill() }
+            XCTAssertTrue(Task.isCancelled)
             await runtime.handleBackgroundRefresh()
             XCTAssertEqual(background.lastRun?.outcome, .interrupted)
             XCTAssertEqual(background.lastRun?.succeeded, false)
             XCTAssertEqual(viewModel.automaticSyncRunLine, "Last background sync was interrupted.")
             XCTAssertEqual(diagnostics.latestRecord?.failure?.category, .cancellation)
-            returned.fulfill()
         }
-        let entry = await XCTWaiter.fulfillment(of: [entered], timeout: 2)
-        XCTAssertEqual(entry, .completed)
-        guard entry == .completed else { task.cancel(); return }
         task.cancel()
-        resume?.resume()
-        let exit = await XCTWaiter.fulfillment(of: [returned], timeout: 2)
-        XCTAssertEqual(exit, .completed)
-        guard exit == .completed else { return }
         await task.value
         XCTAssertEqual(try outbox.pendingItems(), before)
         XCTAssertEqual(try before.map { try Data(contentsOf: $0.fileURL) }, payloads)
