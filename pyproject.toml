@@ -34,6 +34,7 @@ dev = [
     "basedpyright>=1.29",
     "check-jsonschema>=0.33",
     "coverage[toml]>=7.16.2",
+    "packaging>=24.2",
     "pip-audit>=2.10",
     "pytest>=8.4",
     "pytest-cov>=7.1",
