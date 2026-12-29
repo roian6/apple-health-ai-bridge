@@ -1,0 +1,46 @@
+class HealthBridge < Formula
+  include Language::Python::Virtualenv
+
+  desc "Receive Apple Health data locally and query it with a read-only CLI or MCP"
+  homepage "https://healthbridge.chanhyo.dev/"
+$release
+  license "Apache-2.0"
+
+  depends_on "node"
+  depends_on "python@3.13"
+
+  # Runtime wheels from the $version uv.lock. Cryptography ships an ARM-only macOS wheel.
+  on_macos do
+    depends_on arch: :arm64
+
+$mac
+  end
+
+  on_linux do
+    on_arm do
+$arm
+    end
+
+    on_intel do
+$intel
+    end
+  end
+
+$common
+
+  def install
+    python = formula_opt_bin("python@3.13")/"python3.13"
+    venv = virtualenv_create(libexec, python, system_site_packages: false)
+    ENV["PIP_NO_INDEX"] = "1"
+    resources.each { |r| r.stage buildpath/"wheels" }
+    venv.pip_install (buildpath/"wheels").glob("*.whl")
+    venv.pip_install_and_link buildpath/"apple_health_ai_bridge-#{version}-py3-none-any.whl"
+  end
+
+  test do
+    ENV["HOME"] = testpath.realpath.to_s
+    ENV["XDG_CONFIG_HOME"] = "#{testpath.realpath}/.config"
+    assert_match version.to_s, shell_output("#{bin}/health-bridge --version")
+    assert_equal "fresh", JSON.parse(shell_output("#{bin}/health-bridge doctor --json")).fetch("installation")
+  end
+end

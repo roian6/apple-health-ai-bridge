@@ -122,6 +122,27 @@ The tag selects the executing workflow, not merely an input value. The workflow 
 
 After publication, download and verify public bytes and run isolated installed-package/native installation checks. Confirm that [the latest release](https://github.com/roian6/apple-health-ai-bridge/releases/latest) points to that verified Receiver packet. Keep exact pins in signed release notes and versioned guides. General setup links stay stable across releases. An iOS source checkpoint never publishes Receiver artifacts or proves App Store/TestFlight distribution.
 
+## Update the Homebrew tap
+
+After the verified Receiver wheel reaches PyPI, use the same wheel from the verified GitHub Release packet. Set `packet` to its directory and `tag` to the signed Receiver tag. Run from this repository with a fresh local tap checkout.
+
+```bash
+version="${tag#receiver-v}"
+tap="$release_workspace/homebrew-tap"
+gh repo clone roian6/homebrew-tap "$tap"
+git archive "$tag" pyproject.toml uv.lock | tar -x -C "$release_workspace"
+curl -fsS "https://pypi.org/pypi/apple-health-ai-bridge/$version/json" \
+  -o "$release_workspace/pypi.json"
+uv run --locked python scripts/render_homebrew_formula.py --repo "$release_workspace" \
+  --wheel "$packet/apple_health_ai_bridge-$version-py3-none-any.whl" \
+  --pypi-json "$release_workspace/pypi.json" --output "$tap/Formula/health-bridge.rb"
+git -C "$tap" diff -- Formula/health-bridge.rb
+```
+
+The renderer works offline. It checks the wheel against PyPI and its bundled `_clack` manifest, then selects locked CPython 3.13 wheels for Apple silicon and Linux ARM64 and x86-64. If a wheel is missing or ambiguous, review the lock and supported targets before updating the tap. Keep Node for guided screens.
+
+Update the tap README links for the release guide, PyPI and lockfile. In a clean Homebrew environment with the edited checkout installed as `roian6/tap`, run `brew install roian6/tap/health-bridge` and `brew test roian6/tap/health-bridge` before submitting the tap changes for review.
+
 ## Resume from observed state
 
 Reissue the same staging or publication operation with the original immutable IDs and hashes after inspecting the reported failure. After staging has returned an ID, pass `--release-id "$release_id"` on staging retries as well. A missing or different pinned Release is a HOLD, never a reason to recreate it. Reconciliation reads GitHub state and downloads asset bytes; a local completion flag is never authority.
