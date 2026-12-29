@@ -38,9 +38,10 @@ class Diagnosis:
 def diagnose(db: "Path | None" = None, *, records_only: bool = False) -> Diagnosis:
     snapshot = inspect_installation(db)
     state = snapshot.state
-    if state in (State.FRESH, State.UNOWNED) and external_mailbox_running(db):
-        return Diagnosis(state, "unverified", "external_mailbox_running")
     if state == State.FRESH and db is None:
+        # Process evidence is a fallback only when there is no database to check.
+        if external_mailbox_running(None):
+            return Diagnosis(state, "unverified", "external_mailbox_running")
         return Diagnosis(state, "absent")
     if state in (State.INCOMPATIBLE, State.AMBIGUOUS) or (
         state == State.INTERRUPTED and snapshot.installation is None

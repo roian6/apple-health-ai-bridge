@@ -244,7 +244,7 @@ def launch(  # noqa: PLR0913, C901 - one isolated exec boundary for the public m
     message = "Cannot verify the installed CLI."
     try:
         target = str(db.absolute()) if db is not None else ""
-        if doctor and target and not renderable_path(target):
+        if target and not renderable_path(target):
             return None
         message = _assets_hint()
         verify_assets(ASSETS)
@@ -296,7 +296,7 @@ def launch(  # noqa: PLR0913, C901 - one isolated exec boundary for the public m
             if devices == "add":
                 device_id = resume
                 args[-1] = installed_command("devices", "add")
-            args.extend([devices, device_id])
+            args.extend([devices, target if devices == "devices" else device_id])
         elif doctor:
             args.extend(["doctor", target])
         # Replace the launcher so the foreground terminal has one signal owner.

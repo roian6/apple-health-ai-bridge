@@ -62,6 +62,19 @@ def gui_available() -> bool:
     )
 
 
+def _absolute_option(args: list[str], flag: str) -> str | None:
+    """Require one unambiguous absolute path, in either option spelling."""
+    value = None
+    for index, arg in enumerate(args):
+        name, separator, inline = arg.partition("=")
+        if name != flag:
+            continue
+        if value is not None or (not separator and index + 1 == len(args)):
+            return None
+        value = inline if separator else args[index + 1]
+    return value if value and value.startswith("/") else None
+
+
 def _external_mailbox(text: str, target: str, pid: str, db: Path | None) -> bool:
     if (
         not text.startswith(f"{target} = {{\n")
@@ -74,19 +87,18 @@ def _external_mailbox(text: str, target: str, pid: str, db: Path | None) -> bool
         return False
     args = [line[2:] for line in block[1].splitlines()]
     # A launcher may precede the console script. Never follow argument paths.
-    if "--service-config" in args or not any(
+    if any(arg.partition("=")[0] == "--service-config" for arg in args) or not any(
         Path(arg).name == "health-bridge"
         and args[i + 1 : i + 3] == ["receiver", "start"]
         for i, arg in enumerate(args[:2])
     ):
         return False
-    for flag in ("--db", "--mailbox-root"):
-        if args.count(flag) != 1:
-            return False
-        index = args.index(flag) + 1
-        if index == len(args) or not args[index].startswith("/"):
-            return False
-    return db is None or args[args.index("--db") + 1] == str(db.absolute())
+    database = _absolute_option(args, "--db")
+    return (
+        database is not None
+        and _absolute_option(args, "--mailbox-root") is not None
+        and (db is None or database == str(db.absolute()))
+    )
 
 
 def external_mailbox_running(db: Path | None) -> bool:

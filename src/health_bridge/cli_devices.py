@@ -6,6 +6,7 @@ import sqlite3
 import sys
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Annotated, Final
 
 import typer
@@ -115,15 +116,16 @@ def _remove(source: Snapshot, inputs: RemoveDevice) -> Devices:
     return Devices("removed")
 
 
-def manage_devices(inputs: DeviceList) -> Devices:
+def manage_devices(inputs: DeviceList | RemoveDevice) -> Devices:
     try:
-        source = inspect_installation()
+        db = inputs.db if isinstance(inputs, DeviceList) else None
+        source = inspect_installation(db)
         if source.state == State.FRESH:
-            return Devices("fresh")
+            return Devices("fresh" if db is None else "unavailable")
         record = source.installation
         if (
             source.state == State.INTERRUPTED
-            and not isinstance(inputs, RemoveDevice)
+            and isinstance(inputs, DeviceList)
             and record
             and not record.removing
             and record.transport == "direct"
@@ -142,14 +144,23 @@ def manage_devices(inputs: DeviceList) -> Devices:
         return Devices("unavailable")
 
 
-def _list(*, as_json: bool) -> None:
+def _suggest_setup() -> None:
+    typer.echo("Run setup to pair your iPhone.")
+    try:
+        command = installed_command("setup")
+    except (OSError, ValueError):
+        return
+    typer.echo(command)
+
+
+def _list(db: Path | None, *, as_json: bool) -> None:
     if not as_json:
         from health_bridge.cli_ui_launcher import launch  # noqa: PLC0415
 
-        status = launch(devices="devices")
+        status = launch(devices="devices", db=db)
         if status is not None:
             raise typer.Exit(status)
-    view = manage_devices(DeviceList())
+    view = manage_devices(DeviceList(db=db))
     rows = [d for d in view.devices if d.active]
     if as_json:
         typer.echo(
@@ -170,12 +181,8 @@ def _list(*, as_json: bool) -> None:
         typer.echo("Cannot read the receiver. Run health-bridge doctor.", err=True)
     elif not rows:
         typer.echo("No phones paired yet.")
-        typer.echo("Run setup to pair your iPhone.")
-        try:
-            command = installed_command("setup")
-        except (OSError, ValueError):
-            return
-        typer.echo(command)
+        if db is None or view.state != "external":
+            _suggest_setup()
     else:
         for d in rows:
             typer.echo(f"{d.label.strip() or 'iPhone'}  ({d.id})")
@@ -184,21 +191,28 @@ def _list(*, as_json: bool) -> None:
 
 
 JsonFlag = Annotated[bool, typer.Option("--json", help="List paired devices as JSON.")]
+Database = Annotated[
+    Path | None,
+    typer.Option("--db", metavar="PATH", help="Existing receiver database."),
+]
 
 
 @devices_app.callback()
-def devices(ctx: typer.Context, as_json: JsonFlag = False) -> None:
+def devices(ctx: typer.Context, db: Database = None, as_json: JsonFlag = False) -> None:
     if ctx.invoked_subcommand is None:
-        _list(as_json=as_json)
+        _list(db, as_json=as_json)
+    elif db is not None:
+        message = "Use devices --db PATH or devices list --db PATH."
+        raise typer.BadParameter(message)
     elif as_json:
         message = "Use devices list --json."
         raise typer.BadParameter(message)
 
 
 @devices_app.command("list")
-def list_devices(as_json: JsonFlag = False) -> None:
+def list_devices(db: Database = None, as_json: JsonFlag = False) -> None:
     """List paired phones and their IDs without changing the receiver."""
-    _list(as_json=as_json)
+    _list(db, as_json=as_json)
 
 
 @devices_app.command()

@@ -26,6 +26,7 @@ from health_bridge.storage import initialize_database
 from health_bridge.storage._database_locks import database_access_lock
 from health_bridge.storage.database import connect_database
 from tests.cli.service_support import fixture, owned
+from tests.cli.test_cli_commands import invoke
 from tests.cli.test_cli_installation_state import save
 from tests.storage.test_inspection_locks import tree
 
@@ -164,7 +165,6 @@ def test_external_mailbox_reports_only_process_evidence(
     assert not list(home.iterdir())
     assert diagnose().service == "external_mailbox_running"
     assert not list(home.iterdir())
-    initialize_database(inspect_installation().db)
     before = tree(home)
     view = presentation(None)
     assert "external Mailbox LaunchAgent is running" in view["headline"]
@@ -174,6 +174,31 @@ def test_external_mailbox_reports_only_process_evidence(
     assert str(home) not in str(view)
     assert diagnose().database == "unverified"
     connect.assert_not_called()
+    assert tree(home) == before
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_mailbox_cannot_mask_database_failure(
+    home: Path, monkeypatch: pytest.MonkeyPatch, *, explicit: bool
+) -> None:
+    mailbox = Mock(return_value=True)
+    monkeypatch.setattr(cli_doctor, "external_mailbox_running", mailbox)
+    db = home / "selected.sqlite" if explicit else inspect_installation().db
+    args = ["doctor", "--db", str(db)] if explicit else ["doctor"]
+    if explicit:
+        assert invoke(*args, "--json").exit_code == 1
+    initialize_database(db)
+    before = tree(home)
+    with database_access_lock(db, exclusive=True, create=False):
+        result = invoke(*args, "--json")
+        assert result.exit_code == 1
+        assert json.loads(result.stdout)["database"] == "busy"
+        plain = invoke(*args)
+        assert plain.exit_code == 1
+        assert "database is busy" in plain.stdout
+    ready = invoke(*args, "--json", check=True)
+    assert json.loads(ready.stdout)["database"] == "ready"
+    mailbox.assert_not_called()
     assert tree(home) == before
 
 
