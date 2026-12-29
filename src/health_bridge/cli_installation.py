@@ -312,7 +312,7 @@ def executable_identity() -> FileIdentity:
 
 
 def database_identity(path: Path) -> FileIdentity:
-    require_private_parent(path.parent)
+    _check_existing_parent(path.parent)
     entry = path.lstat()
     if entry.st_uid != os.getuid() or stat.S_IMODE(entry.st_mode) != PRIVATE_FILE_MODE:
         raise ValueError
@@ -332,7 +332,22 @@ def check_parent(path: Path) -> None:
         raise ValueError
     while not present(path):
         path = path.parent
+    _check_existing_parent(path)
+
+
+def _check_existing_parent(path: Path) -> None:
     require_private_parent(path)
+    if path == Path.home() / ".local/share/health-bridge":
+        _require_private_directory(path)
+
+
+def _require_private_directory(folder: Path) -> None:
+    entry = folder.lstat()
+    if (
+        entry.st_uid != os.getuid()
+        or stat.S_IMODE(entry.st_mode) != PRIVATE_DIRECTORY_MODE
+    ):
+        raise ValueError
 
 
 def config_directory() -> Path:
@@ -341,12 +356,7 @@ def config_directory() -> Path:
     folder = (Path(root) if root else home / ".config") / "health-bridge"
     check_parent(folder)
     if present(folder):
-        entry = folder.lstat()
-        if (
-            entry.st_uid != os.getuid()
-            or stat.S_IMODE(entry.st_mode) != PRIVATE_DIRECTORY_MODE
-        ):
-            raise ValueError
+        _require_private_directory(folder)
     return folder
 
 
@@ -412,13 +422,20 @@ def _discover(db: Path, *, explicit: bool, allow_upgrade: bool) -> Snapshot:
         saved = Path(record.db_identity.path)
         if not explicit or saved == db:
             return Snapshot(State(record.phase), saved, record)
-    return _unmanaged(db, other_saved=raw is not None)
+        return _unmanaged(db, other_saved=record.db_identity)
+    return _unmanaged(db)
 
 
-def _unmanaged(db: Path, *, other_saved: bool) -> Snapshot:
+def _unmanaged(db: Path, *, other_saved: FileIdentity | None = None) -> Snapshot:
     check_parent(db.parent)
     if present(db):
-        _ = database_identity(db)
+        identity = database_identity(db)
+        # An alternate spelling of a managed path must not bypass its phase.
+        if other_saved and (identity.device, identity.inode) == (
+            other_saved.device,
+            other_saved.inode,
+        ):
+            return Snapshot(State.AMBIGUOUS, db)
         return Snapshot(State.UNOWNED, db)
     if other_saved or any(
         present(Path(f"{db}{suffix}"))

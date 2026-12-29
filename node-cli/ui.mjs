@@ -186,7 +186,8 @@ function prompts(signal, resume, mode, check) {
 }
 
 export async function deviceScreen(mode, id, ui, check, session, resume) {
-  const view = await check("devices");
+  const db = mode === "devices" && id ? id : undefined;
+  const view = await check("devices", db ? { db } : undefined);
   if (view.state === "verification_pending") {
     ui.warn("Setup was interrupted.");
     ui.nextStep("Run setup to finish route verification.", mode === "add" ? id : resume);
@@ -201,7 +202,7 @@ export async function deviceScreen(mode, id, ui, check, session, resume) {
     if (rows.length) ui.phones(rows);
     else {
       ui.info("No phones paired yet.");
-      ui.nextStep("Run setup to pair your iPhone.", resume);
+      if (!db || view.state !== "external") ui.nextStep("Run setup to pair your iPhone.", resume);
     }
     return ui.end("Read-only check complete.", 0);
   }

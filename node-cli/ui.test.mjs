@@ -144,6 +144,17 @@ test("device list hides cancelled mappings retained for removal", async () => {
   assert.deepEqual(lines, [devices[1]]);
 });
 
+test("an explicit receiver path is sent only to the read-only device list", async () => {
+  const db = "/private/other receiver.sqlite";
+  const ui = { info() {}, end: (_, code) => code };
+  const check = (operation, params) => {
+    assert.equal(operation, "devices");
+    assert.deepEqual(params, { db });
+    return { state: "external", devices: [] };
+  };
+  assert.equal(await deviceScreen("devices", db, ui, check, {}), 0);
+});
+
 test("interrupted Direct setup offers verification before device access", async () => {
   const setup = "'/opt/Bridge CLI/health-bridge' setup";
   for (const mode of ["devices", "add", "remove"]) {

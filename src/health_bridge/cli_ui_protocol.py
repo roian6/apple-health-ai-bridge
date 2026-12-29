@@ -149,10 +149,10 @@ class CloudPrepare(CloudPlan):
 
 
 class DeviceList(NetworkInput):
-    pass
+    db: Path | None = None
 
 
-class RemoveDevice(DeviceList):
+class RemoveDevice(NetworkInput):
     device_id: str = Field(pattern=r"^[0-9a-f]{12}$")
     confirmed: bool
     snapshot: str = Field(pattern=r"^[0-9a-f]{64}$")
@@ -200,7 +200,6 @@ _NETWORK: Final[dict[Operation, type[NetworkInput]]] = {
     Operation.HELPER_INSTALL: HelperInstall,
     Operation.CLOUD_PLAN: CloudPlan,
     Operation.CLOUD_PREPARE: CloudPrepare,
-    Operation.DEVICES: DeviceList,
     Operation.REMOVE_DEVICE: RemoveDevice,
     Operation.CLIENT_PLAN: ClientInput,
     Operation.CLIENT_APPLY: ClientApply,
@@ -278,14 +277,14 @@ def request(data: bytes) -> tuple[Operation, Path | NetworkInput | None]:
     if model := _NETWORK.get(operation):
         return operation, model.model_validate(fields)
     db = None
-    if operation == Operation.DOCTOR and "db" in fields:
+    if operation in (Operation.DOCTOR, Operation.DEVICES) and "db" in fields:
         path = fields.pop("db")
         if not isinstance(path, str) or not renderable_path(path):
             raise ValueError
         db = Path(path)
     if fields:
         raise ValueError
-    return operation, db
+    return operation, DeviceList(db=db) if operation == Operation.DEVICES else db
 
 
 def response(

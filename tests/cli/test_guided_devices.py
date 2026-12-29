@@ -2,6 +2,7 @@ import html
 import json
 import re
 import shlex
+from dataclasses import asdict
 from pathlib import Path
 from threading import Event
 
@@ -27,6 +28,7 @@ from health_bridge.receiver.invitations import redeem_pairing_invitation
 from health_bridge.receiver.mailbox_pairing import cancel_native_pairing
 from health_bridge.receiver.pairing import pairing_invitation_from_deep_link
 from health_bridge.receiver.service_generation import ListenerKey
+from health_bridge.storage import initialize_database
 from health_bridge.storage._database_descriptors import (
     background_diagnostic_headroom_available,
 )
@@ -46,6 +48,7 @@ from tests.receiver.test_receiver_source_binding import (
     pair,
 )
 from tests.storage.test_direct_run_pairing import phone_batch
+from tests.storage.test_inspection_locks import tree
 
 
 def test_no_creation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -66,6 +69,54 @@ def test_no_creation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
                 "devices": [],
             }
     assert not list(tmp_path.iterdir())
+
+
+def test_explicit_devices_read_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    local(tmp_path, monkeypatch)
+    db = tmp_path / "other receiver.sqlite"
+    runner = CliRunner()
+    args = ["devices", "--db", str(db)]
+    missing = runner.invoke(app, [*args, "--json"])
+    assert missing.exit_code == 1
+    assert json.loads(missing.stdout)["state"] == "unavailable"
+    assert not list(tmp_path.iterdir())
+    initialize_database(db)
+    pair(db, installation_id=INSTALLATION_B, token=TOKEN_B, suffix="b")
+    before = tree(tmp_path)
+    original = db.read_bytes()
+    listed = runner.invoke(app, [*args, "--json"])
+    assert listed.exit_code == 0
+    (phone,) = manage_devices(DeviceList(db=db)).devices
+    assert phone.active
+    assert json.loads(listed.stdout) == {
+        "schema_version": 1,
+        "state": "external",
+        "devices": [asdict(phone)],
+    }
+    assert runner.invoke(app, args).stdout == f"{phone.label}  ({phone.id})\n"
+    assert (
+        runner.invoke(app, ["devices", "list", *args[1:], "--json"]).stdout
+        == listed.stdout
+    )
+    assert json.loads(rpc("devices", db=str(db))[1])["result"]["devices"] == [
+        asdict(phone)
+    ]
+    assert runner.invoke(app, [*args, "add"]).exit_code == 2
+    assert runner.invoke(app, [*args, "remove", phone.id, "--yes"]).exit_code == 2
+    assert (
+        rpc(
+            "remove_device",
+            db=str(db),
+            device_id=phone.id,
+            confirmed=True,
+            snapshot="d" * 64,
+        )[0]
+        == 2
+    )
+    assert tree(tmp_path) == before
+    assert db.read_bytes() == original
 
 
 def test_interrupted_route_preserves_pairing_and_requires_verification(
@@ -93,6 +144,14 @@ def test_interrupted_route_preserves_pairing_and_requires_verification(
         "state": "verification_pending",
         "devices": [],
     }
+    explicit = ["devices", "--db", str(db), "--json"]
+    paused = runner.invoke(app, explicit)
+    assert paused.exit_code == 1
+    assert paused.stdout == result.stdout
+    # POSIX may preserve two leading slashes on the same underlying file.
+    alias = runner.invoke(app, ["devices", "--db", f"/{db}", "--json"])
+    assert alias.exit_code == 1
+    assert json.loads(alias.stdout)["devices"] == []
     removal = RemoveDevice(
         device_id=view.devices[0].id, confirmed=True, snapshot=view.snapshot
     )
@@ -103,6 +162,9 @@ def test_interrupted_route_preserves_pairing_and_requires_verification(
             record.model_copy(update={"phase": "interrupted", "removal_pending": True})
         )
     assert manage_devices(DeviceList()).state == "unavailable"
+    interrupted = runner.invoke(app, explicit)
+    assert interrupted.exit_code == 1
+    assert json.loads(interrupted.stdout)["state"] == "unavailable"
 
 
 def test_distinct_phone_and_retention(

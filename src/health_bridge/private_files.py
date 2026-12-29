@@ -1,11 +1,13 @@
 import os
 import stat
+import sys
 import tempfile
 from pathlib import Path
 from typing import Final, Never
 
 PRIVATE_FILE_MODE: Final = 0o600
 PRIVATE_DIRECTORY_MODE: Final = 0o700
+_GROUP_WRITABLE_MODE: Final = 0o775
 
 
 def apply_private_file_mode(fd: int, path: Path) -> None:
@@ -134,6 +136,48 @@ def require_private_parent(path: Path) -> None:
     _assert_private_parent(path)
 
 
+def _user_private_group(path: Path, entry: os.stat_result) -> bool:
+    """Verify both explicit and primary membership before trusting group write."""
+    import grp  # noqa: PLC0415
+    import pwd  # noqa: PLC0415
+
+    try:
+        owner = pwd.getpwuid(entry.st_uid)
+        group = grp.getgrgid(entry.st_gid)
+        return (
+            owner.pw_gid == entry.st_gid
+            and group.gr_name == owner.pw_name
+            and set(group.gr_mem) <= {owner.pw_name}
+            and [g for g in grp.getgrall() if g.gr_gid == entry.st_gid] == [group]
+            and [p for p in pwd.getpwall() if p.pw_gid == entry.st_gid] == [owner]
+            # With a POSIX ACL, the group bits can mask additional writers.
+            and "system.posix_acl_access"
+            not in os.listxattr(path, follow_symlinks=False)
+        )
+    except (KeyError, OSError):
+        return False
+
+
+def _default_user_root(path: Path) -> bool:
+    if sys.platform != "linux" or path.name not in {".config", ".local", "share"}:
+        return False
+    home = Path.home()
+    return path in (home / ".config", home / ".local", home / ".local/share")
+
+
+def _safe_parent(path: Path, entry: os.stat_result) -> bool:
+    mode = stat.S_IMODE(entry.st_mode)
+    if _default_user_root(path):
+        if entry.st_uid != os.getuid() or entry.st_uid != os.geteuid():
+            return False
+        return not mode & 0o022 or (
+            mode == _GROUP_WRITABLE_MODE and _user_private_group(path, entry)
+        )
+    return not mode & 0o022 or (
+        bool(mode & stat.S_ISVTX) and entry.st_uid in {0, os.geteuid()}
+    )
+
+
 def _assert_private_parent(path: Path) -> None:
     if os.name != "posix":
         return
@@ -142,19 +186,15 @@ def _assert_private_parent(path: Path) -> None:
         current = root
         while True:
             entry = current.lstat()
-            if stat.S_ISLNK(entry.st_mode) and entry.st_uid != 0:
+            if stat.S_ISLNK(entry.st_mode) and (
+                entry.st_uid != 0 or _default_user_root(current)
+            ):
                 _raise_symlink_error(current)
             result = current.stat()
             identity = (result.st_dev, result.st_ino)
             if identity not in checked:
                 checked.add(identity)
-                writable_by_others = bool(result.st_mode & 0o022)
-                sticky_directory = bool(result.st_mode & stat.S_ISVTX)
-                trusted_sticky = sticky_directory and result.st_uid in {
-                    0,
-                    os.geteuid(),
-                }
-                if writable_by_others and not trusted_sticky:
+                if not _safe_parent(current, result):
                     msg = (
                         "private file parent must not be group/other writable: "
                         f"{current}"

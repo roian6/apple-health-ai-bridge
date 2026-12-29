@@ -1,9 +1,14 @@
+import grp
+import json
 import os
+import pwd
 import stat
 import subprocess
+import sys
 import sysconfig
 from pathlib import Path
 from typing import Literal
+from unittest.mock import Mock
 
 import pytest
 
@@ -20,6 +25,8 @@ from health_bridge.cli_installation import (
 from health_bridge.cli_setup_lock import setup_transaction
 from health_bridge.storage import initialize_database
 from health_bridge.storage._query_database import connect_query_database
+from tests.cli.test_cli_commands import invoke
+from tests.storage.test_inspection_locks import tree
 
 
 @pytest.fixture
@@ -27,6 +34,122 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
     return tmp_path
+
+
+@pytest.fixture
+def private_group(home: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    if sys.platform != "linux":
+        pytest.skip("Linux user private groups")
+    root = home / ".config"
+    root.mkdir()
+    root.chmod(0o775)
+    gid = root.stat().st_gid
+    user = pwd.struct_passwd(("owner", "x", os.getuid(), gid, "", str(home), ""))
+    group = grp.struct_group(("owner", "x", gid, []))
+    monkeypatch.setattr(pwd, "getpwuid", Mock(return_value=user))
+    monkeypatch.setattr(pwd, "getpwall", Mock(return_value=[user]))
+    monkeypatch.setattr(grp, "getgrgid", Mock(return_value=group))
+    monkeypatch.setattr(grp, "getgrall", Mock(return_value=[group]))
+    return root
+
+
+def test_private_group_ancestors_allow_doctor_and_setup(
+    home: Path, private_group: Path
+) -> None:
+    db = inspect_installation().db
+    db.parent.parent.mkdir(parents=True)
+    for path in (home / ".local", home / ".local/share"):
+        path.chmod(0o775)
+    initialize_database(db)
+    before = tree(home)
+    result = invoke("doctor", "--db", str(db), "--json", check=True)
+    assert json.loads(result.stdout)["database"] == "ready"
+    assert tree(home) == before
+    record = save(home)
+    assert inspect_installation().installation == record
+    assert stat.S_IMODE(private_group.stat().st_mode) == 0o775
+    assert stat.S_IMODE(config_directory().stat().st_mode) == 0o700
+    assert stat.S_IMODE((config_directory() / RECORD).stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize("change", ["member", "primary", "name", "lookup", "acl"])
+def test_unverified_group_blocks_doctor(
+    home: Path, private_group: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    db = inspect_installation().db
+    initialize_database(db)
+    gid = private_group.stat().st_gid
+    match change:
+        case "member" | "name":
+            name = "shared" if change == "name" else "owner"
+            group = grp.struct_group(
+                (name, "x", gid, ["other"] if change == "member" else [])
+            )
+            monkeypatch.setattr(grp, "getgrgid", Mock(return_value=group))
+            monkeypatch.setattr(grp, "getgrall", Mock(return_value=[group]))
+        case "primary":
+            other = pwd.struct_passwd(("other", "x", os.getuid() + 1, gid, "", "", ""))
+            monkeypatch.setattr(
+                pwd, "getpwall", Mock(return_value=[*pwd.getpwall(), other])
+            )
+        case "lookup":
+            monkeypatch.setattr(grp, "getgrgid", Mock(side_effect=KeyError))
+        case "acl":
+            monkeypatch.setattr(
+                os, "listxattr", Mock(return_value=["system.posix_acl_access"])
+            )
+        case _:
+            pytest.fail(change)
+    before = tree(home)
+    result = invoke("doctor", "--db", str(db), "--json")
+    assert result.exit_code == 1
+    assert json.loads(result.stdout)["installation"] == "ambiguous"
+    assert tree(home) == before
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["world", "sticky", "symlink", "config", "data", "file", "custom", "owner"],
+)
+def test_private_group_exception_is_narrow(
+    home: Path, private_group: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    db = inspect_installation().db
+    initialize_database(db)
+    match change:
+        case "world" | "sticky":
+            private_group.chmod(0o777 if change == "world" else 0o1777)
+        case "symlink":
+            target = private_group.rename(home / "target")
+            target.chmod(0o700)
+            (target / "health-bridge").mkdir(mode=0o700)
+            private_group.symlink_to(target)
+        case "config":
+            folder = private_group / "health-bridge"
+            folder.mkdir()
+            folder.chmod(0o775)
+        case "data":
+            db.parent.chmod(0o755)
+        case "file":
+            db.chmod(0o660)
+        case "custom":
+            root = private_group.rename(home / "custom")
+            monkeypatch.setenv("XDG_CONFIG_HOME", str(root))
+        case "owner":
+            original = Path.stat
+
+            def foreign(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+                entry = original(path, follow_symlinks=follow_symlinks)
+                if path != private_group:
+                    return entry
+                return os.stat_result((*entry[:4], os.getuid() + 1, *entry[5:]))
+
+            monkeypatch.setattr(Path, "stat", foreign)
+        case _:
+            pytest.fail(change)
+    before = tree(home)
+    assert inspect_installation(db).state == State.AMBIGUOUS
+    assert tree(home) == before
 
 
 def save(

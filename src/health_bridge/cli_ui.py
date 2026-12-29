@@ -26,6 +26,7 @@ from health_bridge.cli_ui_protocol import (
     PlanInput,
     PortInput,
     ProbeInput,
+    RemoveDevice,
     RollbackInput,
     RouteInput,
     request,
@@ -109,19 +110,22 @@ def _management(
 
 
 def _guided(
-    inputs: ClientInput | DeviceList | CloudPlan | HelperCheck | MaintenanceInput,
+    inputs: ClientInput
+    | DeviceList
+    | RemoveDevice
+    | CloudPlan
+    | HelperCheck
+    | MaintenanceInput,
 ) -> dict[str, object]:
     from health_bridge.cli_devices import manage_devices  # noqa: PLC0415
     from health_bridge.cli_helper_setup import helper  # noqa: PLC0415
     from health_bridge.cli_native_setup import cloud  # noqa: PLC0415
     from health_bridge.cli_setup_pairing import trusted_terminal  # noqa: PLC0415
 
-    if isinstance(inputs, DeviceList) and (
-        type(inputs) is DeviceList or trusted_terminal()
-    ):
-        return asdict(manage_devices(inputs))
-    if not trusted_terminal():
+    if not isinstance(inputs, DeviceList) and not trusted_terminal():
         raise ValueError
+    if isinstance(inputs, (DeviceList, RemoveDevice)):
+        return asdict(manage_devices(inputs))
     if isinstance(inputs, MaintenanceInput):
         from health_bridge.cli_maintenance import maintain  # noqa: PLC0415
 
@@ -136,9 +140,7 @@ def _guided(
         return asdict(connection(inputs))
     if isinstance(inputs, CloudPlan):
         return asdict(cloud(inputs))
-    if isinstance(inputs, HelperCheck):
-        return asdict(helper(inputs))
-    raise ValueError
+    return asdict(helper(inputs))
 
 
 def _network(inputs: NetworkInput) -> dict[str, object]:
@@ -188,7 +190,15 @@ def exchange(source: "BinaryIO") -> tuple[int, bytes]:
         except (ValueError, RecursionError):
             return 2, response(None, 2)
         if isinstance(
-            inputs, (ClientInput, DeviceList, CloudPlan, HelperCheck, MaintenanceInput)
+            inputs,
+            (
+                ClientInput,
+                DeviceList,
+                RemoveDevice,
+                CloudPlan,
+                HelperCheck,
+                MaintenanceInput,
+            ),
         ):
             return 0, response(operation, 0, _guided(inputs))
         if isinstance(inputs, NetworkInput):

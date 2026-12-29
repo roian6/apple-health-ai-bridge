@@ -200,8 +200,8 @@ stays untouched and the app may still have access. Check its settings before rec
 | `health-bridge doctor` | Optional `--db PATH`, `--json` | Checks the saved or default receiver locally. Reports installation state, database access, heartbeat age, last accepted sync age and paired device count. No setup, database repairs or network requests. |
 | `health-bridge status` | `--db PATH`; optional `--json`, `--markdown`, `--output PATH` | Default: table counts and `last_sync_status`, plus `last_sync_error` when present. JSON is the [MCP status model](mcp.md#get_bridge_status); Markdown is its context rendering. JSON/Markdown are mutually exclusive. `--output` requires one and writes it to a file, printing `wrote: PATH`. |
 | `health-bridge setup` | Optional `--guided` or options below | In a terminal, guides receiving and pairing. Flag-based setup creates a private page and verifies local MCP without starting a receiver. |
-| `health-bridge devices` | Optional `--json` | Lists active phones and their IDs without creating a database. |
-| `health-bridge devices list` | Optional `--json` | Same read-only list, with plain text when Node is unavailable. |
+| `health-bridge devices` | Optional `--db PATH`, `--json` | Lists active phones and their IDs without creating a database. |
+| `health-bridge devices list` | Optional `--db PATH`, `--json` | Same read-only list, with plain text when Node is unavailable. |
 | `health-bridge devices add` | Interactive terminal and Node.js 22 or newer | Creates or resumes a separate invitation on the saved receiver. |
 | `health-bridge devices remove` | `device_id`, optional `--yes` | Confirms the exact ID before removing access. Local records, Apple Health data and other paired devices are preserved. |
 
@@ -218,11 +218,16 @@ database managed separately. A missing explicit path, unsafe or busy database,
 or unverifiable installation exits 1. Keep existing locks and write logs intact
 and retry when writes finish.
 
-On macOS, `doctor` can recognize a running external Mailbox LaunchAgent
+On macOS, when no saved or default database is found and you omit `--db`,
+`doctor` can recognize a running external Mailbox LaunchAgent
 with explicit database and mailbox paths. The `external_mailbox_running`
 service status confirms only that the job is running. The CLI leaves the
 job and its database alone. Review the [Mailbox upgrade guide](../icloud-mailbox-service.md#upgrade-or-reconfigure)
 with the job's owner before changing the installation.
+
+Use `health-bridge devices --db PATH` to list phones on an existing receiver.
+An unreadable or missing path exits 1. Adding or removing a phone always
+uses the saved receiver.
 
 If Direct setup was interrupted, `doctor` may already count a paired phone
 while `devices` reports `verification_pending` and exits 1. Run
