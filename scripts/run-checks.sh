@@ -355,6 +355,27 @@ for attempt in range(12):
         available = output.split("Ineligible destinations")[0]
         if booted == "yes" and re.search(r"\bid:\s*" + re.escape(device) + r"\b", available, re.I):
             sys.exit(0)
+        # A cold Xcode can return only the generic simulator placeholder on
+        # every snapshot. Let one process wait for the exact destination.
+        simulators = [line for line in available.splitlines() if "platform:iOS Simulator" in line]
+        if booted == "yes" and simulators and all(":placeholder" in line for line in simulators):
+            remaining = int(deadline - time.monotonic())
+            if remaining <= 0:
+                break
+            try:
+                settings = subprocess.run(
+                    ["xcodebuild", *args, "-destination", "platform=iOS Simulator,id=" + device,
+                     "-destination-timeout", str(remaining), "-showBuildSettings"],
+                    text=True, stdout=subprocess.PIPE, timeout=remaining,
+                )
+            except subprocess.TimeoutExpired:
+                sys.exit("Timed out resolving simulator " + device)
+            if settings.returncode:
+                sys.exit(f"Simulator resolution failed (exit {settings.returncode})")
+            identifiers = re.findall(r"^\s*TARGET_DEVICE_IDENTIFIER = (\S+)", settings.stdout, re.M)
+            if set(identifiers) != {device}:
+                sys.exit("Unexpected simulator in build settings for " + device)
+            sys.exit(0)
     if booted != "yes":
         break
 print(output, file=sys.stderr)

@@ -71,6 +71,11 @@ if [[ "$program" == swift && "$1" == test && "$FAIL_ON" != swift-missing ]]; the
   done
 fi
 if [[ "$program" == xcodebuild && " $* " == *" -showdestinations "* ]]; then
+  if [[ "$FAIL_ON" == placeholder-* ]]; then
+    echo "Available destinations for the scheme:"
+    echo "  { platform:iOS Simulator, id:dvtdevice-simulator:placeholder, name:Any }"
+    exit 0
+  fi
   if [[ "$FAIL_ON" == discovery-error ]]; then
     echo "Scheme unavailable" >&2
     exit 65
@@ -89,6 +94,15 @@ if [[ "$program" == xcodebuild && " $* " == *" -showdestinations "* ]]; then
     exit 0
   fi
   echo "Available destinations: { platform:iOS Simulator, id:$PHONE, name:iPhone }"
+fi
+if [[ "$program" == xcodebuild && " $* " == *" -showBuildSettings "* ]]; then
+  if [[ "$FAIL_ON" == placeholder-hung ]]; then exec sleep 30; fi
+  if [[ "$FAIL_ON" == placeholder-empty ]]; then exit 0; fi
+  echo "    TARGET_DEVICE_IDENTIFIER = $PHONE"
+  if [[ "$FAIL_ON" == placeholder-error ]]; then exit 64; fi
+  if [[ "$FAIL_ON" == placeholder-other ]]; then
+    echo "    TARGET_DEVICE_IDENTIFIER = 22222222-2222-2222-2222-222222222222"
+  fi
 fi
 if [[ "$program" == uv && "$*" == *test_native_direct_packing_parity_and_retry* ]]; then
   [[ -d "$HEALTH_BRIDGE_SYNTHETIC_REPLAY" ]] || exit 1
@@ -404,6 +418,57 @@ def test_hosted_shards_cover_every_suite_once_on_disposable_devices(
         "ReceiverCapabilitiesTests",
         "ReceiverCapabilityResolverTests",
     }
+
+
+@pytest.mark.parametrize("resolution", ["ready", "other", "empty", "error", "hung"])
+def test_placeholder_listing_requires_exact_target_resolution_before_testing(
+    tools: tuple[Mapping[str, str], Path], tmp_path: Path, resolution: str
+) -> None:
+    environment, calls = tools
+    _ = (tmp_path / "sitecustomize.py").write_text(
+        """import subprocess
+run = subprocess.run
+def short_run(command, **kwargs):
+    if "-showBuildSettings" in command:
+        assert kwargs["timeout"] == int(command[-2])
+        kwargs["timeout"] = 0.5
+    return run(command, **kwargs)
+subprocess.run = short_run
+"""
+    )
+    result = subprocess.run(
+        ["/bin/bash", str(RUNNER), "native-builds", "full", "shard-1"],
+        env={
+            **environment,
+            "FAIL_ON": f"placeholder-{resolution}",
+            "PYTHONPATH": str(tmp_path),
+        },
+        check=False,
+        timeout=10,
+    )
+    _, _, _, _, ready, listing, probe, *following, delete = _calls(calls)
+    assert ready[2:] == ["simctl", "bootstatus", PHONE, "-b"]
+    assert listing[-1] == "-showdestinations"
+    assert probe[:-5] == listing[:-1]
+    assert probe[-5:-2] == [
+        "-destination",
+        f"platform=iOS Simulator,id={PHONE}",
+        "-destination-timeout",
+    ]
+    assert 0 < int(probe[-2]) <= 250
+    assert probe[-1] == "-showBuildSettings"
+    assert delete[2:] == ["simctl", "delete", PHONE]
+    if resolution == "ready":
+        assert result.returncode == 0
+        assert len(following) == 1
+        assert following[0][-1] == "test"
+        assert f"platform=iOS Simulator,id={PHONE}" in following[0]
+    else:
+        assert result.returncode == 1
+        assert [call[2:] for call in following] == [
+            ["simctl", "list", "runtimes"],
+            ["simctl", "list", "devices", "available"],
+        ]
 
 
 def test_cold_destination_retries_until_the_booted_device_is_eligible(
