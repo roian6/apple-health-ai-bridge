@@ -406,6 +406,7 @@ extension HealthBridgeCompanionViewModel {
               !Task.isCancelled else {
             return
         }
+        if usesMailboxTransport && !automaticMailboxPublicationAllowed { return }
         if settingsStore.activeTransport == .mailbox {
             do {
                 try requireCurrentConnectionGeneration(expectedGeneration)
@@ -611,12 +612,68 @@ extension HealthBridgeCompanionViewModel {
         _ = await automaticSyncDisableCleanupTask?.value
     }
 
+    internal var automaticMailboxThermallyDeferred: Bool {
+        !automaticMailboxPolicy.admits(attempted: 0, since: automaticMailboxPolicy.uptime())
+    }
+
+    private var automaticMailboxPublicationAllowed: Bool {
+        guard !automaticMailboxThermallyDeferred, !automaticMailboxPassActive else { return false }
+        guard let head = try? outbox?.pendingItems().first else { return true }
+        return ProductionMailboxDelivery.backgroundPhase(for: head.deliveryState?.phase) == .publishFIFOHead
+            && !automaticMailboxPolicy.shouldWait(head, generation: settingsStore.receiverSettingsGenerationToken)
+    }
+
+    internal func reconcileAutomaticMailbox(
+        at point: AutomaticSyncMailboxReconciliationPoint
+    ) async -> AutomaticSyncMailboxReconciliationResult {
+        let generation = settingsStore.receiverSettingsGenerationToken
+        let started = automaticMailboxPolicy.uptime()
+        guard !automaticMailboxPassActive, point != .afterDurableEnqueue || automaticMailboxPublicationAllowed else {
+            return .completed(pendingCount: pendingOutboxCount)
+        }
+        automaticMailboxPassActive = true
+        defer { automaticMailboxPassActive = false }
+        var attempts = 0
+        while automaticMailboxPolicy.admits(attempted: attempts, since: started) {
+            guard (try? requireCurrentConnectionGeneration(generation)) != nil,
+                  backgroundSyncRequestedEnabled, usesMailboxTransport else { return .cancelled }
+            let head = try? outbox?.pendingItems().first
+            if let head, automaticMailboxPolicy.shouldWait(head, generation: generation) {
+                backgroundSyncStatus = "Mailbox retry deferred while waiting for receiver confirmation."
+                return .completed(pendingCount: pendingOutboxCount)
+            }
+            let attempt = ProductionMailboxDelivery.Attempt()
+            let result = await reconcileMailboxDeliveryIfNeeded(at: point, attempt: attempt)
+            attempts += 1
+            guard (try? requireCurrentConnectionGeneration(generation)) != nil else { return .cancelled }
+            guard let head, let outbox, result != .cancelled, !result.isTerminalHold else { return result }
+            if let remaining = try? outbox.pendingItems().first, remaining.id == head.id {
+                // A successful first publication has not yet had an ACK check.
+                if result == .failed || remaining.deliveryState?.phase == .retryableFailure
+                    || ProductionMailboxDelivery.backgroundPhase(for: head.deliveryState?.phase) == .reconcileFIFOHeadAcknowledgment {
+                    automaticMailboxPolicy.postpone(remaining, generation: generation, candidate: attempt.candidate)
+                }
+                return result
+            }
+            automaticMailboxPolicy.reset()
+            guard point == .beforePayloadGeneration, case .completed(let count) = result, count > 0,
+                  (try? outbox.deliveryState(for: head.id)?.phase) == .committedFinalized else { return result }
+            // Re-select from durable state on every turn, including after a Sleep await.
+            await Task.yield()
+        }
+        guard (try? requireCurrentConnectionGeneration(generation)) != nil else { return .cancelled }
+        backgroundSyncStatus = automaticMailboxThermallyDeferred
+            ? "Automatic mailbox sync deferred due to thermal pressure."
+            : "Automatic mailbox sync paused at its work limit."
+        return .completed(pendingCount: pendingOutboxCount)
+    }
+
     private func reconcileForegroundMailboxDelivery(
         expectedGeneration: String
     ) async {
         do {
             try requireCurrentConnectionGeneration(expectedGeneration)
-            let result = await reconcileMailboxDeliveryIfNeeded(
+            let result = await reconcileAutomaticMailbox(
                 at: .beforePayloadGeneration
             )
             try requireCurrentConnectionGeneration(expectedGeneration)
@@ -641,7 +698,8 @@ extension HealthBridgeCompanionViewModel {
     }
 
     internal func reconcileMailboxDeliveryIfNeeded(
-        at point: AutomaticSyncMailboxReconciliationPoint
+        at point: AutomaticSyncMailboxReconciliationPoint,
+        attempt: ProductionMailboxDelivery.Attempt? = nil
     ) async -> AutomaticSyncMailboxReconciliationResult {
         guard let requestedPhase = AutomaticSyncBackgroundOpportunityPolicy.deliveryPhase(
             usesMailboxTransport: settingsStore.activeTransport == .mailbox,
@@ -663,6 +721,7 @@ extension HealthBridgeCompanionViewModel {
             try Task.checkCancellation()
             try requireCurrentConnectionGeneration(expectedGeneration)
             let delivery = try makeProductionMailboxDelivery()
+            delivery.automaticAttempt = attempt
             let startingCheckpoint = backgroundSyncStore.mailboxAckScanCheckpoint(receiverGeneration: expectedGeneration)
             let summary: ProductionMailboxBackgroundDeliverySummary
             switch requestedPhase {

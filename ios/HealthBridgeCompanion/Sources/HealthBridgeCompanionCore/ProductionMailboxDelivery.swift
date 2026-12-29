@@ -125,6 +125,59 @@ public struct ProductionMailboxBackgroundDeliverySummary: Equatable, Sendable {
     }
 }
 
+// Retry hints live only for the current FIFO head and process. A different
+// envelope, connection or newly materialized ACK gets an immediate opportunity.
+struct AutomaticMailboxPolicy {
+    var thermalState = { ProcessInfo.processInfo.thermalState }
+    var uptime = { ProcessInfo.processInfo.systemUptime }
+
+    func admits(attempted: Int, since start: TimeInterval) -> Bool {
+        switch thermalState() {
+        case .nominal: return attempted < 24 && uptime() - start < 8
+        case .fair: return attempted < 4 && uptime() - start < 2
+        case .serious, .critical: return false
+        @unknown default: return false
+        }
+    }
+
+    struct Retry {
+        let generation: String
+        let item: FileOutboxItem
+        let delay: TimeInterval
+        let deadline: TimeInterval
+        let candidate: URL?
+        let revision: NutritionPayloadRevision?
+
+        func matches(_ head: FileOutboxItem, generation: String) -> Bool {
+            self.generation == generation && item == head
+        }
+
+        func unchanged() -> Bool {
+            guard let candidate else { return true }
+            return (try? NutritionPayloadRevision(candidate, requireRegularFile: true)) == revision
+        }
+    }
+
+    private(set) var retry: Retry?
+
+    func shouldWait(_ head: FileOutboxItem, generation: String) -> Bool {
+        guard let retry, retry.matches(head, generation: generation) else { return false }
+        return uptime() < retry.deadline && retry.unchanged()
+    }
+
+    mutating func postpone(_ head: FileOutboxItem, generation: String, candidate: URL?) {
+        let previous = retry.flatMap { $0.matches(head, generation: generation) ? $0.delay : nil }
+        let delay = min(300, (previous ?? 2.5) * 2)
+        retry = Retry(
+            generation: generation, item: head, delay: delay, deadline: uptime() + delay,
+            candidate: candidate,
+            revision: candidate.flatMap { try? NutritionPayloadRevision($0, requireRegularFile: true) }
+        )
+    }
+
+    mutating func reset() { retry = nil }
+}
+
 public final class ProductionMailboxDelivery {
     public static let backgroundAcknowledgmentFileLimit = 8
 
@@ -143,6 +196,14 @@ public final class ProductionMailboxDelivery {
     private let componentsFactory: (() throws -> ProductionMailboxComponents)?
     private let receiverClient: ReceiverClient
     private var nutritionSupport = NutritionSupport.unknown
+    final class Attempt {
+        var candidate: URL?
+    }
+    var automaticAttempt: Attempt?
+
+    // Receiver 1.4 expires retained deliveries using the ACK modification date.
+    // Removing a cloud ACK forces republication and restarts that retention clock.
+    var retainsAcknowledgments: (URL) -> Bool = { FileManager.default.isUbiquitousItem(at: $0) }
     private let capabilityReadIO: MailboxReceiverCapabilities.IO
 
     public convenience init(
@@ -360,6 +421,10 @@ public final class ProductionMailboxDelivery {
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
+                if let automaticAttempt, let lane = try? components.locate().lanes[.acks],
+                   let record = try? components.ackLookup.record(for: item) {
+                    automaticAttempt.candidate = lane.appendingPathComponent(record.envelopeID.hexV1 + ".hba")
+                }
                 throw ProductionMailboxDeliveryPhaseError.initialAdvance.forItem(item.id, ownership: coordinator.ownership)
             }
         }
@@ -426,6 +491,7 @@ public final class ProductionMailboxDelivery {
             direct: {
                 guard let pendingFIFOHeadRecord else { return nil }
                 let pendingFIFOHeadEnvelopeID = pendingFIFOHeadRecord.envelopeID
+                automaticAttempt?.candidate = ackLane.appendingPathComponent(pendingFIFOHeadEnvelopeID.hexV1 + ".hba")
                 let hydration: MailboxAckHydrationReport
                 do {
                     hydration = try await ProductionMailboxAckHydration.make(
@@ -439,6 +505,16 @@ public final class ProductionMailboxDelivery {
                     throw ProductionMailboxDeliveryPhaseError.hydrateAck.forItem(item.id, ownership: coordinator.ownership)
                 }
                 try Task.checkCancellation()
+                if hydration.remainingUnavailableCount > 0 {
+                    // The exact file is downloading. Do not open a dataless file or
+                    // request the same download again via the fallback scan.
+                    return (
+                        hydration: hydration,
+                        report: MailboxAckScanReport(events: [], quarantine: .init(), scannedFinalCount: 0,
+                                                     scannedByteCount: 0, ignoredTemporaryCount: 0),
+                        inspectedEntryCount: 0, nextCheckpoint: nil as String?, usedExactCandidate: true
+                    )
+                }
                 let report: MailboxAckScanReport
                 do {
                     report = try components.scanner.scanExact(record: pendingFIFOHeadRecord)
@@ -575,8 +651,9 @@ public final class ProductionMailboxDelivery {
                         }
                         finalizedItemIDs.insert(item.id)
                     }
-                    if try coordinator.state(itemID: item.id)?.phase == .committedFinalized,
-                       (policy == .foregroundCommittedOnly || !acknowledgment.usedExactCandidate),
+                    if (policy == .foregroundCommittedOnly || !acknowledgment.usedExactCandidate),
+                       !retainsAcknowledgments(ackLane),
+                       try coordinator.state(itemID: item.id)?.phase == .committedFinalized,
                        !Self.deleteAcknowledgmentAfterDurableCommit({
                            try coordinator.deleteAcknowledgment(for: event, itemID: item.id)
                        }) {
@@ -862,7 +939,7 @@ public final class ProductionMailboxDelivery {
                     if prioritizedHead.finalizedItemIDs.contains(itemID) {
                         continue
                     }
-                    if try coordinator.state(itemID: itemID)?.phase == .committedFinalized {
+                    if !retainsAcknowledgments(ackLane), try coordinator.state(itemID: itemID)?.phase == .committedFinalized {
                         let deleted = Self.deleteAcknowledgmentAfterDurableCommit {
                             try coordinator.deleteAcknowledgment(for: event, itemID: itemID)
                         }
@@ -878,7 +955,7 @@ public final class ProductionMailboxDelivery {
                     finalizedItemIDs.formUnion(try await finalizeVerifiedForegroundHeads(
                         components: components, onNewFinalization: onNewFinalization
                     ))
-                    if try coordinator.state(itemID: itemID)?.phase == .committedFinalized {
+                    if !retainsAcknowledgments(ackLane), try coordinator.state(itemID: itemID)?.phase == .committedFinalized {
                         let deleted = Self.deleteAcknowledgmentAfterDurableCommit {
                             try coordinator.deleteAcknowledgment(for: event, itemID: itemID)
                         }

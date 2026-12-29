@@ -877,8 +877,8 @@ extension FileOutbox {
             return try loadManifest() ?? .empty
         }
         if requiresLegacyDirectDrain { throw FileOutboxCompatibilityError.unverifiedDirectLedger }
-        if let cleanQueue, let verifiedManifest, try uploadRevision() == cleanQueue.revision,
-           verifiedManifest.revision == cleanQueue.revision.manifest { return verifiedManifest.value }
+        if let cleanQueue, let verifiedManifest, verifiedManifest.revision == cleanQueue.revision.manifest,
+           try cleanQueueIsCurrent() { return verifiedManifest.value }
         cleanQueue = nil
         try recoverNutritionSplits()
         try recoverEnqueueTransactionsIfNeeded()

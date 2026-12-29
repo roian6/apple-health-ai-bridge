@@ -13,12 +13,24 @@ public final class FileOutboxMailboxAckLookup: MailboxAckOutboxLookingUp {
         self.deviceSigningPublicKey = deviceSigningPublicKey
     }
 
+    private func cachedRecord(for item: FileOutboxItem) -> MailboxAckOutboxRecord? {
+        guard let cached = outbox.verifiedMailboxRecords[item.id],
+              cached.key == deviceSigningPublicKey.rawRepresentation,
+              cached.record.receiverBindingID == item.receiverIdentity,
+              let binding = item.mailboxBinding,
+              let current = try? FileOutbox.MailboxArtifactRevision(payload: item.fileURL, binding: binding),
+              current == outbox.verifiedMailboxArtifacts[item.id] else { return nil }
+        return cached.record
+    }
+
     func record(for item: FileOutboxItem) throws -> MailboxAckOutboxRecord {
         guard let binding = item.mailboxBinding,
               let receiverBindingID = item.receiverIdentity,
               binding.envelopeFilename == "\(item.id).hbe" else {
             throw FileOutboxMailboxError.finalizationConflict
         }
+        if let cached = cachedRecord(for: item) { return cached }
+        try outbox.verifyMailboxArtifacts(id: item.id, binding: binding)
         let envelope = try MailboxRegularFileReader.read(
             outbox.directoryURL.appendingPathComponent(binding.envelopeFilename),
             maximumBytes: MailboxLayoutV1.maximumDeliveryBytes
@@ -30,15 +42,10 @@ public final class FileOutboxMailboxAckLookup: MailboxAckOutboxLookingUp {
             envelope,
             senderSigningPublicKey: deviceSigningPublicKey
         )
-        let payload = try MailboxRegularFileReader.read(
-            item.fileURL,
-            maximumBytes: Int64(DeliveryProtocolV1.maxPayloadBytes)
-        )
-        guard Self.sha256(payload) == binding.payloadSHA256,
-              claims.payloadSHA256 == binding.payloadSHA256 else {
+        guard claims.payloadSHA256 == binding.payloadSHA256 else {
             throw FileOutboxMailboxError.finalizationConflict
         }
-        return MailboxAckOutboxRecord(
+        let record = MailboxAckOutboxRecord(
             envelopeID: claims.envelopeID,
             payloadSHA256: binding.payloadSHA256,
             receiverID: claims.receiverID,
@@ -48,6 +55,13 @@ public final class FileOutboxMailboxAckLookup: MailboxAckOutboxLookingUp {
             receiverAgreementKeyID: claims.receiverAgreementKeyID,
             deviceSigningKeyID: claims.senderSigningKeyID
         )
+        if let verified = outbox.verifiedMailboxArtifacts[item.id] {
+            guard try FileOutbox.MailboxArtifactRevision(payload: item.fileURL, binding: binding) == verified else {
+                throw FileOutboxMailboxError.finalizationConflict
+            }
+            outbox.verifiedMailboxRecords[item.id] = (deviceSigningPublicKey.rawRepresentation, record)
+        }
+        return record
     }
 
     public func lookup(envelopeID: Data) throws -> MailboxAckLookupResult {
@@ -79,6 +93,15 @@ public final class FileOutboxMailboxAckLookup: MailboxAckOutboxLookingUp {
                         deviceSigningKeyID: ownership.deviceSigningKeyID
                     )
                 )
+                continue
+            }
+            // The fallback window can contain several unrelated ACKs. Reuse
+            // signed records across those lookups only for verified file pairs.
+            if let verified = outbox.verifiedMailboxArtifacts[item.id],
+               let current = try? FileOutbox.MailboxArtifactRevision(payload: item.fileURL, binding: binding),
+               current == verified {
+                guard let signed = try? record(for: item) else { return .conflict }
+                if signed.envelopeID == envelopeID { matches.append(signed) }
                 continue
             }
             let envelopeURL = outbox.directoryURL

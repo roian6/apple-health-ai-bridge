@@ -47,7 +47,8 @@ _OUTER_PREFIX: Final = {
     """,
     MailboxLane.BOUNDED: """
         internal func reconcileMailboxDeliveryIfNeeded(
-            at point: AutomaticSyncMailboxReconciliationPoint
+            at point: AutomaticSyncMailboxReconciliationPoint,
+            attempt: ProductionMailboxDelivery.Attempt? = nil
         ) async -> AutomaticSyncMailboxReconciliationResult {
             guard let requestedPhase =
                 AutomaticSyncBackgroundOpportunityPolicy.deliveryPhase(
@@ -89,7 +90,7 @@ _DELIVERY_PREFIX: Final = {
     MailboxLane.FOREGROUND: (
         _ADMISSION,
         """
-        let result = await reconcileMailboxDeliveryIfNeeded(
+        let result = await reconcileAutomaticMailbox(
             at: .beforePayloadGeneration
         )
         """,
@@ -98,6 +99,7 @@ _DELIVERY_PREFIX: Final = {
         "try Task.checkCancellation()",
         _ADMISSION,
         "let delivery = try makeProductionMailboxDelivery()",
+        "delivery.automaticAttempt = attempt",
         """
         let startingCheckpoint = backgroundSyncStore.mailboxAckScanCheckpoint(
             receiverGeneration: expectedGeneration

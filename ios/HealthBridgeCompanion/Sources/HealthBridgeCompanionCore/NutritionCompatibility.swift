@@ -143,9 +143,11 @@ struct NutritionPayloadRevision: Equatable, Sendable {
     let changedSeconds: Int?
     let changedNanoseconds: Int?
 
-    init(_ url: URL, includeChangeTime: Bool = true) throws {
+    init(_ url: URL, includeChangeTime: Bool = true, requireRegularFile: Bool = false) throws {
         var metadata = stat()
-        guard stat(url.path, &metadata) == 0 else {
+        let status = requireRegularFile ? lstat(url.path, &metadata) : stat(url.path, &metadata)
+        guard status == 0,
+              !requireRegularFile || ((metadata.st_mode & S_IFMT) == S_IFREG && metadata.st_nlink == 1) else {
             throw CocoaError(.fileReadUnknown)
         }
         device = metadata.st_dev

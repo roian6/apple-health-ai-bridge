@@ -297,6 +297,8 @@ final class HealthBridgeCompanionViewModel: ObservableObject {
 
     internal var foregroundCatchUpTask: Task<Void, Never>?
     internal var foregroundMailboxOpportunityConsumed = false
+    internal var automaticMailboxPolicy = AutomaticMailboxPolicy()
+    internal var automaticMailboxPassActive = false
     internal var foregroundMailboxSceneIsActive = false
     @Published internal var bootstrapTask: Task<Void, Never>?
     internal var bootstrapAttemptID: UUID?

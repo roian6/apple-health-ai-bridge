@@ -885,6 +885,12 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
         XCTAssertNil(viewModel.lastAcceptedTransferObservation)
 
         fixture.ackScanFault = { _ in }
+        let deadline = try XCTUnwrap(viewModel.automaticMailboxPolicy.retry?.deadline)
+        viewModel.automaticMailboxPolicy.uptime = { deadline - 1 }
+        await runtime.runAutomaticSync(reason: .scheduledRefresh)
+        XCTAssertEqual(viewModel.activityMailboxFailureMessage, headFailure)
+        XCTAssertNil(viewModel.lastAcceptedTransferObservation)
+        viewModel.automaticMailboxPolicy.uptime = { deadline }
         await runtime.runAutomaticSync(reason: .scheduledRefresh)
 
         let headAcceptance = try XCTUnwrap(viewModel.lastAcceptedTransferObservation)
@@ -951,6 +957,7 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
         XCTAssertEqual(try outbox.pendingItem(id: tail.id)?.deliveryState?.phase, .published)
         fixture.beforeTransportLocate = nil
 
+        vm.automaticMailboxPolicy.uptime = { 0 }
         fixture.beforeDeliveryComponents = { throw MailboxLocatorError.symbolicLink }
         vm.noteSceneLeftActive()
         vm.runForegroundMailboxReconciliationIfNeeded()
@@ -958,6 +965,8 @@ final class CompanionSyncPresentationAppTests: XCTestCase {
         let selectionFailure = try XCTUnwrap(vm.activityMailboxFailureMessage)
         XCTAssertTrue(selectionFailure.contains("error=mailbox_delivery_failed"))
         XCTAssertNotEqual(selectionFailure, tailFailure)
+        XCTAssertEqual(vm.automaticMailboxPolicy.retry?.delay, 5)
+        vm.automaticMailboxPolicy.uptime = { 5 }
 
         _ = try fixture.receiveAndAcknowledge(waitingHead)
         fixture.beforeDeliveryComponents = nil

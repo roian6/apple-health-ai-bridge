@@ -711,6 +711,15 @@ extension HealthBridgeCompanionViewModel {
             return
         }
 
+        if usesMailboxTransport && automaticMailboxThermallyDeferred {
+            diagnostic.notePrerequisitesUnavailable()
+            let message = "Automatic mailbox sync deferred due to thermal pressure."
+            recordBackgroundSyncRunIfAllowed(
+                startedAt: startedAt, finishedAt: Date(), succeeded: false, summary: message, outcome: .skipped
+            )
+            backgroundSyncStatus = message
+            return
+        }
         automaticSyncDiagnosticStore.noteEvent(.trigger)
         defer { rawConfirmed = [:]; dailyCandidates = []; provenNutrition = [] }
         let observerGenerationSnapshot: [String: Int]
@@ -809,7 +818,7 @@ extension HealthBridgeCompanionViewModel {
             #if os(iOS)
             if let directOpportunity { automaticSyncRuntime?.deferObservers(directOpportunity.observerIDs) }
             #endif
-            noteMailboxResult(await reconcileMailboxDeliveryIfNeeded(at: .beforePayloadGeneration))
+            noteMailboxResult(await reconcileAutomaticMailbox(at: .beforePayloadGeneration))
         }
         sealedSequences = 0
         sealedFiles = 0
@@ -864,6 +873,8 @@ extension HealthBridgeCompanionViewModel {
                     retriedDependencies = true
                 }
                 finishedDirectCollection = true
+            } else if automaticMailboxThermallyDeferred {
+                processedAllPending = false
             } else {
                 try await preparePrivateStorageForUploadAdmission()
                 processedAllPending = try await processPendingTypes()
@@ -873,7 +884,7 @@ extension HealthBridgeCompanionViewModel {
                     throw CancellationError()
                 }
                 if (trustedPendingOutboxCount() ?? 0) > 0 {
-                    noteMailboxResult(await reconcileMailboxDeliveryIfNeeded(at: .afterDurableEnqueue))
+                    noteMailboxResult(await reconcileAutomaticMailbox(at: .afterDurableEnqueue))
                 }
             }
         } catch {

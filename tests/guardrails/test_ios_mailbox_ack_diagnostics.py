@@ -204,13 +204,13 @@ def _assert_shared_engine_ack_backpressure(
         "internal func noteAutomaticSyncQueryStarted(",
     )
     before_payload = work.index(
-        "await reconcileMailboxDeliveryIfNeeded(at: .beforePayloadGeneration)"
+        "await reconcileAutomaticMailbox(at: .beforePayloadGeneration)"
     )
     process_pending = work.index(
         "processedAllPending = try await processPendingTypes()"
     )
     after_enqueue = work.index(
-        "await reconcileMailboxDeliveryIfNeeded(at: .afterDurableEnqueue)"
+        "await reconcileAutomaticMailbox(at: .afterDurableEnqueue)"
     )
     assert before_payload < process_pending < after_enqueue
     assert (
@@ -291,7 +291,7 @@ def _assert_retained_mailbox_reconciliation(source: str) -> None:
     assert "syncRecentStepCounts" not in mailbox_entry
     assert "requestHealthPermissions" not in mailbox_entry
 
-    bounded_phase = helper.index("reconcileMailboxDeliveryIfNeeded(")
+    bounded_phase = helper.index("reconcileAutomaticMailbox(")
     assert "deliverPending()" not in helper
     assert "runBackgroundRefreshSync" not in helper
     assert "syncRecentStepCounts" not in helper

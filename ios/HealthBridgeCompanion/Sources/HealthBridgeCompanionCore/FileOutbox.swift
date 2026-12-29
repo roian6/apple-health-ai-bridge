@@ -111,6 +111,9 @@ public final class FileOutbox {
     var observeSeal: (() -> Void)?
     #endif
     var observeDirectPayloadHash: (Int) -> Void = { _ in }
+    var observeMailboxArtifactHash: (Int) -> Void = { _ in }
+    var verifiedMailboxArtifacts: [String: MailboxArtifactRevision] = [:]
+    var verifiedMailboxRecords: [String: (key: Data, record: MailboxAckOutboxRecord)] = [:]
     private var decodedJournal: (bytes: Data, transactions: [EnqueueTransaction])?
     // A write hook can replace the file. The first read must compare the
     // bytes before pinning a revision, then release the encoded copy.
