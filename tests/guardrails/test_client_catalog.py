@@ -109,11 +109,7 @@ def test_catalog_links_identify_products_and_resolve_to_client_sections() -> Non
     approved = (set(products.values()) - {"Cursor", "GitHub Copilot"}) | aliases.keys()
     labels = [" ".join(link.text.split()) for link in links]
     catalog = readme.split("## Choose your AI\n", 1)[1].split("\n## ", 1)[0]
-    visible, details = catalog.split(
-        "<details>\n<summary>More local and cloud clients</summary>"
-    )
-    assert details.strip().endswith("</details>")
-    local, cloud = details.split("### Cloud personal agents")
+    visible, local, cloud = catalog.split("<details>")
     featured = [
         "ChatGPT Desktop",
         "Claude Desktop",
@@ -130,6 +126,19 @@ def test_catalog_links_identify_products_and_resolve_to_client_sections() -> Non
         for name in group
         if name not in featured
     ]
+    for block, title, clients_in_block in (
+        (local, "More local clients", remaining),
+        (cloud, "Cloud personal agents", CLOUD),
+    ):
+        assert block.count("</details>") == 1
+        assert block.rstrip().endswith("</details>")
+        summary, body = block.strip().split("</summary>")
+        prefix = f"<summary>{title} ("
+        assert summary.startswith(prefix)
+        assert summary.endswith(")")
+        names = summary[len(prefix) : -1].removesuffix(", ...").split(", ")
+        assert all(name in clients_in_block for name in names)
+        assert "<table" in body
     for section, expected in ((visible, featured), (local, remaining), (cloud, CLOUD)):
         assert [
             link.text.strip() for link in html_links(section) if link.images

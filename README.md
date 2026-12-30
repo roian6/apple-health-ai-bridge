@@ -119,9 +119,7 @@ Run `health-bridge connect` to configure a local client below, or see the [clien
 </table>
 
 <details>
-<summary>More local and cloud clients</summary>
-
-### More local clients
+<summary>More local clients (OpenCode, GitHub Copilot CLI, Antigravity CLI, Grok Build, Warp, ...)</summary>
 
 <table width="100%">
 <tr>
@@ -148,7 +146,10 @@ Run `health-bridge connect` to configure a local client below, or see the [clien
 
 [Other local MCP clients](docs/setup.md#connect-an-mcp-client-intentionally) work with the same read-only server over local stdio.
 
-### Cloud personal agents
+</details>
+
+<details>
+<summary>Cloud personal agents (Claude Duet, OpenAI dots, Gemini Agent, Grok Bot, Muse)</summary>
 
 Cloud-hosted agents have separate connection guides.
 
