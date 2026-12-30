@@ -143,12 +143,12 @@ def test_catalog_links_identify_products_and_resolve_to_client_sections() -> Non
         assert [
             link.text.strip() for link in html_links(section) if link.images
         ] == expected
-        rows = re.findall(r"<tr>(.*?)</tr>", section, re.DOTALL)
+        rows = list(re.finditer(r"<tr>(.*?)</tr>", section, re.DOTALL))
         assert len(rows) == (len(expected) + 1) // 2
         for index, row in enumerate(rows):
-            spans = re.findall(r'<td\b(?:[^>]*\bcolspan="(\d+)")?[^>]*>', row)
+            cells = re.finditer(r'<td\b(?:[^>]*\bcolspan="(\d+)")?[^>]*>', row[1])
             single_client = index * 2 + 1 == len(expected)
-            assert [int(span or 1) for span in spans] == (
+            assert [int(cell[1] or 1) for cell in cells] == (
                 [2] if single_client else [1, 1]
             )
     assert Counter(labels) == Counter(approved)

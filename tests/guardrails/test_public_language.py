@@ -152,6 +152,7 @@ def test_public_install_and_status_links() -> None:
     )
     repository = "roian6/apple-health-ai-bridge"
     scorecard = f"https://api.scorecard.dev/projects/github.com/{repository}/"
+    encoded_scorecard = quote(scorecard, safe="")
     expected_links = (
         (
             f"https://github.com/{repository}/releases",
@@ -172,8 +173,7 @@ def test_public_install_and_status_links() -> None:
         ),
         (
             scorecard,
-            f"https://img.shields.io/badge/dynamic/json?url={quote(scorecard, safe='')}"
-            "&query=%24.score&label=OpenSSF%20Scorecard&suffix=%2F10&",
+            f"https://img.shields.io/badge/dynamic/json?url={encoded_scorecard}&query=%24.score&label=OpenSSF%20Scorecard&suffix=%2F10&",
         ),
     )
     links = html_links(documents)
