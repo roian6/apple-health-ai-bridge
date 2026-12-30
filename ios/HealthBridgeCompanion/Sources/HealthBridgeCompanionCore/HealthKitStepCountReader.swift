@@ -433,6 +433,25 @@ func workoutSummary(
     )
 }
 
+extension WorkoutHeartRate {
+    init?(workout: HKWorkout, observedAt: Date) {
+        guard workout.endDate <= observedAt,
+              let stats = workout.statistics(for: HKQuantityType(.heartRate)) else { return nil }
+        self.init(
+            summary: workoutSummary(for: workout), observedAt: observedAt,
+            minimum: Self.bpm(stats.minimumQuantity()),
+            average: Self.bpm(stats.averageQuantity()),
+            maximum: Self.bpm(stats.maximumQuantity())
+        )
+    }
+
+    static func bpm(_ quantity: HKQuantity?) -> Double? {
+        let unit = HKUnit.count().unitDivided(by: .minute())
+        guard let quantity, quantity.is(compatibleWith: unit) else { return nil }
+        return quantity.doubleValue(for: unit)
+    }
+}
+
 private func anchoredWorkoutWindowStart(
     workouts: [HealthKitWorkoutSummary],
     deletedWorkouts: [HealthKitDeletedWorkout],

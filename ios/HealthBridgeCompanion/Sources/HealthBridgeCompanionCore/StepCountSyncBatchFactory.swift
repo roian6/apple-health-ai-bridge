@@ -401,6 +401,35 @@ public struct HealthKitWorkoutSummary: Equatable, Sendable {
     }
 }
 
+/// Local projection only. No batch encoding, transport or authorization changes.
+struct WorkoutHeartRate: Equatable, Sendable {
+    let workout: HealthBridgeWorkout
+    let observedAt: String
+    let minimum: Double?
+    let average: Double?
+    let maximum: Double?
+
+    init?(
+        summary: HealthKitWorkoutSummary, observedAt: Date,
+        minimum: Double?, average: Double?, maximum: Double?
+    ) {
+        let values = [minimum, average, maximum].compactMap { $0 }
+        guard summary.end <= observedAt, !values.isEmpty,
+              values.allSatisfy({ $0.isFinite && $0 > 0 }), values == values.sorted() else { return nil }
+        // Reuse the ordinary summary's identity, interval rounding and optional totals.
+        let batch = WorkoutSyncBatchFactory.makeWorkoutBatch(
+            workouts: [summary], windowStart: summary.start, windowEnd: summary.end,
+            generatedAt: observedAt
+        )
+        guard let row = batch.workouts.first, row.durationSeconds > 0 else { return nil }
+        self.workout = row
+        self.observedAt = batch.generatedAt
+        self.minimum = minimum
+        self.average = average
+        self.maximum = maximum
+    }
+}
+
 public struct HealthKitDeletedWorkout: Equatable, Sendable {
     public let uuid: UUID
     public let deletedAt: Date
