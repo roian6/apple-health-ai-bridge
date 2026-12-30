@@ -135,10 +135,13 @@ def test_catalog_links_identify_products_and_resolve_to_client_sections() -> Non
             link.text.strip() for link in html_links(section) if link.images
         ] == expected
         rows = re.findall(r"<tr>(.*?)</tr>", section, re.DOTALL)
-        assert len(rows) == (len(expected) + 3) // 4
-        for row in rows:
+        assert len(rows) == (len(expected) + 1) // 2
+        for index, row in enumerate(rows):
             spans = re.findall(r'<td\b(?:[^>]*\bcolspan="(\d+)")?[^>]*>', row)
-            assert sum(int(span or 1) for span in spans) == 4
+            single_client = index * 2 + 1 == len(expected)
+            assert [int(span or 1) for span in spans] == (
+                [2] if single_client else [1, 1]
+            )
     assert Counter(labels) == Counter(approved)
     assert len({link.href for link in links}) == len(links)
     for label, link in zip(labels, links, strict=True):
