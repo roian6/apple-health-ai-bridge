@@ -109,13 +109,33 @@ def test_catalog_links_identify_products_and_resolve_to_client_sections() -> Non
     approved = (set(products.values()) - {"Cursor", "GitHub Copilot"}) | aliases.keys()
     labels = [" ".join(link.text.split()) for link in links]
     catalog = readme.split("## Choose your AI\n", 1)[1].split("\n## ", 1)[0]
-    sections = re.split(r"^### .+$", catalog, flags=re.MULTILINE)
-    assert re.findall(r"^### (.+)$", catalog, re.MULTILINE) == list(CATEGORIES)
-    for section, expected in zip(sections[1:], CATEGORIES.values(), strict=True):
+    visible, details = catalog.split(
+        "<details>\n<summary>More local and cloud clients</summary>"
+    )
+    assert details.strip().endswith("</details>")
+    local, cloud = details.split("### Cloud personal agents")
+    featured = [
+        "ChatGPT Desktop",
+        "Claude Desktop",
+        "Claude Code",
+        "Codex CLI",
+        "OpenClaw",
+        "Hermes Agent",
+        "Visual Studio Code",
+        "LM Studio",
+    ]
+    remaining = [
+        name
+        for group in list(CATEGORIES.values())[:-1]
+        for name in group
+        if name not in featured
+    ]
+    for section, expected in ((visible, featured), (local, remaining), (cloud, CLOUD)):
         assert [
             link.text.strip() for link in html_links(section) if link.images
         ] == expected
-    assert '<td colspan="2" align="center">' in sections[-1]
+        assert section.count("<tr>") == (len(expected) + 1) // 2
+    assert '<td colspan="2" align="center">' in cloud
     assert Counter(labels) == Counter(approved)
     assert len({link.href for link in links}) == len(links)
     for label, link in zip(labels, links, strict=True):

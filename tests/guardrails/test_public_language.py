@@ -3,6 +3,7 @@ import re
 import tomllib
 from pathlib import Path
 from typing import cast
+from urllib.parse import quote
 
 from health_bridge import __version__
 from tests.guardrails.html_links import html_links
@@ -150,6 +151,7 @@ def test_public_install_and_status_links() -> None:
         for document in ("README.md", ".github/CONTRIBUTING.md")
     )
     repository = "roian6/apple-health-ai-bridge"
+    scorecard = f"https://api.scorecard.dev/projects/github.com/{repository}/"
     expected_links = (
         (
             f"https://github.com/{repository}/releases",
@@ -169,8 +171,9 @@ def test_public_install_and_status_links() -> None:
             f"https://glama.ai/mcp/servers/{repository}/badges/score.svg",
         ),
         (
-            f"https://scorecard.dev/viewer/?uri=github.com/{repository}",
-            f"https://api.scorecard.dev/projects/github.com/{repository}/badge",
+            scorecard,
+            f"https://img.shields.io/badge/dynamic/json?url={quote(scorecard, safe='')}"
+            "&query=%24.score&label=OpenSSF%20Scorecard&suffix=%2F10&",
         ),
     )
     links = html_links(documents)
@@ -278,8 +281,8 @@ def test_guided_quickstart_checks_features_and_offers_a_direct_code() -> None:
     )
     hero = readme.split("</div>", 1)[0]
     assert [link.text.strip() for link in html_links(hero) if link.text.strip()] == [
-        "Start",
-        "Example",
+        "What you can ask",
+        "Install",
         "Site",
         "Discord",
     ]

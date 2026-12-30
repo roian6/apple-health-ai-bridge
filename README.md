@@ -1,15 +1,15 @@
 <div align="center">
   <img src="assets/brand/health-bridge-mark-512.png" alt="" width="80">
   <h1>Apple Health AI Bridge</h1>
-  <p>Bring Apple Health into your AI workflow.</p>
+  <p>Give your AI live, read-only access to your Apple Health history.</p>
   <p>
     <a href="https://github.com/roian6/apple-health-ai-bridge/releases"><img src="https://img.shields.io/github/v/release/roian6/apple-health-ai-bridge?filter=receiver-v%2A&amp;label=Receiver&amp;style=flat-square" alt="Receiver release" height="20"></a>
-    <a href="https://scorecard.dev/viewer/?uri=github.com/roian6/apple-health-ai-bridge"><img src="https://api.scorecard.dev/projects/github.com/roian6/apple-health-ai-bridge/badge" alt="OpenSSF Scorecard" height="20"></a>
+    <a href="https://api.scorecard.dev/projects/github.com/roian6/apple-health-ai-bridge/"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fapi.scorecard.dev%2Fprojects%2Fgithub.com%2Froian6%2Fapple-health-ai-bridge%2F&amp;query=%24.score&amp;label=OpenSSF%20Scorecard&amp;suffix=%2F10&amp;style=flat-square&amp;color=brightgreen" alt="OpenSSF Scorecard" height="20"></a>
     <a href="https://www.bestpractices.dev/en/projects/15671"><img src="https://www.bestpractices.dev/projects/15671/badge" alt="OpenSSF Best Practices" height="20"></a>
     <a href="https://glama.ai/mcp/servers/roian6/apple-health-ai-bridge"><img src="https://glama.ai/mcp/servers/roian6/apple-health-ai-bridge/badges/score.svg" alt="Glama tool quality and maintenance" width="110" height="20"></a>
   </p>
   <p>
-    <a href="#get-started"><strong>Start</strong></a> · <a href="docs/examples/weekly-review.md">Example</a> · <a href="https://healthbridge.chanhyo.dev/">Site</a> · <a href="https://healthbridge.chanhyo.dev/discord/">Discord</a>
+    <a href="#what-you-can-ask"><strong>What you can ask</strong></a> · <a href="#get-started"><strong>Install</strong></a> · <a href="https://healthbridge.chanhyo.dev/">Site</a> · <a href="https://healthbridge.chanhyo.dev/discord/">Discord</a>
   </p>
   <p>
     <a href="https://apps.apple.com/us/app/health-bridge-for-ai/id6786152806"><img src="https://developer.apple.com/assets/elements/badges/download-on-the-app-store.svg" alt="Download on the App Store" height="40"></a>
@@ -18,11 +18,23 @@
 
 ---
 
-Sync Apple Health from your iPhone to your own computer and query it from your AI tools over local MCP. No manual exports — your history stays local and updates automatically.
+Apple Health locks years of sleep stages, HRV, workouts, running form, and nutrition inside your iPhone. Apple Health AI Bridge syncs that history automatically to a local SQLite database on your Mac or Linux machine and exposes it over local MCP, so Claude, ChatGPT, Codex, OpenClaw, or any MCP client can reason over real biometrics alongside your calendar, notes, and goals.
 
-> Before we plan next week, what did my sleep and workouts actually look like?
+Switch AI tools anytime without re-exporting XML or re-pairing your phone.
 
-Switch AI assistants anytime without moving your data or pairing your phone again. See a [weekly review walkthrough](docs/examples/weekly-review.md).
+## What you can ask
+
+An example with synthetic data using `get_sleep_summary`, `get_timeseries`, and `get_workouts`:
+
+> **You:** Compare my HRV, resting heart rate, and sleep stages from this week against last week. Should I push hard today or take a recovery day?
+>
+> **Your AI** *(reads your local bridge over MCP)*:<br>
+> Deep and REM sleep dropped **42 min/night**, resting heart rate crept up **+4 bpm**, and HRV dipped after back-to-back weekend sessions. Keep today easy or rest, and save hard intervals for when HRV rebounds.
+
+- **Work & schedule planning:** "Check my sleep debt and HRV trend from this week before we schedule next week's deep-work blocks and workouts."
+- **Training & running form:** "Look at my workouts, VO2 max, running power, and ground contact time over the past month. How does short sleep affect my pace and recovery?"
+- **Nutrition & body composition:** "Correlate my daily protein, calorie intake, and workouts with my weight and lean body mass trend over the last 30 days."
+- **Daily agent brief (OpenClaw, Hermes, Claude Code, Codex):** "Every morning, pull last night's sleep stages, overnight respiratory rate, wrist temperature, and HRV to plan today's intensity."
 
 ## Get started
 
@@ -83,28 +95,33 @@ Install [Health Bridge for AI](https://apps.apple.com/us/app/health-bridge-for-a
 
 Run `health-bridge connect` to set up a local client below, or see the [client guide](docs/clients.md).
 
-### AI chat apps
-
 <table width="100%">
 <tr>
 <td width="50%" align="center"><a href="docs/clients.md#chatgpt-desktop"><img src="assets/clients/codex-openai-mark.svg" alt="" width="24" height="24"><br>ChatGPT Desktop</a></td>
 <td width="50%" align="center"><a href="docs/clients.md#claude-desktop"><img src="assets/clients/claude-desktop-mark.svg" alt="" width="24" height="24"><br>Claude Desktop</a></td>
 </tr>
 <tr>
-<td width="50%" align="center"><a href="docs/clients.md#lm-studio"><img src="assets/clients/lm-studio.svg" alt="" width="24" height="24"><br>LM Studio</a></td>
-<td width="50%" align="center"><a href="docs/clients.md#cherry-studio"><img src="assets/clients/cherry-studio.svg" alt="" height="24"><br>Cherry Studio</a></td>
-</tr>
-</table>
-
-### Coding agents & developer tools
-
-<table width="100%">
-<tr>
 <td width="50%" align="center"><a href="docs/clients.md#claude-code"><img src="assets/clients/claude-code-mark.svg" alt="" width="24" height="24"><br>Claude Code</a></td>
 <td width="50%" align="center"><a href="docs/clients.md#codex-cli"><img src="assets/clients/codex-openai-mark.svg" alt="" width="24" height="24"><br>Codex CLI</a></td>
 </tr>
 <tr>
+<td width="50%" align="center"><a href="docs/clients.md#openclaw-manual-configuration"><img src="assets/clients/openclaw.svg" alt="" width="24" height="24"><br>OpenClaw</a></td>
+<td width="50%" align="center"><a href="docs/clients.md#hermes-agent"><img src="assets/clients/hermes-agent.svg" alt="" width="24" height="24"><br>Hermes Agent</a></td>
+</tr>
+<tr>
 <td width="50%" align="center"><a href="docs/clients.md#vs-code-local-format"><img src="assets/clients/vscode.svg" alt="" width="24" height="24"><br>Visual Studio Code</a></td>
+<td width="50%" align="center"><a href="docs/clients.md#lm-studio"><img src="assets/clients/lm-studio.svg" alt="" width="24" height="24"><br>LM Studio</a></td>
+</tr>
+</table>
+
+<details>
+<summary>More local and cloud clients</summary>
+
+### More local clients
+
+<table width="100%">
+<tr>
+<td width="50%" align="center"><a href="docs/clients.md#cherry-studio"><img src="assets/clients/cherry-studio.svg" alt="" height="24"><br>Cherry Studio</a></td>
 <td width="50%" align="center"><a href="docs/clients.md#github-copilot-cli"><img src="assets/clients/github-copilot.svg" alt="" width="24" height="24"><br>GitHub Copilot CLI</a></td>
 </tr>
 <tr>
@@ -119,15 +136,6 @@ Run `health-bridge connect` to set up a local client below, or see the [client g
 <td width="50%" align="center"><a href="docs/clients.md#amp"><img src="assets/clients/amp.svg" alt="" width="24" height="24"><br>Amp</a></td>
 <td width="50%" align="center"><a href="docs/clients.md#factory-droid"><img src="assets/clients/factory-droid.svg" alt="" width="24" height="24"><br>Factory Droid</a></td>
 </tr>
-</table>
-
-### Agents & harnesses
-
-<table width="100%">
-<tr>
-<td width="50%" align="center"><a href="docs/clients.md#openclaw-manual-configuration"><img src="assets/clients/openclaw.svg" alt="" width="24" height="24"><br>OpenClaw</a></td>
-<td width="50%" align="center"><a href="docs/clients.md#hermes-agent"><img src="assets/clients/hermes-agent.svg" alt="" width="24" height="24"><br>Hermes Agent</a></td>
-</tr>
 <tr>
 <td width="50%" align="center"><a href="docs/clients.md#goose"><img src="assets/clients/goose.svg" alt="" width="24" height="24"><br>Goose</a></td>
 <td width="50%" align="center"><a href="docs/clients.md#pi"><img src="assets/clients/pi.svg" alt="" width="24" height="24"><br>Pi</a></td>
@@ -138,7 +146,7 @@ Run `health-bridge connect` to set up a local client below, or see the [client g
 
 ### Cloud personal agents
 
-Separate connection guides for cloud-hosted agents:
+Cloud-hosted agents have separate connection guides.
 
 <table width="100%">
 <tr>
@@ -153,6 +161,8 @@ Separate connection guides for cloud-hosted agents:
 <td colspan="2" align="center"><a href="docs/clients.md#muse"><img src="assets/clients/muse.svg" alt="" width="24" height="24"><br>Muse</a></td>
 </tr>
 </table>
+
+</details>
 
 ## Manage your setup
 
@@ -169,7 +179,12 @@ See the [CLI reference](docs/reference/cli.md) for previews, script options and 
 
 ## Supported data
 
-Sleep, workouts, steps and energy, heart-rate measurements, weight, and body composition are supported. The [full data catalog](docs/supported-health-data.md) lists individual record types and their availability.
+- **Sleep & recovery:** sleep stages (Core, Deep, REM), HRV (SDNN), resting heart rate, wrist temperature, respiratory rate, sleeping breathing disturbances, 1-min heart rate recovery
+- **Workouts & running form:** workouts, effort score, VO2 max, running power, stride length, ground contact time, vertical oscillation, cycling and swimming distance, swim strokes
+- **Activity & body:** steps, active and basal energy, stand time, weight, body fat %, lean body mass, walking steadiness and asymmetry
+- **Nutrition & vitals:** calories, protein, carbs, fat, fiber, hydration, blood oxygen (SpO2), blood pressure, blood glucose
+
+See the [full data catalog](docs/supported-health-data.md) for individual record types and availability.
 
 ## Privacy
 
@@ -187,6 +202,7 @@ Have a question or a prompt you’d like to share? Join us on [Discord](https://
 
 ## Documentation
 
+- [Weekly review synthetic walkthrough](docs/examples/weekly-review.md)
 - **Install and use:** [Setup and troubleshooting](docs/setup.md) · [Supported data](docs/supported-health-data.md) · [Support](https://healthbridge.chanhyo.dev/support)
 - **Understand and build:** [Architecture](docs/architecture.md) · [Compatibility](docs/versioning.md) · [Batch protocol](docs/reference/batch-v1.md) · [SQLite schema](docs/reference/sqlite-v1.md) · [Brand guide](docs/brand.md)
 - **Contribute:** [Development setup](.github/CONTRIBUTING.md) · [Contribution ideas](docs/contribution-ideas.md) · [Build the iPhone app](docs/self-build.md)
