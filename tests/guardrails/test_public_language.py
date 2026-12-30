@@ -281,7 +281,7 @@ def test_guided_quickstart_checks_features_and_offers_a_direct_code() -> None:
     )
     hero = readme.split("</div>", 1)[0]
     assert [link.text.strip() for link in html_links(hero) if link.text.strip()] == [
-        "What you can ask",
+        "What it unlocks",
         "Install",
         "Site",
         "Discord",
@@ -294,12 +294,14 @@ def test_guided_quickstart_checks_features_and_offers_a_direct_code() -> None:
         in rest.split("## Manage your setup", 1)[1]
     )
     steps, fallback = quickstart.split("<details>")
-    assert re.findall(r"^(\d+)\. ", steps, re.MULTILINE) == ["1", "2", "3", "4"]
+    assert re.findall(r"^(\d+)\. ", steps, re.MULTILINE) == ["1", "2", "3"]
     assert "(docs/setup.md#install-the-receiver)" in steps.split("\n2. ", 1)[0]
     assert re.findall(
         r"^   ```bash\n   health-bridge (.+)\n   ```$", steps, re.MULTILINE
-    ) == ["setup", "doctor", "connect"]
-    assert "Last transfer confirmed" in steps
+    ) == ["setup", "connect"]
+    pairing_step = steps.split("\n2. ", 1)[1].split("\n3. ", 1)[0]
+    assert "`health-bridge doctor`" in pairing_step
+    assert "Last transfer confirmed" in pairing_step
     assert "(docs/setup.md#ask-your-first-question)" in steps
     assert "(docs/reference/cli.md#flag-based-setup)" in fallback
     setup = Path("docs/setup.md").read_text(encoding="utf-8")
@@ -377,7 +379,7 @@ def test_onboarding_connects_a_private_receiver_to_an_existing_store() -> None:
     self_build = Path("docs/self-build.md").read_text(encoding="utf-8")
     onboarding_copy = f"{readme}\n{setup_guide}\n{agent_guide}\n{pairing}\n{self_build}"
 
-    assert "macOS or Linux computer" in readme
+    assert re.search(r"\b(?:Mac|macOS) or Linux computer\b", readme)
     assert "SHA256SUMS" in setup_guide
     assert (
         "Keep using the root path until both installed components support a prefix"
