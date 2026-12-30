@@ -207,7 +207,14 @@ enum ProductionMailboxAckHydration {
     }
 
     private static func availability(_ url: URL) throws -> MailboxAckAvailability {
-        let values = try url.resourceValues(
+        var metadata = stat()
+        guard lstat(url.path, &metadata) == 0, metadata.st_flags & UInt32(SF_DATALESS) == 0 else {
+            return .remote
+        }
+        // Provider status can change during the bounded wait.
+        var fresh = url
+        fresh.removeAllCachedResourceValues()
+        let values = try fresh.resourceValues(
             forKeys: [.isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey]
         )
         guard values.isUbiquitousItem == true else { return .available }

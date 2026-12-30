@@ -265,7 +265,7 @@ run_app_tests() (
   )
   local second=(
     CompanionSyncPresentationAppTests:49 CompanionDurabilityAppTests:3 NutritionCompatibilityAppTests:24
-    MailboxForegroundLaunchCatchUpTests:39
+    MailboxForegroundLaunchCatchUpTests:42
   )
   local suites=() filters=()
   local app_args=(

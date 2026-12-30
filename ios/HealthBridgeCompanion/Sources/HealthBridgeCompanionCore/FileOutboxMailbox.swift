@@ -61,23 +61,40 @@ extension FileOutbox {
         try validatedFIFOHeadSnapshot(snapshot).item
     }
 
+    // Directory timestamps alone cannot detect an in-place edit to a bound file.
+    func cleanQueueIsCurrent() throws -> Bool {
+        guard let cleanQueue, !destructiveRecoveryIsRequested,
+              try uploadRevision() == cleanQueue.revision else { return false }
+        for item in cleanQueue.items {
+            guard let binding = item.mailboxBinding else { continue }
+            guard let revision = try? MailboxArtifactRevision(payload: item.fileURL, binding: binding),
+                  verifiedMailboxArtifacts[item.id] == revision else { return false }
+        }
+        return true
+    }
+
     public func pendingItems() throws -> [FileOutboxItem] {
-        if let cleanQueue, !destructiveRecoveryIsRequested,
-           try uploadRevision() == cleanQueue.revision { return cleanQueue.items }
+        if let cleanQueue, try cleanQueueIsCurrent() { return cleanQueue.items }
         cleanQueue = nil
         let start = try? uploadRevision()
         let manifest = try reconciledManifest()
         let items = try pendingItems(in: manifest)
-        // Only settled, immutable Direct entries can reuse a directory listing.
-        // ACKs, splits, Mailbox and incomplete publication always replay recovery.
-        if let start, fileManager === FileManager.default, !manifest.isMailbox, !destructiveRecoveryIsRequested,
+        // Cache only settled queues. Never skip split, staged or intent recovery.
+        if let start, fileManager === FileManager.default, !destructiveRecoveryIsRequested,
            try uploadRevision() == start,
-           items.count <= 64, items.count == manifest.entries.count, oversizedEnqueue.isEmpty,
-           manifest.nutritionSplits?.isEmpty != false,
-           manifest.entries.allSatisfy({ $0.directPayloadSHA256 != nil }),
-           try loadEnqueueTransactions().allSatisfy({ $0.direct != nil && $0.directAcknowledgedIDs.isEmpty
-               && $0.invalidatedSleepDigest == nil && $0.directSleepCleanupIntent == nil }) {
-            cleanQueue = (start, items)
+           items.count <= 64, oversizedEnqueue.isEmpty, manifest.nutritionSplits?.isEmpty != false {
+            if manifest.isMailbox {
+                if !fileManager.fileExists(atPath: mailboxEnvelopeIntentURL.path),
+                   items.allSatisfy({ $0.mailboxBinding != nil && verifiedMailboxArtifacts[$0.id] != nil }),
+                   try loadEnqueueTransactions().allSatisfy({ $0.direct == nil }) {
+                    cleanQueue = (start, items)
+                }
+            } else if items.count == manifest.entries.count,
+                      manifest.entries.allSatisfy({ $0.directPayloadSHA256 != nil }),
+                      try loadEnqueueTransactions().allSatisfy({ $0.direct != nil && $0.directAcknowledgedIDs.isEmpty
+                          && $0.invalidatedSleepDigest == nil && $0.directSleepCleanupIntent == nil }) {
+                cleanQueue = (start, items)
+            }
         }
         return items
     }
@@ -876,15 +893,52 @@ extension FileOutbox {
         for entry in manifest.entries {
             if entry.deliveryState?.phase == .committedFinalized { continue }
             guard let binding = entry.mailboxBinding else { continue }
-            let payloadURL = finalPayloadURL(for: entry.id)
-            let envelopeURL = directory.appendingPathComponent(binding.envelopeFilename)
-            guard fileManager.fileExists(atPath: payloadURL.path),
-                  fileManager.fileExists(atPath: envelopeURL.path),
-                  Self.sha256(try Data(contentsOf: payloadURL)) == binding.payloadSHA256,
-                  Self.sha256(try Data(contentsOf: envelopeURL)) == binding.envelopeSHA256 else {
+            try verifyMailboxArtifacts(id: entry.id, binding: binding)
+        }
+    }
+
+    struct MailboxArtifactRevision: Equatable {
+        let binding: FileOutboxMailboxBindingV1
+        let payload: NutritionPayloadRevision
+        let envelope: NutritionPayloadRevision
+
+        init(payload url: URL, binding: FileOutboxMailboxBindingV1) throws {
+            self.binding = binding
+            payload = try NutritionPayloadRevision(url, requireRegularFile: true)
+            envelope = try NutritionPayloadRevision(
+                url.deletingLastPathComponent().appendingPathComponent(binding.envelopeFilename),
+                requireRegularFile: true
+            )
+        }
+    }
+
+    // Keep metadata only. A cold open, new binding or changed file requires both
+    // digests again. Pin the revisions across the reads, after hardening.
+    func verifyMailboxArtifacts(id: String, binding: FileOutboxMailboxBindingV1) throws {
+        let payload = finalPayloadURL(for: id)
+        let envelope = directory.appendingPathComponent(binding.envelopeFilename)
+        guard binding.envelopeFilename == "\(id).hbe",
+              let revision = try? MailboxArtifactRevision(payload: payload, binding: binding) else {
+            throw FileOutboxMailboxError.finalizationConflict
+        }
+        if verifiedMailboxArtifacts[id] == revision { return }
+        verifiedMailboxRecords[id] = nil
+        try hardenFinalEnvelope(envelope)
+        do {
+            let before = try MailboxArtifactRevision(payload: payload, binding: binding)
+            func digest(_ url: URL, limit: Int64) throws -> String {
+                let bytes = try MailboxRegularFileReader.read(url, maximumBytes: limit)
+                observeMailboxArtifactHash(bytes.count)
+                return Self.sha256(bytes)
+            }
+            guard try digest(payload, limit: Int64(DeliveryProtocolV1.maxPayloadBytes)) == binding.payloadSHA256,
+                  try digest(envelope, limit: MailboxLayoutV1.maximumDeliveryBytes) == binding.envelopeSHA256,
+                  try MailboxArtifactRevision(payload: payload, binding: binding) == before else {
                 throw FileOutboxMailboxError.finalizationConflict
             }
-            try hardenFinalEnvelope(envelopeURL)
+            if fileManager === FileManager.default { verifiedMailboxArtifacts[id] = before }
+        } catch {
+            throw FileOutboxMailboxError.finalizationConflict
         }
     }
 
@@ -943,6 +997,8 @@ extension FileOutbox {
             try acknowledgeProjectionPayload(itemID: entry.id, receiverBindingID: identity)
         }
         #endif
+        verifiedMailboxArtifacts[entry.id] = nil
+        verifiedMailboxRecords[entry.id] = nil
         try removeIfExists(finalPayloadURL(for: entry.id))
         try fault(.payloadRetired)
         try removeIfExists(directory.appendingPathComponent(binding.envelopeFilename))
@@ -1118,21 +1174,11 @@ extension FileOutbox {
         )
         guard entry.deliveryState?.phase != .committedFinalized else { return item }
         do {
-            let payload = try MailboxRegularFileReader.read(
-                payloadURL,
-                maximumBytes: Int64(DeliveryProtocolV1.maxPayloadBytes)
-            )
-            guard let binding = entry.mailboxBinding else { return item }
-            let envelopeURL = directory.appendingPathComponent(binding.envelopeFilename)
-            let envelope = try MailboxRegularFileReader.read(
-                envelopeURL,
-                maximumBytes: MailboxLayoutV1.maximumDeliveryBytes
-            )
-            guard Self.sha256(payload) == binding.payloadSHA256,
-                  Self.sha256(envelope) == binding.envelopeSHA256 else {
-                throw FileOutboxMailboxError.finalizationConflict
+            if let binding = entry.mailboxBinding {
+                try verifyMailboxArtifacts(id: entry.id, binding: binding)
+            } else {
+                _ = try MailboxRegularFileReader.read(payloadURL, maximumBytes: Int64(DeliveryProtocolV1.maxPayloadBytes))
             }
-            try hardenFinalEnvelope(envelopeURL)
             return item
         } catch is FileOutboxMailboxError {
             throw FileOutboxMailboxError.finalizationConflict

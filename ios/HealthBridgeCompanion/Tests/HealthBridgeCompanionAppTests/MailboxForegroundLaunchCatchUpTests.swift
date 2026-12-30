@@ -1526,7 +1526,10 @@ final class MailboxForegroundLaunchCatchUpTests: XCTestCase {
         let item = try fixture.enqueueWaitingSteps()
         _ = try await fixture.delivery().publishPendingFIFOHead()
         let pending = try fixture.pending()
+        var now: TimeInterval = 0
+        runtime.viewModel.automaticMailboxPolicy.uptime = { now }
         for _ in 0..<2 {
+            now += 10 // A later scene after the previous ACK probe's retry deadline.
             let owners = fixture.ownersStarted
             let calls = fixture.deliveryConstructions
             runtime.runForegroundCatchUpIfNeeded()
@@ -1581,6 +1584,107 @@ final class MailboxForegroundLaunchCatchUpTests: XCTestCase {
         XCTAssertFalse(runtime.viewModel.automaticSyncRuntimeIsReady)
         XCTAssertEqual(fixture.ownersStarted, 0)
         XCTAssertTrue(fixture.reads.isEmpty)
+    }
+
+    func testAutomaticMailboxDrainsReadyBacklogAndResumesCollection() async throws {
+        let (fixture, runtime) = try makeFixture(representation: .raw)
+        await runtime.bootstrap()
+        await fixture.join(runtime)
+        try await fixture.arm(runtime)
+        runtime.viewModel.automaticMailboxPolicy.uptime = { 0 }
+        runtime.viewModel.automaticMailboxPolicy.thermalState = { .nominal }
+        let items = try await fixture.publishBacklog(count: 18)
+        for item in items { try fixture.writeAck(item) }
+
+        runtime.viewModel.runForegroundMailboxReconciliationIfNeeded()
+        await fixture.join(runtime)
+
+        let reopened = try FileOutbox(directory: fixture.outbox.directoryURL)
+        XCTAssertTrue(try reopened.pendingItems().isEmpty)
+        let cursors = try FileSyncCursorStore(fileURL: fixture.root.appendingPathComponent("cursors.json"))
+        for index in items.indices {
+            XCTAssertEqual(try cursors.cursorValue(
+                receiverBindingID: fixture.identity.opaqueBinding,
+                sourceKey: HealthBridgeAppleHealthSource.phone.sourceKey,
+                cursorKind: "synthetic-quantity-\(index)"
+            ), fixture.nextAnchor)
+        }
+        runtime.runForegroundCatchUpIfNeeded()
+        await fixture.join(runtime)
+        XCTAssertFalse(fixture.reads.isEmpty)
+    }
+
+    func testAutomaticMailboxStopsAtGapAndWakesOnNewACK() async throws {
+        let (fixture, runtime) = try makeFixture(representation: .raw)
+        await runtime.bootstrap()
+        await fixture.join(runtime)
+        try await fixture.arm(runtime)
+        let items = try await fixture.publishBacklog(count: 4)
+        for index in [0, 1, 3] { try fixture.writeAck(items[index]) }
+        let model = runtime.viewModel
+        model.automaticMailboxPolicy.uptime = { 0 }
+        model.automaticMailboxPolicy.thermalState = { .nominal }
+        await runtime.handleBackgroundRefresh()
+        await fixture.join(runtime)
+        XCTAssertEqual(try fixture.outbox.pendingItems(), Array(items.suffix(2)))
+        XCTAssertEqual(model.automaticMailboxPolicy.retry?.delay, 5)
+        XCTAssertTrue(fixture.reads.isEmpty)
+        for index in items.indices {
+            XCTAssertEqual(try fixture.cursors.cursorValue(
+                receiverBindingID: fixture.identity.opaqueBinding,
+                sourceKey: HealthBridgeAppleHealthSource.phone.sourceKey,
+                cursorKind: "synthetic-quantity-\(index)"
+            ), index < 2 ? fixture.nextAnchor : nil)
+        }
+
+        let calls = fixture.deliveryConstructions
+        for _ in 0..<3 {
+            await runtime.automaticSyncRuntime.runAutomaticSync(reason: .observer(typeCode: "steps"))
+        }
+        XCTAssertEqual(fixture.deliveryConstructions, calls)
+        XCTAssertEqual(try fixture.outbox.pendingItems(), Array(items.suffix(2)))
+        XCTAssertTrue(fixture.reads.isEmpty)
+        try fixture.writeAck(items[2])
+        runtime.runForegroundCatchUpIfNeeded()
+        await fixture.join(runtime)
+        XCTAssertNil(model.automaticMailboxPolicy.retry)
+        XCTAssertTrue(Set(try fixture.outbox.pendingItems().map(\.id)).isDisjoint(with: items.map(\.id)))
+        XCTAssertFalse(fixture.reads.isEmpty, "Resume deferred Steps in the same launch opportunity")
+    }
+
+    func testAutomaticMailboxThermalDeferralAndFairLimit() async throws {
+        let (fixture, runtime) = try makeFixture(representation: .raw)
+        await runtime.bootstrap()
+        await fixture.join(runtime)
+        try await fixture.arm(runtime)
+        let items = try await fixture.publishBacklog(count: 6)
+        for item in items { try fixture.writeAck(item) }
+        let model = runtime.viewModel
+        model.automaticMailboxPolicy.uptime = { 0 }
+        let pending = try fixture.pending()
+        let calls = fixture.deliveryConstructions
+        for hot in [ProcessInfo.ThermalState.serious, .critical] {
+            model.automaticMailboxPolicy.thermalState = { hot }
+            await runtime.automaticSyncRuntime.runAutomaticSync(reason: .scheduledRefresh)
+            await fixture.join(runtime)
+            XCTAssertEqual(fixture.background.lastSkippedRun?.outcome, .skipped)
+            XCTAssertTrue(fixture.background.lastSkippedRun?.summary.contains("thermal pressure") == true)
+            XCTAssertEqual(fixture.deliveryConstructions, calls)
+            XCTAssertEqual(try fixture.outbox.pendingItems(), items)
+            XCTAssertEqual(try fixture.pending(), pending)
+            XCTAssertTrue(fixture.reads.isEmpty)
+            try fixture.assertOldProgress()
+        }
+        model.automaticMailboxPolicy.thermalState = { .fair }
+        await runtime.automaticSyncRuntime.runAutomaticSync(reason: .scheduledRefresh)
+        await fixture.join(runtime)
+        XCTAssertEqual(try fixture.outbox.pendingItems(), Array(items.suffix(2)))
+        XCTAssertTrue(fixture.reads.isEmpty)
+        model.automaticMailboxPolicy.thermalState = { .nominal }
+        await runtime.automaticSyncRuntime.runAutomaticSync(reason: .scheduledRefresh)
+        await fixture.join(runtime)
+        XCTAssertTrue(Set(try fixture.outbox.pendingItems().map(\.id)).isDisjoint(with: items.map(\.id)))
+        XCTAssertFalse(fixture.reads.isEmpty)
     }
 
     func testForegroundMailboxWaitingHeadDoesNotCollectNewData() async throws {
@@ -3315,6 +3419,19 @@ private final class MailboxLaunchFixture {
         ).first)
     }
 
+    func publishBacklog(count: Int) async throws -> [FileOutboxItem] {
+        for index in 0..<count {
+            _ = try enqueueWaitingQuantity(
+                typeCode: "heart_rate", cursorKind: "synthetic-quantity-\(index)", pendingGenerationRetirements: [:]
+            )
+        }
+        _ = try await delivery().deliverPending()
+        let items = try outbox.pendingItems()
+        XCTAssertEqual(items.count, count)
+        XCTAssertTrue(items.allSatisfy { $0.deliveryState?.phase == .providerObserved })
+        return items
+    }
+
     func components() -> ProductionMailboxComponents {
         let locator = locator
         let lookup = FileOutboxMailboxAckLookup(outbox: outbox, deviceSigningPublicKey: ackContext.deviceSigningPublicKey)
@@ -3489,7 +3606,7 @@ private final class MailboxLaunchFixture {
         }
     }
 
-    func acknowledge(_ item: FileOutboxItem) async throws {
+    func writeAck(_ item: FileOutboxItem) throws {
         let payload = try Data(contentsOf: item.fileURL)
         let envelopeID = try components().transport.finalizedEnvelopeID(itemID: item.id)
         let ack = try DeliveryProtocolV1.sealAck(
@@ -3508,6 +3625,10 @@ private final class MailboxLaunchFixture {
         let name = try MailboxLayoutV1.finalFileName(identifier: envelopeID.hexV1, kind: .acknowledgment)
         let lane = try XCTUnwrap(locator.lanes[.acks])
         try ack.write(to: lane.appendingPathComponent(name), options: [.withoutOverwriting])
+    }
+
+    func acknowledge(_ item: FileOutboxItem) async throws {
+        try writeAck(item)
         let summary = try await delivery().reconcilePendingFIFOHeadAcknowledgment(afterAcknowledgmentCheckpoint: nil)
         XCTAssertEqual(summary.finalizedCount, 1)
         XCTAssertEqual(summary.hydration.requestedDownloadCount, 0)

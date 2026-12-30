@@ -7,6 +7,102 @@ import XCTest
 #if os(macOS)
 @MainActor
 final class ProductionMailboxDeliveryReplayTests: XCTestCase {
+    func testAutomaticMailboxBudgetAndEnvelopeBackoff() throws {
+        let fixture = try ForegroundReplayFixture()
+        defer { fixture.removeTemporaryStores() }
+        var time: TimeInterval = 10
+        var state = ProcessInfo.ThermalState.nominal
+        var policy = AutomaticMailboxPolicy()
+        policy.uptime = { time }
+        policy.thermalState = { state }
+        XCTAssertTrue(policy.admits(attempted: 23, since: 10))
+        XCTAssertFalse(policy.admits(attempted: 24, since: 10))
+        XCTAssertFalse(policy.admits(attempted: 1, since: 2))
+        state = .fair
+        XCTAssertTrue(policy.admits(attempted: 3, since: 10))
+        XCTAssertFalse(policy.admits(attempted: 4, since: 10))
+        XCTAssertFalse(policy.admits(attempted: 1, since: 8))
+        for hot in [ProcessInfo.ThermalState.serious, .critical] {
+            state = hot
+            XCTAssertFalse(policy.admits(attempted: 0, since: 10))
+        }
+
+        let candidate = fixture.root.appendingPathComponent("synthetic.hba")
+        for delay in [5, 10, 20, 40, 80, 160, 300, 300] {
+            policy.postpone(fixture.first, generation: "original", candidate: candidate)
+            XCTAssertFalse(policy.shouldWait(fixture.second, generation: "original"))
+            XCTAssertFalse(policy.shouldWait(fixture.first, generation: "replacement"))
+            time += Double(delay - 1)
+            XCTAssertTrue(policy.shouldWait(fixture.first, generation: "original"))
+            time += 1
+            XCTAssertFalse(policy.shouldWait(fixture.first, generation: "original"))
+        }
+        policy.postpone(fixture.first, generation: "original", candidate: candidate)
+        try Data([1]).write(to: candidate)
+        XCTAssertFalse(policy.shouldWait(fixture.first, generation: "original"))
+        policy.reset()
+        XCTAssertNil(policy.retry)
+    }
+
+    func testMailboxArtifactCacheRejectsChangedBytesAndRevalidatesOnReopen() async throws {
+        for changeEnvelope in [false, true] {
+            let fixture = try ForegroundReplayFixture()
+            defer { fixture.removeTemporaryStores() }
+            try await fixture.publishPending()
+            let outbox = fixture.outbox
+            var hashes = 0
+            outbox.observeMailboxArtifactHash = { _ in hashes += 1 }
+            let items = try outbox.pendingItems()
+            let lookup = try fixture.components().ackLookup
+            let head = try XCTUnwrap(items.first)
+            for _ in 0..<4 {
+                XCTAssertEqual(try outbox.pendingItems(), items)
+                _ = try outbox.reconciledManifest()
+                _ = try lookup.record(for: head)
+                _ = try outbox.pendingFIFOHeadSnapshot(receiverIdentity: fixture.binding)
+            }
+            XCTAssertEqual(try lookup.lookup(envelopeID: Data(repeating: 0, count: 16)), .unknown)
+            XCTAssertEqual(outbox.verifiedMailboxRecords.count, items.count)
+            XCTAssertEqual(hashes, 0)
+            XCTAssertNotNil(outbox.cleanQueue)
+            let reopened = try FileOutbox(directory: outbox.directoryURL)
+            XCTAssertEqual(try reopened.pendingItems(), items)
+            XCTAssertEqual(reopened.verifiedMailboxArtifacts.count, items.count)
+            let binding = try XCTUnwrap(head.mailboxBinding)
+            let url = changeEnvelope ? outbox.directoryURL.appendingPathComponent(binding.envelopeFilename) : head.fileURL
+            let date = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date)
+            var bytes = try Data(contentsOf: url)
+            bytes[0] ^= 1
+            if changeEnvelope {
+                try bytes.write(to: url, options: .atomic)
+            } else {
+                let file = try FileHandle(forWritingTo: url)
+                try file.write(contentsOf: bytes)
+                try file.close()
+            }
+            try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: url.path)
+            XCTAssertThrowsError(try outbox.pendingItems())
+            XCTAssertThrowsError(try lookup.record(for: head))
+            XCTAssertGreaterThan(hashes, 0)
+            XCTAssertThrowsError(try reopened.reconciledManifest())
+        }
+    }
+
+    func testCloudACKRetentionSurvivesManualRescanAfterDurableCommit() async throws {
+        let fixture = try ForegroundReplayFixture()
+        defer { fixture.removeTemporaryStores() }
+        try await fixture.publishPending()
+        let ack = try fixture.publishAck(for: fixture.first)
+        let delivery = try fixture.delivery()
+        delivery.retainsAcknowledgments = { _ in true }
+        let first = try await delivery.deliverPending()
+        XCTAssertEqual(first.finalizedItemIDs, [fixture.first.id])
+        let replay = try await delivery.deliverPending()
+        XCTAssertEqual(replay.finalizedCount, 0)
+        XCTAssertEqual(try Data(contentsOf: ack.url), ack.bytes)
+        XCTAssertEqual(try fixture.outbox.pendingItems().map(\.id), [fixture.second.id])
+    }
+
     func testExactHeadBeforeBoundedFallback() async throws {
         for miss in [false, true] {
             let fixture = try ForegroundReplayFixture()

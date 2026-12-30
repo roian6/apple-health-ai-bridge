@@ -119,7 +119,7 @@ public final class OutboxDeliveryCoordinator: MailboxAckDurableFinalizationVerif
     func ownedState(itemID: String) throws -> FileOutboxDeliveryStateV1 {
         let pending = try pendingItem(itemID: itemID)
         let retained: FileOutboxItem?
-        if fifoHeadSnapshot == nil {
+        if pending == nil, fifoHeadSnapshot == nil {
             retained = try outbox.mailboxBoundItemsForAckScanning().first {
                 $0.id == itemID
             }
