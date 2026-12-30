@@ -58,7 +58,7 @@ Install [Health Bridge for AI](https://apps.apple.com/us/app/health-bridge-for-a
    brew install roian6/tap/health-bridge
    ```
 
-   **PyPI with uv**
+   **PyPI with uv** *(guided setup uses Node.js 22+)*
 
    ```bash
    uv tool install apple-health-ai-bridge
