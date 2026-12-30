@@ -3,6 +3,7 @@ import re
 import tomllib
 from pathlib import Path
 from typing import cast
+from urllib.parse import quote
 
 from health_bridge import __version__
 from tests.guardrails.html_links import html_links
@@ -150,6 +151,8 @@ def test_public_install_and_status_links() -> None:
         for document in ("README.md", ".github/CONTRIBUTING.md")
     )
     repository = "roian6/apple-health-ai-bridge"
+    scorecard = f"https://api.scorecard.dev/projects/github.com/{repository}/"
+    encoded_scorecard = quote(scorecard, safe="")
     expected_links = (
         (
             f"https://github.com/{repository}/releases",
@@ -169,8 +172,8 @@ def test_public_install_and_status_links() -> None:
             f"https://glama.ai/mcp/servers/{repository}/badges/score.svg",
         ),
         (
-            f"https://scorecard.dev/viewer/?uri=github.com/{repository}",
-            f"https://api.scorecard.dev/projects/github.com/{repository}/badge",
+            scorecard,
+            f"https://img.shields.io/badge/dynamic/json?url={encoded_scorecard}&query=%24.score&label=OpenSSF%20Scorecard&suffix=%2F10&",
         ),
     )
     links = html_links(documents)
@@ -278,8 +281,8 @@ def test_guided_quickstart_checks_features_and_offers_a_direct_code() -> None:
     )
     hero = readme.split("</div>", 1)[0]
     assert [link.text.strip() for link in html_links(hero) if link.text.strip()] == [
-        "Start",
-        "Example",
+        "What it unlocks",
+        "Install",
         "Site",
         "Discord",
     ]
@@ -291,12 +294,14 @@ def test_guided_quickstart_checks_features_and_offers_a_direct_code() -> None:
         in rest.split("## Manage your setup", 1)[1]
     )
     steps, fallback = quickstart.split("<details>")
-    assert re.findall(r"^(\d+)\. ", steps, re.MULTILINE) == ["1", "2", "3", "4"]
+    assert re.findall(r"^(\d+)\. ", steps, re.MULTILINE) == ["1", "2", "3"]
     assert "(docs/setup.md#install-the-receiver)" in steps.split("\n2. ", 1)[0]
     assert re.findall(
         r"^   ```bash\n   health-bridge (.+)\n   ```$", steps, re.MULTILINE
-    ) == ["setup", "doctor", "connect"]
-    assert "Last transfer confirmed" in steps
+    ) == ["setup", "connect"]
+    pairing_step = steps.split("\n2. ", 1)[1].split("\n3. ", 1)[0]
+    assert "`health-bridge doctor`" in pairing_step
+    assert "Last transfer confirmed" in pairing_step
     assert "(docs/setup.md#ask-your-first-question)" in steps
     assert "(docs/reference/cli.md#flag-based-setup)" in fallback
     setup = Path("docs/setup.md").read_text(encoding="utf-8")
@@ -374,7 +379,7 @@ def test_onboarding_connects_a_private_receiver_to_an_existing_store() -> None:
     self_build = Path("docs/self-build.md").read_text(encoding="utf-8")
     onboarding_copy = f"{readme}\n{setup_guide}\n{agent_guide}\n{pairing}\n{self_build}"
 
-    assert "macOS or Linux computer" in readme
+    assert re.search(r"\b(?:Mac|macOS) or Linux computer\b", readme)
     assert "SHA256SUMS" in setup_guide
     assert (
         "Keep using the root path until both installed components support a prefix"
